@@ -39,9 +39,10 @@ When the user invokes `/diskm`, asks why disk space is low, or requests a disk c
        3. `WORKTREE_APPROVED=1 diskm cleanup-worktrees --clean` (`scripts/cleanup_worktrees.sh --clean`; shard across `--repos` when >200 worktrees)
        4. `WORKTREE_APPROVED=1 diskm cleanup-worktree-venvs --clean`
      - **Lane C (Containers, Browser Clones & Cloud Caches, 20–80+ GiB)**:
-       - `diskm cleanup-colima --clean`, `diskm cleanup-xcode --clean`, `diskm prune-aside-sessions --clean`
+       - `diskm cleanup-colima --clean`, `diskm prune-aside-sessions --clean`
        - `CODE_SIGN_CLONES_APPROVED=1 diskm cleanup-code-sign-clones --clean`
        - `FILEPROVIDER_EVICT_APPROVED=1 diskm evict-fileprovider --clean`
+       - Xcode/DerivedData cleanup runs only via the full safe routine: `DISK_MAGICIAN_AUTO_CLEAN=1 diskm clean --no-history --skip-directory-breakdown`. This routine includes other cleanup tiers; invoke it as one full-stack pass, never alongside those parallel lanes.
      - **Lane D (Agent State & SQLite Vacuum, 5–20 GiB)**:
        - `diskm vacuum-hermes-state --clean`, `diskm cleanup-codex-db --clean`, `diskm cleanup-antigravity-brain --clean`, `diskm cleanup-tmp --clean`
 3. **Step 3 (Zero-Reclaim / Silent-Preservation Diagnostic Rule)**:
