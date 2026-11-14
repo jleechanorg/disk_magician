@@ -253,11 +253,69 @@ printf "{\"path\":\"%s\",\"owner\":{\"pid\":1},\"released_at\":1,\"git_meta\":%s
       if grep -Fq "$candidate" "$LOG" 2>/dev/null; then bad "no deletion record for retained repository"; else ok "no deletion record for retained repository"; fi
     else
       check "pushed control is eligible in preview" "would-remove:kept:secret-like $candidate" "$preview"
+      check "eligible preview count includes the pushed control" "preview_eligible=1" "$preview"
+      check "eligible preview records no protected or unknown candidates" "preview_protected=0 preview_unknown=0 preview_complete=true" "$preview"
       [[ ! -e "$candidate" ]] && ok "pushed control remains removable with explicit approval" || bad "pushed control remains removable with explicit approval" "$out"
     fi
   done
   if [[ "${SCRATCH_PRUNE_TEST_FILTER:-}" == numeric-secret-contract ]]; then
     echo "test_cleanup_scratch_top_level (numeric-secret-contract): $PASS passed, $FAIL failed"
+    [[ "$FAIL" == 0 ]]
+    exit $?
+  fi
+fi
+
+if [[ -z "${SCRATCH_PRUNE_TEST_FILTER:-}" || "${SCRATCH_PRUNE_TEST_FILTER:-}" == preview-partial-contract ]]; then
+  echo "Test: plain preview completes with a proved protected candidate"
+  use_root
+  protected_candidate="$(make_tree preview-protected-25h 72 placeholder.pem)"
+  preview="$(run bash "$SCRIPT" --dry-run 2>&1)"; rc=$?
+  [[ "$rc" == 0 ]] && ok "protected-only preview exits 0" || bad "protected-only preview exits 0" "rc=$rc"
+  check "protected-only preview reports the C14 keep" "kept:secret-like $protected_candidate" "$preview"
+  check "protected-only preview is complete" "preview_complete=true" "$preview"
+  check "protected-only preview has no eligible candidate" "preview_eligible=0" "$preview"
+  check "protected-only preview counts one protected candidate" "preview_protected=1" "$preview"
+  check "protected-only preview has no unknown candidate" "preview_unknown=0" "$preview"
+  [[ -f "$protected_candidate/placeholder.pem" ]] && ok "protected-only preview preserves its fixture" || bad "protected-only preview preserves its fixture"
+
+  echo "Test: C14 check failure is unknown, incomplete and non-destructive"
+  use_root
+  failed_candidate="$(make_tree preview-check-failed-25h 72)"
+  failure_shim="$T/c14-failure-python"
+  mkdir -p "$failure_shim"
+  cat >"$failure_shim/python3" <<'PYTHON'
+#!/usr/bin/env bash
+if [[ "${1:-}" == */c14_probe.py && "${2:-}" == inventory && "${3:-}" == "${C14_FAIL_TARGET:-}" ]]; then
+  exit 1
+fi
+exec "${REAL_PYTHON3:?}" "$@"
+PYTHON
+  chmod +x "$failure_shim/python3"
+  preview="$(RUN_PATH="$failure_shim:/usr/bin:/bin:/usr/sbin:/opt/homebrew/bin" \
+    run env REAL_PYTHON3="$REAL_PYTHON3" C14_FAIL_TARGET="$failed_candidate" \
+    bash "$SCRIPT" --dry-run 2>&1)"; rc=$?
+  [[ "$rc" == 75 ]] && ok "C14-failed preview returns partial status 75" || bad "C14-failed preview returns partial status 75" "rc=$rc"
+  check "C14 failure is surfaced as check-failed" "kept:check-failed $failed_candidate" "$preview"
+  check "C14 failure counts as unknown" "preview_unknown=1" "$preview"
+  check "C14 failure is not counted eligible or protected" "preview_eligible=0 preview_protected=0" "$preview"
+  check "C14 failure makes preview incomplete" "preview_complete=false" "$preview"
+  [[ -d "$failed_candidate" ]] && ok "C14-failed preview preserves the candidate" || bad "C14-failed preview preserves the candidate"
+
+  use_root
+  register_test_volume
+  echo "Test: deferred tree walk followed by deadline yields an incomplete preview"
+  candidate="$(make_managed_tree adv680d 25)"
+  deadline="$("$REAL_PYTHON3" -c 'import time; print(time.monotonic()+1)')"
+  preview="$(run env DISK_MAGICIAN_SCRATCH_ROOT_OVERRIDE= DISK_MAGICIAN_CONFIG="$VOLUME_CONFIG" \
+    DISK_MAGICIAN_SCRATCH_AUTOMATIC=1 bash "$SCRIPT" --dry-run --deadline-at "$deadline" 2>&1)"; rc=$?
+  [[ "$rc" == 75 ]] && ok "deadline preview returns partial status 75" || bad "deadline preview returns partial status 75" "rc=$rc"
+  check "deadline preview declares incompletion" "preview_complete=false" "$preview"
+  check "tree-walk deferral is preserved" "deferred:tree-walk" "$preview"
+  check "deferred candidate lower bound is nonzero" "deferred_candidates=1" "$preview"
+  [[ -d "$candidate" ]] && ok "deadline preview removes no candidate" || bad "deadline preview removes no candidate"
+
+  if [[ "${SCRATCH_PRUNE_TEST_FILTER:-}" == preview-partial-contract ]]; then
+    echo "test_cleanup_scratch_top_level (preview-partial-contract): $PASS passed, $FAIL failed"
     [[ "$FAIL" == 0 ]]
     exit $?
   fi

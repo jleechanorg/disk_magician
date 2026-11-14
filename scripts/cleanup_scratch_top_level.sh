@@ -332,16 +332,20 @@ now="$(date +%s)"
 floor_epoch=$(( now - MIN_HOURS * 3600 ))
 scanned=0 kept=0 removable=0 removed=0 planned_kb=0 removed_kb=0 capped=0 busy_streak=0
 DEFERRED_CANDIDATES=0
+PREVIEW_UNKNOWN=0
+PREVIEW_INCOMPLETE=false
 data_free_before_bytes="$(data_volume_free_bytes 2>/dev/null || echo unknown)"
 budget_target_bytes=0 budget_gap_before_bytes=unknown
 
 emit_discovery_deferred_summary() {
   local reason="$1" after delta
   DEFERRED_CANDIDATES=$(( DEFERRED_CANDIDATES + 1 ))
+  if [[ "$DRY_RUN" == true ]]; then PREVIEW_UNKNOWN=$(( PREVIEW_UNKNOWN + 1 )); PREVIEW_INCOMPLETE=true; fi
   after="$(data_volume_free_bytes 2>/dev/null || echo unknown)"
   if [[ "$data_free_before_bytes" =~ ^[0-9]+$ && "$after" =~ ^[0-9]+$ ]]; then delta=$(( after - data_free_before_bytes )); else delta=unknown; fi
   printf 'scanned=%s kept=%s removable=%s removed=%s eligible_estimate=%s candidate_size_estimate_kb=0 deletion_size_estimate_kb=0 deferred_candidates=%s data_free_before_bytes=%s data_free_after_bytes=%s data_free_interval_delta_bytes=%s\n' \
     "$scanned" "$kept" "$removable" "$removed" "$removable" "$DEFERRED_CANDIDATES" "$data_free_before_bytes" "$after" "$delta"
+  [[ "$DRY_RUN" == true ]] && echo "preview_eligible=$removable preview_protected=$kept preview_unknown=$PREVIEW_UNKNOWN preview_complete=false scope=discovered-candidates"
   echo "deferred:artifact-discovery-${reason}"
   if [[ -n "$BUDGET_PCT" && "$DRY_RUN" != true ]]; then
     echo "budget_unmet=unknown projected_budget_unmet=unknown reason=artifact-discovery-${reason}"
@@ -676,6 +680,13 @@ if [[ -n "$BUDGET_PCT" ]] && (( ! CURSOR_ERROR )); then
     if deadline_exceeded; then
       rm -f "$LRU_LIST"
       echo "deferred:deadline (LRU ordering incomplete; nothing evicted)"
+      if [[ "$DRY_RUN" == true ]]; then
+        DEFERRED_CANDIDATES=$(( DEFERRED_CANDIDATES + 1 ))
+        PREVIEW_UNKNOWN=$(( PREVIEW_UNKNOWN + 1 ))
+        PREVIEW_INCOMPLETE=true
+        echo "preview_eligible=$removable preview_protected=$kept preview_unknown=$PREVIEW_UNKNOWN preview_complete=false scope=discovered-candidates"
+        exit 75
+      fi
       exit 0
     fi
     if [[ -L "$entry" ]]; then echo "kept:symlink $entry"; kept=$(( kept + 1 )); continue; fi
@@ -729,6 +740,13 @@ while IFS= read -r -d '' entry; do
     # same unreadable root and stalls again. The keep-only helper never invokes
     # C14/quarantine, but persists the finished visit and keeps the same
     # deferred/cursor break contract as the unproven-content branch.
+    if [[ "$DRY_RUN" == true ]]; then
+      DEFERRED_CANDIDATES=$(( DEFERRED_CANDIDATES + 1 ))
+      PREVIEW_UNKNOWN=$(( PREVIEW_UNKNOWN + 1 ))
+      PREVIEW_INCOMPLETE=true
+      echo "deferred:artifact-discovery-unmeasurable $entry"
+      continue
+    fi
     kept=$(( kept + 1 ))
     if [[ "$SCRATCH_AUTOMATIC" == 1 && "$DRY_RUN" != true ]]; then
       outcome="$(scratch_budget_quarantine_remove "$entry" --keep-unproven-content)"
@@ -745,6 +763,11 @@ while IFS= read -r -d '' entry; do
       echo "$outcome $entry"
     else
       echo "deferred:deadline (stopped before $(basename "${entry%%/}"))"
+      if [[ "$DRY_RUN" == true ]]; then
+        DEFERRED_CANDIDATES=$(( DEFERRED_CANDIDATES + 1 ))
+        PREVIEW_UNKNOWN=$(( PREVIEW_UNKNOWN + 1 ))
+        PREVIEW_INCOMPLETE=true
+      fi
     fi
     break
   fi
@@ -772,7 +795,9 @@ while IFS= read -r -d '' entry; do
     mtime="$(scratch_budget_content_mtime "$entry" 2>/dev/null)"
   fi
   if ! [[ "$mtime" =~ ^[0-9]+$ ]]; then
-    echo "kept:mtime-unmeasurable $entry"; kept=$(( kept + 1 )); continue
+    echo "kept:mtime-unmeasurable $entry"
+    if [[ "$DRY_RUN" == true ]]; then PREVIEW_UNKNOWN=$(( PREVIEW_UNKNOWN + 1 )); PREVIEW_INCOMPLETE=true; else kept=$(( kept + 1 )); fi
+    continue
   fi
   if (( mtime > floor_epoch )); then
     echo "kept:recent-activity $entry (age $(( (now - mtime) / 3600 ))h < ${MIN_HOURS}h)"
@@ -845,7 +870,34 @@ while IFS= read -r -d '' entry; do
       removable=$(( removable + 1 )); planned_kb=$(( planned_kb + kb ))
       [[ -n "$BUDGET_PCT" ]] && lru_priors+="${outcome#would-remove:}"$'\n'
       echo "$outcome $entry (${kb} KB)" ;;
+    deferred:*)
+      if [[ "$DRY_RUN" == true ]]; then
+        DEFERRED_CANDIDATES=$(( DEFERRED_CANDIDATES + 1 ))
+        PREVIEW_UNKNOWN=$(( PREVIEW_UNKNOWN + 1 ))
+        PREVIEW_INCOMPLETE=true
+        echo "$outcome $entry"
+        if deadline_exceeded; then echo "deferred:deadline (stopped after $(basename "${entry%%/}"))"; fi
+        budget_stop=deferred
+        break
+      fi
+      kept=$(( kept + 1 )); echo "$outcome $entry" ;;
+    kept:check-failed|kept:cursor-*|kept:owner-unknown)
+      if [[ "$DRY_RUN" == true ]]; then
+        PREVIEW_UNKNOWN=$(( PREVIEW_UNKNOWN + 1 ))
+        PREVIEW_INCOMPLETE=true
+        echo "$outcome $entry"
+        [[ "$outcome" == kept:cursor-* || "$outcome" == kept:lease-busy ]] && { budget_stop=deferred; break; }
+      else
+        kept=$(( kept + 1 )); echo "$outcome $entry"
+      fi ;;
     kept:lease-busy)
+      if [[ "$DRY_RUN" == true ]]; then
+        PREVIEW_UNKNOWN=$(( PREVIEW_UNKNOWN + 1 ))
+        PREVIEW_INCOMPLETE=true
+        echo "$outcome $entry"
+        budget_stop=lease-busy
+        break
+      fi
       kept=$(( kept + 1 ))
       busy_streak=$(( busy_streak + 1 ))
       echo "$outcome $entry"
@@ -890,6 +942,11 @@ fi
 printf 'scanned=%s kept=%s removable=%s removed=%s eligible_estimate=%s candidate_size_estimate_kb=%s deletion_size_estimate_kb=%s deferred_candidates=%s data_free_before_bytes=%s data_free_after_bytes=%s data_free_interval_delta_bytes=%s\n' \
   "$scanned" "$kept" "$removable" "$removed" "$removable" "$(( planned_kb + removed_kb ))" "$removed_kb" "$DEFERRED_CANDIDATES" \
   "$data_free_before_bytes" "$data_free_after_bytes" "$data_free_delta_bytes"
+if [[ "$DRY_RUN" == true ]]; then
+  preview_complete=true
+  [[ "$PREVIEW_INCOMPLETE" == true || "$PREVIEW_UNKNOWN" -gt 0 ]] && preview_complete=false
+  echo "preview_eligible=$removable preview_protected=$kept preview_unknown=$PREVIEW_UNKNOWN preview_complete=$preview_complete scope=discovered-candidates"
+fi
 echo "keep_count=$kept"
 (( capped )) && echo "capped: at least one candidate skipped by --max-gib ${MAX_GIB}"
 if [[ -n "$BUDGET_PCT" ]]; then
@@ -939,4 +996,5 @@ if [[ -n "$BUDGET_PCT" ]]; then
     fi
   fi
 fi
+if [[ "$DRY_RUN" == true && ( "$PREVIEW_INCOMPLETE" == true || "$PREVIEW_UNKNOWN" -gt 0 ) ]]; then exit 75; fi
 exit 0
