@@ -172,6 +172,10 @@ pub fn run(options: &Options) -> io::Result<(Value, bool)> {
     if mac && root == Path::new("/") {
         root = data.into();
     }
+    let metadata = fs::symlink_metadata(&root)?;
+    if !metadata.is_dir() {
+        return Err(io::Error::other("frontier root must be a directory"));
+    }
     let cap = status::status(&root, None)?.capacity;
     let host_s =
         String::from_utf8(Command::new("hostname").output()?.stdout).map_err(io::Error::other)?;
@@ -183,7 +187,7 @@ pub fn run(options: &Options) -> io::Result<(Value, bool)> {
     let (hl, mut acc) = (Mutex::new(HashSet::new()), Acc::default());
     let total_b = walk(
         &root,
-        fs::symlink_metadata(&root)?.dev(),
+        metadata.dev(),
         (true, options.min_mb.saturating_mul(MIB), end),
         &hl,
         &mut acc,
