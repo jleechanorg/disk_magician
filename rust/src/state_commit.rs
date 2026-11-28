@@ -12,6 +12,8 @@ use std::time::SystemTime;
 /// State files copied into the backup repository, relative to both roots.
 pub const ALLOWLIST: &[&str] = &["snapshots/disk_snapshot.json"];
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+const FRONTIER_PATH: &str = "ledger/topdown-5g.json";
+const MAX_FRONTIER_BYTES: u64 = 8 * 1024 * 1024;
 
 pub struct Options {
     pub repo: PathBuf,
@@ -46,13 +48,6 @@ pub fn commit(
     {
         return hold("operation_in_progress");
     }
-    let staged = state_publish::git(repo, &["diff", "--cached", "--name-only", "-z"])?;
-    if staged
-        .split('\0')
-        .any(|path| !path.is_empty() && !ALLOWLIST.contains(&path))
-    {
-        return hold("unrelated_staged_changes");
-    }
     // Every check above and below runs before the first write.
     let mut copies = Vec::new();
     for relative in ALLOWLIST {
@@ -62,9 +57,26 @@ pub fn commit(
         let Ok(bytes) = job_receipt::read_bounded(&state.join(relative), MAX_FILE_BYTES) else {
             return hold("source_unreadable");
         };
-        copies.push((repo.join(relative), bytes));
+        copies.push((*relative, repo.join(relative), bytes));
     }
-    for (target, bytes) in copies {
+    let frontier_path = state.join(FRONTIER_PATH);
+    if let Ok(bytes) = job_receipt::read_bounded(&frontier_path, MAX_FRONTIER_BYTES) {
+        let eligible = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|ledger| crate::history::qualifying_sample(&ledger, "", 30))
+            .is_some();
+        if eligible && inside_without_links(repo, Path::new(FRONTIER_PATH))? {
+            copies.push((FRONTIER_PATH, repo.join(FRONTIER_PATH), bytes));
+        }
+    }
+    let staged = state_publish::git(repo, &["diff", "--cached", "--name-only", "-z"])?;
+    if staged
+        .split('\0')
+        .any(|path| !path.is_empty() && !copies.iter().any(|(relative, _, _)| *relative == path))
+    {
+        return hold("unrelated_staged_changes");
+    }
+    for (_, target, bytes) in &copies {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -84,11 +96,12 @@ pub fn commit(
         file.sync_all()?;
         fs::rename(&temporary, &target)?;
     }
+    let paths: Vec<_> = copies.iter().map(|(path, _, _)| *path).collect();
     let mut add = vec!["add", "--"];
-    add.extend(ALLOWLIST);
+    add.extend(paths.iter().copied());
     state_publish::git(repo, &add)?;
     let mut unchanged = vec!["diff", "--cached", "--quiet", "--"];
-    unchanged.extend(ALLOWLIST);
+    unchanged.extend(paths.iter().copied());
     if state_publish::git_ok(repo, &unchanged)? {
         return Ok(Ok(None));
     }
@@ -107,7 +120,7 @@ pub fn commit(
         &message,
         "--",
     ];
-    commit.extend(ALLOWLIST);
+    commit.extend(paths);
     state_publish::git(repo, &commit)?;
     Ok(Ok(Some(
         state_publish::git(repo, &["rev-parse", "HEAD"])?
