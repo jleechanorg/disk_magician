@@ -20,7 +20,7 @@ use std::{
 const MIB: u64 = 1024 * 1024;
 const T: u64 = scan::ITEMIZATION_THRESHOLD_BYTES;
 pub struct Options {
-    pub roots: Vec<PathBuf>,
+    pub root: Option<PathBuf>,
     pub min_mb: u64,
     pub deadline: Duration,
     pub output: Option<PathBuf>,
@@ -44,13 +44,14 @@ fn leaf(p: &Path, alloc: u64, app: u64, kind: &str) -> Value {
 }
 fn add_file(p: &Path, m: &FsMeta, hl: &Hl, b: &mut Vec<Value>, o: &mut Vec<Value>) -> (u64, u64) {
     let (fa, mut fl) = (m.len(), m.blocks().saturating_mul(512));
+    let kind = if m.is_symlink() { "symlink" } else { "file" };
     if m.nlink() > 1 && !hl.lock().unwrap().insert((m.dev(), m.ino())) {
         fl = 0;
     }
     if fa >= T || fl >= T {
-        o.push(leaf(p, fl, fa, "file"));
+        o.push(leaf(p, fl, fa, kind));
     } else if fl >= MIB {
-        b.push(leaf(p, fl, fa, "file"));
+        b.push(leaf(p, fl, fa, kind));
     }
     (fa, fl)
 }
@@ -99,9 +100,11 @@ fn walk(
             pgap(acc, &p, Metadata, "lstat failed");
             continue;
         };
-        if m.is_dir() && m.dev() == dev {
+        if m.dev() != dev {
+            pgap(acc, &p, ScanGapKind::CrossDevice, "different filesystem");
+        } else if m.is_dir() {
             dirs.push(p);
-        } else if !m.is_dir() {
+        } else {
             acc.4 += u64::from(root);
             let dst = if root { &mut acc.1 } else { &mut sub_b };
             let (fa, fl) = add_file(&p, &m, hl, dst, &mut acc.2);
@@ -127,14 +130,12 @@ fn walk(
                     {
                         let mut c = Acc::default();
                         let (ca, cl) = walk(&dirs[i], dev, (false, min_b, end), hl, &mut c);
-                        lock.lock().unwrap().push((i, ca, cl, c));
+                        lock.lock().unwrap().push((ca, cl, c));
                     }
                 });
             }
         });
-        let mut res = lock.into_inner().unwrap();
-        res.sort_unstable_by_key(|x| x.0);
-        for (_, ca, cl, c) in res {
+        for (ca, cl, c) in lock.into_inner().unwrap() {
             acc.5 += u64::from(!c.3.is_empty());
             app += ca;
             alloc += cl;
@@ -163,24 +164,15 @@ fn walk(
     (app, alloc)
 }
 pub fn run(options: &Options) -> io::Result<(Value, bool)> {
-    if options.roots.len() > 1 {
-        return Err(io::Error::other("frontier requires one root per scan"));
-    }
     let end = Instant::now().checked_add(options.deadline);
     let cwd = std::env::current_dir()?;
     let data = Path::new("/System/Volumes/Data");
     let mac = cfg!(target_os = "macos") && data.is_dir();
-    let roots: Vec<_> = if options.roots.is_empty() {
-        vec![if mac { data } else { Path::new("/") }.into()]
-    } else {
-        options.roots.iter().map(|p| cwd.join(p)).collect()
-    };
-    let cap_r = if mac && matches!(roots[0].to_str(), Some("/" | "/System/Volumes/Data")) {
-        data
-    } else {
-        &roots[0]
-    };
-    let cap = status::status(cap_r, None)?.capacity;
+    let mut root = cwd.join(options.root.as_deref().unwrap_or(Path::new("/")));
+    if mac && root == Path::new("/") {
+        root = data.into();
+    }
+    let cap = status::status(&root, None)?.capacity;
     let host_s =
         String::from_utf8(Command::new("hostname").output()?.stdout).map_err(io::Error::other)?;
     let host = host_s.trim();
@@ -188,21 +180,15 @@ pub fn run(options: &Options) -> io::Result<(Value, bool)> {
         return Err(io::Error::other("cannot identify host"));
     }
     let captured_at = job_receipt::timestamp(SystemTime::now())?;
-    let (min_b, mut total_b) = (options.min_mb.saturating_mul(MIB), 0_u64);
     let (hl, mut acc) = (Mutex::new(HashSet::new()), Acc::default());
-    for root in &roots {
-        let m = fs::symlink_metadata(root)?;
-        if m.is_dir() {
-            total_b += walk(root, m.dev(), (true, min_b, end), &hl, &mut acc).1;
-        } else if exp(end) {
-            acc.4 += 1;
-            acc.5 += 1;
-            pgap(&mut acc, root, Deadline, "deadline exceeded");
-        } else {
-            acc.4 += 1;
-            total_b += add_file(root, &m, &hl, &mut acc.1, &mut acc.2).1;
-        }
-    }
+    let total_b = walk(
+        &root,
+        fs::symlink_metadata(&root)?.dev(),
+        (true, options.min_mb.saturating_mul(MIB), end),
+        &hl,
+        &mut acc,
+    )
+    .1;
     let sort = |l: &mut [Value], k: &str| {
         l.sort_by(|a, b| {
             b[k].as_u64()
@@ -232,8 +218,8 @@ pub fn run(options: &Options) -> io::Result<(Value, bool)> {
     let res_raw = i128::from(disk_used_kb) - i128::from(measured_total_kb);
     let gib = |b| b as f64 / 1_073_741_824.0;
     let report = json!({
-        "schema_version": 2, "mode": mode, "canonical": complete, "publication_kind": mode, "captured_at": captured_at, "root": pstr(&roots[0]), "hostname": host,
-        "scope": { "root": pstr(&roots[0]), "hostname": host, "mounted_at": cap.mounted_at, "filesystem": cap.filesystem },
+        "schema_version": 2, "mode": mode, "canonical": complete, "publication_kind": mode, "captured_at": captured_at, "root": pstr(&root), "hostname": host,
+        "scope": { "root": pstr(&root), "hostname": host, "mounted_at": cap.mounted_at, "filesystem": cap.filesystem },
         "min_mb": options.min_mb, "disk_total_kb": cap.total_bytes / 1024, "disk_used_kb": disk_used_kb, "disk_free_kb": cap.available_bytes / 1024,
         "disk_total_gb": gib(cap.total_bytes), "disk_used_gb": gib(cap.used_bytes), "disk_free_gb": gib(cap.available_bytes),
         "measured_total_kb": measured_total_kb, "entries": acc.0, "granularity_buckets": acc.1, "oversize_indivisible_files": acc.2,

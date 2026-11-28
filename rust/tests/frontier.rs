@@ -267,7 +267,7 @@ fn expired_deadline_sets_partial_and_rejected_by_history() {
     write_mb_file(&fixture.join("sub/file.bin"), 2);
 
     let (ledger, complete) = frontier::run(&frontier::Options {
-        roots: vec![fixture.clone()],
+        root: Some(fixture.clone()),
         min_mb: 1,
         deadline: Duration::ZERO,
         output: Some(out_file.clone()),
@@ -293,7 +293,7 @@ fn hardlinks_deduplicated_and_large_dir_itemized_for_history() {
     fs::hard_link(&file_a, fixture.join("d2/shared.bin")).unwrap();
 
     let (ledger, complete) = frontier::run(&frontier::Options {
-        roots: vec![fixture],
+        root: Some(fixture),
         min_mb: 1,
         deadline: Duration::from_secs(10),
         output: None,
@@ -322,7 +322,7 @@ fn oversize_sparse_file_subdivides_parent_dir_and_passes_history() {
     write_mb_file(&fixture.join("bigdir/real.bin"), 2);
 
     let (ledger, complete) = frontier::run(&frontier::Options {
-        roots: vec![fixture],
+        root: Some(fixture),
         min_mb: 1,
         deadline: Duration::from_secs(10),
         output: None,
@@ -372,4 +372,30 @@ fn frontier_rejects_multiple_roots_before_publishing_a_ledger() {
     assert!(!run.status.success());
     assert!(String::from_utf8_lossy(&run.stderr).contains("one root per scan"));
     assert!(!out.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn frontier_records_cross_device_mount_as_incomplete() {
+    use std::os::unix::fs::MetadataExt;
+    let dev = PathBuf::from("/dev");
+    let shm = dev.join("shm");
+    let (Ok(root), Ok(child)) = (fs::metadata(&dev), fs::metadata(&shm)) else {
+        return;
+    };
+    if root.dev() == child.dev() {
+        return;
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_diskm"))
+        .args(["frontier", "--root", "/dev"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(75));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(report["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|gap| { gap["kind"] == "cross_device" && gap["path"] == "/dev/shm" }));
+    assert!(history::qualifying_sample(&report, "fixture", 7).is_none());
 }

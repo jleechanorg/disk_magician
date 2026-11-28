@@ -469,13 +469,14 @@ fn parse_snapshot(mut args: impl Iterator<Item = OsString>) -> Result<Operation,
 }
 
 fn parse_frontier(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> {
-    let (mut roots, mut min_mb, mut output, mut state_dir) = (Vec::new(), 5120_u64, None, None);
+    let (mut root, mut min_mb, mut output, mut state_dir) = (None, 5120_u64, None, None);
     let mut deadline_ms = time_windows::EXPIRED_SWEEP_DEADLINE.as_millis() as u64;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => return Ok(Operation::Help),
             Some("--json") => {}
-            Some("--root") => roots.push(PathBuf::from(required_value(&mut args, "--root")?)),
+            Some("--root") if root.is_none() => root = Some(PathBuf::from(required_value(&mut args, "--root")?)),
+            Some("--root") => return Err("frontier requires one root per scan".into()),
             Some("--min-mb") => min_mb = positive(&mut args, "--min-mb")?,
             Some("--deadline-ms") => deadline_ms = positive(&mut args, "--deadline-ms")?,
             Some("--output") if output.is_none() => output = Some(PathBuf::from(required_value(&mut args, "--output")?)),
@@ -487,7 +488,7 @@ fn parse_frontier(mut args: impl Iterator<Item = OsString>) -> Result<Operation,
         return Err("frontier --output and --state-dir are mutually exclusive".into());
     }
     Ok(Operation::Frontier(frontier::Options {
-        roots,
+        root,
         min_mb,
         deadline: Duration::from_millis(deadline_ms),
         output,
