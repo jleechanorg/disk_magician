@@ -116,7 +116,6 @@ fn walk(
         let errs = (acc.3.len() - g0) as u64;
         acc.4 += dirs.len() as u64 + errs;
         acc.5 += errs;
-        dirs.sort();
         let workers = std::thread::available_parallelism()
             .map_or(4, |n| n.get())
             .clamp(1, 8)

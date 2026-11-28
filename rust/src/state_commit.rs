@@ -1,10 +1,8 @@
 //! Commit native state into the backup repository for bounded publication.
 
+use crate::history::{LEDGER_PATH, MAX_LEDGER_BYTES};
 use crate::job_receipt::{self, Completion};
-use crate::{
-    history::{LEDGER_PATH, MAX_LEDGER_BYTES},
-    state_publish,
-};
+use crate::state_publish;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{self, Write};
@@ -92,7 +90,7 @@ pub fn commit(
             .create_new(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&temporary)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&temporary, &target)?;
     }
