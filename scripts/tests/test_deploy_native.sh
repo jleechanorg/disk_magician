@@ -6,10 +6,10 @@ scratch=${DISKM_SCRATCH:?set DISKM_SCRATCH to the verified mounted Scratch volum
 case "$scratch" in /Volumes/diskm-scratch|"$HOME"/Scratch) ;; *) exit 75 ;; esac
 fake="$scratch/.agent-scratch/deploy-native-test-$$"
 mkdir -p "$fake/bin" "$fake/home/Scratch/runs" "$fake/home/.local/bin" "$fake/home/.disk_magician_state" "$fake/home/.config/systemd/user"
-mkdir -p "$scratch/runs/deploy-native-test-$$"
 export DISKM_DEPLOY_TESTING=1
-export DISKM_DEPLOY_TEST_BUILD_ROOT="$scratch/runs/deploy-native-test-$$"
+unset DISKM_SCRATCH
 export HOME="$fake/home"
+export DISKM_DEPLOY_TEST_BUILD_ROOT="$HOME/Scratch/runs/deploy"
 export DISKM_DEPLOY_TEST_ROOT="$fake"
 export BASH_ENV=/dev/null
 
@@ -120,6 +120,7 @@ export FAIL_ACTIVATION=0
 export FAKE_PLATFORM=Darwin
 export FAKE_LAUNCHD_LOADED=1
 export HOME="$fake/home-mac"
+export DISKM_DEPLOY_TEST_BUILD_ROOT="$HOME/Scratch/runs/deploy"
 mkdir -p "$HOME/Scratch/runs" "$HOME/.local/bin" "$HOME/.disk_magician_state"
 ln -s /old/diskm "$HOME/.local/bin/diskm"
 ln -s /old/magician "$HOME/.local/bin/disk-magician"
