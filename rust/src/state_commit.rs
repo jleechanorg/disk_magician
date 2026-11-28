@@ -92,7 +92,7 @@ pub fn commit(
             .open(&temporary)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        fs::rename(&temporary, &target)?;
+        fs::rename(&temporary, target)?;
     }
     let paths: Vec<_> = copies.iter().map(|(path, _, _)| *path).collect();
     let mut add = vec!["add", "--"];
