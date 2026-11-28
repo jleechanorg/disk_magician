@@ -434,6 +434,16 @@ XDG default.
 | `ledger/topdown-5g.json` | `diskm history diff`, `growth-top10`, ledger freshness | ≥5 GiB buckets from a **complete** `diskm frontier` run; empty until one succeeds |
 | `config/config.json` | config chain fallback | copy — see the trap below |
 
+For a native history sample, run `diskm frontier --state-dir <runtime-state-dir>`
+without an alternate root, then run the existing `diskm state-commit --repo
+<backup-repo> --state-dir <runtime-state-dir>` workflow. Check
+`diskm history --state-dir <backup-repo> --days 7 --json` for the observed
+span and sample count. Use `--output <diagnostic-report>` for an alternate
+root. Partial scans identify the paths they could not measure and cannot
+substitute for a complete history sample. The operator runs the frontier
+collector explicitly unless a host has a configured collector.
+
+
 ### Trap: the state repo's config copy is overwritten every snapshot
 
 `scripts/snapshot_commit.sh` (`cp "$CFG" "$STATE_DIR/config/config.json"`) refreshes
