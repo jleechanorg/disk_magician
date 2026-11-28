@@ -3783,8 +3783,10 @@ fn blind_plan_is_incomplete_even_without_a_repository_candidate() {
     let fx = Fx::new("blind-no-repo");
     let mut run = clean_run(&fx, age());
     run.clean = false;
-    let mut planned = Plan::default();
-    planned.blind = true;
+    let planned = Plan {
+        blind: true,
+        ..Plan::default()
+    };
     let report = apply(&run, &planned).unwrap();
     assert!(!report.complete());
 }
@@ -3877,10 +3879,7 @@ fn cli_unreadable_subtree_reports_partial_without_a_known_git_repo() {
     assert_eq!(output.status.code(), Some(75));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["status"], "partial");
-    assert_eq!(
-        report["report"]["kept"]["deferred:incomplete-alternates-scan"],
-        1
-    );
+    assert_eq!(report["report"]["kept"]["incomplete-alternates-scan"], 1);
     let receipt = fs::read_dir(state.root.join("receipts/tmp_sweep"))
         .unwrap()
         .next()
