@@ -78,7 +78,7 @@ case "$1" in
 esac
 SH
 chmod +x "$fake/bin/"*
-export PATH="$fake/bin:$PATH"
+export PATH="$fake/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 ln -s /old/diskm "$HOME/.local/bin/diskm"
 ln -s /old/magician "$HOME/.local/bin/disk-magician"
