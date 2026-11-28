@@ -163,6 +163,9 @@ fn walk(
     (app, alloc)
 }
 pub fn run(options: &Options) -> io::Result<(Value, bool)> {
+    if options.roots.len() > 1 {
+        return Err(io::Error::other("frontier requires one root per scan"));
+    }
     let end = Instant::now().checked_add(options.deadline);
     let cwd = std::env::current_dir()?;
     let data = Path::new("/System/Volumes/Data");

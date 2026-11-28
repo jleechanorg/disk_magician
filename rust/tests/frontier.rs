@@ -354,3 +354,22 @@ fn oversize_sparse_file_subdivides_parent_dir_and_passes_history() {
     assert_eq!(status_json["ledger"]["state"], "fresh");
     assert_eq!(status_json["ledger"]["authoritative"], true);
 }
+
+#[test]
+fn frontier_rejects_multiple_roots_before_publishing_a_ledger() {
+    let tmp = TempDir::new("multi-root");
+    let out = tmp.0.join("ledger.json");
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_diskm"))
+        .arg("frontier")
+        .arg("--root")
+        .arg(&tmp.0)
+        .arg("--root")
+        .arg(&tmp.0)
+        .arg("--output")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("one root per scan"));
+    assert!(!out.exists());
+}

@@ -17,7 +17,7 @@ const USAGE: &str = "diskm — Disk Magician migration candidate; inventory outp
 
   diskm status [PATH] [--state-dir DIR] [--json]
   diskm scan PATH [--deadline-ms N] [--max-entries N] [--json]
-  diskm frontier [--root PATH ...] [--min-mb N] [--deadline-ms N] [--output FILE | --state-dir DIR] [--json]
+  diskm frontier [--root PATH] [--min-mb N] [--deadline-ms N] [--output FILE | --state-dir DIR] [--json]
   diskm reclaim-ledger --read-existing [--state-dir DIR]
   diskm history --state-dir DIR [--days 7|30] [--capacity] [--json]
   diskm scratch-dir [SUBPATH]
