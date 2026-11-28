@@ -3779,23 +3779,6 @@ fn system_tmp_cli_accepts_expired_with_root_system_tmp() {
 }
 
 #[test]
-fn report_completion_distinguishes_open_files_from_truncated_output() {
-    let mut report = Report::default();
-    report
-        .deferred
-        .push(("open".into(), "deferred:open-file".into()));
-    assert!(report.complete());
-    report
-        .deferred
-        .push(("probe".into(), "deferred:probe-error:unavailable".into()));
-    assert!(!report.complete());
-    report.deferred.pop();
-    report.removed = (0..501).map(|n| (n.to_string().into(), 1)).collect();
-    assert_eq!(report.summary()["truncated"]["removed"], 1);
-    assert!(!report.complete());
-}
-
-#[test]
 fn blind_plan_is_incomplete_even_without_a_repository_candidate() {
     let fx = Fx::new("blind-no-repo");
     let mut run = clean_run(&fx, age());

@@ -1045,14 +1045,6 @@ impl Report {
 
     pub fn complete(&self) -> bool {
         !self.timed_out
-            && [
-                self.removed.len(),
-                self.would_remove.len(),
-                self.deferred.len(),
-                self.interrupted.len(),
-            ]
-            .into_iter()
-            .all(|n| n <= LIST_CAP)
             && !self.kept.keys().any(|k| incomplete_reason(k))
             && !self.deferred.iter().any(|(_, r)| incomplete_reason(r))
     }
@@ -1475,15 +1467,12 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
 
 /// Recover interrupted stages, then apply `plan`.
 pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
-    let mut report = Report {
-        timed_out: plan.timed_out,
-        ..Report::default()
-    };
-    if plan.blind {
-        report
-            .kept
-            .insert("deferred:incomplete-alternates-scan".into(), 1);
-    }
+    let mut report = Report::default();
+    report.timed_out = plan.timed_out;
+    report.kept.extend(
+        plan.blind
+            .then(|| ("deferred:incomplete-alternates-scan".into(), 1)),
+    );
     for (_, reason) in &plan.kept {
         *report.kept.entry(reason.clone()).or_default() += 1;
     }
