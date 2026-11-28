@@ -965,6 +965,40 @@ fn dry_run_removes_nothing_and_lists_interrupted_stages() {
 }
 
 #[test]
+fn dry_run_lists_only_candidates_with_a_successful_open_file_check() {
+    let fx = Fx::new("dry-run-open-check");
+    fx.file("open/f");
+    fx.file("free/f");
+    fx.file("unknown/f");
+    let cutoff = age();
+    let mut run = run_for(&fx, cutoff);
+    run.hooks.open = Box::new(
+        |paths| match paths[0].file_name().and_then(|name| name.to_str()) {
+            Some("open") => Ok(true),
+            Some("unknown") => Err(std::io::Error::other("probe unavailable")),
+            _ => Ok(false),
+        },
+    );
+
+    let report = sweep(&run).unwrap();
+
+    assert_eq!(report.would_remove, vec![fx.root.join("free")]);
+    assert_eq!(
+        report.deferred,
+        vec![
+            (fx.root.join("open"), "deferred:open-file".into()),
+            (
+                fx.root.join("unknown"),
+                "deferred:probe-error:probe unavailable".into()
+            )
+        ]
+    );
+    assert!(!report.complete());
+    assert!(fx.root.join("open/f").exists() && fx.root.join("free/f").exists());
+    assert!(rows(&fx).is_empty());
+}
+
+#[test]
 fn clean_removes_a_stale_folder_and_logs_one_row() {
     let fx = Fx::new("clean");
     fx.file("a/deep/f");

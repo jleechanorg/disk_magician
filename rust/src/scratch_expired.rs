@@ -682,7 +682,6 @@ impl Run {
 pub struct Plan {
     pub removals: Vec<PathBuf>,
     pub kept: Vec<(PathBuf, String)>,
-    pub alts: Vec<(PathBuf, PathBuf)>,
     /// Every object store seen under the root, to re-read alternates cheaply.
     pub stores: Vec<PathBuf>,
     pub blind: bool,
@@ -781,13 +780,6 @@ struct Known {
     blind: bool,
 }
 
-struct Ctx<'a> {
-    run: &'a Run,
-    known: Known,
-    removals: Vec<PathBuf>,
-    kept: Vec<(PathBuf, String)>,
-}
-
 fn repo_root(git_dir: &Path) -> &Path {
     match git_dir.file_name() {
         Some(name) if name == ".git" => git_dir.parent().unwrap_or(git_dir),
@@ -882,20 +874,30 @@ fn protection(
 /// Judge one candidate whole: removed when stale, complete and free of
 /// protected content; otherwise kept whole. Active workspaces are never
 /// descended into.
-fn judge(c: &mut Ctx, path: PathBuf, obs: Observation) -> io::Result<()> {
-    let stale = obs.complete && obs.newest.max(obs.newest_file) < c.run.cutoff;
-    let held = protection(c.run, &c.known, &path, &obs, &[&path], stale)?;
+fn judge(
+    run: &Run,
+    known: &Known,
+    plan: &mut Plan,
+    path: PathBuf,
+    obs: Observation,
+) -> io::Result<()> {
+    let stale = obs.complete && obs.newest.max(obs.newest_file) < run.cutoff;
+    let held = protection(run, known, &path, &obs, &[&path], stale)?;
     let reason = match held {
         Some((reason, true)) => format!("kept:protected-subtree:{reason}"),
         Some((reason, false)) => format!("kept:protected-descendant:{reason}"),
         None if !obs.complete => "deferred:incomplete".into(),
         None if !stale => "kept:fresh".into(),
-        None => {
-            c.removals.push(path);
-            return Ok(());
-        }
+        None => match (!run.clean).then(|| (run.hooks.open)(&[&path])) {
+            Some(Ok(true)) => "deferred:open-file".into(),
+            Some(Err(error)) => format!("deferred:probe-error:{error}"),
+            _ => {
+                plan.removals.push(path);
+                return Ok(());
+            }
+        },
     };
-    c.kept.push((path, reason));
+    plan.kept.push((path, reason));
     Ok(())
 }
 
@@ -970,27 +972,20 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
             blind,
         }
     };
-    let mut ctx = Ctx {
-        run,
-        known,
-        removals: Vec::new(),
-        kept: Vec::new(),
+    let mut plan = Plan {
+        stores,
+        blind: known.blind,
+        ..Plan::default()
     };
     for (path, seen) in units {
         if Instant::now() >= run.deadline {
-            ctx.kept.push((path, "deferred:incomplete".into()));
+            plan.kept.push((path, "deferred:incomplete".into()));
         } else {
-            judge(&mut ctx, path, seen)?;
+            judge(run, &known, &mut plan, path, seen)?;
         }
     }
-    Ok(Plan {
-        removals: ctx.removals,
-        kept: ctx.kept,
-        alts: ctx.known.alts,
-        stores,
-        blind: ctx.known.blind,
-        timed_out: Instant::now() >= run.deadline,
-    })
+    plan.timed_out = Instant::now() >= run.deadline;
+    Ok(plan)
 }
 
 const STAGES: &str = ".diskm-expired";
@@ -1471,8 +1466,12 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
         timed_out: plan.timed_out,
         ..Report::default()
     };
-    for (_, reason) in &plan.kept {
-        *report.kept.entry(reason.clone()).or_default() += 1;
+    for (path, reason) in &plan.kept {
+        if !run.clean && reason.starts_with("deferred:") {
+            report.deferred.push((path.clone(), reason.clone()));
+        } else {
+            *report.kept.entry(reason.clone()).or_default() += 1;
+        }
     }
     if run.paths.is_empty() {
         recover(run, &mut report)?;
