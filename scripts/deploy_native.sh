@@ -43,7 +43,7 @@ snapshot() {
 }
 rollback() {
   local backup target
-  for backup in "${backups[@]}"; do
+  for backup in ${backups[@]+"${backups[@]}"}; do
     if [[ "$backup" == *.absent ]]; then
       target=${backup%.rollback.$$.absent}
       rm -f "$target" "$backup"
@@ -54,14 +54,14 @@ rollback() {
   done
   if [ "$platform" = Linux ]; then
     systemctl --user daemon-reload || true
-    for job in "${loaded_jobs[@]}"; do
+    for job in ${loaded_jobs[@]+"${loaded_jobs[@]}"}; do
       systemctl --user start "$job" >/dev/null 2>&1 || true
     done
   else
-    for label in "${touched_jobs[@]}"; do
+    for label in ${touched_jobs[@]+"${touched_jobs[@]}"}; do
       plist="$home/Library/LaunchAgents/$label.plist"
       launchctl bootout "gui/$(id -u)/$label" >/dev/null 2>&1 || true
-      if [[ " ${loaded_jobs[*]} " == *" $label "* ]]; then
+      if [[ " ${loaded_jobs[*]-} " == *" $label "* ]]; then
         launchctl bootstrap "gui/$(id -u)" "$plist" >/dev/null 2>&1 || true
       fi
     done
@@ -69,8 +69,8 @@ rollback() {
 }
 finish() {
   local status=$?
-  if [ "$status" -ne 0 ] && [ "$committed" -eq 0 ] && [ "${#backups[@]}" -gt 0 ]; then rollback; fi
-  for backup in "${backups[@]}"; do rm -f "$backup"; done
+  if [ "$status" -ne 0 ] && [ "$committed" -eq 0 ] && [ -n "${backups[0]-}" ]; then rollback; fi
+  for backup in ${backups[@]+"${backups[@]}"}; do rm -f "$backup"; done
   if [ "${DISKM_DEPLOY_TESTING:-0}" != 1 ]; then
     diskm scratch-finish "$build_root" "$([ "$status" -eq 0 ] && echo completed || echo abandoned)" >/dev/null 2>&1 || true
   fi
@@ -132,7 +132,7 @@ if [ "$platform" = Linux ]; then
   done
   systemctl --user daemon-reload
   for timer in diskm-scratch-expired.timer diskm-scratch-reclaim.timer diskm-temp-clean.timer; do
-    if [[ " ${loaded_jobs[*]} " == *" $timer "* ]]; then systemctl --user try-restart "$timer"; fi
+    if [[ " ${loaded_jobs[*]-} " == *" $timer "* ]]; then systemctl --user try-restart "$timer"; fi
   done
 else
   agent_dir="$home/Library/LaunchAgents"
@@ -153,7 +153,7 @@ else
         args+=(--set STATE_PATH="$home/.disk_magician_state") ;;
     esac
     python3 "${args[@]}"
-    if [[ " ${loaded_jobs[*]} " == *" $label "* ]]; then
+    if [[ " ${loaded_jobs[*]-} " == *" $label "* ]]; then
       launchctl bootout "gui/$(id -u)/$label"
       launchctl bootstrap "gui/$(id -u)" "$agent_dir/$label.plist"
     fi
