@@ -3811,3 +3811,115 @@ fn system_tmp_cli_accepts_expired_with_root_system_tmp() {
     assert_eq!(body["clean"], false);
     assert!(body["report"].is_object());
 }
+
+#[test]
+fn blind_plan_is_incomplete_even_without_a_repository_candidate() {
+    let fx = Fx::new("blind-no-repo");
+    let mut run = clean_run(&fx, age());
+    run.clean = false;
+    let planned = Plan {
+        blind: true,
+        ..Plan::default()
+    };
+    let report = apply(&run, &planned).unwrap();
+    assert!(!report.complete());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_open_directory_deferral_has_success_receipt() {
+    let candidate = Fx::new("cli-open-only");
+    let state = Fx::new("cli-open-state");
+    assert!(Command::new("touch")
+        .args(["-d", "2 hours ago"])
+        .arg(&candidate.root)
+        .status()
+        .unwrap()
+        .success());
+    let mut holder = Command::new("sleep")
+        .arg("30")
+        .current_dir(&candidate.root)
+        .spawn()
+        .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_diskm"))
+        .args([
+            "scratch-sweep",
+            "--expired",
+            "--root",
+            "system-tmp",
+            "--clean",
+            "--min-hours",
+            "1",
+            "--path",
+        ])
+        .arg(&candidate.root)
+        .env("HOME", &state.root)
+        .env("DISK_MAGICIAN_STATE_DIR", &state.root)
+        .env(
+            "DISK_MAGICIAN_DELETION_LOG",
+            state.root.join("deletions.log"),
+        )
+        .output()
+        .unwrap();
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["status"], "expired_sweep");
+    assert_eq!(body["report"]["deferred"][0][1], "deferred:open-file");
+    assert!(candidate.root.exists());
+    let receipts = state.root.join("receipts/tmp_sweep");
+    let path = fs::read_dir(receipts)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let receipt: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(receipt["outcome"], "success");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_unreadable_subtree_reports_partial_without_a_known_git_repo() {
+    let candidate = Fx::new("cli-blind");
+    let state = Fx::new("cli-blind-state");
+    let hidden = candidate.root.join("unreadable");
+    fs::create_dir(&hidden).unwrap();
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&hidden).is_ok() {
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_diskm"))
+        .args([
+            "scratch-sweep",
+            "--expired",
+            "--root",
+            "system-tmp",
+            "--path",
+        ])
+        .arg(&candidate.root)
+        .env("HOME", &state.root)
+        .env("DISK_MAGICIAN_STATE_DIR", &state.root)
+        .output();
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+    let output = output.unwrap();
+    assert_eq!(output.status.code(), Some(75));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["status"], "partial");
+    assert_eq!(report["report"]["kept"]["incomplete-alternates-scan"], 1);
+    let receipt = fs::read_dir(state.root.join("receipts/tmp_sweep"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let body: serde_json::Value =
+        serde_json::from_slice(&fs::read(receipt.path()).unwrap()).unwrap();
+    assert_eq!(body["outcome"], "partial");
+}

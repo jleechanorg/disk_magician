@@ -1462,8 +1462,10 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
 
 /// Recover interrupted stages, then apply `plan`.
 pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
+    let blind = plan.blind.then(|| ("incomplete-alternates-scan".into(), 1));
     let mut report = Report {
         timed_out: plan.timed_out,
+        kept: blind.into_iter().collect(),
         ..Report::default()
     };
     for (path, reason) in &plan.kept {
