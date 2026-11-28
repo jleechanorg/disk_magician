@@ -5,9 +5,9 @@ use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
 
-const LEDGER_PATH: &str = "ledger/topdown-5g.json";
+pub(crate) const LEDGER_PATH: &str = "ledger/topdown-5g.json";
 const SNAPSHOT_PATH: &str = "snapshots/disk_snapshot.json";
-const MAX_LEDGER_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_LEDGER_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

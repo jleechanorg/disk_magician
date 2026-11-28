@@ -1,7 +1,10 @@
 //! Commit native state into the backup repository for bounded publication.
 
 use crate::job_receipt::{self, Completion};
-use crate::state_publish;
+use crate::{
+    history::{LEDGER_PATH, MAX_LEDGER_BYTES},
+    state_publish,
+};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{self, Write};
@@ -12,8 +15,6 @@ use std::time::SystemTime;
 /// State files copied into the backup repository, relative to both roots.
 pub const ALLOWLIST: &[&str] = &["snapshots/disk_snapshot.json"];
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
-const FRONTIER_PATH: &str = "ledger/topdown-5g.json";
-const MAX_FRONTIER_BYTES: u64 = 8 * 1024 * 1024;
 
 pub struct Options {
     pub repo: PathBuf,
@@ -59,14 +60,13 @@ pub fn commit(
         };
         copies.push((*relative, repo.join(relative), bytes));
     }
-    let frontier_path = state.join(FRONTIER_PATH);
-    if let Ok(bytes) = job_receipt::read_bounded(&frontier_path, MAX_FRONTIER_BYTES) {
+    if let Ok(bytes) = job_receipt::read_bounded(&state.join(LEDGER_PATH), MAX_LEDGER_BYTES) {
         let eligible = serde_json::from_slice::<Value>(&bytes)
             .ok()
             .and_then(|ledger| crate::history::qualifying_sample(&ledger, "", 30))
             .is_some();
-        if eligible && inside_without_links(repo, Path::new(FRONTIER_PATH))? {
-            copies.push((FRONTIER_PATH, repo.join(FRONTIER_PATH), bytes));
+        if eligible && inside_without_links(repo, Path::new(LEDGER_PATH))? {
+            copies.push((LEDGER_PATH, repo.join(LEDGER_PATH), bytes));
         }
     }
     let staged = state_publish::git(repo, &["diff", "--cached", "--name-only", "-z"])?;

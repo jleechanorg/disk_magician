@@ -239,7 +239,7 @@ pub fn run(options: &Options) -> io::Result<(Value, bool)> {
         wjson(cwd.join(out), &report)?;
     } else if let Some(sd) = &options.state_dir {
         let dir = cwd.join(sd).join("ledger");
-        wjson(dir.join("topdown-5g.json"), &report)?;
+        wjson(cwd.join(sd).join(crate::history::LEDGER_PATH), &report)?;
         wjson(
             dir.join("topdown-5g.status.json"),
             &json!({"status": if complete { "published" } else { "partial" }, "reason": if complete { Value::Null } else { json!("incomplete_frontier_scan") }, "captured_at": captured_at, "mode": mode, "coverage_envelope": &report["coverage_envelope"]}),
