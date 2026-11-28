@@ -443,6 +443,14 @@ root. Partial scans identify the paths they could not measure and cannot
 substitute for a complete history sample. The operator runs the frontier
 collector explicitly unless a host has a configured collector.
 
+The native frontier measures one filesystem: macOS defaults to
+`/System/Volumes/Data`, and Linux defaults to `/`. A child whose metadata
+reports a different filesystem is listed in `excluded_mounts` and is not
+traversed; these boundaries do not by themselves make the selected filesystem
+scan partial. Unreadable directories, metadata failures, enumeration errors,
+and deadlines inside the selected filesystem remain gaps and prevent a
+complete history sample.
+
 
 ### Trap: the state repo's config copy is overwritten every snapshot
 

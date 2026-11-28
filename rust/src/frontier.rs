@@ -28,7 +28,8 @@ pub struct Options {
 }
 type Hl = Mutex<HashSet<(u64, u64)>>;
 type Gap = (String, ScanGapKind, String);
-type Acc = (Vec<Value>, Vec<Value>, Vec<Value>, Vec<Gap>, u64, u64);
+type Rows = Vec<Value>;
+type Acc = (Rows, Rows, Rows, Vec<Gap>, u64, u64, BTreeSet<String>);
 
 fn pstr(p: &Path) -> String {
     scan::path_parts_for_report(p).0
@@ -97,7 +98,7 @@ fn walk(
             continue;
         };
         if m.dev() != metadata.dev() {
-            pgap(acc, &p, ScanGapKind::CrossDevice, "different filesystem");
+            acc.6.insert(pstr(&p));
         } else if m.is_dir() {
             dirs.push((p, m));
         } else {
@@ -139,6 +140,7 @@ fn walk(
             acc.1.extend(c.1);
             acc.2.extend(c.2);
             acc.3.extend(c.3);
+            acc.6.extend(c.6);
         }
     } else {
         for (sub, metadata) in dirs {
@@ -223,7 +225,7 @@ pub fn run(options: &Options) -> io::Result<(Value, bool)> {
         "min_mb": options.min_mb, "disk_total_kb": cap.total_bytes / 1024, "disk_used_kb": disk_used_kb, "disk_free_kb": cap.available_bytes / 1024,
         "disk_total_gb": gib(cap.total_bytes), "disk_used_gb": gib(cap.used_bytes), "disk_free_gb": gib(cap.available_bytes),
         "measured_total_kb": measured_total_kb, "entries": acc.0, "granularity_buckets": acc.1, "oversize_indivisible_files": acc.2,
-        "opaque_intrinsic_gates": [], "frontier_unfinished": unfinished, "unfinished": unfinished, "gaps": gaps,
+        "opaque_intrinsic_gates": [], "frontier_unfinished": unfinished, "unfinished": unfinished, "gaps": gaps, "excluded_mounts": acc.6,
         "coverage_envelope": { "complete": complete, "fda_preflight_status": fda, "fda_user_preflight_status": fda, "reachable_top_level_roots": acc.4, "measured_top_level_roots": acc.4.saturating_sub(acc.5), "unfinished_top_level_roots": acc.5 },
         "accounting_equation": { "data_used_kb": disk_used_kb, "displayed_buckets_kb": db_kb, "oversize_indivisible_files_kb": ov_kb, "sub_granularity_tail_kb": measured_total_kb.saturating_sub(db_kb + ov_kb), "purgeable_kb": 0, "residual_kb": res_raw.max(0) as u64, "clone_shared_kb": res_raw.min(0) as i64, "display_ledger_valid": true, "displayed_balanced": true },
     });

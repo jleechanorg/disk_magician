@@ -388,7 +388,7 @@ fn frontier_rejects_multiple_roots_before_publishing_a_ledger() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn frontier_records_cross_device_mount_as_incomplete() {
+fn frontier_reports_cross_device_mount_without_blocking_same_filesystem_sample() {
     use std::os::unix::fs::MetadataExt;
     let dev = PathBuf::from("/dev");
     let shm = dev.join("shm");
@@ -402,12 +402,22 @@ fn frontier_records_cross_device_mount_as_incomplete() {
         .args(["frontier", "--root", "/dev"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(75));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(report["gaps"]
+    assert_eq!(report["mode"], "complete");
+    assert!(report["excluded_mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|path| path == "/dev/shm"));
+    assert!(!report["gaps"]
         .as_array()
         .unwrap()
         .iter()
         .any(|gap| { gap["kind"] == "cross_device" && gap["path"] == "/dev/shm" }));
-    assert!(history::qualifying_sample(&report, "fixture", 7).is_none());
+    assert!(history::qualifying_sample(&report, "fixture", 7).is_some());
 }
