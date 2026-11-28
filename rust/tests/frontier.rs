@@ -2,7 +2,7 @@ use diskm_shadow::{frontier, history};
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -90,11 +90,6 @@ fn complete_frontier_fixture_passes_history_qualifying_sample() {
     write_mb_file(&fixture.join("gamma/g.bin"), 2);
     // Symlink must not be followed or double-counted.
     std::os::unix::fs::symlink(fixture.join("beta"), fixture.join("beta_link")).unwrap();
-    // On macOS, APFS root metadata dir must be skipped cleanly without partial gaps.
-    let apfs_meta = fixture.join(".Spotlight-V100");
-    fs::create_dir(&apfs_meta).unwrap();
-    fs::set_permissions(&apfs_meta, fs::Permissions::from_mode(0o000)).unwrap();
-
     let out = Command::new(env!("CARGO_BIN_EXE_diskm"))
         .args([
             "frontier",
@@ -109,46 +104,60 @@ fn complete_frontier_fixture_passes_history_qualifying_sample() {
         .output()
         .unwrap();
 
-    if cfg!(target_os = "macos") {
-        assert!(
-            out.status.success(),
-            "stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let written: Value = serde_json::from_slice(&fs::read(&out_file).unwrap()).unwrap();
-        let stdout_val: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(written, stdout_val);
-        assert_eq!(written["mode"], "complete");
-        assert!(written["gaps"].as_array().unwrap().is_empty());
-        assert!(written["unfinished"].as_array().unwrap().is_empty());
-        assert!(written["disk_used_gb"].as_f64().unwrap() > 0.0);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let written: Value = serde_json::from_slice(&fs::read(&out_file).unwrap()).unwrap();
+    let stdout_val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(written, stdout_val);
+    assert_eq!(written["mode"], "complete");
+    assert!(written["gaps"].as_array().unwrap().is_empty());
+    assert!(written["unfinished"].as_array().unwrap().is_empty());
+    let paths: Vec<&str> = written["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            fixture.to_str().unwrap(),
+            fixture.join("beta").to_str().unwrap(),
+            fixture.join("alpha").to_str().unwrap(),
+            fixture.join("gamma").to_str().unwrap()
+        ]
+    );
+    assert!(history::qualifying_sample(&written, "c1", 7).is_some());
+}
 
-        let entries = written["entries"].as_array().unwrap();
-        let paths: Vec<&str> = entries
-            .iter()
-            .map(|e| e["path"].as_str().unwrap())
-            .collect();
-        // fixture (7 MiB) > beta (3 MiB) > alpha (2 MiB) > gamma (2 MiB, tie sorted path asc)
-        assert_eq!(
-            paths,
-            vec![
-                fixture.to_str().unwrap(),
-                fixture.join("beta").to_str().unwrap(),
-                fixture.join("alpha").to_str().unwrap(),
-                fixture.join("gamma").to_str().unwrap(),
-            ]
-        );
-        assert!(
-            history::qualifying_sample(&written, "c1", 7).is_some(),
-            "complete frontier ledger must pass history::qualifying_sample()"
-        );
-    } else {
-        // Non-macOS treats .Spotlight-V100 as normal unreadable directory.
-        assert_eq!(out.status.code(), Some(75));
-        let written: Value = serde_json::from_slice(&fs::read(&out_file).unwrap()).unwrap();
-        assert_eq!(written["mode"], "partial");
-        assert!(history::qualifying_sample(&written, "c1", 7).is_none());
+#[test]
+fn unreadable_macos_volume_metadata_sets_partial_and_is_rejected_by_history() {
+    let tmp = TempDir::new("apfs-metadata");
+    let fixture = tmp.0.join("fixture");
+    let apfs_meta = fixture.join(".DocumentRevisions-V100");
+    fs::create_dir_all(&apfs_meta).unwrap();
+    fs::set_permissions(&apfs_meta, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&apfs_meta).is_ok() {
+        return;
     }
+
+    let (ledger, complete) = frontier::run(&frontier::Options {
+        root: Some(fixture),
+        min_mb: 1,
+        deadline: Duration::from_secs(10),
+        output: None,
+        state_dir: None,
+    })
+    .unwrap();
+    assert!(!complete);
+    assert_eq!(ledger["mode"], "partial");
+    assert!(ledger["gaps"].as_array().unwrap().iter().any(|gap| {
+        gap["path"] == apfs_meta.to_str().unwrap() && gap["kind"] == "read_directory"
+    }));
+    assert!(history::qualifying_sample(&ledger, "c1", 7).is_none());
 }
 
 #[test]
@@ -293,7 +302,7 @@ fn hardlinks_deduplicated_and_large_dir_itemized_for_history() {
     fs::hard_link(&file_a, fixture.join("d2/shared.bin")).unwrap();
 
     let (ledger, complete) = frontier::run(&frontier::Options {
-        root: Some(fixture),
+        root: Some(fixture.clone()),
         min_mb: 1,
         deadline: Duration::from_secs(10),
         output: None,
@@ -302,12 +311,15 @@ fn hardlinks_deduplicated_and_large_dir_itemized_for_history() {
     .unwrap();
 
     assert!(complete);
-    // Global deduplication counts the 2 MiB hardlinked inode once (~2048 KiB, not 4096 KiB).
+    // Global deduplication counts the hardlinked file once, while directory inode
+    // blocks are included from each directory's already-read metadata.
     let measured = ledger["measured_total_kb"].as_u64().unwrap();
-    assert!(
-        (2048..4000).contains(&measured),
-        "expected hardlink-deduped measured_total_kb near 2048, got {measured}"
-    );
+    let expected: u64 = [fixture.clone(), fixture.join("d1"), fixture.join("d2")]
+        .iter()
+        .map(|path| fs::metadata(path).unwrap().blocks() * 512)
+        .sum::<u64>()
+        + fs::metadata(&file_a).unwrap().blocks() * 512;
+    assert_eq!(measured, expected / 1024);
     assert!(history::qualifying_sample(&ledger, "c1", 7).is_some());
 }
 

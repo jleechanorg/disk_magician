@@ -43,7 +43,7 @@ fn leaf(p: &Path, alloc: u64, app: u64, kind: &str) -> Value {
     json!({"path": pstr(p), "measured_kb": alloc / 1024, "apparent_bytes": app, "kind": kind})
 }
 fn add_file(p: &Path, m: &FsMeta, hl: &Hl, b: &mut Vec<Value>, o: &mut Vec<Value>) -> (u64, u64) {
-    let (fa, mut fl) = (m.len(), m.blocks().saturating_mul(512));
+    let (fa, mut fl) = (m.len(), scan::allocated_bytes(m));
     let kind = if m.is_symlink() { "symlink" } else { "file" };
     if m.nlink() > 1 && !hl.lock().unwrap().insert((m.dev(), m.ino())) {
         fl = 0;
@@ -57,7 +57,7 @@ fn add_file(p: &Path, m: &FsMeta, hl: &Hl, b: &mut Vec<Value>, o: &mut Vec<Value
 }
 fn walk(
     dir: &Path,
-    dev: u64,
+    metadata: &FsMeta,
     cfg: (bool, u64, Option<Instant>),
     hl: &Hl,
     acc: &mut Acc,
@@ -80,7 +80,8 @@ fn walk(
         return (0, 0);
     };
     let g0 = acc.3.len();
-    let (mut app, mut alloc, mut sub_b, mut dirs) = (0_u64, 0_u64, vec![], vec![]);
+    let (mut app, mut alloc) = (metadata.len(), scan::allocated_bytes(metadata));
+    let (mut sub_b, mut dirs) = (vec![], vec![]);
     for (i, entry) in rd.enumerate() {
         if i & 63 == 63 && exp(end) {
             pgap(acc, dir, Deadline, "deadline exceeded");
@@ -91,19 +92,14 @@ fn walk(
             continue;
         };
         let p = e.path();
-        if matches!(p.to_str(), Some("/dev" | "/proc" | "/sys" | "/Volumes"))
-            || (root && scan::is_unreadable_macos_volume_metadata(&p, &e.file_name()))
-        {
-            continue;
-        }
         let Ok(m) = fs::symlink_metadata(&p) else {
             pgap(acc, &p, Metadata, "lstat failed");
             continue;
         };
-        if m.dev() != dev {
+        if m.dev() != metadata.dev() {
             pgap(acc, &p, ScanGapKind::CrossDevice, "different filesystem");
         } else if m.is_dir() {
-            dirs.push(p);
+            dirs.push((p, m));
         } else {
             acc.4 += u64::from(root);
             let dst = if root { &mut acc.1 } else { &mut sub_b };
@@ -128,7 +124,8 @@ fn walk(
                         Some(next.fetch_add(1, Ordering::Relaxed)).filter(|i| *i < dirs.len())
                     {
                         let mut c = Acc::default();
-                        let (ca, cl) = walk(&dirs[i], dev, (false, min_b, end), hl, &mut c);
+                        let (path, metadata) = &dirs[i];
+                        let (ca, cl) = walk(path, metadata, (false, min_b, end), hl, &mut c);
                         lock.lock().unwrap().push((ca, cl, c));
                     }
                 });
@@ -144,9 +141,9 @@ fn walk(
             acc.3.extend(c.3);
         }
     } else {
-        for sub in dirs {
+        for (sub, metadata) in dirs {
             let saved = std::mem::take(&mut acc.1);
-            let (ca, cl) = walk(&sub, dev, (false, min_b, end), hl, acc);
+            let (ca, cl) = walk(&sub, &metadata, (false, min_b, end), hl, acc);
             app += ca;
             alloc += cl;
             sub_b.extend(std::mem::replace(&mut acc.1, saved));
@@ -186,7 +183,7 @@ pub fn run(options: &Options) -> io::Result<(Value, bool)> {
     let (hl, mut acc) = (Mutex::new(HashSet::new()), Acc::default());
     let total_b = walk(
         &root,
-        metadata.dev(),
+        &metadata,
         (true, options.min_mb.saturating_mul(MIB), end),
         &hl,
         &mut acc,

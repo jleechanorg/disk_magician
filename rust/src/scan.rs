@@ -173,7 +173,7 @@ fn device(m: &Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
     m.dev()
 }
-fn allocated_bytes(m: &Metadata) -> u64 {
+pub(crate) fn allocated_bytes(m: &Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
     m.blocks().saturating_mul(512)
 }
