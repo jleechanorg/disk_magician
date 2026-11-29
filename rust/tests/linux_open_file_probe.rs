@@ -323,6 +323,11 @@ fn real_linux_expired_sweep_parity_with_controls_and_terminal_receipt() {
     run.clean = true;
     run.log = state.root.join("deletions.tsv");
     run.holds = state.root.join("evidence-holds.json");
+    fs::write(
+        &run.holds,
+        format!(r#"{{"{}": "pr"}}"#, ev_dir.join("evidence").display()),
+    )
+    .unwrap();
 
     let started = SystemTime::now();
     let t0 = std::time::Instant::now();
