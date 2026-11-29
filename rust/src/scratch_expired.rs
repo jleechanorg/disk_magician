@@ -893,7 +893,7 @@ fn judge(
 
 /// Judge every candidate under the Scratch root. Nothing is changed.
 pub fn plan(run: &Run) -> io::Result<Plan> {
-    let (mut units, mut alts, mut stores, mut blind) = (Vec::new(), Vec::new(), Vec::new(), false);
+    let (mut units, mut alts, mut stores, mut blind_by) = (vec![], vec![], vec![], vec![]);
     let (mut found, mut hidden) = candidates(run)?;
     if !run.paths.is_empty() {
         if run.paths.iter().any(|path| {
@@ -922,7 +922,7 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
     for ((path, judged), seen) in items.into_iter().zip(observed) {
         alts.extend(seen.alternates.iter().cloned());
         stores.extend(seen.stores.iter().cloned());
-        blind |= !seen.complete;
+        blind_by.extend(seen.gaps.iter().take(3.min(10 - blind_by.len())).cloned());
         if judged {
             units.push((path, seen));
         }
@@ -933,7 +933,7 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
         Known {
             holds: read_holds(&run.holds)?,
             alts,
-            blind,
+            blind: !blind_by.is_empty(),
         }
     };
     let mut plan = Plan {
@@ -946,7 +946,7 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
         let mut unit = json!({"path": path.to_string_lossy(), "newest_content_ns": t.content,
             "newest_metadata_ns": seen.newest.max(seen.newest_file), "files": t.files[0],
             "old_files": t.files[1], "bytes": t.bytes[0], "old_bytes": t.bytes[1],
-            "gaps": seen.gaps.iter().take(3).collect::<Vec<_>>()});
+            "gaps": seen.gaps.iter().take(3).collect::<Vec<_>>(), "unreadable_sources": blind_by});
         let bytes = t.bytes[0];
         if Instant::now() >= run.deadline {
             plan.kept.push((path, "deferred:incomplete".into()));
