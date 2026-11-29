@@ -2,8 +2,7 @@
 
 use crate::scratch_file_transaction::rename_noreplace;
 pub use crate::scratch_file_transaction::{
-    open_paths, open_paths_any, open_paths_any_with, open_paths_with, open_pids_in_proc,
-    run_capture,
+    open_paths, open_paths_any, open_paths_any_with, open_pids_in_proc, run_capture,
 };
 use crate::scratch_lease::{self, BundleKind, LegacyLease, OwnerProcessState};
 use crate::time_windows::GIT_REMOTE_PROBE_TIMEOUT;
@@ -921,37 +920,9 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
         .map(|p| (p, true))
         .chain(hidden.into_iter().map(|p| (p, false)))
         .collect();
-    let workers = std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
-        .clamp(1, 8)
-        .min(items.len().max(1));
     let (device, deadline) = (run.device, run.deadline);
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut observed: Vec<(usize, Observation)> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            handles.push(scope.spawn(|| {
-                let mut local = Vec::new();
-                loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((path, _)) = items.get(i) else { break };
-                    local.push((i, observe(path, device, deadline)));
-                }
-                local
-            }));
-        }
-        let mut all = Vec::with_capacity(items.len());
-        for handle in handles {
-            all.extend(
-                handle
-                    .join()
-                    .expect("expired-sweep observer thread panicked"),
-            );
-        }
-        all
-    });
-    observed.sort_unstable_by_key(|(i, _)| *i);
-    for ((path, judged), (_, seen)) in items.into_iter().zip(observed) {
+    let observed = crate::scan::parallel(&items, None, |(path, _)| observe(path, device, deadline));
+    for ((path, judged), seen) in items.into_iter().zip(observed) {
         alts.extend(seen.alternates.iter().cloned());
         stores.extend(seen.stores.iter().cloned());
         blind |= !seen.complete;
@@ -1268,12 +1239,19 @@ fn scan_stores(
         }
         return;
     }
-    for sub in subdirs {
-        if Instant::now() >= deadline {
-            *complete = false;
-            return;
-        }
-        scan_stores(&sub, false, deadline, out, complete);
+    let scan = |sub: &PathBuf| {
+        let (mut stores, mut whole) = (Vec::new(), true);
+        scan_stores(sub, false, deadline, &mut stores, &mut whole);
+        (stores, whole)
+    };
+    let scans = if is_root {
+        crate::scan::parallel(&subdirs, None, scan)
+    } else {
+        subdirs.iter().map(scan).collect()
+    };
+    for (stores, whole) in scans {
+        out.extend(stores);
+        *complete &= whole;
     }
 }
 

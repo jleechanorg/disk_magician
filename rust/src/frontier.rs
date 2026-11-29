@@ -8,10 +8,7 @@ use std::fs::{self, Metadata as FsMeta};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Mutex,
-};
+use std::sync::Mutex;
 use std::{
     io,
     time::{Duration, Instant, SystemTime},
@@ -113,26 +110,12 @@ fn walk(
         let errs = (acc.3.len() - g0) as u64;
         acc.4 += dirs.len() as u64 + errs;
         acc.5 += errs;
-        let workers = std::thread::available_parallelism()
-            .map_or(4, |n| n.get())
-            .clamp(1, 8)
-            .min(dirs.len().max(1));
-        let (next, lock) = (AtomicUsize::new(0), Mutex::new(vec![]));
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                s.spawn(|| {
-                    while let Some(i) =
-                        Some(next.fetch_add(1, Ordering::Relaxed)).filter(|i| *i < dirs.len())
-                    {
-                        let mut c = Acc::default();
-                        let (path, metadata) = &dirs[i];
-                        let (ca, cl) = walk(path, metadata, (false, min_b, end), hl, &mut c);
-                        lock.lock().unwrap().push((ca, cl, c));
-                    }
-                });
-            }
+        let walked = crate::scan::parallel(&dirs, None, |(path, metadata)| {
+            let mut c = Acc::default();
+            let (ca, cl) = walk(path, metadata, (false, min_b, end), hl, &mut c);
+            (ca, cl, c)
         });
-        for (ca, cl, c) in lock.into_inner().unwrap() {
+        for (ca, cl, c) in walked {
             acc.5 += u64::from(!c.3.is_empty());
             app += ca;
             alloc += cl;

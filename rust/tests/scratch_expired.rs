@@ -2,8 +2,8 @@
 //! two seconds pass, and the cutoff is one second ago, so every fixture is
 //! stale by both mtime and ctime until a test touches it.
 use diskm_shadow::scratch_expired::{
-    apply, independent, lease_protects, observe, open_paths_with, plan, run_capture, sweep, Intent,
-    Plan, Report, Run,
+    apply, independent, lease_protects, observe, open_paths_any_with, plan, run_capture, sweep,
+    Intent, Plan, Report, Run,
 };
 use diskm_shadow::scratch_lease::{BundleKind, OwnerProcessState};
 use std::fs;
@@ -12,6 +12,10 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn open_paths_with(path: &Path, lsof: &Path) -> std::io::Result<bool> {
+    open_paths_any_with(&[path], lsof)
+}
 
 struct Fx {
     root: PathBuf,
@@ -3829,7 +3833,10 @@ fn system_tmp_cli_accepts_expired_with_root_system_tmp() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    if body["roots"].is_array() {
+        body = body["roots"][0].clone(); // macOS: /tmp and the per-user temp dir
+    }
     assert_eq!(body["clean"], false);
     assert!(body["report"].is_object());
 }
@@ -3944,4 +3951,149 @@ fn cli_unreadable_subtree_reports_partial_without_a_known_git_repo() {
     let body: serde_json::Value =
         serde_json::from_slice(&fs::read(receipt.path()).unwrap()).unwrap();
     assert_eq!(body["outcome"], "partial");
+}
+
+fn user_tmp_fixture(name: &str) -> (PathBuf, PathBuf) {
+    let base = fs::canonicalize(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap()
+        .join(format!("{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let stale = base.join("user-tmp/stale-dir");
+    fs::create_dir_all(&stale).unwrap();
+    let three_hours = Duration::from_secs(3 * 3600);
+    let dir = fs::File::open(&stale).unwrap();
+    dir.set_modified(SystemTime::now() - three_hours).unwrap();
+    (base, stale)
+}
+
+#[test]
+fn per_user_temp_root_is_swept_beside_tmp() {
+    let (base, stale) = user_tmp_fixture("per-user-tmp");
+    let sweep = |clean: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_diskm"));
+        command.args(["scratch-sweep", "--expired", "--root", "system-tmp"]);
+        command.args(["--min-hours", "1", "--path"]).arg(&stale);
+        command.args(["--clean"].iter().take(usize::from(clean)));
+        command
+            .env("HOME", &base)
+            .env("DISK_MAGICIAN_STATE_DIR", &base)
+            .env("DISK_MAGICIAN_DELETION_LOG", base.join("deletions.log"))
+            .env(
+                "DISK_MAGICIAN_DARWIN_USER_TEMP_DIR_OVERRIDE",
+                base.join("user-tmp"),
+            )
+            .output()
+            .unwrap()
+    };
+    let dry = sweep(false);
+    assert_eq!(
+        dry.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(body["report"]["would_remove"][0], stale.to_str().unwrap());
+    assert!(stale.exists());
+    let clean = sweep(true);
+    assert_eq!(
+        clean.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    assert!(!stale.exists());
+    fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn per_user_temp_root_is_indexed_under_its_own_key() {
+    let (base, _) = user_tmp_fixture("per-user-index");
+    let index = |root: &str| {
+        Command::new(env!("CARGO_BIN_EXE_diskm"))
+            .args(["scratch-index", "refresh", "--root", root])
+            .env("DISK_MAGICIAN_STATE_DIR", &base)
+            .env(
+                "DISK_MAGICIAN_DARWIN_USER_TEMP_DIR_OVERRIDE",
+                base.join("user-tmp"),
+            )
+            .output()
+            .unwrap()
+    };
+    let out = index("user-tmp");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["root"], base.join("user-tmp").to_str().unwrap());
+    fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn lsof_var_alias_of_a_private_path_counts_as_open() {
+    let fx = Fx::new("fake-lsof-private");
+    // macOS lsof prints /var/... for sockets under /private/var/...
+    let lsof = fake_lsof(&fx, "printf 'p1\\nn/var/folders/x/T/dir/sock\\n'\nexit 0");
+    assert!(open_paths_with(Path::new("/private/var/folders/x/T/dir"), &lsof).unwrap());
+    assert!(!open_paths_with(Path::new("/private/var/folders/x/T/di"), &lsof).unwrap());
+    assert!(!open_paths_with(Path::new("/private/var/folders/y/T/dir"), &lsof).unwrap());
+}
+
+fn user_tmp_sweep(base: &Path, args: &[&Path], clean: bool) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_diskm"));
+    command.args(["scratch-sweep", "--expired", "--root", "system-tmp"]);
+    command.args(["--min-hours", "1"]);
+    command.args(["--clean"].iter().take(usize::from(clean)));
+    for path in args {
+        command.arg("--path").arg(path);
+    }
+    command
+        .env("HOME", base)
+        .env("DISK_MAGICIAN_STATE_DIR", base)
+        .env("DISK_MAGICIAN_DELETION_LOG", base.join("deletions.log"))
+        .env(
+            "DISK_MAGICIAN_DARWIN_USER_TEMP_DIR_OVERRIDE",
+            base.join("user-tmp"),
+        )
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_path_outside_every_temp_root_rejects_the_whole_run_before_any_removal() {
+    let (base, stale) = user_tmp_fixture("unmatched-path");
+    let outside = base.join("elsewhere/dir");
+    fs::create_dir_all(&outside).unwrap();
+    let out = user_tmp_sweep(&base, &[&stale, &outside], true);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stale.exists(),
+        "a matching path was removed before the unmatched one was rejected"
+    );
+    fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn a_symlinked_spelling_of_a_temp_root_still_selects_that_root() {
+    let (base, stale) = user_tmp_fixture("alias-path");
+    let alias = base.join("alias");
+    std::os::unix::fs::symlink(base.join("user-tmp"), &alias).unwrap();
+    let spelled = alias.join("stale-dir");
+    let out = user_tmp_sweep(&base, &[&spelled], false);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["report"]["would_remove"][0], stale.to_str().unwrap());
+    fs::remove_dir_all(&base).unwrap();
 }
