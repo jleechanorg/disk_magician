@@ -63,17 +63,15 @@ pub struct Qualification {
     pub deletion_authority: &'static str,
 }
 
-fn timestamp_ns(seconds: i64, nanos: i64) -> io::Result<i64> {
-    seconds
-        .checked_mul(NANOS_PER_SECOND)
-        .and_then(|n| n.checked_add(nanos))
-        .ok_or_else(|| io::Error::other("filesystem timestamp is out of range"))
-}
-
 fn epoch_nanos(seconds: i64, nanoseconds: i64) -> Option<i64> {
     seconds
         .checked_mul(NANOS_PER_SECOND)?
         .checked_add(nanoseconds)
+}
+
+fn timestamp_ns(seconds: i64, nanos: i64) -> io::Result<i64> {
+    epoch_nanos(seconds, nanos)
+        .ok_or_else(|| io::Error::other("filesystem timestamp is out of range"))
 }
 
 pub(crate) fn age_measurement(

@@ -844,16 +844,11 @@ fn protection(
         if Instant::now() >= run.deadline {
             return Ok(Some(("incomplete".into(), own)));
         }
-        let (alts, hooks, dl, ti) = (
-            &known.alts,
-            &run.hooks,
-            run.deadline,
-            has_gf(&obs.repos, git_dir),
-        );
         let reason = if known.blind {
             Some("deferred:incomplete-alternates-scan")
         } else {
-            git_protected(git_dir, within, alts, hooks, ti, dl)
+            let ti = has_gf(&obs.repos, git_dir);
+            git_protected(git_dir, within, &known.alts, &run.hooks, ti, run.deadline)
         };
         if let Some(reason) = reason {
             let reason = reason.split_once(':').map_or(reason, |(_, r)| r).to_owned();
@@ -1163,8 +1158,8 @@ fn finish(run: &Run, s: &Path, ip: &Path, i: &mut Intent, r: &mut Report) -> io:
         if i.state != "deleting" {
             i.bytes = allocated(&item);
             let timestamp = crate::job_receipt::timestamp(std::time::SystemTime::now())?;
-            let p = run.root.join(&i.original).to_string_lossy().into_owned();
-            let path = p
+            let path = run.root.join(&i.original).to_string_lossy().into_owned();
+            let path = path
                 .replace('\t', "\\t")
                 .replace('\r', "\\r")
                 .replace('\n', "\\n");
@@ -1181,13 +1176,11 @@ fn finish(run: &Run, s: &Path, ip: &Path, i: &mut Intent, r: &mut Report) -> io:
         } else {
             fs::remove_file(&item)
         };
-        if let Err(e) = gone {
-            let denied = e.kind() == io::ErrorKind::PermissionDenied;
-            return if denied {
-                restore(run, s, ip, i, "permission-denied", r)
-            } else {
-                Err(e)
-            };
+        match gone {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                return restore(run, s, ip, i, "permission-denied", r);
+            }
+            other => other?,
         }
     }
     crashed(run, "removed")?;
@@ -1202,6 +1195,15 @@ fn finish(run: &Run, s: &Path, ip: &Path, i: &mut Intent, r: &mut Report) -> io:
 fn restore(run: &Run, s: &Path, ip: &Path, i: &Intent, c: &str, r: &mut Report) -> io::Result<()> {
     let original = run.root.join(&i.original);
     crashed(run, "restore")?;
+    if i.state == "deleting" {
+        // What a refused deletion already removed still needs its audit row.
+        let lost = i.bytes.saturating_sub(allocated(&s.join("item")));
+        let kb = lost.div_ceil(1024).to_string();
+        let sized = |(n, f): (usize, &str)| if n == 3 { kb.clone() } else { f.into() };
+        let row: Vec<_> = i.row.split('\t').enumerate().map(sized).collect();
+        let mut audit = (lost > 0).then(|| (run.log.clone(), row.join("\t")));
+        crate::scratch_target::flush_audit(&mut audit, true)?;
+    }
     let verdict: String = if rename_noreplace(&s.join("item"), &original).is_ok() {
         fs::remove_file(ip)?;
         let _ = fs::remove_dir(s);
