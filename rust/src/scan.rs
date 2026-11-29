@@ -865,8 +865,7 @@ fn report(
     }
 }
 
-/// Map `work` over `items` on up to `jobs` threads (default: the cores, at
-/// most 8); results keep the input order.
+/// Map `work` over `items` on up to `jobs` threads (default min(cores, 8)), in order.
 pub fn parallel<T: Sync, R: Send>(
     items: &[T],
     jobs: Option<usize>,

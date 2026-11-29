@@ -97,18 +97,9 @@ fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
         } else {
             BTreeMap::new()
         };
-        let rows: Vec<Value> = if wts.is_empty() {
-            Vec::new()
-        } else {
-            std::thread::scope(|sc| {
-                let hs: Vec<_> = wts.chunks(wts.len().div_ceil(4)).map(|ch| sc.spawn(|| {
-                    ch.iter().map(|wt| slim_one(wt, &excl, &map, clean).unwrap_or_else(|r| json!({"path": wt, "status": "skipped", "reason": r, "excludes": [], "apparent_delta_bytes": 0}))).collect::<Vec<_>>()
-                })).collect();
-                hs.into_iter()
-                    .flat_map(|h| h.join().unwrap_or_default())
-                    .collect()
-            })
-        };
+        let rows: Vec<Value> = crate::scan::parallel(&wts, Some(4), |wt| {
+            slim_one(wt, &excl, &map, clean).unwrap_or_else(|r| json!({"path": wt, "status": "skipped", "reason": r, "excludes": [], "apparent_delta_bytes": 0}))
+        });
         json!({"clean": clean, "count": rows.len(), "worktrees": rows})
     } else {
         let app = std::env::var_os("WORKTREE_APPROVED").as_deref() == Some(OsStr::new("1"));

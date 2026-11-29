@@ -53,25 +53,34 @@ pub fn run(options: &Options) -> io::Result<(Value, bool)> {
     if !options.system_tmp || options.tmp_root.is_some() {
         return run_root(options);
     }
+    let roots = scratch_lease::temp_roots()?;
+    let resolve = |path: &PathBuf| match (path.parent().map(fs::canonicalize), path.file_name()) {
+        (Some(Ok(parent)), Some(name)) => parent.join(name),
+        _ => path.clone(),
+    };
+    let paths: Vec<_> = options.paths.iter().map(resolve).collect();
+    if (paths.iter()).any(|path| !roots.iter().any(|root| path.starts_with(root))) {
+        let reason = "not an exact expired Scratch candidate";
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, reason));
+    }
     let (mut reports, mut complete) = (Vec::new(), true);
-    for root in scratch_lease::temp_roots()? {
-        let paths: Vec<_> = (options.paths.iter())
+    for root in roots {
+        let own: Vec<_> = (paths.iter())
             .filter(|path| path.starts_with(&root))
             .cloned()
             .collect();
-        if paths.is_empty() && !options.paths.is_empty() {
+        if own.is_empty() && !paths.is_empty() {
             continue;
         }
         let (report, done) = run_root(&Options {
             tmp_root: Some(root),
-            paths,
+            paths: own,
             ..options.clone()
         })?;
         reports.push(report);
         complete &= done;
     }
     Ok(match reports.len() {
-        0 => return run_root(options),
         1 => (reports.remove(0), complete),
         _ => (json!({"roots": reports}), complete),
     })
@@ -180,8 +189,13 @@ fn sweep(
             checkpoint.as_deref(),
         )?
     };
+    let tag = if root == scratch_lease::temp_path()? {
+        ""
+    } else {
+        "-user"
+    };
     let cursor = (options.clean && options.system_tmp && options.paths.is_empty())
-        .then(|| state.join("tmp-cursor.json"));
+        .then(|| state.join(format!("tmp-cursor{tag}.json")));
     if let Some(path) = &cursor {
         if let Some(Some((hours, next))) = preview::load_checkpoint::<Option<(u32, PathBuf)>>(path)?
         {
@@ -348,11 +362,8 @@ fn discover_temp(
     let mut old = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
-        if !entry
-            .file_name()
-            .as_encoded_bytes()
-            .starts_with(b"diskm-temp-")
-        {
+        let name = entry.file_name();
+        if !name.as_encoded_bytes().starts_with(b"diskm-temp-") {
             continue;
         }
         let metadata = match fs::symlink_metadata(entry.path()) {
