@@ -3807,7 +3807,10 @@ fn system_tmp_cli_accepts_expired_with_root_system_tmp() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    if body["roots"].is_array() {
+        body = body["roots"][0].clone(); // macOS: /tmp and the per-user temp dir
+    }
     assert_eq!(body["clean"], false);
     assert!(body["report"].is_object());
 }
