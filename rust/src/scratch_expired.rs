@@ -112,9 +112,8 @@ fn read_alternates(git_dir: &Path) -> io::Result<Vec<(PathBuf, PathBuf)>> {
 fn git_stores(entry: &Path) -> io::Result<Vec<PathBuf>> {
     fn modules(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
         let children = match sorted_children(dir) {
-            Ok(children) => children,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
+            other => other?,
         };
         for child in children {
             if !fs::symlink_metadata(&child)?.is_dir() {
@@ -155,14 +154,11 @@ fn gitfile_target(file: &Path) -> Option<PathBuf> {
 }
 
 fn collect_stores(entry: &Path, found: &mut Observation) {
-    let stores = match git_stores(entry) {
-        Ok(s) => s,
-        Err(e) => {
-            found
-                .gaps
-                .push(format!("{}: git entry: {e}", entry.display()));
-            return;
-        }
+    let Ok(stores) = git_stores(entry).inspect_err(|e| {
+        let gap = format!("{}: git entry: {e}", entry.display());
+        found.gaps.push(gap);
+    }) else {
+        return;
     };
     for store in stores {
         if store.starts_with(entry.join("modules")) {
@@ -214,12 +210,10 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
         found.gaps.push(format!("{}: deadline", dir.display()));
         return;
     }
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) => {
-            found.gaps.push(format!("{}: {error}", dir.display()));
-            return;
-        }
+    let Ok(entries) = fs::read_dir(dir).inspect_err(|e| {
+        found.gaps.push(format!("{}: {e}", dir.display()));
+    }) else {
+        return;
     };
     let mut bare = [false; 3];
     for entry in entries {
@@ -237,14 +231,11 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
             g.push(format!("{}: non-UTF-8 name", path.display()));
             continue;
         };
-        let info = match fs::symlink_metadata(&path) {
+        let info = match fs::symlink_metadata(&path).map_err(|e| e.to_string()) {
             Ok(info) if info.dev() == device => info,
-            Ok(_) => {
-                found.gaps.push(format!("{}: other device", path.display()));
-                continue;
-            }
-            Err(error) => {
-                found.gaps.push(format!("{}: {error}", path.display()));
+            other => {
+                let why = other.err().unwrap_or_else(|| "other device".into());
+                found.gaps.push(format!("{}: {why}", path.display()));
                 continue;
             }
         };
@@ -853,16 +844,11 @@ fn protection(
         if Instant::now() >= run.deadline {
             return Ok(Some(("incomplete".into(), own)));
         }
-        let (alts, hooks, dl, ti) = (
-            &known.alts,
-            &run.hooks,
-            run.deadline,
-            has_gf(&obs.repos, git_dir),
-        );
         let reason = if known.blind {
             Some("deferred:incomplete-alternates-scan")
         } else {
-            git_protected(git_dir, within, alts, hooks, ti, dl)
+            let ti = has_gf(&obs.repos, git_dir);
+            git_protected(git_dir, within, &known.alts, &run.hooks, ti, run.deadline)
         };
         if let Some(reason) = reason {
             let reason = reason.split_once(':').map_or(reason, |(_, r)| r).to_owned();
@@ -1153,9 +1139,8 @@ fn staged_ok(
 /// Metadata of `path`, or `None` only when it is truly absent.
 fn existing(path: &Path) -> io::Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
-        Ok(info) => Ok(Some(info)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+        other => other.map(Some),
     }
 }
 
@@ -1173,8 +1158,8 @@ fn finish(run: &Run, s: &Path, ip: &Path, i: &mut Intent, r: &mut Report) -> io:
         if i.state != "deleting" {
             i.bytes = allocated(&item);
             let timestamp = crate::job_receipt::timestamp(std::time::SystemTime::now())?;
-            let p = run.root.join(&i.original).to_string_lossy().into_owned();
-            let path = p
+            let path = run.root.join(&i.original).to_string_lossy().into_owned();
+            let path = path
                 .replace('\t', "\\t")
                 .replace('\r', "\\r")
                 .replace('\n', "\\n");
@@ -1186,11 +1171,16 @@ fn finish(run: &Run, s: &Path, ip: &Path, i: &mut Intent, r: &mut Report) -> io:
             i.state = "deleting".into();
             write_intent(ip, i)?;
         }
-        if info.is_dir() {
-            make_writable(&item)?;
-            fs::remove_dir_all(&item)?;
+        let gone = if info.is_dir() {
+            make_writable(&item).and_then(|()| fs::remove_dir_all(&item))
         } else {
-            fs::remove_file(&item)?;
+            fs::remove_file(&item)
+        };
+        match gone {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                return restore(run, s, ip, i, "permission-denied", r);
+            }
+            other => other?,
         }
     }
     crashed(run, "removed")?;
@@ -1205,6 +1195,15 @@ fn finish(run: &Run, s: &Path, ip: &Path, i: &mut Intent, r: &mut Report) -> io:
 fn restore(run: &Run, s: &Path, ip: &Path, i: &Intent, c: &str, r: &mut Report) -> io::Result<()> {
     let original = run.root.join(&i.original);
     crashed(run, "restore")?;
+    if i.state == "deleting" {
+        // What a refused deletion already removed still needs its audit row.
+        let lost = i.bytes.saturating_sub(allocated(&s.join("item")));
+        let kb = lost.div_ceil(1024).to_string();
+        let sized = |(n, f): (usize, &str)| if n == 3 { kb.clone() } else { f.into() };
+        let row: Vec<_> = i.row.split('\t').enumerate().map(sized).collect();
+        let mut audit = (lost > 0).then(|| (run.log.clone(), row.join("\t")));
+        crate::scratch_target::flush_audit(&mut audit, true)?;
+    }
     let verdict: String = if rename_noreplace(&s.join("item"), &original).is_ok() {
         fs::remove_file(ip)?;
         let _ = fs::remove_dir(s);
@@ -1293,13 +1292,9 @@ fn fresh_known(run: &Run) -> io::Result<Known> {
             scan_stores(&p, !run.system_tmp, dl, &mut stores, &mut complete);
         }
     }
-    let mut alts = Vec::new();
-    for store in &stores {
-        match read_alternates(store) {
-            Ok(pairs) => alts.extend(pairs),
-            Err(_) => complete = false,
-        }
-    }
+    let alts: io::Result<Vec<_>> = stores.iter().map(|s| read_alternates(s)).collect();
+    complete &= alts.is_ok();
+    let alts = alts.into_iter().flatten().flatten().collect();
     Ok(Known {
         holds: read_holds(&run.holds)?,
         alts,
@@ -1372,7 +1367,13 @@ fn stage_unit(
     };
     write_intent(&intent_path, &intent)?;
     let item = stage.join("item");
-    fs::rename(path, &item)?;
+    if let Err(error) = fs::rename(path, &item) {
+        let _ = fs::remove_file(&intent_path).and(fs::remove_dir(&stage));
+        let denied = error.kind() == io::ErrorKind::PermissionDenied;
+        let reason = "deferred:permission-denied".into();
+        denied.then(|| report.deferred.push((path.into(), reason)));
+        return if denied { Ok(None) } else { Err(error) };
+    }
     (run.hooks.after_stage)(path, &item);
     crashed(run, "staged")?;
     Ok(Some(Staged {

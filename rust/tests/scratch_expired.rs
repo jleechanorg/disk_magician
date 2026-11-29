@@ -4214,3 +4214,163 @@ fn a_symlinked_spelling_of_a_temp_root_still_selects_that_root() {
     assert_eq!(body["report"]["would_remove"][0], stale.to_str().unwrap());
     fs::remove_dir_all(&base).unwrap();
 }
+
+/// Clears the macOS user-immutable flag on drop so fixtures can be removed.
+#[cfg(target_os = "macos")]
+struct Unlock(Vec<PathBuf>);
+#[cfg(target_os = "macos")]
+impl Drop for Unlock {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = Command::new("chflags").arg("nouchg").arg(path).status();
+        }
+    }
+}
+
+/// `chflags uchg` makes rename and unlink fail with EPERM, as the system
+/// `sunlnk` directories in the macOS per-user temp dir do.
+#[cfg(target_os = "macos")]
+#[test]
+fn eperm_on_one_candidate_is_deferred_and_the_rest_are_removed() {
+    let fx = Fx::new("eperm-candidate");
+    fs::create_dir_all(fx.root.join("plain")).unwrap();
+    fs::create_dir_all(fx.root.join("stuck")).unwrap();
+    let locked_file = fx.file("nested/locked-file");
+    let flag = |path: &Path| {
+        assert!(Command::new("chflags")
+            .arg("uchg")
+            .arg(path)
+            .status()
+            .unwrap()
+            .success())
+    };
+    flag(&fx.root.join("stuck"));
+    flag(&locked_file);
+    let _unlock = Unlock(vec![fx.root.join("stuck"), locked_file.clone()]);
+
+    let mut run = clean_run(&fx, age());
+    run.system_tmp = true;
+    let report = sweep(&run).unwrap();
+
+    assert_eq!(report.removed.len(), 1, "{:?}", report.summary());
+    assert!(!fx.root.join("plain").exists());
+    let reason = |name: &str| {
+        let path = fx.root.join(name);
+        report
+            .deferred
+            .iter()
+            .find(|(p, _)| *p == path)
+            .map(|(_, r)| r.clone())
+    };
+    assert_eq!(
+        reason("stuck").as_deref(),
+        Some("deferred:permission-denied")
+    );
+    assert_eq!(
+        reason("nested").as_deref(),
+        Some("deferred:restored:permission-denied")
+    );
+    assert!(fx.root.join("stuck").exists() && locked_file.exists());
+    assert!(report.complete(), "{:?}", report.summary());
+    let stages = fx
+        .root
+        .join(format!(".diskm-expired-{}", unsafe { libc::geteuid() }));
+    assert_eq!(
+        fs::read_dir(stages).unwrap().count(),
+        0,
+        "leftover stage state"
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn chflags(flag: &str, path: &Path) {
+    assert!(Command::new("chflags")
+        .arg(flag)
+        .arg(path)
+        .status()
+        .unwrap()
+        .success());
+}
+
+/// A refused deletion that already removed part of the tree must still leave
+/// a deletion-log row for what is gone, and the unit is not counted removed.
+#[cfg(target_os = "macos")]
+#[test]
+fn partial_deletion_before_eperm_is_logged_and_not_counted_removed() {
+    let fx = Fx::new("eperm-partial");
+    for n in 0..40 {
+        fs::write(
+            fx.file("part/keep").with_file_name(format!("plain-{n}")),
+            vec![b'x'; 8192],
+        )
+        .unwrap();
+    }
+    let locked = fx.root.join("part/keep");
+    chflags("uchg", &locked);
+    let _unlock = Unlock(vec![locked.clone()]);
+
+    let mut run = clean_run(&fx, age());
+    run.system_tmp = true;
+    let report = sweep(&run).unwrap();
+
+    assert!(report.removed.is_empty(), "{:?}", report.summary());
+    assert!(report.complete());
+    let left = fs::read_dir(fx.root.join("part")).unwrap().count();
+    eprintln!("entries left after the refused deletion: {left} of 41");
+    let log = rows(&fx);
+    if left < 41 {
+        assert_eq!(log.len(), 1, "{log:?}");
+        let cols: Vec<_> = log[0].split('\t').collect();
+        assert_eq!(cols[2], "remove");
+        assert!(cols[3].parse::<u64>().unwrap() > 0, "{log:?}");
+        assert_eq!(cols[4], fx.root.join("part").to_str().unwrap());
+    } else {
+        assert!(
+            log.is_empty(),
+            "nothing was removed, nothing to log: {log:?}"
+        );
+    }
+}
+
+/// A run that died after logging the partial deletion and before restoring is
+/// resumed by the next run; the row is logged once, not twice.
+#[cfg(target_os = "macos")]
+#[test]
+fn resumed_partial_deletion_logs_its_row_once() {
+    let fx = Fx::new("eperm-resume");
+    let nonce = format!("{}-1", dead_pid());
+    let dir = fx.root.join(".diskm-expired");
+    let item = dir.join(&nonce).join("item");
+    fs::create_dir_all(&item).unwrap();
+    fs::write(item.join("locked"), b"x").unwrap();
+    let locked = item.join("locked");
+    chflags("uchg", &locked);
+    let _unlock = Unlock(vec![locked]);
+    let info = fs::symlink_metadata(&item).unwrap();
+    let original = fx.root.join("part");
+    let intent = Intent {
+        state: "deleting".into(),
+        original: "part".into(),
+        device: info.dev(),
+        inode: info.ino(),
+        newest: 0,
+        bytes: 1 << 20,
+        row: format!(
+            "2026-11-22T00:00:00Z\tdiskm-expired\tremove\t1024\t{}\t{nonce}\n",
+            original.display()
+        ),
+    };
+    for round in 0..2 {
+        if round == 1 {
+            // The crash again: the remainder goes back into the stage.
+            fs::create_dir_all(dir.join(&nonce)).unwrap();
+            fs::rename(&original, &item).unwrap();
+        }
+        let intent_file = dir.join(format!("{nonce}.intent"));
+        fs::write(intent_file, serde_json::to_vec(&intent).unwrap()).unwrap();
+        let report = sweep(&clean_run(&fx, age())).unwrap();
+        assert!(report.removed.is_empty(), "{:?}", report.summary());
+        assert!(original.join("locked").exists(), "{:?}", report.summary());
+    }
+    assert_eq!(rows(&fx).len(), 1, "{:?}", rows(&fx));
+}
