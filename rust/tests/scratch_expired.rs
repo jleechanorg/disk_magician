@@ -4097,3 +4097,70 @@ fn a_symlinked_spelling_of_a_temp_root_still_selects_that_root() {
     assert_eq!(body["report"]["would_remove"][0], stale.to_str().unwrap());
     fs::remove_dir_all(&base).unwrap();
 }
+
+/// Clears the macOS user-immutable flag on drop so fixtures can be removed.
+#[cfg(target_os = "macos")]
+struct Unlock(Vec<PathBuf>);
+#[cfg(target_os = "macos")]
+impl Drop for Unlock {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = Command::new("chflags").arg("nouchg").arg(path).status();
+        }
+    }
+}
+
+/// `chflags uchg` makes rename and unlink fail with EPERM, as the system
+/// `sunlnk` directories in the macOS per-user temp dir do.
+#[cfg(target_os = "macos")]
+#[test]
+fn eperm_on_one_candidate_is_deferred_and_the_rest_are_removed() {
+    let fx = Fx::new("eperm-candidate");
+    fs::create_dir_all(fx.root.join("plain")).unwrap();
+    fs::create_dir_all(fx.root.join("stuck")).unwrap();
+    let locked_file = fx.file("nested/locked-file");
+    let flag = |path: &Path| {
+        assert!(Command::new("chflags")
+            .arg("uchg")
+            .arg(path)
+            .status()
+            .unwrap()
+            .success())
+    };
+    flag(&fx.root.join("stuck"));
+    flag(&locked_file);
+    let _unlock = Unlock(vec![fx.root.join("stuck"), locked_file.clone()]);
+
+    let mut run = clean_run(&fx, age());
+    run.system_tmp = true;
+    let report = sweep(&run).unwrap();
+
+    assert_eq!(report.removed.len(), 1, "{:?}", report.summary());
+    assert!(!fx.root.join("plain").exists());
+    let reason = |name: &str| {
+        let path = fx.root.join(name);
+        report
+            .deferred
+            .iter()
+            .find(|(p, _)| *p == path)
+            .map(|(_, r)| r.clone())
+    };
+    assert_eq!(
+        reason("stuck").as_deref(),
+        Some("deferred:permission-denied")
+    );
+    assert_eq!(
+        reason("nested").as_deref(),
+        Some("deferred:restored:permission-denied")
+    );
+    assert!(fx.root.join("stuck").exists() && locked_file.exists());
+    assert!(report.complete(), "{:?}", report.summary());
+    let stages = fx
+        .root
+        .join(format!(".diskm-expired-{}", unsafe { libc::geteuid() }));
+    assert_eq!(
+        fs::read_dir(stages).unwrap().count(),
+        0,
+        "leftover stage state"
+    );
+}
