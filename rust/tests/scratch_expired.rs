@@ -3931,12 +3931,9 @@ fn user_tmp_fixture(name: &str) -> (PathBuf, PathBuf) {
     let _ = fs::remove_dir_all(&base);
     let stale = base.join("user-tmp/stale-dir");
     fs::create_dir_all(&stale).unwrap();
-    assert!(Command::new("touch")
-        .args(["-d", "3 hours ago"])
-        .arg(&stale)
-        .status()
-        .unwrap()
-        .success());
+    let three_hours = Duration::from_secs(3 * 3600);
+    let dir = fs::File::open(&stale).unwrap();
+    dir.set_modified(SystemTime::now() - three_hours).unwrap();
     (base, stale)
 }
 
