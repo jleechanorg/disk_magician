@@ -24,7 +24,6 @@ pub struct Observation {
     pub complete: bool,
     pub gaps: Vec<String>,
     pub repos: Vec<PathBuf>,
-    pub evidence: Vec<PathBuf>,
     pub alternates: Vec<(PathBuf, PathBuf)>,
     pub stores: Vec<PathBuf>,
 }
@@ -252,7 +251,6 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
             "HEAD" if !info.is_dir() => bare[0] = true,
             "objects" if info.is_dir() || info.is_symlink() => bare[1] = true,
             "refs" if info.is_dir() || info.is_symlink() => bare[2] = true,
-            "evidence" if info.is_dir() => found.evidence.push(path.clone()),
             _ => {}
         }
         let changed = mtime(&info).max(nanos(info.ctime(), info.ctime_nsec()));
@@ -804,6 +802,14 @@ fn lease_of(run: &Run, original: &Path, actual: &Path) -> Option<&'static str> {
         .flatten()
 }
 
+/// Only the Scratch root's own top-level `evidence/` tree is evidence by name;
+/// repository checkouts carry tracked directories with that name.
+fn top_evidence(rel: &Path) -> bool {
+    rel.components()
+        .next()
+        .is_some_and(|c| c.as_os_str() == "evidence")
+}
+
 fn has_gf(repos: &[PathBuf], d: &Path) -> bool {
     repos
         .iter()
@@ -823,7 +829,7 @@ fn protection(
 ) -> io::Result<Option<(String, bool)>> {
     let mut below = None;
     let rel = path.strip_prefix(&run.root).unwrap_or(path);
-    if rel.components().any(|c| c.as_os_str() == "evidence") {
+    if top_evidence(rel) {
         return Ok(Some(("evidence".into(), true)));
     }
     for held in &known.holds {
@@ -833,9 +839,6 @@ fn protection(
         if full && held.starts_with(path) {
             below = Some(("pr-evidence".to_owned(), false));
         }
-    }
-    if full && !obs.evidence.is_empty() {
-        below = Some(("evidence".to_owned(), false));
     }
     if let Some(reason) = lease_of(run, path, path) {
         return Ok(Some((reason.into(), true)));
@@ -1116,16 +1119,16 @@ fn staged_ok(
             "incomplete:{}",
             seen.gaps.first().map_or("", String::as_str)
         )),
-        _ if !seen.evidence.is_empty() => Some("evidence".into()),
         _ if newest > intent.newest => Some("fresh-content".into()),
         _ => None,
     } {
         return Ok(Fail(reason));
     }
     let holds = read_holds(&run.holds)?;
-    if holds
-        .iter()
-        .any(|h| original.starts_with(h) || h.starts_with(&original))
+    if top_evidence(original.strip_prefix(&run.root).unwrap_or(&original))
+        || holds
+            .iter()
+            .any(|h| original.starts_with(h) || h.starts_with(&original))
     {
         return Ok(Fail("hold".into()));
     }
