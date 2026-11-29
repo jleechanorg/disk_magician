@@ -3953,7 +3953,6 @@ fn cli_unreadable_subtree_reports_partial_without_a_known_git_repo() {
     assert_eq!(body["outcome"], "partial");
 }
 
-<<<<<<< HEAD
 // ---- read-only reclaim report ----
 
 fn set_mtime(path: &Path, ns: i64) {
@@ -4069,7 +4068,8 @@ fn expired_accounts_for_old_bytes_and_gaps() {
     let t = &summary["totals"];
     assert_eq!(t["eligible_bytes"].as_u64().unwrap(), bytes);
     assert_eq!(t["gap_units"], 1);
-=======
+}
+
 fn user_tmp_fixture(name: &str) -> (PathBuf, PathBuf) {
     let base = fs::canonicalize(env!("CARGO_TARGET_TMPDIR"))
         .unwrap()
@@ -4213,5 +4213,4 @@ fn a_symlinked_spelling_of_a_temp_root_still_selects_that_root() {
     let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(body["report"]["would_remove"][0], stale.to_str().unwrap());
     fs::remove_dir_all(&base).unwrap();
->>>>>>> origin/main
 }
