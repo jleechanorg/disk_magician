@@ -538,7 +538,9 @@ children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
   ancestors.
 - **Protected descendants.** A protected descendant blocks removal of every
   ancestor up to the Scratch root and is an opaque, indivisible subtree: any
-  `evidence` component, any path equal to, inside or containing an
+  top-level `evidence/` tree of the Scratch root (a directory merely named
+  `evidence` deeper inside a candidate, such as a repository's tracked
+  `docs/evidence`, protects nothing), any path equal to, inside or containing an
   `evidence-holds.json` entry, evidence runs, runs whose lease owner is live or
   unknown (any lease kind or completion state) or unreadable, and any Git
   repository whose commits are not independently proven recoverable (every

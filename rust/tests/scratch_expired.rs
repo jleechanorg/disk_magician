@@ -192,21 +192,43 @@ fn fresh_file_does_not_shelter_stale_sibling_folder() {
 }
 
 #[test]
-fn protected_descendant_keeps_whole_candidate_and_no_child_is_removed() {
-    let fx = Fx::new("evidence-descendant");
-    fx.file("task/evidence/e");
+fn held_descendant_keeps_whole_candidate_and_no_child_is_removed() {
+    let fx = Fx::new("held-descendant");
+    fx.file("task/keep/e");
     fx.file("task/scratch/f");
     fx.file("task/notes");
     let cutoff = age();
-    let plan = planned(&fx, cutoff);
+    let run = run_for(&fx, cutoff);
+    let holds = serde_json::json!({ fx.root.join("task/keep").to_str().unwrap(): "pr" });
+    fs::write(&run.holds, holds.to_string()).unwrap();
+    let plan = plan(&run).unwrap();
     assert!(plan.removals.is_empty(), "{:?}", plan.removals);
     assert!(kept(&plan, &fx.root.join("task"))
         .unwrap()
-        .starts_with("kept:protected-descendant:evidence"));
+        .starts_with("kept:protected-descendant:pr-evidence"));
     assert!(plan
         .kept
         .iter()
         .all(|(path, _)| path.parent() == Some(&fx.root)));
+    fs::remove_file(&run.holds).unwrap();
+}
+
+#[test]
+fn a_repo_style_evidence_directory_does_not_protect_a_stale_candidate() {
+    let fx = Fx::new("repo-style-evidence");
+    fx.file("wt/docs/evidence/e");
+    fx.file("wt/mvp_site/evidence/e");
+    fx.file("tmp/wt2/docs/evidence/e");
+    fx.file("evidence/top/e");
+    let cutoff = age();
+    let plan = planned(&fx, cutoff);
+    let mut removals = plan.removals.clone();
+    removals.sort();
+    assert_eq!(removals, vec![fx.root.join("tmp/wt2"), fx.root.join("wt")]);
+    assert_eq!(
+        kept(&plan, &fx.root.join("evidence")),
+        Some("kept:protected-subtree:evidence")
+    );
 }
 
 #[test]
@@ -1055,7 +1077,11 @@ fn candidate_with_a_protected_descendant_is_untouched_by_clean() {
     fx.file("task/evidence/e");
     fx.file("task/scratch/f");
     let cutoff = age();
-    sweep(&clean_run(&fx, cutoff)).unwrap();
+    let run = clean_run(&fx, cutoff);
+    let holds = serde_json::json!({ fx.root.join("task/evidence").to_str().unwrap(): "pr" });
+    fs::write(&run.holds, holds.to_string()).unwrap();
+    sweep(&run).unwrap();
+    fs::remove_file(&run.holds).unwrap();
     assert!(fx.root.join("task/evidence/e").exists());
     assert!(fx.root.join("task/scratch/f").exists());
 }
@@ -2547,11 +2573,6 @@ fn a_restored_tree_reports_its_cause() {
             Box::new(|_, item| fs::write(item.join("late"), b"x").unwrap())),
         "deferred:restored:fresh-content"
     );
-    assert_eq!(
-        restore_cause(|run| run.hooks.after_stage =
-            Box::new(|_, item| fs::create_dir(item.join("evidence")).unwrap())),
-        "deferred:restored:evidence"
-    );
 }
 
 #[test]
@@ -2967,15 +2988,21 @@ fn plan_stops_git_qualification_when_deadline_expires() {
 }
 
 #[test]
-fn runs_beneath_an_evidence_ancestor_are_preserved() {
+fn runs_beneath_an_evidence_named_directory_are_judged_by_their_lease() {
     let fx = Fx::new("evidence-ancestor");
     fx.file("runs/2026-11-22/evidence/run1/f");
     let cutoff = age();
-    let planned = planned(&fx, cutoff);
-    assert!(planned.removals.is_empty(), "{:?}", planned.removals);
+    let mut run = run_for(&fx, cutoff);
+    run.hooks.lease = Box::new(|_, _, _| Some("kept:evidence-run"));
+    let held = plan(&run).unwrap();
+    assert!(held.removals.is_empty(), "{:?}", held.removals);
     assert_eq!(
-        kept(&planned, &fx.root.join("runs/2026-11-22/evidence/run1")),
-        Some("kept:protected-subtree:evidence")
+        kept(&held, &fx.root.join("runs/2026-11-22/evidence/run1")),
+        Some("kept:protected-subtree:kept:evidence-run")
+    );
+    assert_eq!(
+        planned(&fx, cutoff).removals,
+        vec![fx.root.join("runs/2026-11-22/evidence/run1")]
     );
 }
 
@@ -3590,7 +3617,6 @@ fn umbrella_containers_descend_one_level_and_preserve_umbrella_dir() {
     let fx = Fx::new("umbrella-descent");
     fx.file("tmp/stale-dir/payload");
     fx.file("tmp/stale-file");
-    fx.file("tmp/with-evidence/evidence/e");
     init(&fx.root.join("tmp/unpushed-repo"));
     fx.file("tmp/open-dir/payload");
     fx.file("tmp/.hidden-keep/secret");
@@ -3625,9 +3651,6 @@ fn umbrella_containers_descend_one_level_and_preserve_umbrella_dir() {
         kept(&planned, &fx.root.join("worldarchitect.ai/fresh-wt")),
         Some("kept:fresh")
     );
-    assert!(kept(&planned, &fx.root.join("tmp/with-evidence"))
-        .unwrap()
-        .starts_with("kept:protected-descendant:evidence"));
     assert!(kept(&planned, &fx.root.join("tmp/unpushed-repo"))
         .unwrap()
         .starts_with("kept:protected-subtree:git-unrecovered-commits"));
@@ -3656,7 +3679,6 @@ fn umbrella_containers_descend_one_level_and_preserve_umbrella_dir() {
     assert!(fx.root.join("tmp").is_dir());
     assert!(fx.root.join("worldarchitect.ai").is_dir());
     assert!(fx.root.join("tmp/fresh-dir/recent").exists());
-    assert!(fx.root.join("tmp/with-evidence/evidence/e").exists());
     assert!(fx.root.join("tmp/unpushed-repo/.git").exists());
     assert!(fx.root.join("tmp/open-dir/payload").exists());
     assert!(fx.root.join("tmp/.hidden-keep/secret").exists());
