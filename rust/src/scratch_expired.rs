@@ -802,14 +802,6 @@ fn lease_of(run: &Run, original: &Path, actual: &Path) -> Option<&'static str> {
         .flatten()
 }
 
-/// Only the Scratch root's own top-level `evidence/` tree is evidence by name;
-/// repository checkouts carry tracked directories with that name.
-fn top_evidence(rel: &Path) -> bool {
-    rel.components()
-        .next()
-        .is_some_and(|c| c.as_os_str() == "evidence")
-}
-
 fn has_gf(repos: &[PathBuf], d: &Path) -> bool {
     repos
         .iter()
@@ -829,7 +821,8 @@ fn protection(
 ) -> io::Result<Option<(String, bool)>> {
     let mut below = None;
     let rel = path.strip_prefix(&run.root).unwrap_or(path);
-    if top_evidence(rel) {
+    // Only the root's top-level evidence/ is evidence by name; checkouts carry tracked ones.
+    if rel.starts_with("evidence") {
         return Ok(Some(("evidence".into(), true)));
     }
     for held in &known.holds {
@@ -1125,7 +1118,7 @@ fn staged_ok(
         return Ok(Fail(reason));
     }
     let holds = read_holds(&run.holds)?;
-    if top_evidence(original.strip_prefix(&run.root).unwrap_or(&original))
+    if original.starts_with(run.root.join("evidence"))
         || holds
             .iter()
             .any(|h| original.starts_with(h) || h.starts_with(&original))
