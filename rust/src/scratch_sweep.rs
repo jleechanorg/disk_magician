@@ -20,9 +20,11 @@ struct Discovery(
     #[serde(default)] Vec<PathBuf>,
 );
 
+#[derive(Clone)]
 pub struct Options {
     pub clean: bool,
     pub system_tmp: bool,
+    pub tmp_root: Option<PathBuf>,
     pub min_hours: u32,
     pub limit: usize,
     pub deadline: Duration,
@@ -37,6 +39,7 @@ impl Default for Options {
         Self {
             clean: false,
             system_tmp: false,
+            tmp_root: None,
             min_hours: crate::time_windows::CONTENT_FLOOR_HOURS,
             limit: 1000,
             deadline: crate::time_windows::SCAN_DEADLINE,
@@ -47,6 +50,34 @@ impl Default for Options {
 }
 
 pub fn run(options: &Options) -> io::Result<(Value, bool)> {
+    if !options.system_tmp || options.tmp_root.is_some() {
+        return run_root(options);
+    }
+    let (mut reports, mut complete) = (Vec::new(), true);
+    for root in scratch_lease::temp_roots()? {
+        let paths: Vec<_> = (options.paths.iter())
+            .filter(|path| path.starts_with(&root))
+            .cloned()
+            .collect();
+        if paths.is_empty() && !options.paths.is_empty() {
+            continue;
+        }
+        let (report, done) = run_root(&Options {
+            tmp_root: Some(root),
+            paths,
+            ..options.clone()
+        })?;
+        reports.push(report);
+        complete &= done;
+    }
+    Ok(match reports.len() {
+        0 => return run_root(options),
+        1 => (reports.remove(0), complete),
+        _ => (json!({"roots": reports}), complete),
+    })
+}
+
+fn run_root(options: &Options) -> io::Result<(Value, bool)> {
     let started = SystemTime::now();
     let state = job_receipt::state_dir(None)?;
     let mut precondition = Value::Null;
@@ -86,7 +117,10 @@ fn sweep(
     precondition: &mut Value,
 ) -> io::Result<(Value, bool)> {
     let (root, device) = if options.system_tmp {
-        let root = scratch_lease::temp_path()?;
+        let root = options
+            .tmp_root
+            .clone()
+            .map_or_else(scratch_lease::temp_path, Ok)?;
         (root.clone(), fs::symlink_metadata(&root)?.dev())
     } else {
         preview::registered_scratch().map_err(|e| {

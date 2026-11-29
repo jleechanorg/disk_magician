@@ -864,3 +864,28 @@ fn report(
         gaps,
     }
 }
+
+/// Map `work` over `items` on up to `jobs` threads (default: the cores, at
+/// most 8); results keep the input order.
+pub fn parallel<T: Sync, R: Send>(
+    items: &[T],
+    jobs: Option<usize>,
+    work: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let next = AtomicUsize::new(0);
+    let slots: Vec<_> = items.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.unwrap_or(cores.min(8)).min(items.len()) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Relaxed);
+                let Some(item) = items.get(i) else { break };
+                *slots[i].lock().unwrap() = Some(work(item));
+            });
+        }
+    });
+    (slots.into_iter())
+        .map(|slot| slot.into_inner().unwrap().unwrap())
+        .collect()
+}

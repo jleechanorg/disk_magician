@@ -107,8 +107,8 @@ impl Options {
             match name {
                 "--root" => {
                     options.root_key = utf8()?.to_owned();
-                    if !matches!(options.root_key.as_str(), "scratch" | "system-tmp") {
-                        return Err("--root must be scratch or system-tmp".into());
+                    if !["scratch", "system-tmp", "user-tmp"].contains(&options.root_key.as_str()) {
+                        return Err("--root must be scratch, system-tmp or user-tmp".into());
                     }
                 }
                 "--state-dir" => state_dir = Some(PathBuf::from(value)),
@@ -214,10 +214,10 @@ fn run(options: Options, refresh: bool) -> Result<(), Box<dyn Error>> {
         } else if options.root_key == "scratch" {
             diskm_shadow::verified_scratch_volume(None, false)?
                 .ok_or("Scratch volume is not registered")?
-        } else if cfg!(target_os = "macos") {
-            PathBuf::from("/private/tmp")
         } else {
-            PathBuf::from("/tmp")
+            let slot = usize::from(options.root_key == "user-tmp");
+            let mut roots = diskm_shadow::scratch_lease::temp_roots()?.into_iter();
+            roots.nth(slot).ok_or("no per-user temp directory here")?
         };
         if !root.is_absolute() || !fs::symlink_metadata(&root)?.is_dir() {
             return Err(
