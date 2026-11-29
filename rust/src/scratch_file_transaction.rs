@@ -489,7 +489,7 @@ pub fn open_paths(path: &Path) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     return open_pids_in_proc(Path::new("/proc"), path).map(|pids| !pids.is_empty());
     #[cfg(not(target_os = "linux"))]
-    open_paths_with(path, default_lsof())
+    open_paths_any_with(&[path], default_lsof())
 }
 
 fn proc_opt<T>(res: io::Result<T>) -> io::Result<Option<T>> {
@@ -611,11 +611,6 @@ fn unescape_lsof(s: &[u8]) -> Vec<u8> {
     out
 }
 
-/// As `open_paths`, with the `lsof` executable named. The listing must parse:
-pub fn open_paths_with(path: &Path, lsof: &Path) -> io::Result<bool> {
-    open_paths_any_with(&[path], lsof)
-}
-
 pub fn open_paths_any(paths: &[&Path]) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
@@ -630,6 +625,7 @@ pub fn open_paths_any(paths: &[&Path]) -> io::Result<bool> {
     open_paths_any_with(paths, default_lsof())
 }
 
+/// As `open_paths_any`, with the `lsof` executable named. The listing must parse.
 pub fn open_paths_any_with(paths: &[&Path], lsof: &Path) -> io::Result<bool> {
     let Some(listing) = run_lsof(lsof, &["-nP", "-F", "n"], paths, false)? else {
         return Err(io::Error::other("lsof listed nothing"));
@@ -645,11 +641,15 @@ pub fn open_paths_any_with(paths: &[&Path], lsof: &Path) -> io::Result<bool> {
         processes |= *field == b'p';
         let dec = (*field == b'n' && name.contains(&b'\\')).then(|| unescape_lsof(name));
         let name = dec.as_deref().unwrap_or(name);
+        // lsof prints /var/... for /private/var/... (the per-user temp dir).
         found |= *field == b'n'
             && paths.iter().any(|path| {
-                let prefix = path.as_os_str().as_encoded_bytes();
-                name.starts_with(prefix)
-                    && matches!(name.get(prefix.len()), None | Some(b'/' | b' '))
+                let full = path.as_os_str().as_encoded_bytes();
+                let short = full.strip_prefix(b"/private").unwrap_or(full);
+                [full, short].iter().any(|prefix| {
+                    name.starts_with(prefix)
+                        && matches!(name.get(prefix.len()), None | Some(b'/' | b' '))
+                })
             });
     }
     if processes {

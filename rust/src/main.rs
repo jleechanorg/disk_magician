@@ -25,8 +25,8 @@ const USAGE: &str = "diskm — Disk Magician migration candidate; inventory outp
   diskm scratch-temp-file REPO PURPOSE
   diskm scratch-lease PATH
   diskm scratch-finish PATH [completed|abandoned]
-  diskm scratch-index refresh [--root scratch|system-tmp]
-  diskm scratch-search --older-than Nh [--root scratch|system-tmp] [--limit N|--all]
+  diskm scratch-index refresh [--root scratch|system-tmp|user-tmp]
+  diskm scratch-search --older-than Nh [--root scratch|system-tmp|user-tmp] [--limit N|--all]
   diskm time-windows
   diskm snapshot [--path PATH] [--output FILE] [--state-dir DIR]
   diskm state-publish --repo DIR [--remote NAME] [--branch NAME] [--max-commits N] [--state-dir DIR]

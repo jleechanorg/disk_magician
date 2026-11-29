@@ -6,8 +6,6 @@ use std::fs::{self, Metadata};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
 
 const NANOS_PER_SECOND: i64 = 1_000_000_000;
 
@@ -266,70 +264,39 @@ pub(crate) fn qualify_under_roots(
         .iter()
         .any(|(path, _, _)| path.as_path() == Path::new("/private/tmp"))
         && fs::canonicalize("/tmp").is_ok_and(|path| path == Path::new("/private/tmp"));
-    let next = AtomicUsize::new(0);
-    let (sender, receiver) = mpsc::channel();
-    let worker_count = jobs.min(paths.len());
-    std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            let next = &next;
-            let sender = sender.clone();
-            let identities = &identities;
-            let policy_root = &policy_root;
-            scope.spawn(move || loop {
-                let index = next.fetch_add(1, Ordering::Relaxed);
-                let Some(path) = paths.get(index) else {
-                    break;
-                };
-                #[cfg(target_os = "macos")]
-                let aliased = path_alias
-                    .then(|| path.strip_prefix("/tmp").ok())
-                    .flatten()
-                    .map(|relative| Path::new("/private/tmp").join(relative));
-                #[cfg(target_os = "macos")]
-                let path = aliased.as_ref().unwrap_or(path);
-                let (root, device, _) = identities
-                    .iter()
-                    .filter(|(root, _, _)| path.starts_with(root))
-                    .max_by_key(|(root, _, _)| root.components().count())
-                    .unwrap_or(&identities[0]);
-                let mut qualification =
-                    age_measurement(root, path, *device, cutoff_epoch_seconds, scan_options);
-                if policy_root.as_ref() == Some(*root)
-                    && qualification.verdict == "age_qualified_policy_pending"
-                {
-                    qualification.verdict = if qualification.kind == "regular_file" {
-                        crate::preview::managed_file_verdict(
-                            root,
-                            path,
-                            *device,
-                            cutoff_epoch_seconds,
-                        )
-                    } else {
-                        "kept:native-file-only"
-                    }
-                    .into();
-                }
-                if sender.send((index, qualification)).is_err() {
-                    break;
-                }
-            });
+    let entries = scan::parallel(paths, Some(jobs), |path| {
+        #[cfg(target_os = "macos")]
+        let aliased = path_alias
+            .then(|| path.strip_prefix("/tmp").ok())
+            .flatten()
+            .map(|relative| Path::new("/private/tmp").join(relative));
+        #[cfg(target_os = "macos")]
+        let path = aliased.as_ref().unwrap_or(path);
+        let (root, device, _) = identities
+            .iter()
+            .filter(|(root, _, _)| path.starts_with(root))
+            .max_by_key(|(root, _, _)| root.components().count())
+            .unwrap_or(&identities[0]);
+        let mut qualification =
+            age_measurement(root, path, *device, cutoff_epoch_seconds, scan_options);
+        if policy_root.as_ref() == Some(*root)
+            && qualification.verdict == "age_qualified_policy_pending"
+        {
+            qualification.verdict = if qualification.kind == "regular_file" {
+                crate::preview::managed_file_verdict(root, path, *device, cutoff_epoch_seconds)
+            } else {
+                "kept:native-file-only"
+            }
+            .into();
         }
+        qualification
     });
-    drop(sender);
     for (root, device, inode) in identities {
         let after = fs::symlink_metadata(root)?;
         if !after.is_dir() || (device, inode) != (after.dev(), after.ino()) {
             return Err(io::Error::other("qualification root identity changed"));
         }
     }
-    let mut slots: Vec<Option<Qualification>> = (0..paths.len()).map(|_| None).collect();
-    for (index, entry) in receiver {
-        slots[index] = Some(entry);
-    }
-    let entries = slots
-        .into_iter()
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| io::Error::other("qualification result missing"))?;
     let complete = entries
         .iter()
         .all(|entry| entry.coverage_complete && !entry.verdict.starts_with("deferred:"));
@@ -355,7 +322,9 @@ pub fn create_in(
     }
     let cutoff_ns = timestamp_ns(before_epoch_seconds, 0)?;
     let root = if system_tmp {
-        crate::scratch_lease::temp_path()?
+        let roots = crate::scratch_lease::temp_roots()?;
+        let first = roots.iter().find(|root| paths[0].starts_with(root));
+        first.unwrap_or(&roots[0]).clone()
     } else {
         registered_scratch()?.0
     };

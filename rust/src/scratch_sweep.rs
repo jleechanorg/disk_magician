@@ -20,9 +20,11 @@ struct Discovery(
     #[serde(default)] Vec<PathBuf>,
 );
 
+#[derive(Clone)]
 pub struct Options {
     pub clean: bool,
     pub system_tmp: bool,
+    pub tmp_root: Option<PathBuf>,
     pub min_hours: u32,
     pub limit: usize,
     pub deadline: Duration,
@@ -37,6 +39,7 @@ impl Default for Options {
         Self {
             clean: false,
             system_tmp: false,
+            tmp_root: None,
             min_hours: crate::time_windows::CONTENT_FLOOR_HOURS,
             limit: 1000,
             deadline: crate::time_windows::SCAN_DEADLINE,
@@ -47,6 +50,43 @@ impl Default for Options {
 }
 
 pub fn run(options: &Options) -> io::Result<(Value, bool)> {
+    if !options.system_tmp || options.tmp_root.is_some() {
+        return run_root(options);
+    }
+    let roots = scratch_lease::temp_roots()?;
+    let resolve = |path: &PathBuf| match (path.parent().map(fs::canonicalize), path.file_name()) {
+        (Some(Ok(parent)), Some(name)) => parent.join(name),
+        _ => path.clone(),
+    };
+    let paths: Vec<_> = options.paths.iter().map(resolve).collect();
+    if (paths.iter()).any(|path| !roots.iter().any(|root| path.starts_with(root))) {
+        let reason = "not an exact expired Scratch candidate";
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, reason));
+    }
+    let (mut reports, mut complete) = (Vec::new(), true);
+    for root in roots {
+        let own: Vec<_> = (paths.iter())
+            .filter(|path| path.starts_with(&root))
+            .cloned()
+            .collect();
+        if own.is_empty() && !paths.is_empty() {
+            continue;
+        }
+        let (report, done) = run_root(&Options {
+            tmp_root: Some(root),
+            paths: own,
+            ..options.clone()
+        })?;
+        reports.push(report);
+        complete &= done;
+    }
+    Ok(match reports.len() {
+        1 => (reports.remove(0), complete),
+        _ => (json!({"roots": reports}), complete),
+    })
+}
+
+fn run_root(options: &Options) -> io::Result<(Value, bool)> {
     let started = SystemTime::now();
     let state = job_receipt::state_dir(None)?;
     let mut precondition = Value::Null;
@@ -86,7 +126,10 @@ fn sweep(
     precondition: &mut Value,
 ) -> io::Result<(Value, bool)> {
     let (root, device) = if options.system_tmp {
-        let root = scratch_lease::temp_path()?;
+        let root = options
+            .tmp_root
+            .clone()
+            .map_or_else(scratch_lease::temp_path, Ok)?;
         (root.clone(), fs::symlink_metadata(&root)?.dev())
     } else {
         preview::registered_scratch().map_err(|e| {
@@ -146,8 +189,13 @@ fn sweep(
             checkpoint.as_deref(),
         )?
     };
+    let tag = if root == scratch_lease::temp_path()? {
+        ""
+    } else {
+        "-user"
+    };
     let cursor = (options.clean && options.system_tmp && options.paths.is_empty())
-        .then(|| state.join("tmp-cursor.json"));
+        .then(|| state.join(format!("tmp-cursor{tag}.json")));
     if let Some(path) = &cursor {
         if let Some(Some((hours, next))) = preview::load_checkpoint::<Option<(u32, PathBuf)>>(path)?
         {
@@ -314,11 +362,8 @@ fn discover_temp(
     let mut old = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
-        if !entry
-            .file_name()
-            .as_encoded_bytes()
-            .starts_with(b"diskm-temp-")
-        {
+        let name = entry.file_name();
+        if !name.as_encoded_bytes().starts_with(b"diskm-temp-") {
             continue;
         }
         let metadata = match fs::symlink_metadata(entry.path()) {
