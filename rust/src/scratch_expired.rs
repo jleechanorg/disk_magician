@@ -21,6 +21,7 @@ use std::{collections::BTreeMap, fs, process::Command};
 pub struct Observation {
     pub newest: i64,
     pub newest_file: i64,
+    pub tally: crate::expired_report::Tally,
     pub complete: bool,
     pub gaps: Vec<String>,
     pub repos: Vec<PathBuf>,
@@ -180,10 +181,15 @@ fn collect_stores(entry: &Path, found: &mut Observation) {
 
 /// Walk `unit` completely. Any gap makes the result incomplete.
 pub fn observe(unit: &Path, device: u64, deadline: Instant) -> Observation {
+    observe_at(unit, device, deadline, 0)
+}
+
+pub fn observe_at(unit: &Path, device: u64, deadline: Instant, cutoff: i64) -> Observation {
     let mut found = Observation {
         complete: true,
         ..Observation::default()
     };
+    found.tally.cutoff = cutoff;
     if unit.to_str().is_none() {
         found
             .gaps
@@ -196,6 +202,7 @@ pub fn observe(unit: &Path, device: u64, deadline: Instant) -> Observation {
                 walk(unit, device, deadline, &mut found);
             } else {
                 found.newest_file = found.newest.max(nanos(info.ctime(), info.ctime_nsec()));
+                found.tally.add(&info);
             }
         }
         Err(error) => found.gaps.push(format!("{}: {error}", unit.display())),
@@ -266,6 +273,7 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
             walk(&path, device, deadline, found);
         } else {
             found.newest_file = found.newest_file.max(changed);
+            found.tally.add(&info);
         }
     }
     if bare == [true; 3] {
@@ -686,6 +694,7 @@ pub struct Plan {
     pub stores: Vec<PathBuf>,
     pub blind: bool,
     pub timed_out: bool,
+    pub units: Vec<Value>,
 }
 
 fn read_holds(path: &Path) -> io::Result<Vec<PathBuf>> {
@@ -929,7 +938,7 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
         .map_or(4, |n| n.get())
         .clamp(1, 8)
         .min(items.len().max(1));
-    let (device, deadline) = (run.device, run.deadline);
+    let (device, deadline, cutoff) = (run.device, run.deadline, run.cutoff);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut observed: Vec<(usize, Observation)> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
@@ -939,7 +948,7 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some((path, _)) = items.get(i) else { break };
-                    local.push((i, observe(path, device, deadline)));
+                    local.push((i, observe_at(path, device, deadline, cutoff)));
                 }
                 local
             }));
@@ -978,11 +987,24 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
         ..Plan::default()
     };
     for (path, seen) in units {
+        let (t, removals) = (&seen.tally, plan.removals.len());
+        let mut unit = json!({"path": path.to_string_lossy(), "newest_content_ns": t.content,
+            "newest_metadata_ns": seen.newest.max(seen.newest_file), "files": t.files[0],
+            "old_files": t.files[1], "bytes": t.bytes[0], "old_bytes": t.bytes[1],
+            "gaps": seen.gaps.iter().take(3).collect::<Vec<_>>()});
+        let bytes = t.bytes[0];
         if Instant::now() >= run.deadline {
             plan.kept.push((path, "deferred:incomplete".into()));
         } else {
             judge(run, &known, &mut plan, path, seen)?;
         }
+        let eligible = plan.removals.len() > removals;
+        unit["eligible_bytes"] = json!(if eligible { bytes } else { 0 });
+        unit["disposition"] = match plan.kept.last() {
+            Some((_, why)) if !eligible => json!(why),
+            _ => json!("eligible"),
+        };
+        plan.units.push(unit);
     }
     plan.timed_out = Instant::now() >= run.deadline;
     Ok(plan)
@@ -1010,6 +1032,7 @@ pub struct Report {
     pub kept: BTreeMap<String, usize>,
     pub interrupted: Vec<String>,
     pub timed_out: bool,
+    pub units: Vec<Value>,
 }
 
 const LIST_CAP: usize = 500;
@@ -1035,7 +1058,8 @@ impl Report {
         let int: Vec<_> = self.interrupted.iter().map(|r| json!(r)).collect();
         json!({"removed": cap("removed", rem), "would_remove": cap("would_remove", wr),
             "deferred": cap("deferred", def), "interrupted": cap("interrupted", int),
-            "kept": self.kept, "truncated": truncated, "timed_out": self.timed_out})
+            "units": cap("units", self.units.clone()), "kept": self.kept, "timed_out": self.timed_out,
+            "totals": crate::expired_report::totals(&self.units), "truncated": truncated})
     }
 
     pub fn complete(&self) -> bool {
@@ -1465,6 +1489,7 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
     let blind = plan.blind.then(|| ("incomplete-alternates-scan".into(), 1));
     let mut report = Report {
         timed_out: plan.timed_out,
+        units: plan.units.clone(),
         kept: blind.into_iter().collect(),
         ..Report::default()
     };

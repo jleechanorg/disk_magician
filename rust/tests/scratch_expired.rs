@@ -3923,3 +3923,120 @@ fn cli_unreadable_subtree_reports_partial_without_a_known_git_repo() {
         serde_json::from_slice(&fs::read(receipt.path()).unwrap()).unwrap();
     assert_eq!(body["outcome"], "partial");
 }
+
+// ---- read-only reclaim report ----
+
+fn set_mtime(path: &Path, ns: i64) {
+    let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    let ts = libc::timespec {
+        tv_sec: ns.div_euclid(1_000_000_000),
+        tv_nsec: ns.rem_euclid(1_000_000_000),
+    };
+    let times = [ts, ts];
+    assert_eq!(
+        unsafe {
+            libc::utimensat(
+                libc::AT_FDCWD,
+                c.as_ptr(),
+                times.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        },
+        0
+    );
+}
+
+fn units_of(fx: &Fx, cutoff: i64) -> serde_json::Value {
+    let run = run_for(fx, cutoff);
+    apply(&run, &plan(&run).unwrap()).unwrap().summary()
+}
+
+fn unit<'a>(summary: &'a serde_json::Value, path: &Path) -> &'a serde_json::Value {
+    summary["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["path"] == path.to_str().unwrap())
+        .unwrap_or_else(|| panic!("no unit {} in {summary}", path.display()))
+}
+
+#[test]
+fn expired_uses_content_mtime_for_age() {
+    let fx = Fx::new("content-mtime");
+    let edge = [
+        fx.file("edge/before"),
+        fx.file("edge/at"),
+        fx.file("edge/after"),
+    ];
+    let meta = fx.file("meta/old");
+    let cutoff = age();
+    for (file, delta) in edge.iter().zip([-1, 0, 1]) {
+        set_mtime(file, cutoff + delta);
+    }
+    set_mtime(&meta, cutoff - 5_000_000_000);
+    fs::set_permissions(&meta, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(fx.root.join("meta/tmp"), b"y").unwrap();
+    fs::remove_file(fx.root.join("meta/tmp")).unwrap();
+    let summary = units_of(&fx, cutoff);
+    let e = unit(&summary, &fx.root.join("edge"));
+    assert_eq!(
+        (e["files"].as_u64(), e["old_files"].as_u64()),
+        (Some(3), Some(1))
+    );
+    assert_eq!(e["newest_content_ns"].as_i64(), Some(cutoff + 1));
+    let m = unit(&summary, &fx.root.join("meta"));
+    assert!(m["newest_content_ns"].as_i64().unwrap() < cutoff, "{m}");
+    assert!(m["newest_metadata_ns"].as_i64().unwrap() > cutoff, "{m}");
+    assert_eq!(m["old_files"], 1);
+    assert_eq!(
+        m["disposition"], "kept:fresh",
+        "apply age predicate is unchanged"
+    );
+}
+
+#[test]
+fn expired_accounts_for_old_bytes_and_gaps() {
+    let fx = Fx::new("accounting");
+    let a = fx.file("elig/a");
+    fs::write(&a, vec![7u8; 100_000]).unwrap();
+    fs::hard_link(&a, fx.root.join("elig/a-link")).unwrap();
+    init(&fx.root.join("held/repo"));
+    fx.file("blind/ok");
+    fx.file("blind/locked/x");
+    let locked = fx.root.join("blind/locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0)).unwrap();
+    let cutoff = age();
+    fx.file("mixed/recent");
+    set_mtime(&fx.file("mixed/old"), cutoff - 5_000_000_000);
+    let summary = units_of(&fx, cutoff);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    let e = unit(&summary, &fx.root.join("elig"));
+    assert_eq!(e["disposition"], "eligible");
+    assert_eq!(e["files"], 1, "hardlinks inside a unit count once: {e}");
+    let bytes = e["bytes"].as_u64().unwrap();
+    assert!(bytes >= 100_000);
+    assert_eq!(
+        (e["old_bytes"].as_u64(), e["eligible_bytes"].as_u64()),
+        (Some(bytes), Some(bytes))
+    );
+    let h = unit(&summary, &fx.root.join("held"));
+    assert!(
+        h["disposition"].as_str().unwrap().starts_with("kept:"),
+        "{h}"
+    );
+    assert!(
+        h["bytes"].as_u64().unwrap() > 0 && h["eligible_bytes"] == 0,
+        "{h}"
+    );
+    let b = unit(&summary, &fx.root.join("blind"));
+    assert!(b["gaps"][0].as_str().unwrap().contains("locked"), "{b}");
+    let m = unit(&summary, &fx.root.join("mixed"));
+    assert!(
+        m["old_bytes"].as_u64().unwrap() > 0 && m["eligible_bytes"] == 0,
+        "{m}"
+    );
+    assert_eq!(m["files"], 2);
+    let t = &summary["totals"];
+    assert_eq!(t["eligible_bytes"].as_u64().unwrap(), bytes);
+    assert_eq!(t["gap_units"], 1);
+}
