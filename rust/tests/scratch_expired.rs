@@ -4374,3 +4374,85 @@ fn resumed_partial_deletion_logs_its_row_once() {
     }
     assert_eq!(rows(&fx).len(), 1, "{:?}", rows(&fx));
 }
+/// Negative control: a repository hidden in an unreadable directory may borrow
+/// the lender, so the lender stays held and the report names that directory.
+fn hidden_borrower_holds_lender(name: &str, link: fn(&Path, &Path, &Path)) {
+    let fx = Fx::new(name);
+    let (lender, bare) = lender_with_bare(&fx);
+    let hidden = fx.root.join("hidden");
+    link(&lender, &hidden, &fx.root);
+    chmod(&hidden, 0o000);
+    let _restore = RestorePerms(vec![hidden.clone()]);
+    if fs::read_dir(&hidden).is_ok() {
+        return;
+    }
+    let run = git_run(&fx, age(), Some(bare.clone()));
+    let planned = plan(&run).unwrap();
+    assert!(!planned.removals.contains(&fx.root.join("lender")));
+    assert!(
+        why(&planned, "incomplete-alternates-scan"),
+        "{:?}",
+        planned.kept
+    );
+    let report = apply(&run, &planned).unwrap().summary();
+    let sources = unit(&report, &fx.root.join("lender"))["unreadable_sources"].clone();
+    let named = sources
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s.as_str());
+    assert!(
+        named
+            .clone()
+            .any(|s| s.starts_with(hidden.to_str().unwrap())),
+        "{sources}"
+    );
+    let mut clean = git_run(&fx, age(), Some(bare));
+    clean.clean = true;
+    let swept = apply(&clean, &plan(&clean).unwrap()).unwrap();
+    assert!(swept.removed.is_empty(), "{:?}", swept.removed);
+    assert!(lender.exists());
+}
+
+#[test]
+fn hidden_absolute_borrower_holds_lender_and_is_named() {
+    hidden_borrower_holds_lender("hidden-abs", |lender, hidden, _| {
+        init(&hidden.join("b"));
+        borrow_from(&hidden.join("b/.git"), lender);
+    });
+}
+
+#[test]
+fn hidden_relative_borrower_holds_lender_and_is_named() {
+    hidden_borrower_holds_lender("hidden-rel", |lender, hidden, _| {
+        init(&hidden.join("b"));
+        borrow_relative(&hidden.join("b/.git"), &lender.join(".git/objects"));
+    });
+}
+
+#[test]
+fn hidden_linked_worktree_holds_lender_and_is_named() {
+    hidden_borrower_holds_lender("hidden-wt", |lender, hidden, _| {
+        fs::create_dir_all(hidden).unwrap();
+        git(
+            lender,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                hidden.join("wt").to_str().unwrap(),
+                "-b",
+                "wt",
+            ],
+        );
+    });
+}
+
+#[test]
+fn fully_readable_run_reports_no_unreadable_sources() {
+    let fx = Fx::new("no-sources");
+    fx.file("plain/f");
+    let report = units_of(&fx, age());
+    let plain = unit(&report, &fx.root.join("plain"));
+    assert_eq!(plain["unreadable_sources"], serde_json::json!([]));
+}
