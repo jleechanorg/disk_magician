@@ -69,8 +69,10 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   unrecoverable Git work, incomplete observation).
   Candidates are only direct children of the Scratch root, run directories
   under `runs/<date>/<repo>/<run>`, and direct children of the shared umbrella
-  containers `tmp/` and `worldarchitect.ai/` (operator decision 2026-11-26;
-  the umbrella containers themselves are never deleted), each judged whole: a
+  containers `tmp/` and `worldarchitect.ai/` (operator decision 2026-11-26)
+  and `mirrors/` and `worldarchitect.ai/unknown/` (operator decision
+  2026-11-30; the umbrella containers themselves are never deleted), each
+  judged whole: a
   fresh candidate, or one containing a protected descendant, is kept whole and
   its stale children are never removed. This is the protection for active
   workspaces.

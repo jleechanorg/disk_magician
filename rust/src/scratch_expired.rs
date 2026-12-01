@@ -702,7 +702,8 @@ fn sorted_children(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(c)
 }
 
-const UMBRELLA_CONTAINERS: &[&str] = &["tmp", "worldarchitect.ai"];
+const UMBRELLAS: &str = "tmp mirrors worldarchitect.ai worldarchitect.ai/unknown";
+type Units = (Vec<PathBuf>, Vec<PathBuf>);
 
 fn uid(run: &Run) -> u32 {
     run.owner_uid.unwrap_or_else(|| unsafe { libc::geteuid() })
@@ -722,48 +723,47 @@ fn tmp_keep(path: &Path, owner: u32, dev: u64) -> io::Result<bool> {
 /// still scanned for repositories that may borrow objects. Stages of this job
 /// and unreadable macOS APFS volume metadata directories at the root are neither.
 /// `runs/<date>/<repo>/<run>` descends to run level, and declared umbrella
-/// containers (`tmp`, `worldarchitect.ai`) descend one level.
-fn candidates(run: &Run) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
-    let (mut found, mut hidden) = (Vec::new(), Vec::new());
+/// containers (`UMBRELLAS`) descend one level.
+fn candidates(run: &Run) -> io::Result<Units> {
+    let mut acc: Units = (Vec::new(), Vec::new());
     for path in sorted_children(&run.root)? {
         let name = path.file_name().unwrap_or_default();
         if run.system_tmp {
             if tmp_keep(&path, uid(run), run.device)? {
-                found.push(path);
+                acc.0.push(path);
             }
         } else if name == STAGES || crate::scan::is_unreadable_macos_volume_metadata(&path, name) {
             continue;
         } else if name.as_encoded_bytes().starts_with(b".") {
-            hidden.push(path);
-        } else if (name == "runs"
-            || name
-                .to_str()
-                .is_some_and(|n| UMBRELLA_CONTAINERS.contains(&n)))
+            acc.1.push(path);
+        } else if (name == "runs" || UMBRELLAS.split(' ').any(|u| run.root.join(u) == path))
             && fs::symlink_metadata(&path)?.is_dir()
         {
-            let start_lvl = if name == "runs" { 0 } else { 2 };
-            descend(&path, start_lvl, &mut found, &mut hidden)?;
+            let lvl = if name == "runs" { 0 } else { 2 };
+            descend(&run.root, &path, lvl, &mut acc)?;
         } else {
-            found.push(path);
+            acc.0.push(path);
         }
     }
-    Ok((found, hidden))
+    Ok(acc)
 }
 
 /// Descend container levels without adding the container itself as a candidate:
-/// `runs` starts at level 0 (`runs/<date>/<repo>/<run>`); single-level umbrella
-/// containers (`tmp`, `worldarchitect.ai`) start at level 2.
-fn descend(dir: &Path, lvl: u32, out: &mut Vec<PathBuf>, hid: &mut Vec<PathBuf>) -> io::Result<()> {
+/// `runs` starts at level 0 (`runs/<date>/<repo>/<run>`); umbrella containers
+/// start at level 2, and a nested umbrella descends one more level.
+fn descend(root: &Path, dir: &Path, lvl: u32, acc: &mut Units) -> io::Result<()> {
     for path in sorted_children(dir)? {
         let dot = path
             .file_name()
             .is_some_and(|n| n.as_encoded_bytes().starts_with(b"."));
         if dot {
-            hid.push(path);
-        } else if lvl < 2 && fs::symlink_metadata(&path)?.is_dir() {
-            descend(&path, lvl + 1, out, hid)?;
+            acc.1.push(path);
+        } else if (lvl < 2 || UMBRELLAS.split(' ').any(|u| root.join(u) == path))
+            && fs::symlink_metadata(&path)?.is_dir()
+        {
+            descend(root, &path, (lvl + 1).min(2), acc)?;
         } else {
-            out.push(path);
+            acc.0.push(path);
         }
     }
     Ok(())
