@@ -351,26 +351,33 @@ pub fn qualify_queue(
     Ok(qualification)
 }
 
-/// Keeps the oldest queued paths that fit half the resume-checkpoint limit and
-/// records the dropped tail as an entry-limit gap, so a later rescan finds it.
-pub fn bound_queue(runs: &Path, paths: &mut Vec<PathBuf>, gaps: &mut Vec<scan::ScanGap>) -> bool {
-    let mut budget = preview::CHECKPOINT_MAX_BYTES / 2;
+/// Keeps the paths that fit `budget` bytes, resuming where the last truncation stopped (so a
+/// held prefix cannot starve the rest), and records the first dropped path as an entry-limit gap.
+pub fn bound_queue(
+    paths: &mut Vec<PathBuf>,
+    previous: &[scan::ScanGap],
+    gaps: &mut Vec<scan::ScanGap>,
+    mut budget: u64,
+) -> bool {
+    let resume = (previous.iter()).rfind(|gap| gap.kind == scan::ScanGapKind::EntryLimit);
+    let at = resume.and_then(|gap| paths.iter().position(|path| *path == Path::new(&gap.path)));
+    paths.rotate_left(at.unwrap_or(0));
     let keep = (paths.iter())
         .take_while(|path| {
             let size = serde_json::to_string(path).map_or(u64::MAX, |text| text.len() as u64 + 1);
             budget.checked_sub(size).map(|left| budget = left).is_some()
         })
         .count();
-    if keep == paths.len() {
+    let Some(next) = paths.get(keep) else {
         return false;
-    }
-    paths.truncate(keep);
+    };
     gaps.push(scan::ScanGap {
-        path: runs.display().to_string(),
+        path: next.display().to_string(),
         path_bytes_hex: None,
         kind: scan::ScanGapKind::EntryLimit,
         message: "discovery queue truncated to fit the resume checkpoint".into(),
     });
+    paths.truncate(keep);
     true
 }
 
@@ -442,6 +449,7 @@ fn discover(
         }
         _ => return Err(io::Error::other("invalid native runs directory")),
     };
+    let mut previous = Vec::new();
     let mut report = if let Some(path) = checkpoint {
         let saved =
             preview::load_checkpoint::<Discovery>(path)?.filter(|saved| saved.0 == identity);
@@ -451,6 +459,7 @@ fn discover(
             return Ok((pending.clone(), gaps.is_empty(), gaps.clone()));
         }
         let deferred = saved.map(|saved| saved.1).unwrap_or_default();
+        previous.clone_from(&deferred);
         let retryable = |gap: &scan::ScanGap| {
             gap.path_bytes_hex.is_none() && gap.kind == scan::ScanGapKind::Deadline
         };
@@ -513,7 +522,8 @@ fn discover(
             Err(reason) => *holds.entry(reason).or_default() += 1,
         }
     }
-    let truncated = bound_queue(&runs, &mut paths, &mut report.gaps);
+    let budget = preview::CHECKPOINT_MAX_BYTES / 2;
+    let truncated = bound_queue(&mut paths, &previous, &mut report.gaps, budget);
     if let Some(path) = checkpoint {
         preview::write_checkpoint(path, &(identity, &report.gaps, &paths))?;
     }
