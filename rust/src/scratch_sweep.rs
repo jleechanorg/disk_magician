@@ -186,9 +186,11 @@ fn sweep(
             checkpoint.as_deref(),
         )?
     };
-    let tag = (root != scratch_lease::temp_path()?)
-        .then_some("-user")
-        .unwrap_or_default();
+    let tag = if root != scratch_lease::temp_path()? {
+        "-user"
+    } else {
+        ""
+    };
     let cursor = (options.clean && options.system_tmp && options.paths.is_empty())
         .then(|| state.join(format!("tmp-cursor{tag}.json")));
     if let Some(path) = &cursor {
@@ -231,7 +233,13 @@ fn sweep(
     if !options.clean {
         return Ok((result, plan_complete));
     }
-    if eligible.is_empty() {
+    let manifest = if eligible.is_empty() {
+        None
+    } else {
+        let nominated: Vec<_> = eligible.iter().map(|row| row.path.clone()).collect();
+        scratch_manifest::create_available_in(&nominated, cutoff, options.system_tmp)?
+    };
+    let Some(manifest) = manifest else {
         advance_queue(checkpoint.as_deref(), &paths, checked, std::iter::empty())?;
         result["status"] = json!(if options.system_tmp {
             "age_pass"
@@ -239,9 +247,7 @@ fn sweep(
             "pressure_unresolved"
         });
         return Ok((result, options.system_tmp && plan_complete && recovered));
-    }
-    let nominated: Vec<_> = eligible.iter().map(|row| row.path.clone()).collect();
-    let manifest = scratch_manifest::create_in(&nominated, cutoff, options.system_tmp)?;
+    };
     let state = state.canonicalize()?;
     if state.starts_with(&root) {
         return Err(io::Error::other("sweep state must be outside Scratch"));
@@ -379,7 +385,11 @@ fn discover_temp(
 ) -> io::Result<Vec<PathBuf>> {
     let mut old = Vec::new();
     for entry in fs::read_dir(root)? {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
         let name = entry.file_name();
         if !name.as_encoded_bytes().starts_with(b"diskm-temp-") {
             continue;
@@ -440,10 +450,17 @@ fn discover(
             .collect();
         targets.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
         targets.dedup();
-        let (mut report, _) = if targets.is_empty() {
-            (scan::scan(&runs, options)?, Vec::new())
+        let scan_result = if targets.is_empty() {
+            scan::scan(&runs, options).map(|report| (report, Vec::new()))
         } else {
-            preview::scan_frontiers(&runs, device, &targets, options.deadline)?
+            preview::scan_frontiers(&runs, device, &targets, options.deadline)
+        };
+        let (mut report, _) = match scan_result {
+            Ok(found) => found,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok((Vec::new(), true, Vec::new()))
+            }
+            Err(error) => return Err(error),
         };
         if !targets.is_empty() {
             report
@@ -453,7 +470,13 @@ fn discover(
         }
         report
     } else {
-        scan::scan(&runs, options)?
+        match scan::scan(&runs, options) {
+            Ok(report) => report,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok((Vec::new(), true, Vec::new()))
+            }
+            Err(error) => return Err(error),
+        }
     };
     let mut old: Vec<_> = report
         .files

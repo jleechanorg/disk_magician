@@ -315,8 +315,30 @@ pub fn create_in(
     before_epoch_seconds: i64,
     system_tmp: bool,
 ) -> io::Result<Manifest> {
+    build_manifest_in(paths, before_epoch_seconds, system_tmp, true)?
+        .ok_or_else(|| io::Error::other("scratch-manifest produced no entries"))
+}
+
+pub fn create_available_in(
+    paths: &[PathBuf],
+    before_epoch_seconds: i64,
+    system_tmp: bool,
+) -> io::Result<Option<Manifest>> {
+    build_manifest_in(paths, before_epoch_seconds, system_tmp, false)
+}
+
+fn build_manifest_in(
+    paths: &[PathBuf],
+    before_epoch_seconds: i64,
+    system_tmp: bool,
+    strict: bool,
+) -> io::Result<Option<Manifest>> {
     if paths.is_empty() {
-        return Err(io::Error::other("scratch-manifest needs at least one path"));
+        return if strict {
+            Err(io::Error::other("scratch-manifest needs at least one path"))
+        } else {
+            Ok(None)
+        };
     }
     let cutoff_ns = timestamp_ns(before_epoch_seconds, 0)?;
     let root = if system_tmp {
@@ -349,14 +371,21 @@ pub fn create_in(
         let relative = path
             .strip_prefix(&root)
             .map_err(|_| io::Error::other(format!("outside manifest root: {}", path.display())))?;
-        let metadata = entry_metadata(&root, relative, dev)?;
         if verdict.verdict != "age_qualified_policy_pending" || !verdict.coverage_complete {
+            if !strict {
+                continue;
+            }
             return Err(io::Error::other(format!(
                 "exact path is not an old, completely observed candidate: {} ({})",
                 path.display(),
                 verdict.verdict
             )));
         }
+        let metadata = match entry_metadata(&root, relative, dev) {
+            Ok(metadata) => metadata,
+            Err(error) if !strict && error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
         let mtime_ns = timestamp_ns(metadata.mtime(), metadata.mtime_nsec())?;
         let ctime_ns = timestamp_ns(metadata.ctime(), metadata.ctime_nsec())?;
         if verdict.device != Some(metadata.dev())
@@ -364,6 +393,9 @@ pub fn create_in(
             || verdict.modified_epoch_nanos != Some(mtime_ns)
             || verdict.changed_epoch_nanos != Some(ctime_ns)
         {
+            if !strict {
+                continue;
+            }
             return Err(io::Error::other(format!(
                 "exact path identity changed after qualification: {}",
                 path.display()
@@ -371,6 +403,9 @@ pub fn create_in(
         }
         let kind = if metadata.is_file() {
             if mtime_ns >= cutoff_ns {
+                if !strict {
+                    continue;
+                }
                 return Err(io::Error::other(format!(
                     "file is at or after the cutoff: {}",
                     path.display()
@@ -384,6 +419,9 @@ pub fn create_in(
                 "directory"
             }
         } else {
+            if !strict {
+                continue;
+            }
             return Err(io::Error::other(format!(
                 "manifest requires a regular file or exact managed run: {}",
                 path.display()
@@ -411,7 +449,10 @@ pub fn create_in(
             "Scratch root changed while building manifest",
         ));
     }
-    Ok(Manifest {
+    if !strict && entries.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Manifest {
         version: 1,
         root: RootIdentity {
             path: root,
@@ -420,7 +461,7 @@ pub fn create_in(
         },
         before_epoch_seconds,
         entries,
-    })
+    }))
 }
 
 pub(crate) fn entry_metadata(root: &Path, relative: &Path, device: u64) -> io::Result<Metadata> {

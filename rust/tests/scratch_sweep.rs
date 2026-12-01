@@ -1,8 +1,9 @@
 //! Native Scratch pressure pass: one run qualifies every batch it can check
 //! before its deadline, and the persisted discovery queue fits its checkpoint
 //! without starving paths behind a held prefix.
-use diskm_shadow::{preview, scan, scratch_sweep};
+use diskm_shadow::{preview, scan, scratch_manifest, scratch_sweep, scratch_target};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -212,4 +213,147 @@ fn stale_queue_head_cannot_starve_qualification() {
     assert_eq!(verdicts(&fixture, &queue, true), ["remove"]);
     let expected = [("kept:repository-use-worktree-route", 1), ("missing", 1)];
     assert_eq!(holds, BTreeMap::from(expected));
+}
+
+struct EnvRestore(&'static str, Option<std::ffi::OsString>);
+
+impl EnvRestore {
+    fn set(key: &'static str, value: &Path) -> Self {
+        let prev = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self(key, prev)
+    }
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        match &self.1 {
+            Some(prev) => std::env::set_var(self.0, prev),
+            None => std::env::remove_var(self.0),
+        }
+    }
+}
+
+#[test]
+fn pressure_sweep_skips_vanished_files_without_crashing() {
+    let _guard = STATE_ENV
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let base = fs::canonicalize(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap()
+        .join(format!("diskm-pressure-vanish-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let user_tmp = fs::canonicalize({
+        let dir = base.join("user-tmp");
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    })
+    .unwrap();
+    let state = base.join("state");
+    fs::create_dir_all(state.join("worktree_leases")).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let _e1 = EnvRestore::set("DISK_MAGICIAN_STATE_DIR", &state);
+    let _e2 = EnvRestore::set("DISK_MAGICIAN_DELETION_LOG", &base.join("deletions.log"));
+    let _e3 = EnvRestore::set("DISK_MAGICIAN_DARWIN_USER_TEMP_DIR_OVERRIDE", &user_tmp);
+
+    let mut child = Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    let add_temp = |name: &str| {
+        let path = user_tmp.join(name);
+        fs::write(&path, b"stale").unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        let owner = json!({"pid": pid, "start_epoch": 1, "comm": "codex"});
+        let record = json!({"schema_version": 1, "path": path, "creator": "scratch-new",
+            "kind": "build", "owner": owner, "owners": [owner], "checkout_dev": meta.dev(),
+            "checkout_ino": meta.ino(), "released_at": null});
+        fs::write(
+            state.join(format!("worktree_leases/{name}.json")),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        path
+    };
+
+    let gone_early = user_tmp.join("diskm-temp-gone-early");
+    let vanish_before_apply = add_temp("diskm-temp-vanish-apply");
+    let survivor = add_temp("diskm-temp-survivor");
+    let auto_sweep = add_temp("diskm-temp-auto");
+    std::thread::sleep(Duration::from_secs(2));
+    let cutoff = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        - 1;
+
+    // 1. All nominated paths missing => create_available_in returns Ok(None) and sweep finishes cleanly.
+    assert!(
+        scratch_manifest::create_available_in(std::slice::from_ref(&gone_early), cutoff, true)
+            .unwrap()
+            .is_none()
+    );
+    let (body, complete) = scratch_sweep::run(&scratch_sweep::Options {
+        clean: true,
+        system_tmp: true,
+        tmp_root: Some(user_tmp.clone()),
+        min_hours: 0,
+        paths: vec![gone_early.clone()],
+        ..scratch_sweep::Options::default()
+    })
+    .unwrap();
+    assert!(!complete, "{body}");
+    assert_eq!(body["status"], "age_pass");
+    assert_eq!(body["removed"], 0);
+
+    // 2. One nominated path vanished before manifest creation; manifest still builds for live siblings.
+    let partial = scratch_manifest::create_available_in(
+        &[gone_early, vanish_before_apply.clone(), survivor.clone()],
+        cutoff,
+        true,
+    )
+    .unwrap()
+    .expect("remaining entries should build manifest");
+
+    // 3. One entry in the built manifest vanishes before scratch_target::apply runs.
+    let manifest_path = base.join("manifest.json");
+    let resume_path = base.join("resume.json");
+    let bytes = serde_json::to_vec(&partial).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    fs::write(&manifest_path, &bytes).unwrap();
+    fs::remove_file(&vanish_before_apply).unwrap();
+
+    let report =
+        scratch_target::apply(&manifest_path, &digest, &resume_path, 1, &[], true, None).unwrap();
+    assert!(report.complete, "{}", report.status);
+    assert!(!survivor.exists());
+    assert!(
+        report
+            .receipts
+            .iter()
+            .any(|r| r.path == "diskm-temp-vanish-apply" && r.result == "already-absent"),
+        "{:?}",
+        report.receipts
+    );
+    assert!(
+        report
+            .receipts
+            .iter()
+            .any(|r| r.path == "diskm-temp-survivor" && r.result == "removed"),
+        "{:?}",
+        report.receipts
+    );
+
+    // 4. Full scratch_sweep::run discovery + --clean path still cleans remaining stale temp file.
+    let (body, complete) = scratch_sweep::run(&scratch_sweep::Options {
+        clean: true,
+        system_tmp: true,
+        tmp_root: Some(user_tmp),
+        min_hours: 0,
+        ..scratch_sweep::Options::default()
+    })
+    .unwrap();
+    assert!(complete, "{body}");
+    assert!(!auto_sweep.exists(), "{body}");
+    assert_eq!(body["removed"], 1, "{body}");
+    let _ = fs::remove_dir_all(&base);
 }

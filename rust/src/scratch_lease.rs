@@ -344,6 +344,7 @@ fn record_path(
     let record = state_records()?.join(format!("{digest:x}.json"));
     let lease: BundleLease =
         serde_json::from_slice(&fs::read(&record)?).map_err(io::Error::other)?;
+    let root_dev = fs::symlink_metadata(root)?.dev();
     let valid_kind = if matches!(lease.kind, BundleKind::TempFile) {
         absolute.parent() == Some(root)
             && is_temp_root(root)
@@ -356,7 +357,8 @@ fn record_path(
         || lease.schema_version != 1
         || lease.root != root
         || lease.filepath != absolute
-        || (lease.device, lease.inode) != (metadata.dev(), metadata.ino())
+        || metadata.dev() != root_dev
+        || lease.inode != metadata.ino()
     {
         return Err(io::Error::other(
             "lease does not match the current bundle identity",
@@ -652,8 +654,10 @@ fn inspect_bundle(args: &[OsString]) -> io::Result<String> {
     // This is a live observation of the directory's own mtime. Recursive content
     // freshness comes from the age scanner and has its own scan timestamp.
     let observed = fs::symlink_metadata(&lease.filepath)?;
+    let root_dev = fs::symlink_metadata(&lease.root)?.dev();
     if observed.file_type().is_symlink()
-        || (observed.dev(), observed.ino()) != (lease.device, lease.inode)
+        || observed.dev() != root_dev
+        || observed.ino() != lease.inode
     {
         return Err(io::Error::other("bundle directory identity changed"));
     }
@@ -734,7 +738,7 @@ pub(crate) fn legacy_lease(
                 "legacy lease record has no usable identity",
             ));
         }
-        if identity != (Some(metadata.dev()), Some(metadata.ino())) {
+        if identity.1 != Some(metadata.ino()) {
             continue;
         }
         if strict && !record["owners"].is_array() {
