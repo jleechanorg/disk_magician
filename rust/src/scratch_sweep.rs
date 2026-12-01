@@ -1,8 +1,7 @@
 //! One native Scratch pressure pass. All mutation uses the exact actuator.
 
-use crate::{
-    job_receipt, preview, scan, scratch_lease, scratch_manifest, scratch_target, volume_config,
-};
+use crate::scan::{self, ScanGap as Gap};
+use crate::{job_receipt, preview, scratch_lease, scratch_manifest, scratch_target, volume_config};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -207,14 +206,8 @@ fn sweep(
             }
         }
     }
-    let qualification = qualify_queue(
-        &paths,
-        &root,
-        cutoff,
-        scan_options,
-        options.limit,
-        !options.paths.is_empty(),
-    )?;
+    let one = !options.paths.is_empty();
+    let qualification = qualify_queue(&paths, &root, cutoff, scan_options, options.limit, one)?;
     let checked = qualification
         .as_ref()
         .map_or(0, |report| report.entries.len());
@@ -317,8 +310,7 @@ fn sweep(
     Ok((result, complete && recovered))
 }
 
-/// Qualifies the queue batch by batch until it is exhausted or the deadline
-/// passes, so one pressure run nominates every eligible path it checked.
+/// Qualifies the queue batch by batch until it is exhausted or the deadline passes.
 pub fn qualify_queue(
     paths: &[PathBuf],
     root: &Path,
@@ -330,19 +322,13 @@ pub fn qualify_queue(
     let start = Instant::now();
     let mut qualification: Option<scratch_manifest::QualificationReport> = None;
     for batch in paths.chunks(limit) {
-        let report = scratch_manifest::qualify_under_roots(
-            batch,
-            cutoff,
-            scan_options,
-            1,
-            vec![root.to_path_buf()],
-            Some(root.to_path_buf()),
-        )?;
+        let (all, one) = (vec![root.to_path_buf()], Some(root.to_path_buf()));
+        let r = scratch_manifest::qualify_under_roots(batch, cutoff, scan_options, 1, all, one)?;
         if let Some(total) = &mut qualification {
-            total.complete &= report.complete;
-            total.entries.extend(report.entries);
+            total.complete &= r.complete;
+            total.entries.extend(r.entries);
         } else {
-            qualification = Some(report);
+            qualification = Some(r);
         }
         if single_batch || start.elapsed() >= scan_options.deadline {
             break;
@@ -355,11 +341,11 @@ pub fn qualify_queue(
 /// held prefix cannot starve the rest), and records the first dropped path as an entry-limit gap.
 pub fn bound_queue(
     paths: &mut Vec<PathBuf>,
-    previous: &[scan::ScanGap],
-    gaps: &mut Vec<scan::ScanGap>,
+    old: &[Gap],
+    gaps: &mut Vec<Gap>,
     mut budget: u64,
 ) -> bool {
-    let resume = (previous.iter()).rfind(|gap| gap.kind == scan::ScanGapKind::EntryLimit);
+    let resume = (old.iter()).rfind(|gap| gap.kind == scan::ScanGapKind::EntryLimit);
     let at = resume.and_then(|gap| paths.iter().position(|path| *path == Path::new(&gap.path)));
     paths.rotate_left(at.unwrap_or(0));
     let keep = (paths.iter())
@@ -368,17 +354,15 @@ pub fn bound_queue(
             budget.checked_sub(size).map(|left| budget = left).is_some()
         })
         .count();
-    let Some(next) = paths.get(keep) else {
-        return false;
-    };
-    gaps.push(scan::ScanGap {
+    let gap = paths.get(keep).map(|next| Gap {
         path: next.display().to_string(),
         path_bytes_hex: None,
         kind: scan::ScanGapKind::EntryLimit,
         message: "discovery queue truncated to fit the resume checkpoint".into(),
     });
     paths.truncate(keep);
-    true
+    gaps.extend(gap.clone());
+    gap.is_some()
 }
 
 fn capacity_target(root: &Path, device: u64, precondition: &mut Value) -> io::Result<Option<u64>> {

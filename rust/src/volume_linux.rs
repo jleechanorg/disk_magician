@@ -1,6 +1,6 @@
 //! Read-only Scratch mount identity on Linux.
 
-use crate::volume_config::{configuration, json_file};
+use crate::volume_config::{configuration, invalid, json_file};
 use serde_json::Value;
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -13,10 +13,6 @@ use std::thread;
 use std::time::Instant;
 
 const GIB: u64 = 1024 * 1024 * 1024;
-
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::other(message)
-}
 
 struct Scratch<'a> {
     image: &'a Path,

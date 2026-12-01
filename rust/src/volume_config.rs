@@ -4,6 +4,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub(crate) fn invalid(message: &'static str) -> io::Error {
+    io::Error::other(message)
+}
+
 pub(crate) fn json_file(path: &Path) -> io::Result<Value> {
     serde_json::from_slice(&fs::read(path)?).map_err(io::Error::other)
 }
