@@ -146,11 +146,8 @@ fn git_stores(entry: &Path) -> io::Result<Vec<PathBuf>> {
 
 fn gitfile_target(file: &Path) -> Option<PathBuf> {
     let text = fs::read_to_string(file).ok()?;
-    resolve(
-        &file
-            .parent()?
-            .join(text.trim().strip_prefix("gitdir:")?.trim()),
-    )
+    let target = text.trim().strip_prefix("gitdir:")?.trim();
+    resolve(&file.parent()?.join(target))
 }
 
 fn collect_stores(entry: &Path, found: &mut Observation) {
@@ -165,9 +162,8 @@ fn collect_stores(entry: &Path, found: &mut Observation) {
             found.repos.push(store.clone());
         }
         if let Err(e) = read_alternates(&store).map(|p| found.alternates.extend(p)) {
-            found
-                .gaps
-                .push(format!("{}: alternates: {e}", store.display()));
+            let gap = format!("{}: alternates: {e}", store.display());
+            found.gaps.push(gap);
         }
         found.stores.push(store);
     }
@@ -477,10 +473,7 @@ fn git_protected(
             .iter()
             .any(|p| t.starts_with(p.join(relative).join("objects")))
     };
-    if alts
-        .iter()
-        .any(|(file, target)| lent(target) && !inside(file))
-    {
+    if alts.iter().any(|(f, t)| lent(t) && !inside(f)) {
         return Some("kept:git-alternates-dependent");
     }
     if readable(git_dir, 0).is_err() {
@@ -680,6 +673,7 @@ pub struct Plan {
     pub blind: bool,
     pub timed_out: bool,
     pub units: Vec<Value>,
+    pub unreadable_sources: Vec<String>,
 }
 
 fn read_holds(path: &Path) -> io::Result<Vec<PathBuf>> {
@@ -699,7 +693,8 @@ fn sorted_children(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(c)
 }
 
-const UMBRELLA_CONTAINERS: &[&str] = &["tmp", "worldarchitect.ai"];
+const UMBRELLAS: &str = "tmp mirrors worldarchitect.ai worldarchitect.ai/unknown";
+type Units = (Vec<PathBuf>, Vec<PathBuf>);
 
 fn uid(run: &Run) -> u32 {
     run.owner_uid.unwrap_or_else(|| unsafe { libc::geteuid() })
@@ -719,48 +714,47 @@ fn tmp_keep(path: &Path, owner: u32, dev: u64) -> io::Result<bool> {
 /// still scanned for repositories that may borrow objects. Stages of this job
 /// and unreadable macOS APFS volume metadata directories at the root are neither.
 /// `runs/<date>/<repo>/<run>` descends to run level, and declared umbrella
-/// containers (`tmp`, `worldarchitect.ai`) descend one level.
-fn candidates(run: &Run) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
-    let (mut found, mut hidden) = (Vec::new(), Vec::new());
+/// containers (`UMBRELLAS`) descend one level.
+fn candidates(run: &Run) -> io::Result<Units> {
+    let mut acc: Units = (Vec::new(), Vec::new());
     for path in sorted_children(&run.root)? {
         let name = path.file_name().unwrap_or_default();
         if run.system_tmp {
             if tmp_keep(&path, uid(run), run.device)? {
-                found.push(path);
+                acc.0.push(path);
             }
         } else if name == STAGES || crate::scan::is_unreadable_macos_volume_metadata(&path, name) {
             continue;
         } else if name.as_encoded_bytes().starts_with(b".") {
-            hidden.push(path);
-        } else if (name == "runs"
-            || name
-                .to_str()
-                .is_some_and(|n| UMBRELLA_CONTAINERS.contains(&n)))
+            acc.1.push(path);
+        } else if (name == "runs" || UMBRELLAS.split(' ').any(|u| run.root.join(u) == path))
             && fs::symlink_metadata(&path)?.is_dir()
         {
-            let start_lvl = if name == "runs" { 0 } else { 2 };
-            descend(&path, start_lvl, &mut found, &mut hidden)?;
+            let lvl = if name == "runs" { 0 } else { 2 };
+            descend(&run.root, &path, lvl, &mut acc)?;
         } else {
-            found.push(path);
+            acc.0.push(path);
         }
     }
-    Ok((found, hidden))
+    Ok(acc)
 }
 
 /// Descend container levels without adding the container itself as a candidate:
-/// `runs` starts at level 0 (`runs/<date>/<repo>/<run>`); single-level umbrella
-/// containers (`tmp`, `worldarchitect.ai`) start at level 2.
-fn descend(dir: &Path, lvl: u32, out: &mut Vec<PathBuf>, hid: &mut Vec<PathBuf>) -> io::Result<()> {
+/// `runs` starts at level 0 (`runs/<date>/<repo>/<run>`); umbrella containers
+/// start at level 2, and a nested umbrella descends one more level.
+fn descend(root: &Path, dir: &Path, lvl: u32, acc: &mut Units) -> io::Result<()> {
     for path in sorted_children(dir)? {
         let dot = path
             .file_name()
             .is_some_and(|n| n.as_encoded_bytes().starts_with(b"."));
         if dot {
-            hid.push(path);
-        } else if lvl < 2 && fs::symlink_metadata(&path)?.is_dir() {
-            descend(&path, lvl + 1, out, hid)?;
+            acc.1.push(path);
+        } else if (lvl < 2 || UMBRELLAS.split(' ').any(|u| root.join(u) == path))
+            && fs::symlink_metadata(&path)?.is_dir()
+        {
+            descend(root, &path, (lvl + 1).min(2), acc)?;
         } else {
-            out.push(path);
+            acc.0.push(path);
         }
     }
     Ok(())
@@ -946,22 +940,24 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
         let mut unit = json!({"path": path.to_string_lossy(), "newest_content_ns": t.content,
             "newest_metadata_ns": seen.newest.max(seen.newest_file), "files": t.files[0],
             "old_files": t.files[1], "bytes": t.bytes[0], "old_bytes": t.bytes[1],
-            "gaps": seen.gaps.iter().take(3).collect::<Vec<_>>(), "unreadable_sources": blind_by});
-        let bytes = t.bytes[0];
+            "gaps": seen.gaps.iter().take(3).collect::<Vec<_>>()});
         if Instant::now() >= run.deadline {
             plan.kept.push((path, "deferred:incomplete".into()));
         } else {
             judge(run, &known, &mut plan, path, seen)?;
         }
         let eligible = plan.removals.len() > removals;
-        unit["eligible_bytes"] = json!(if eligible { bytes } else { 0 });
-        unit["disposition"] = match plan.kept.last() {
-            Some((_, why)) if !eligible => json!(why),
-            _ => json!("eligible"),
+        unit["eligible_bytes"] = json!(unit["bytes"].as_u64().filter(|_| eligible).unwrap_or(0));
+        let why = match plan.kept.last() {
+            Some((_, why)) if !eligible => why.as_str(),
+            _ => "eligible",
         };
+        let held = why.ends_with("incomplete-alternates-scan");
+        unit["unreadable_sources"] = json!(held.then_some(&blind_by));
+        unit["disposition"] = json!(why);
         plan.units.push(unit);
     }
-    plan.timed_out = Instant::now() >= run.deadline;
+    (plan.timed_out, plan.unreadable_sources) = (Instant::now() >= run.deadline, blind_by);
     Ok(plan)
 }
 
@@ -988,6 +984,7 @@ pub struct Report {
     pub interrupted: Vec<String>,
     pub timed_out: bool,
     pub units: Vec<Value>,
+    pub unreadable_sources: Vec<String>,
 }
 
 const LIST_CAP: usize = 500;
@@ -1014,7 +1011,8 @@ impl Report {
         json!({"removed": cap("removed", rem), "would_remove": cap("would_remove", wr),
             "deferred": cap("deferred", def), "interrupted": cap("interrupted", int),
             "units": cap("units", self.units.clone()), "kept": self.kept, "timed_out": self.timed_out,
-            "totals": crate::expired_report::totals(&self.units), "truncated": truncated})
+            "totals": crate::expired_report::totals(&self.units), "truncated": truncated,
+            "unreadable_sources": self.unreadable_sources})
     }
 
     pub fn complete(&self) -> bool {
@@ -1468,6 +1466,7 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
     let mut report = Report {
         timed_out: plan.timed_out,
         units: plan.units.clone(),
+        unreadable_sources: plan.unreadable_sources.clone(),
         kept: blind.into_iter().collect(),
         ..Report::default()
     };

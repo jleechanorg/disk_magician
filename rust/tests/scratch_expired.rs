@@ -4375,7 +4375,10 @@ fn hidden_borrower_holds_lender(name: &str, link: fn(&Path, &Path, &Path)) {
     if fs::read_dir(&hidden).is_ok() {
         return;
     }
-    let run = git_run(&fx, age(), Some(bare.clone()));
+    fx.file("evidence/e");
+    let cutoff = age();
+    fx.file("fresh/f");
+    let run = git_run(&fx, cutoff, Some(bare.clone()));
     let planned = plan(&run).unwrap();
     assert!(!planned.removals.contains(&fx.root.join("lender")));
     assert!(
@@ -4396,7 +4399,13 @@ fn hidden_borrower_holds_lender(name: &str, link: fn(&Path, &Path, &Path)) {
             .any(|s| s.starts_with(hidden.to_str().unwrap())),
         "{sources}"
     );
-    let mut clean = git_run(&fx, age(), Some(bare));
+    // Units held for unrelated reasons do not blame the unreadable directory.
+    for other in ["fresh", "evidence"] {
+        let unrelated = &unit(&report, &fx.root.join(other))["unreadable_sources"];
+        assert!(unrelated.is_null(), "{other}: {report}");
+    }
+    assert_eq!(report["unreadable_sources"], sources, "{report}");
+    let mut clean = git_run(&fx, cutoff, Some(bare));
     clean.clean = true;
     let swept = apply(&clean, &plan(&clean).unwrap()).unwrap();
     assert!(swept.removed.is_empty(), "{:?}", swept.removed);
@@ -4443,7 +4452,58 @@ fn fully_readable_run_reports_no_unreadable_sources() {
     fx.file("plain/f");
     let report = units_of(&fx, age());
     let plain = unit(&report, &fx.root.join("plain"));
-    assert_eq!(plain["unreadable_sources"], serde_json::json!([]));
+    assert!(plain["unreadable_sources"].is_null(), "{report}");
+}
+
+#[test]
+fn mirrors_and_worldarchitect_unknown_are_umbrellas_judged_per_child() {
+    let fx = Fx::new("umbrella-mirrors");
+    fx.file("mirrors/stale-id/payload");
+    init(&fx.root.join("mirrors/guarded-id/sub/repo"));
+    fx.file("worldarchitect.ai/unknown/stale-x/payload");
+    init(&fx.root.join("worldarchitect.ai/unknown/guarded-x/sub/repo"));
+    let cutoff = age();
+    fx.file("mirrors/fresh-id/recent");
+    fx.file("worldarchitect.ai/unknown/fresh-x/recent");
+
+    let run = clean_run(&fx, cutoff);
+    let planned = plan(&run).unwrap();
+    for (unit, why) in [
+        ("mirrors/fresh-id", "kept:fresh"),
+        ("worldarchitect.ai/unknown/fresh-x", "kept:fresh"),
+        ("mirrors/guarded-id", "kept:protected-descendant"),
+        (
+            "worldarchitect.ai/unknown/guarded-x",
+            "kept:protected-descendant",
+        ),
+    ] {
+        assert!(
+            kept(&planned, &fx.root.join(unit))
+                .unwrap()
+                .starts_with(why),
+            "{unit}"
+        );
+    }
+    let report = apply(&run, &planned).unwrap();
+    let mut removed: Vec<PathBuf> = report.removed.iter().map(|(p, _)| p.clone()).collect();
+    removed.sort();
+    assert_eq!(
+        removed,
+        vec![
+            fx.root.join("mirrors/stale-id"),
+            fx.root.join("worldarchitect.ai/unknown/stale-x"),
+        ]
+    );
+    assert!(fx.root.join("mirrors/fresh-id/recent").exists());
+    assert!(fx.root.join("mirrors/guarded-id/sub/repo/.git").exists());
+    assert!(fx
+        .root
+        .join("worldarchitect.ai/unknown/fresh-x/recent")
+        .exists());
+    assert!(fx
+        .root
+        .join("worldarchitect.ai/unknown/guarded-x/sub/repo/.git")
+        .exists());
 }
 
 fn mtime_of(path: &Path) -> i64 {
