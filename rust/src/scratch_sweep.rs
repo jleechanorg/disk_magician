@@ -1,8 +1,7 @@
 //! One native Scratch pressure pass. All mutation uses the exact actuator.
 
-use crate::{
-    job_receipt, preview, scan, scratch_lease, scratch_manifest, scratch_target, volume_config,
-};
+use crate::scan::{self, ScanGap as Gap};
+use crate::{job_receipt, preview, scratch_lease, scratch_manifest, scratch_target, volume_config};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -207,28 +206,8 @@ fn sweep(
             }
         }
     }
-    let start_checks = Instant::now();
-    let mut qualification: Option<scratch_manifest::QualificationReport> = None;
-    for batch in paths.chunks(options.limit) {
-        let report = scratch_manifest::qualify_under_roots(
-            batch,
-            cutoff,
-            scan_options,
-            1,
-            vec![root.clone()],
-            Some(root.clone()),
-        )?;
-        let ready = report.entries.iter().any(|row| row.verdict == "remove");
-        if let Some(total) = &mut qualification {
-            total.complete &= report.complete;
-            total.entries.extend(report.entries);
-        } else {
-            qualification = Some(report);
-        }
-        if ready || !options.paths.is_empty() || start_checks.elapsed() >= options.deadline {
-            break;
-        }
-    }
+    let one = !options.paths.is_empty();
+    let qualification = qualify_queue(&paths, &root, cutoff, scan_options, options.limit, one)?;
     let checked = qualification
         .as_ref()
         .map_or(0, |report| report.entries.len());
@@ -331,6 +310,61 @@ fn sweep(
     Ok((result, complete && recovered))
 }
 
+/// Qualifies the queue batch by batch until it is exhausted or the deadline passes.
+pub fn qualify_queue(
+    paths: &[PathBuf],
+    root: &Path,
+    cutoff: i64,
+    scan_options: scan::ScanOptions,
+    limit: usize,
+    single_batch: bool,
+) -> io::Result<Option<scratch_manifest::QualificationReport>> {
+    let start = Instant::now();
+    let mut qualification: Option<scratch_manifest::QualificationReport> = None;
+    for batch in paths.chunks(limit) {
+        let (all, one) = (vec![root.to_path_buf()], Some(root.to_path_buf()));
+        let r = scratch_manifest::qualify_under_roots(batch, cutoff, scan_options, 1, all, one)?;
+        if let Some(total) = &mut qualification {
+            total.complete &= r.complete;
+            total.entries.extend(r.entries);
+        } else {
+            qualification = Some(r);
+        }
+        if single_batch || start.elapsed() >= scan_options.deadline {
+            break;
+        }
+    }
+    Ok(qualification)
+}
+
+/// Keeps the paths that fit `budget` bytes, resuming where the last truncation stopped (so a
+/// held prefix cannot starve the rest), and records the first dropped path as an entry-limit gap.
+pub fn bound_queue(
+    paths: &mut Vec<PathBuf>,
+    old: &[Gap],
+    gaps: &mut Vec<Gap>,
+    mut budget: u64,
+) -> bool {
+    let resume = (old.iter()).rfind(|gap| gap.kind == scan::ScanGapKind::EntryLimit);
+    let at = resume.and_then(|gap| paths.iter().position(|path| *path == Path::new(&gap.path)));
+    paths.rotate_left(at.unwrap_or(0));
+    let keep = (paths.iter())
+        .take_while(|path| {
+            let size = serde_json::to_string(path).map_or(u64::MAX, |text| text.len() as u64 + 1);
+            budget.checked_sub(size).map(|left| budget = left).is_some()
+        })
+        .count();
+    let gap = paths.get(keep).map(|next| Gap {
+        path: next.display().to_string(),
+        path_bytes_hex: None,
+        kind: scan::ScanGapKind::EntryLimit,
+        message: "discovery queue truncated to fit the resume checkpoint".into(),
+    });
+    paths.truncate(keep);
+    gaps.extend(gap.clone());
+    gap.is_some()
+}
+
 fn capacity_target(root: &Path, device: u64, precondition: &mut Value) -> io::Result<Option<u64>> {
     let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unavailable"))?;
     let config = volume_config::configuration(Path::new(&home))?;
@@ -399,7 +433,8 @@ fn discover(
         }
         _ => return Err(io::Error::other("invalid native runs directory")),
     };
-    let report = if let Some(path) = checkpoint {
+    let mut previous = Vec::new();
+    let mut report = if let Some(path) = checkpoint {
         let saved =
             preview::load_checkpoint::<Discovery>(path)?.filter(|saved| saved.0 == identity);
         if let Some(Discovery(_, gaps, pending)) =
@@ -408,6 +443,7 @@ fn discover(
             return Ok((pending.clone(), gaps.is_empty(), gaps.clone()));
         }
         let deferred = saved.map(|saved| saved.1).unwrap_or_default();
+        previous.clone_from(&deferred);
         let retryable = |gap: &scan::ScanGap| {
             gap.path_bytes_hex.is_none() && gap.kind == scan::ScanGapKind::Deadline
         };
@@ -470,10 +506,12 @@ fn discover(
             Err(reason) => *holds.entry(reason).or_default() += 1,
         }
     }
+    let budget = preview::CHECKPOINT_MAX_BYTES / 2;
+    let truncated = bound_queue(&mut paths, &previous, &mut report.gaps, budget);
     if let Some(path) = checkpoint {
         preview::write_checkpoint(path, &(identity, &report.gaps, &paths))?;
     }
-    Ok((paths, report.complete, report.gaps))
+    Ok((paths, report.complete && !truncated, report.gaps))
 }
 
 fn advance_queue(

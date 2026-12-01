@@ -1,5 +1,6 @@
 //! Verification of the APFS identity documents used to measure Scratch usage.
 
+use crate::volume_config::invalid;
 use serde_json::Value;
 use std::io;
 use std::path::Path;
@@ -11,10 +12,6 @@ pub(crate) struct ApfsScratch<'a> {
     pub(crate) uuid: &'a str,
     pub(crate) allocated_bytes: Option<u64>,
     pub(crate) encrypted: bool,
-}
-
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::other(message)
 }
 
 fn required_text<'a>(value: &'a Value, field: &str) -> io::Result<&'a str> {

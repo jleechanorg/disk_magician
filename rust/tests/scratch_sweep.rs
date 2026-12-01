@@ -1,0 +1,192 @@
+//! Native Scratch pressure pass: one run qualifies every batch it can check
+//! before its deadline, and the persisted discovery queue fits its checkpoint
+//! without starving paths behind a held prefix.
+use diskm_shadow::{preview, scan, scratch_sweep};
+use serde_json::json;
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Qualification reads the process-wide state-dir variable.
+static STATE_ENV: Mutex<()> = Mutex::new(());
+
+struct Fixture {
+    _guard: MutexGuard<'static, ()>,
+    base: PathBuf,
+    root: PathBuf,
+    paths: Vec<PathBuf>,
+    cutoff: i64,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+/// `files` stale files in a completed legacy build run whose owner exited.
+fn fixture(name: &str, files: usize) -> Fixture {
+    let guard = STATE_ENV
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let base = fs::canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join(format!("diskm-sweep-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let (root, state) = (base.join("scratch"), base.join("state"));
+    let run = root.join("runs/20261101/repo/build-done");
+    fs::create_dir_all(&run).unwrap();
+    fs::create_dir_all(state.join("worktree_leases")).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    let paths: Vec<PathBuf> = (0..files)
+        .map(|index| {
+            let path = run.join(format!("file-{index}"));
+            fs::write(&path, b"x").unwrap();
+            path
+        })
+        .collect();
+    let mut child = Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    let metadata = fs::metadata(&run).unwrap();
+    let owner = json!({"pid": pid, "start_epoch": 1, "comm": "codex"});
+    let record = json!({"schema_version": 1, "path": run, "creator": "scratch-new",
+        "kind": "build", "owner": owner, "owners": [owner], "checkout_dev": metadata.dev(),
+        "checkout_ino": metadata.ino(), "released_at": null});
+    let lease = state.join("worktree_leases/build-done.json");
+    fs::write(lease, serde_json::to_vec(&record).unwrap()).unwrap();
+    std::env::set_var("DISK_MAGICIAN_STATE_DIR", &state);
+    std::thread::sleep(Duration::from_secs(2));
+    let cutoff = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        - 1;
+    Fixture {
+        _guard: guard,
+        base,
+        root,
+        paths,
+        cutoff,
+    }
+}
+
+/// Qualifies `paths` in batches of two and returns each verdict.
+fn verdicts(fixture: &Fixture, paths: &[PathBuf], single_batch: bool) -> Vec<String> {
+    let options = scan::ScanOptions {
+        deadline: Duration::from_secs(60),
+        max_entries: usize::MAX,
+    };
+    let report = scratch_sweep::qualify_queue(
+        paths,
+        &fixture.root,
+        fixture.cutoff,
+        options,
+        2,
+        single_batch,
+    );
+    let report = report.unwrap().unwrap();
+    report.entries.into_iter().map(|row| row.verdict).collect()
+}
+
+fn queue_bytes(paths: &[PathBuf]) -> u64 {
+    (paths.iter())
+        .map(|path| serde_json::to_string(path).unwrap().len() as u64 + 1)
+        .sum()
+}
+
+#[test]
+fn one_run_qualifies_every_batch_within_its_deadline() {
+    let fixture = fixture("batches", 5);
+    assert_eq!(verdicts(&fixture, &fixture.paths, false), ["remove"; 5]);
+}
+
+#[test]
+fn explicit_paths_stay_one_batch() {
+    let fixture = fixture("explicit", 5);
+    assert_eq!(verdicts(&fixture, &fixture.paths, true), ["remove"; 2]);
+}
+
+/// The two oldest files are hardlinked, so qualification keeps them. They fill
+/// the bounded queue on the first discovery; after that queue drains, the next
+/// rescan must resume past them so the younger removable file is qualified,
+/// and the held files are still kept whenever they come round again.
+#[test]
+fn rescan_resumes_past_a_held_prefix() {
+    let fixture = fixture("held-prefix", 3);
+    let links = fixture.base.join("links");
+    fs::create_dir_all(&links).unwrap();
+    for (index, path) in fixture.paths[..2].iter().enumerate() {
+        fs::hard_link(path, links.join(index.to_string())).unwrap();
+    }
+    let budget = queue_bytes(&fixture.paths[..2]);
+    let (mut saved, mut seen) = (Vec::new(), Vec::new());
+    for _cycle in 0..3 {
+        let (mut queue, mut gaps) = (fixture.paths.clone(), Vec::new());
+        assert!(scratch_sweep::bound_queue(
+            &mut queue, &saved, &mut gaps, budget
+        ));
+        assert!(queue_bytes(&queue) <= budget);
+        let verdicts = verdicts(&fixture, &queue, false);
+        seen.extend(queue.into_iter().zip(verdicts));
+        saved = gaps;
+    }
+    let tail = &fixture.paths[2];
+    assert!(
+        seen.contains(&(tail.clone(), "remove".to_string())),
+        "{seen:?}"
+    );
+    for (path, verdict) in &seen {
+        if path != tail {
+            assert_eq!(verdict, "kept:hardlink", "{}", path.display());
+        }
+    }
+    assert!(
+        seen.iter()
+            .filter(|(path, _)| path == &fixture.paths[0])
+            .count()
+            >= 2
+    );
+}
+
+#[test]
+fn discovery_queue_fits_the_resume_checkpoint() {
+    let runs = PathBuf::from("/scratch/runs");
+    let name = "x".repeat(240);
+    let all: Vec<PathBuf> = (0..300_000)
+        .map(|index| runs.join(format!("{index:06}-{name}")))
+        .collect();
+    let (mut paths, mut gaps) = (all.clone(), Vec::new());
+    let budget = preview::CHECKPOINT_MAX_BYTES / 2;
+    assert!(scratch_sweep::bound_queue(
+        &mut paths,
+        &[],
+        &mut gaps,
+        budget
+    ));
+    let bytes = serde_json::to_vec(&((0u64, 0u64), &gaps, &paths)).unwrap();
+    assert!(bytes.len() as u64 <= preview::CHECKPOINT_MAX_BYTES);
+    assert!(!paths.is_empty() && all.starts_with(&paths));
+    let next = Path::new(&gaps[0].path);
+    assert_eq!(gaps[0].kind, scan::ScanGapKind::EntryLimit);
+    assert_eq!(next, all[paths.len()]);
+}
+
+#[test]
+fn small_discovery_queue_is_kept_whole() {
+    let runs = PathBuf::from("/scratch/runs");
+    let all: Vec<_> = (0..3).map(|index| runs.join(format!("f{index}"))).collect();
+    let (mut paths, mut gaps) = (all.clone(), Vec::new());
+    assert!(!scratch_sweep::bound_queue(
+        &mut paths,
+        &[],
+        &mut gaps,
+        1 << 20
+    ));
+    assert_eq!(paths, all);
+    assert!(gaps.is_empty());
+}
