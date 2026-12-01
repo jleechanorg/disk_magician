@@ -14,12 +14,12 @@ pub struct Tally {
 
 impl Tally {
     pub fn add(&mut self, info: &fs::Metadata) {
+        let m = info.mtime() * 1_000_000_000 + info.mtime_nsec();
+        self.content = self.content.max(m * i64::from(info.is_file())); // every link
         if !info.is_file() || (info.nlink() > 1 && !self.links.insert(info.ino())) {
             return;
         }
-        let m = info.mtime() * 1_000_000_000 + info.mtime_nsec();
         let old = usize::from(m < self.cutoff);
-        self.content = self.content.max(m);
         for i in 0..=old {
             self.files[i] += 1;
             self.bytes[i] += crate::scan::allocated_bytes(info);

@@ -1,5 +1,6 @@
 //! Hourly removal of Scratch folders whose newest content is past the floor.
 
+use crate::scan::{created_epoch_nanos as born, time_epoch_nanos as epoch_ns};
 use crate::scratch_file_transaction::rename_noreplace;
 pub use crate::scratch_file_transaction::{
     open_paths, open_paths_any, open_paths_any_with, open_pids_in_proc, run_capture,
@@ -8,11 +9,12 @@ use crate::scratch_lease::{self, BundleKind, LegacyLease, OwnerProcessState};
 use crate::time_windows::GIT_REMOTE_PROBE_TIMEOUT;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::hash::{BuildHasher, BuildHasherDefault as Hashes, DefaultHasher};
 use std::io::{self, Write};
 use std::net::{IpAddr, ToSocketAddrs};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 use std::{collections::BTreeMap, fs, process::Command};
 
 /// What one complete walk of a unit saw.
@@ -20,6 +22,8 @@ use std::{collections::BTreeMap, fs, process::Command};
 pub struct Observation {
     pub newest: i64,
     pub newest_file: i64,
+    pub start: i64,  // wall clock when the walk began
+    pub digest: u64, // every entry's path, inode, times and size; any change differs
     pub tally: crate::expired_report::Tally,
     pub complete: bool,
     pub gaps: Vec<String>,
@@ -34,6 +38,11 @@ fn nanos(seconds: i64, fraction: i64) -> i64 {
 
 fn mtime(info: &fs::Metadata) -> i64 {
     nanos(info.mtime(), info.mtime_nsec())
+}
+
+fn sig(path: &Path, i: &fs::Metadata) -> u64 {
+    let parts = (path, i.ino(), mtime(i), i.ctime(), i.ctime_nsec(), i.len());
+    Hashes::<DefaultHasher>::default().hash_one(parts)
 }
 
 /// `path` with every symlink resolved. When the tail no longer exists (a
@@ -173,6 +182,7 @@ fn collect_stores(entry: &Path, found: &mut Observation) {
 pub fn observe(unit: &Path, device: u64, deadline: Instant, cutoff: i64) -> Observation {
     let mut found = Observation {
         complete: true,
+        start: epoch_ns(SystemTime::now()).unwrap_or(i64::MAX),
         ..Observation::default()
     };
     found.tally.cutoff = cutoff;
@@ -183,7 +193,7 @@ pub fn observe(unit: &Path, device: u64, deadline: Instant, cutoff: i64) -> Obse
     }
     match fs::symlink_metadata(unit) {
         Ok(info) => {
-            found.newest = mtime(&info);
+            (found.newest, found.digest) = (mtime(&info), sig(unit, &info));
             if info.is_dir() {
                 walk(unit, device, deadline, &mut found);
             } else {
@@ -244,12 +254,9 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
         }
         let changed = mtime(&info).max(nanos(info.ctime(), info.ctime_nsec()));
         found.newest = found.newest.max(changed);
+        found.digest = found.digest.wrapping_add(sig(&path, &info));
         if info.is_dir() {
-            let b = info
-                .created()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-            found.newest_file = found.newest_file.max(b.map_or(0, |d| d.as_nanos() as i64));
+            found.newest_file = found.newest_file.max(born(&info).unwrap_or(0));
             walk(&path, device, deadline, found);
         } else {
             found.newest_file = found.newest_file.max(changed);
@@ -666,7 +673,7 @@ impl Run {
 #[derive(Default)]
 pub struct Plan {
     pub removals: Vec<PathBuf>,
-    pub metadata: BTreeMap<PathBuf, i64>, // as planned; any later change defers
+    pub metadata: BTreeMap<PathBuf, u64>, // digest as planned; any later change defers
     pub kept: Vec<(PathBuf, String)>,
     /// Every object store seen under the root, to re-read alternates cheaply.
     pub stores: Vec<PathBuf>,
@@ -863,8 +870,8 @@ fn judge(
     obs: Observation,
 ) -> io::Result<()> {
     let (t, m) = (&obs.tally, obs.newest.max(obs.newest_file)); // age: file mtime
-    let n = UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos() as i64); // a future m hides changes
-    let stale = obs.complete && m <= n && [m, t.content][usize::from(t.files[0] > 0)] < run.cutoff;
+    let stale =
+        obs.complete && m < obs.start && [m, t.content][usize::from(t.files[0] > 0)] < run.cutoff;
     let held = protection(run, known, &path, &obs, &[&path], stale)?;
     let reason = match held {
         Some((reason, true)) => format!("kept:protected-subtree:{reason}"),
@@ -875,7 +882,7 @@ fn judge(
             Some(Ok(true)) => "deferred:open-file".into(),
             Some(Err(error)) => format!("deferred:probe-error:{error}"),
             _ => {
-                plan.metadata.insert(path.clone(), m);
+                plan.metadata.insert(path.clone(), obs.digest);
                 plan.removals.push(path);
                 return Ok(());
             }
@@ -1082,11 +1089,7 @@ fn staged_ok(
     let original = run.root.join(&intent.original);
     let info = fs::symlink_metadata(item)?;
     let seen = observe(item, run.device, run.deadline, run.cutoff);
-    let newest = if intent.state == "staged" {
-        seen.newest
-    } else {
-        seen.newest_file
-    };
+    let newest = [seen.newest_file, seen.newest][usize::from(intent.state == "staged")];
     if let Some(reason) = match () {
         _ if (info.dev(), info.ino()) != (intent.device, intent.inode) => Some("identity".into()),
         _ if !seen.complete => Some(format!(
@@ -1324,8 +1327,7 @@ fn stage_unit(
         alts,
         blind,
     };
-    let (newest, planned) = (seen.newest.max(seen.newest_file), plan.metadata.get(path));
-    let stale = seen.complete && planned.map_or(newest < run.cutoff, |&m| newest <= m);
+    let stale = seen.complete && plan.metadata.get(path) == Some(&seen.digest);
     let prot = protection(run, &known, path, &seen, &[path], true)?;
     if let Some(why) = match prot.as_ref().map(|(r, _)| r.as_str()) {
         Some(r) if incomplete_reason(r) => Some(format!("deferred:{r}")),
@@ -1342,12 +1344,8 @@ fn stage_unit(
         return Ok(None);
     }
     let info = fs::symlink_metadata(path)?;
-    let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    let name = format!(
-        "{}-{}",
-        std::process::id(),
-        epoch.map_or(0, |e| e.as_nanos())
-    );
+    let (pid, now) = (std::process::id(), epoch_ns(SystemTime::now()).unwrap_or(0));
+    let name = format!("{pid}-{now}");
     let dir = safe_stages(run, true)?.ok_or_else(|| io::Error::other("missing staging root"))?;
     let (stage, intent_path) = (dir.join(&name), dir.join(format!("{name}.intent")));
     fs::create_dir(&stage)?;

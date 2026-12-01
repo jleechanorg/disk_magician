@@ -244,12 +244,12 @@ fn modified_epoch_seconds(m: &Metadata) -> Option<i64> {
     .ok()
 }
 
-fn time_epoch_nanos(value: std::time::SystemTime) -> Option<i64> {
+pub(crate) fn time_epoch_nanos(value: std::time::SystemTime) -> Option<i64> {
     let nanos = value.duration_since(UNIX_EPOCH).ok()?.as_nanos();
     i64::try_from(nanos).ok()
 }
 
-fn created_epoch_nanos(metadata: &Metadata) -> Option<i64> {
+pub(crate) fn created_epoch_nanos(metadata: &Metadata) -> Option<i64> {
     time_epoch_nanos(metadata.created().ok()?)
 }
 

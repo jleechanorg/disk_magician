@@ -535,9 +535,11 @@ children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
   regular file falls back to the max of mtime and ctime over every entry plus
   the root's own mtime) is past the content floor is removed **whole**, even
   when it holds old files beside newer ones. Ctime and directory times are
-  change detection, not age: any change to them after planning defers the
-  candidate, and the staged and recovery checks still compare them with the
-  persisted intent. Content is judged only from a complete walk; any
+  change detection, not age: a candidate with any timestamp at or after the
+  start of its walk is not eligible, staging re-walks it and defers it unless
+  every entry's path, inode, mtime, ctime and size match the plan (so a
+  hardlink rewritten mid-walk or a restored mtime defers it), and the staged
+  and recovery checks still compare them with the persisted intent. Content is judged only from a complete walk; any
   unreadable path, device crossing or deadline defers the candidate and all its
   ancestors.
 - **Protected descendants.** A protected descendant blocks removal of every

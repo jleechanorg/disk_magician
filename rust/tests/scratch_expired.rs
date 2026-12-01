@@ -4706,3 +4706,68 @@ fn expired_future_dated_dir_with_write_during_recovery_is_preserved() {
     assert_eq!(fs::read(fx.root.join("u/fresh")).unwrap(), b"new");
     assert!(rows(&fx).is_empty());
 }
+
+/// A hardlinked file rewritten (old mtime restored) while the plan walk is
+/// between its two links: the walk saw one link stale and the other changed.
+#[test]
+fn expired_hardlink_rewritten_mid_walk_is_kept() {
+    let fx = Fx::new("hardlink-mid-walk");
+    let u = fx.root.join("u");
+    fs::create_dir(&u).unwrap();
+    // Names whose directory order puts the slow subdirectory between the links.
+    let (a, q, b) = (0..)
+        .map(|i| {
+            (
+                u.join(format!("a{i}")),
+                u.join(format!("q{i}")),
+                u.join(format!("b{i}")),
+            )
+        })
+        .find(|(a, q, b)| {
+            fs::write(a, b"x").unwrap();
+            fs::hard_link(a, b).unwrap();
+            fs::create_dir(q).unwrap();
+            let order: Vec<_> = fs::read_dir(&u)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            let at = |p: &PathBuf| order.iter().position(|o| o == p).unwrap();
+            let fit = (at(a) < at(q)) == (at(q) < at(b));
+            if !fit {
+                for p in [a, b] {
+                    fs::remove_file(p).unwrap();
+                }
+                fs::remove_dir(q).unwrap();
+            }
+            fit
+        })
+        .unwrap();
+    for i in 0..20_000 {
+        fs::write(q.join(i.to_string()), b"x").unwrap();
+    }
+    let cutoff = age();
+    set_mtime(&q, cutoff - 10_000_000_000); // old atime: the walk's read_dir renews it
+    let (old, link, dir) = (mtime_of(&a), a.clone(), q.clone());
+    let writer = std::thread::spawn(move || {
+        let atime = |p: &Path| {
+            fs::metadata(p)
+                .map(|m| (m.atime(), m.atime_nsec()))
+                .unwrap()
+        };
+        let (before, until) = (atime(&dir), Instant::now() + Duration::from_secs(60));
+        while atime(&dir) == before {
+            assert!(
+                Instant::now() < until,
+                "the walk never read the subdirectory"
+            );
+        }
+        fs::write(&link, b"rewritten").unwrap();
+        set_mtime(&link, old);
+    });
+    let run = clean_run(&fx, cutoff);
+    let planned = plan(&run).unwrap();
+    writer.join().unwrap();
+    let report = apply(&run, &planned).unwrap();
+    assert_eq!(fs::read(&b).unwrap(), b"rewritten", "{:?}", report.deferred);
+    assert!(rows(&fx).is_empty());
+}
