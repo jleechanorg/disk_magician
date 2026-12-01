@@ -530,10 +530,14 @@ under `runs/<date>/<repo>/<run>` (operator decision 2026-11-22), and direct
 children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
 (operator decision 2026-11-26; the umbrella directories themselves stay):
 
-- **Folder rule.** A candidate whose newest content (max of mtime and ctime
-  over everything strictly under it, excluding `.git` contents, plus the root's
-  own mtime) is past the content floor is removed **whole**, even when it holds
-  old files beside newer ones. Content is judged only from a complete walk; any
+- **Folder rule.** A candidate whose newest content (the newest regular-file
+  mtime strictly under it, excluding `.git` contents; a candidate with no
+  regular file falls back to the max of mtime and ctime over every entry plus
+  the root's own mtime) is past the content floor is removed **whole**, even
+  when it holds old files beside newer ones. Ctime and directory times are
+  change detection, not age: any change to them after planning defers the
+  candidate, and the staged and recovery checks still compare them with the
+  persisted intent. Content is judged only from a complete walk; any
   unreadable path, device crossing or deadline defers the candidate and all its
   ancestors.
 - **Protected descendants.** A protected descendant blocks removal of every

@@ -174,11 +174,7 @@ fn collect_stores(entry: &Path, found: &mut Observation) {
 }
 
 /// Walk `unit` completely. Any gap makes the result incomplete.
-pub fn observe(unit: &Path, device: u64, deadline: Instant) -> Observation {
-    observe_at(unit, device, deadline, 0)
-}
-
-pub fn observe_at(unit: &Path, device: u64, deadline: Instant, cutoff: i64) -> Observation {
+pub fn observe(unit: &Path, device: u64, deadline: Instant, cutoff: i64) -> Observation {
     let mut found = Observation {
         complete: true,
         ..Observation::default()
@@ -677,6 +673,7 @@ impl Run {
 #[derive(Default)]
 pub struct Plan {
     pub removals: Vec<PathBuf>,
+    pub metadata: BTreeMap<PathBuf, i64>, // as planned; any later change defers
     pub kept: Vec<(PathBuf, String)>,
     /// Every object store seen under the root, to re-read alternates cheaply.
     pub stores: Vec<PathBuf>,
@@ -871,7 +868,8 @@ fn judge(
     path: PathBuf,
     obs: Observation,
 ) -> io::Result<()> {
-    let stale = obs.complete && obs.newest.max(obs.newest_file) < run.cutoff;
+    let (t, metadata) = (&obs.tally, obs.newest.max(obs.newest_file)); // age: file mtime
+    let stale = obs.complete && [metadata, t.content][usize::from(t.files[0] > 0)] < run.cutoff;
     let held = protection(run, known, &path, &obs, &[&path], stale)?;
     let reason = match held {
         Some((reason, true)) => format!("kept:protected-subtree:{reason}"),
@@ -882,6 +880,7 @@ fn judge(
             Some(Ok(true)) => "deferred:open-file".into(),
             Some(Err(error)) => format!("deferred:probe-error:{error}"),
             _ => {
+                plan.metadata.insert(path.clone(), metadata);
                 plan.removals.push(path);
                 return Ok(());
             }
@@ -917,7 +916,7 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
         .collect();
     let (device, deadline, cutoff) = (run.device, run.deadline, run.cutoff);
     let observed = crate::scan::parallel(&items, None, |(path, _)| {
-        observe_at(path, device, deadline, cutoff)
+        observe(path, device, deadline, cutoff)
     });
     for ((path, judged), seen) in items.into_iter().zip(observed) {
         alts.extend(seen.alternates.iter().cloned());
@@ -1083,7 +1082,7 @@ fn staged_ok(
     let short = |r: &str| r.split_once(':').map_or(r, |(_, s)| s).to_owned();
     let original = run.root.join(&intent.original);
     let info = fs::symlink_metadata(item)?;
-    let seen = observe(item, run.device, run.deadline);
+    let seen = observe(item, run.device, run.deadline, run.cutoff);
     let newest = if intent.state == "staged" {
         seen.newest
     } else {
@@ -1315,7 +1314,7 @@ fn stage_unit(
     path: &Path,
     report: &mut Report,
 ) -> io::Result<Option<Staged>> {
-    let seen = observe(path, run.device, run.deadline);
+    let seen = observe(path, run.device, run.deadline, run.cutoff);
     let alts: io::Result<Vec<_>> = plan.stores.iter().map(|d| read_alternates(d)).collect();
     let blind = plan.blind
         || alts.is_err()
@@ -1326,7 +1325,8 @@ fn stage_unit(
         alts,
         blind,
     };
-    let stale = seen.complete && seen.newest.max(seen.newest_file) < run.cutoff;
+    let planned = plan.metadata.get(path); // unchanged since an eligible plan: still stale
+    let stale = seen.complete && planned.is_some_and(|&m| seen.newest.max(seen.newest_file) <= m);
     let prot = protection(run, &known, path, &seen, &[path], true)?;
     if let Some(why) = match prot.as_ref().map(|(r, _)| r.as_str()) {
         Some(r) if incomplete_reason(r) => Some(format!("deferred:{r}")),
