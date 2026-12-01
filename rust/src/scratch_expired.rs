@@ -1,5 +1,6 @@
 //! Hourly removal of Scratch folders whose newest content is past the floor.
 
+use crate::scan::{created_epoch_nanos as born, time_epoch_nanos as epoch_ns};
 use crate::scratch_file_transaction::rename_noreplace;
 pub use crate::scratch_file_transaction::{
     open_paths, open_paths_any, open_paths_any_with, open_pids_in_proc, run_capture,
@@ -8,11 +9,12 @@ use crate::scratch_lease::{self, BundleKind, LegacyLease, OwnerProcessState};
 use crate::time_windows::GIT_REMOTE_PROBE_TIMEOUT;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::hash::{BuildHasher, BuildHasherDefault as Hashes, DefaultHasher};
 use std::io::{self, Write};
 use std::net::{IpAddr, ToSocketAddrs};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use std::{collections::BTreeMap, fs, process::Command};
 
 /// What one complete walk of a unit saw.
@@ -20,6 +22,8 @@ use std::{collections::BTreeMap, fs, process::Command};
 pub struct Observation {
     pub newest: i64,
     pub newest_file: i64,
+    pub start: i64,  // wall clock when the walk began
+    pub digest: u64, // every entry's path, inode, times and size; any change differs
     pub tally: crate::expired_report::Tally,
     pub complete: bool,
     pub gaps: Vec<String>,
@@ -34,6 +38,11 @@ fn nanos(seconds: i64, fraction: i64) -> i64 {
 
 fn mtime(info: &fs::Metadata) -> i64 {
     nanos(info.mtime(), info.mtime_nsec())
+}
+
+fn sig(path: &Path, i: &fs::Metadata) -> u64 {
+    let parts = (path, i.ino(), mtime(i), i.ctime(), i.ctime_nsec(), i.len());
+    Hashes::<DefaultHasher>::default().hash_one(parts)
 }
 
 /// `path` with every symlink resolved. When the tail no longer exists (a
@@ -146,11 +155,8 @@ fn git_stores(entry: &Path) -> io::Result<Vec<PathBuf>> {
 
 fn gitfile_target(file: &Path) -> Option<PathBuf> {
     let text = fs::read_to_string(file).ok()?;
-    resolve(
-        &file
-            .parent()?
-            .join(text.trim().strip_prefix("gitdir:")?.trim()),
-    )
+    let target = text.trim().strip_prefix("gitdir:")?.trim();
+    resolve(&file.parent()?.join(target))
 }
 
 fn collect_stores(entry: &Path, found: &mut Observation) {
@@ -165,22 +171,18 @@ fn collect_stores(entry: &Path, found: &mut Observation) {
             found.repos.push(store.clone());
         }
         if let Err(e) = read_alternates(&store).map(|p| found.alternates.extend(p)) {
-            found
-                .gaps
-                .push(format!("{}: alternates: {e}", store.display()));
+            let gap = format!("{}: alternates: {e}", store.display());
+            found.gaps.push(gap);
         }
         found.stores.push(store);
     }
 }
 
 /// Walk `unit` completely. Any gap makes the result incomplete.
-pub fn observe(unit: &Path, device: u64, deadline: Instant) -> Observation {
-    observe_at(unit, device, deadline, 0)
-}
-
-pub fn observe_at(unit: &Path, device: u64, deadline: Instant, cutoff: i64) -> Observation {
+pub fn observe(unit: &Path, device: u64, deadline: Instant, cutoff: i64) -> Observation {
     let mut found = Observation {
         complete: true,
+        start: epoch_ns(SystemTime::now()).unwrap_or(i64::MAX),
         ..Observation::default()
     };
     found.tally.cutoff = cutoff;
@@ -191,7 +193,7 @@ pub fn observe_at(unit: &Path, device: u64, deadline: Instant, cutoff: i64) -> O
     }
     match fs::symlink_metadata(unit) {
         Ok(info) => {
-            found.newest = mtime(&info);
+            (found.newest, found.digest) = (mtime(&info), sig(unit, &info));
             if info.is_dir() {
                 walk(unit, device, deadline, &mut found);
             } else {
@@ -252,12 +254,9 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
         }
         let changed = mtime(&info).max(nanos(info.ctime(), info.ctime_nsec()));
         found.newest = found.newest.max(changed);
+        found.digest = found.digest.wrapping_add(sig(&path, &info));
         if info.is_dir() {
-            let b = info
-                .created()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-            found.newest_file = found.newest_file.max(b.map_or(0, |d| d.as_nanos() as i64));
+            found.newest_file = found.newest_file.max(born(&info).unwrap_or(0));
             walk(&path, device, deadline, found);
         } else {
             found.newest_file = found.newest_file.max(changed);
@@ -481,10 +480,7 @@ fn git_protected(
             .iter()
             .any(|p| t.starts_with(p.join(relative).join("objects")))
     };
-    if alts
-        .iter()
-        .any(|(file, target)| lent(target) && !inside(file))
-    {
+    if alts.iter().any(|(f, t)| lent(t) && !inside(f)) {
         return Some("kept:git-alternates-dependent");
     }
     if readable(git_dir, 0).is_err() {
@@ -677,12 +673,14 @@ impl Run {
 #[derive(Default)]
 pub struct Plan {
     pub removals: Vec<PathBuf>,
+    pub metadata: BTreeMap<PathBuf, u64>, // digest as planned; any later change defers
     pub kept: Vec<(PathBuf, String)>,
     /// Every object store seen under the root, to re-read alternates cheaply.
     pub stores: Vec<PathBuf>,
     pub blind: bool,
     pub timed_out: bool,
     pub units: Vec<Value>,
+    pub unreadable_sources: Vec<String>,
 }
 
 fn read_holds(path: &Path) -> io::Result<Vec<PathBuf>> {
@@ -702,7 +700,8 @@ fn sorted_children(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(c)
 }
 
-const UMBRELLA_CONTAINERS: &[&str] = &["tmp", "worldarchitect.ai"];
+const UMBRELLAS: &str = "tmp mirrors worldarchitect.ai worldarchitect.ai/unknown";
+type Units = (Vec<PathBuf>, Vec<PathBuf>);
 
 fn uid(run: &Run) -> u32 {
     run.owner_uid.unwrap_or_else(|| unsafe { libc::geteuid() })
@@ -722,48 +721,47 @@ fn tmp_keep(path: &Path, owner: u32, dev: u64) -> io::Result<bool> {
 /// still scanned for repositories that may borrow objects. Stages of this job
 /// and unreadable macOS APFS volume metadata directories at the root are neither.
 /// `runs/<date>/<repo>/<run>` descends to run level, and declared umbrella
-/// containers (`tmp`, `worldarchitect.ai`) descend one level.
-fn candidates(run: &Run) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
-    let (mut found, mut hidden) = (Vec::new(), Vec::new());
+/// containers (`UMBRELLAS`) descend one level.
+fn candidates(run: &Run) -> io::Result<Units> {
+    let mut acc: Units = (Vec::new(), Vec::new());
     for path in sorted_children(&run.root)? {
         let name = path.file_name().unwrap_or_default();
         if run.system_tmp {
             if tmp_keep(&path, uid(run), run.device)? {
-                found.push(path);
+                acc.0.push(path);
             }
         } else if name == STAGES || crate::scan::is_unreadable_macos_volume_metadata(&path, name) {
             continue;
         } else if name.as_encoded_bytes().starts_with(b".") {
-            hidden.push(path);
-        } else if (name == "runs"
-            || name
-                .to_str()
-                .is_some_and(|n| UMBRELLA_CONTAINERS.contains(&n)))
+            acc.1.push(path);
+        } else if (name == "runs" || UMBRELLAS.split(' ').any(|u| run.root.join(u) == path))
             && fs::symlink_metadata(&path)?.is_dir()
         {
-            let start_lvl = if name == "runs" { 0 } else { 2 };
-            descend(&path, start_lvl, &mut found, &mut hidden)?;
+            let lvl = if name == "runs" { 0 } else { 2 };
+            descend(&run.root, &path, lvl, &mut acc)?;
         } else {
-            found.push(path);
+            acc.0.push(path);
         }
     }
-    Ok((found, hidden))
+    Ok(acc)
 }
 
 /// Descend container levels without adding the container itself as a candidate:
-/// `runs` starts at level 0 (`runs/<date>/<repo>/<run>`); single-level umbrella
-/// containers (`tmp`, `worldarchitect.ai`) start at level 2.
-fn descend(dir: &Path, lvl: u32, out: &mut Vec<PathBuf>, hid: &mut Vec<PathBuf>) -> io::Result<()> {
+/// `runs` starts at level 0 (`runs/<date>/<repo>/<run>`); umbrella containers
+/// start at level 2, and a nested umbrella descends one more level.
+fn descend(root: &Path, dir: &Path, lvl: u32, acc: &mut Units) -> io::Result<()> {
     for path in sorted_children(dir)? {
         let dot = path
             .file_name()
             .is_some_and(|n| n.as_encoded_bytes().starts_with(b"."));
         if dot {
-            hid.push(path);
-        } else if lvl < 2 && fs::symlink_metadata(&path)?.is_dir() {
-            descend(&path, lvl + 1, out, hid)?;
+            acc.1.push(path);
+        } else if (lvl < 2 || UMBRELLAS.split(' ').any(|u| root.join(u) == path))
+            && fs::symlink_metadata(&path)?.is_dir()
+        {
+            descend(root, &path, (lvl + 1).min(2), acc)?;
         } else {
-            out.push(path);
+            acc.0.push(path);
         }
     }
     Ok(())
@@ -871,7 +869,9 @@ fn judge(
     path: PathBuf,
     obs: Observation,
 ) -> io::Result<()> {
-    let stale = obs.complete && obs.newest.max(obs.newest_file) < run.cutoff;
+    let (t, m) = (&obs.tally, obs.newest.max(obs.newest_file)); // age: file mtime
+    let stale =
+        obs.complete && m < obs.start && [m, t.content][usize::from(t.files[0] > 0)] < run.cutoff;
     let held = protection(run, known, &path, &obs, &[&path], stale)?;
     let reason = match held {
         Some((reason, true)) => format!("kept:protected-subtree:{reason}"),
@@ -882,6 +882,7 @@ fn judge(
             Some(Ok(true)) => "deferred:open-file".into(),
             Some(Err(error)) => format!("deferred:probe-error:{error}"),
             _ => {
+                plan.metadata.insert(path.clone(), obs.digest);
                 plan.removals.push(path);
                 return Ok(());
             }
@@ -910,14 +911,11 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
         found.retain(|path| run.paths.contains(path));
         hidden.clear();
     }
-    let items: Vec<(PathBuf, bool)> = found
-        .into_iter()
-        .map(|p| (p, true))
-        .chain(hidden.into_iter().map(|p| (p, false)))
-        .collect();
+    let mut items: Vec<_> = found.into_iter().map(|p| (p, true)).collect();
+    items.extend(hidden.into_iter().map(|p| (p, false)));
     let (device, deadline, cutoff) = (run.device, run.deadline, run.cutoff);
     let observed = crate::scan::parallel(&items, None, |(path, _)| {
-        observe_at(path, device, deadline, cutoff)
+        observe(path, device, deadline, cutoff)
     });
     for ((path, judged), seen) in items.into_iter().zip(observed) {
         alts.extend(seen.alternates.iter().cloned());
@@ -946,22 +944,24 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
         let mut unit = json!({"path": path.to_string_lossy(), "newest_content_ns": t.content,
             "newest_metadata_ns": seen.newest.max(seen.newest_file), "files": t.files[0],
             "old_files": t.files[1], "bytes": t.bytes[0], "old_bytes": t.bytes[1],
-            "gaps": seen.gaps.iter().take(3).collect::<Vec<_>>(), "unreadable_sources": blind_by});
-        let bytes = t.bytes[0];
+            "gaps": seen.gaps.iter().take(3).collect::<Vec<_>>()});
         if Instant::now() >= run.deadline {
             plan.kept.push((path, "deferred:incomplete".into()));
         } else {
             judge(run, &known, &mut plan, path, seen)?;
         }
         let eligible = plan.removals.len() > removals;
-        unit["eligible_bytes"] = json!(if eligible { bytes } else { 0 });
-        unit["disposition"] = match plan.kept.last() {
-            Some((_, why)) if !eligible => json!(why),
-            _ => json!("eligible"),
+        unit["eligible_bytes"] = json!(unit["bytes"].as_u64().filter(|_| eligible).unwrap_or(0));
+        let why = match plan.kept.last() {
+            Some((_, why)) if !eligible => why.as_str(),
+            _ => "eligible",
         };
+        let held = why.ends_with("incomplete-alternates-scan");
+        unit["unreadable_sources"] = json!(held.then_some(&blind_by));
+        unit["disposition"] = json!(why);
         plan.units.push(unit);
     }
-    plan.timed_out = Instant::now() >= run.deadline;
+    (plan.timed_out, plan.unreadable_sources) = (Instant::now() >= run.deadline, blind_by);
     Ok(plan)
 }
 
@@ -988,6 +988,7 @@ pub struct Report {
     pub interrupted: Vec<String>,
     pub timed_out: bool,
     pub units: Vec<Value>,
+    pub unreadable_sources: Vec<String>,
 }
 
 const LIST_CAP: usize = 500;
@@ -1014,7 +1015,8 @@ impl Report {
         json!({"removed": cap("removed", rem), "would_remove": cap("would_remove", wr),
             "deferred": cap("deferred", def), "interrupted": cap("interrupted", int),
             "units": cap("units", self.units.clone()), "kept": self.kept, "timed_out": self.timed_out,
-            "totals": crate::expired_report::totals(&self.units), "truncated": truncated})
+            "totals": crate::expired_report::totals(&self.units), "truncated": truncated,
+            "unreadable_sources": self.unreadable_sources})
     }
 
     pub fn complete(&self) -> bool {
@@ -1083,12 +1085,9 @@ fn staged_ok(
     let short = |r: &str| r.split_once(':').map_or(r, |(_, s)| s).to_owned();
     let original = run.root.join(&intent.original);
     let info = fs::symlink_metadata(item)?;
-    let seen = observe(item, run.device, run.deadline);
-    let newest = if intent.state == "staged" {
-        seen.newest
-    } else {
-        seen.newest_file
-    };
+    let seen = observe(item, run.device, run.deadline, run.cutoff);
+    let staged = i64::from(intent.state == "staged"); // a staged file's ctime is its rename
+    let newest = seen.newest_file.max(seen.newest * staged);
     if let Some(reason) = match () {
         _ if (info.dev(), info.ino()) != (intent.device, intent.inode) => Some("identity".into()),
         _ if !seen.complete => Some(format!(
@@ -1315,7 +1314,7 @@ fn stage_unit(
     path: &Path,
     report: &mut Report,
 ) -> io::Result<Option<Staged>> {
-    let seen = observe(path, run.device, run.deadline);
+    let seen = observe(path, run.device, run.deadline, run.cutoff);
     let alts: io::Result<Vec<_>> = plan.stores.iter().map(|d| read_alternates(d)).collect();
     let blind = plan.blind
         || alts.is_err()
@@ -1326,7 +1325,7 @@ fn stage_unit(
         alts,
         blind,
     };
-    let stale = seen.complete && seen.newest.max(seen.newest_file) < run.cutoff;
+    let stale = seen.complete && plan.metadata.get(path) == Some(&seen.digest);
     let prot = protection(run, &known, path, &seen, &[path], true)?;
     if let Some(why) = match prot.as_ref().map(|(r, _)| r.as_str()) {
         Some(r) if incomplete_reason(r) => Some(format!("deferred:{r}")),
@@ -1343,12 +1342,8 @@ fn stage_unit(
         return Ok(None);
     }
     let info = fs::symlink_metadata(path)?;
-    let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    let name = format!(
-        "{}-{}",
-        std::process::id(),
-        epoch.map_or(0, |e| e.as_nanos())
-    );
+    let (pid, now) = (std::process::id(), epoch_ns(SystemTime::now()).unwrap_or(0));
+    let name = format!("{pid}-{now}");
     let dir = safe_stages(run, true)?.ok_or_else(|| io::Error::other("missing staging root"))?;
     let (stage, intent_path) = (dir.join(&name), dir.join(format!("{name}.intent")));
     fs::create_dir(&stage)?;
@@ -1356,7 +1351,7 @@ fn stage_unit(
         .strip_prefix(&run.root)
         .map_err(io::Error::other)?
         .to_path_buf();
-    let intent = Intent {
+    let mut intent = Intent {
         state: "staged".into(),
         original,
         device: info.dev(),
@@ -1367,12 +1362,20 @@ fn stage_unit(
     };
     write_intent(&intent_path, &intent)?;
     let item = stage.join("item");
-    if let Err(error) = fs::rename(path, &item) {
+    let ok =
+        info.is_dir() || fs::symlink_metadata(path).is_ok_and(|m| sig(path, &m) == seen.digest);
+    let moved = ok.then(|| fs::rename(path, &item));
+    if let Err(error) = moved.unwrap_or(Err(io::ErrorKind::Other.into())) {
         let _ = fs::remove_file(&intent_path).and(fs::remove_dir(&stage));
-        let denied = error.kind() == io::ErrorKind::PermissionDenied;
-        let reason = "deferred:permission-denied".into();
-        denied.then(|| report.deferred.push((path.into(), reason)));
-        return if denied { Ok(None) } else { Err(error) };
+        let defer = !ok || error.kind() == io::ErrorKind::PermissionDenied;
+        let reason = ["deferred:changed", "deferred:permission-denied"][usize::from(ok)];
+        defer.then(|| report.deferred.push((path.into(), reason.into())));
+        return if defer { Ok(None) } else { Err(error) };
+    }
+    if !info.is_dir() {
+        let m = fs::symlink_metadata(&item)?; // a file's rename reset its ctime: record it
+        intent.newest = intent.newest.max(nanos(m.ctime(), m.ctime_nsec()));
+        write_intent(&intent_path, &intent)?;
     }
     (run.hooks.after_stage)(path, &item);
     crashed(run, "staged")?;
@@ -1418,20 +1421,15 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
             continue;
         }
         let stage = dir.join(name);
-        if fs::symlink_metadata(&stage)
-            .is_ok_and(|m| m.file_type().is_symlink() || m.dev() != run.device)
-        {
+        let odd_stage = |m: fs::Metadata| m.file_type().is_symlink() || m.dev() != run.device;
+        if fs::symlink_metadata(&stage).is_ok_and(odd_stage) {
             return Err(io::Error::other("unsafe stage"));
         }
         let item = stage.join("item");
         let mut intent: Intent =
             serde_json::from_slice(&fs::read(&intent_path)?).map_err(io::Error::other)?;
-        if intent.original.as_os_str().is_empty()
-            || !intent
-                .original
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)))
-        {
+        let odd = |c: Component| !matches!(c, Component::Normal(_));
+        if intent.original.as_os_str().is_empty() || intent.original.components().any(odd) {
             return Err(io::Error::other("unsafe original path"));
         }
         let present = existing(&item)?.is_some();
@@ -1467,6 +1465,7 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
     let mut report = Report {
         timed_out: plan.timed_out,
         units: plan.units.clone(),
+        unreadable_sources: plan.unreadable_sources.clone(),
         kept: blind.into_iter().collect(),
         ..Report::default()
     };

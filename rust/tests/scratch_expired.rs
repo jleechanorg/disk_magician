@@ -67,10 +67,10 @@ fn newest_includes_directory_activity() {
     let fx = Fx::new("dir-activity");
     fx.file("u/sub/old");
     let cutoff = age();
-    assert!(observe(&fx.root.join("u"), fx.device(), far()).newest < cutoff);
+    assert!(observe(&fx.root.join("u"), fx.device(), far(), 0).newest < cutoff);
     fs::write(fx.root.join("u/sub/tmp"), b"y").unwrap();
     fs::remove_file(fx.root.join("u/sub/tmp")).unwrap();
-    assert!(observe(&fx.root.join("u"), fx.device(), far()).newest > cutoff);
+    assert!(observe(&fx.root.join("u"), fx.device(), far(), 0).newest > cutoff);
 }
 
 #[test]
@@ -79,7 +79,7 @@ fn descendant_ctime_counts() {
     let file = fx.file("u/sub/old");
     let cutoff = age();
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(observe(&fx.root.join("u"), fx.device(), far()).newest > cutoff);
+    assert!(observe(&fx.root.join("u"), fx.device(), far(), 0).newest > cutoff);
 }
 
 #[test]
@@ -88,7 +88,7 @@ fn unit_root_ctime_ignored() {
     fx.file("u/old");
     let cutoff = age();
     fs::rename(fx.root.join("u"), fx.root.join("renamed")).unwrap();
-    let seen = observe(&fx.root.join("renamed"), fx.device(), far());
+    let seen = observe(&fx.root.join("renamed"), fx.device(), far(), 0);
     assert!(seen.complete && seen.newest < cutoff);
 }
 
@@ -100,7 +100,7 @@ fn git_contents_are_not_activity() {
     let cutoff = age();
     fs::write(fx.root.join("u/.git/index"), b"fresh").unwrap();
     fs::write(fx.root.join("u/.git/lock"), b"fresh").unwrap();
-    let seen = observe(&fx.root.join("u"), fx.device(), far());
+    let seen = observe(&fx.root.join("u"), fx.device(), far(), 0);
     assert!(seen.complete && seen.newest < cutoff);
     assert_eq!(seen.repos, vec![fx.root.join("u/.git")]);
 }
@@ -111,7 +111,7 @@ fn unreadable_subtree_is_incomplete() {
     fx.file("u/locked/f");
     let locked = fx.root.join("u/locked");
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-    let seen = observe(&fx.root.join("u"), fx.device(), far());
+    let seen = observe(&fx.root.join("u"), fx.device(), far(), 0);
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(!seen.complete && !seen.gaps.is_empty());
 }
@@ -120,7 +120,7 @@ fn unreadable_subtree_is_incomplete() {
 fn cross_device_entry_is_incomplete() {
     let fx = Fx::new("cross-device");
     fx.file("u/f");
-    let seen = observe(&fx.root.join("u"), fx.device() + 1, far());
+    let seen = observe(&fx.root.join("u"), fx.device() + 1, far(), 0);
     assert!(!seen.complete);
 }
 
@@ -136,14 +136,14 @@ fn non_utf8_name_is_incomplete() {
     if fs::write(odd, b"x").is_err() {
         return; // the filesystem refuses non-UTF-8 names (APFS)
     }
-    assert!(!observe(&fx.root.join("u"), fx.device(), far()).complete);
+    assert!(!observe(&fx.root.join("u"), fx.device(), far(), 0).complete);
 }
 
 #[test]
 fn deadline_marks_incomplete() {
     let fx = Fx::new("deadline");
     fx.file("u/f");
-    assert!(!observe(&fx.root.join("u"), fx.device(), Instant::now()).complete);
+    assert!(!observe(&fx.root.join("u"), fx.device(), Instant::now(), 0).complete);
 }
 
 // ---- planning ----
@@ -3091,22 +3091,14 @@ fn pre_stage_open_check_skips_staging() {
 }
 
 #[test]
-fn top_level_file_ctime_counts_for_plan_and_stage() {
+fn top_level_file_age_is_its_content_mtime_not_ctime() {
     let fx = Fx::new("top-file-ctime");
     let file = fx.file("top.txt");
     let cutoff = age();
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
-    let run = run_for(&fx, cutoff);
-    let planned = plan(&run).unwrap();
-    assert!(planned.removals.is_empty(), "{:?}", planned.kept);
-    assert!(
-        planned
-            .kept
-            .iter()
-            .any(|(p, r)| p == &file && r == "kept:fresh"),
-        "{:?}",
-        planned.kept
-    );
+    assert_eq!(planned(&fx, cutoff).removals, vec![file.clone()]);
+    fs::write(&file, b"fresh").unwrap();
+    assert_eq!(kept(&planned(&fx, cutoff), &file), Some("kept:fresh"));
 }
 
 #[test]
@@ -4017,10 +4009,7 @@ fn expired_uses_content_mtime_for_age() {
     assert!(m["newest_content_ns"].as_i64().unwrap() < cutoff, "{m}");
     assert!(m["newest_metadata_ns"].as_i64().unwrap() > cutoff, "{m}");
     assert_eq!(m["old_files"], 1);
-    assert_eq!(
-        m["disposition"], "kept:fresh",
-        "apply age predicate is unchanged"
-    );
+    assert_eq!(m["disposition"], "eligible", "{m}");
 }
 
 #[test]
@@ -4386,7 +4375,10 @@ fn hidden_borrower_holds_lender(name: &str, link: fn(&Path, &Path, &Path)) {
     if fs::read_dir(&hidden).is_ok() {
         return;
     }
-    let run = git_run(&fx, age(), Some(bare.clone()));
+    fx.file("evidence/e");
+    let cutoff = age();
+    fx.file("fresh/f");
+    let run = git_run(&fx, cutoff, Some(bare.clone()));
     let planned = plan(&run).unwrap();
     assert!(!planned.removals.contains(&fx.root.join("lender")));
     assert!(
@@ -4407,7 +4399,13 @@ fn hidden_borrower_holds_lender(name: &str, link: fn(&Path, &Path, &Path)) {
             .any(|s| s.starts_with(hidden.to_str().unwrap())),
         "{sources}"
     );
-    let mut clean = git_run(&fx, age(), Some(bare));
+    // Units held for unrelated reasons do not blame the unreadable directory.
+    for other in ["fresh", "evidence"] {
+        let unrelated = &unit(&report, &fx.root.join(other))["unreadable_sources"];
+        assert!(unrelated.is_null(), "{other}: {report}");
+    }
+    assert_eq!(report["unreadable_sources"], sources, "{report}");
+    let mut clean = git_run(&fx, cutoff, Some(bare));
     clean.clean = true;
     let swept = apply(&clean, &plan(&clean).unwrap()).unwrap();
     assert!(swept.removed.is_empty(), "{:?}", swept.removed);
@@ -4454,5 +4452,374 @@ fn fully_readable_run_reports_no_unreadable_sources() {
     fx.file("plain/f");
     let report = units_of(&fx, age());
     let plain = unit(&report, &fx.root.join("plain"));
-    assert_eq!(plain["unreadable_sources"], serde_json::json!([]));
+    assert!(plain["unreadable_sources"].is_null(), "{report}");
+}
+
+#[test]
+fn mirrors_and_worldarchitect_unknown_are_umbrellas_judged_per_child() {
+    let fx = Fx::new("umbrella-mirrors");
+    fx.file("mirrors/stale-id/payload");
+    init(&fx.root.join("mirrors/guarded-id/sub/repo"));
+    fx.file("worldarchitect.ai/unknown/stale-x/payload");
+    init(&fx.root.join("worldarchitect.ai/unknown/guarded-x/sub/repo"));
+    let cutoff = age();
+    fx.file("mirrors/fresh-id/recent");
+    fx.file("worldarchitect.ai/unknown/fresh-x/recent");
+
+    let run = clean_run(&fx, cutoff);
+    let planned = plan(&run).unwrap();
+    for (unit, why) in [
+        ("mirrors/fresh-id", "kept:fresh"),
+        ("worldarchitect.ai/unknown/fresh-x", "kept:fresh"),
+        ("mirrors/guarded-id", "kept:protected-descendant"),
+        (
+            "worldarchitect.ai/unknown/guarded-x",
+            "kept:protected-descendant",
+        ),
+    ] {
+        assert!(
+            kept(&planned, &fx.root.join(unit))
+                .unwrap()
+                .starts_with(why),
+            "{unit}"
+        );
+    }
+    let report = apply(&run, &planned).unwrap();
+    let mut removed: Vec<PathBuf> = report.removed.iter().map(|(p, _)| p.clone()).collect();
+    removed.sort();
+    assert_eq!(
+        removed,
+        vec![
+            fx.root.join("mirrors/stale-id"),
+            fx.root.join("worldarchitect.ai/unknown/stale-x"),
+        ]
+    );
+    assert!(fx.root.join("mirrors/fresh-id/recent").exists());
+    assert!(fx.root.join("mirrors/guarded-id/sub/repo/.git").exists());
+    assert!(fx
+        .root
+        .join("worldarchitect.ai/unknown/fresh-x/recent")
+        .exists());
+    assert!(fx
+        .root
+        .join("worldarchitect.ai/unknown/guarded-x/sub/repo/.git")
+        .exists());
+}
+
+fn mtime_of(path: &Path) -> i64 {
+    let m = fs::symlink_metadata(path).unwrap();
+    m.mtime() * 1_000_000_000 + m.mtime_nsec()
+}
+
+#[test]
+fn expired_removes_old_content_despite_recent_metadata() {
+    let fx = Fx::new("old-content-new-ctime");
+    let file = fx.file("u/sub/f");
+    let cutoff = age();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::create_dir(fx.root.join("u/new-empty-dir")).unwrap();
+    let report = sweep(&clean_run(&fx, cutoff)).unwrap();
+    assert!(!fx.root.join("u").exists(), "{:?}", report.deferred);
+    assert_eq!(rows(&fx).len(), 1);
+}
+
+#[test]
+fn expired_recent_regular_file_anywhere_keeps_the_unit() {
+    let fx = Fx::new("recent-file-anywhere");
+    fx.file("u/a/old");
+    fx.file("u/b/c/old");
+    let cutoff = age();
+    let fresh = fx.file("u/b/c/d/fresh");
+    let dir = fresh.parent().unwrap();
+    for d in [dir, dir.parent().unwrap()] {
+        set_mtime(d, cutoff - 5_000_000_000);
+    }
+    let plan = planned(&fx, cutoff);
+    assert!(plan.removals.is_empty(), "{:?}", plan.removals);
+    assert_eq!(kept(&plan, &fx.root.join("u")), Some("kept:fresh"));
+}
+
+#[test]
+fn expired_unit_without_regular_files_keeps_metadata_age() {
+    let fx = Fx::new("no-regular-files");
+    fs::create_dir_all(fx.root.join("u/empty")).unwrap();
+    let cutoff = age();
+    fs::create_dir(fx.root.join("u/new")).unwrap();
+    assert_eq!(
+        kept(&planned(&fx, cutoff), &fx.root.join("u")),
+        Some("kept:fresh")
+    );
+}
+
+#[test]
+fn expired_write_restoring_old_mtime_between_plan_and_stage_defers() {
+    let fx = Fx::new("restored-mtime-before-stage");
+    let file = fx.file("u/f");
+    let cutoff = age();
+    let run = clean_run(&fx, cutoff);
+    let planned = plan(&run).unwrap();
+    assert_eq!(planned.removals, vec![fx.root.join("u")]);
+    let old = mtime_of(&file);
+    fs::write(&file, b"rewritten").unwrap();
+    set_mtime(&file, old);
+    let report = apply(&run, &planned).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"rewritten");
+    assert_eq!(
+        report.deferred,
+        vec![(fx.root.join("u"), "deferred:changed".into())]
+    );
+}
+
+#[test]
+fn expired_descendant_added_or_replaced_after_plan_defers() {
+    for replace in [false, true] {
+        let fx = Fx::new(if replace {
+            "replaced-after-plan"
+        } else {
+            "added-after-plan"
+        });
+        fx.file("u/sub/f");
+        let outside = fx.root.parent().unwrap().join(format!("{}-new", now_ns()));
+        let cutoff = age();
+        let run = clean_run(&fx, cutoff);
+        let planned = plan(&run).unwrap();
+        assert_eq!(planned.removals, vec![fx.root.join("u")]);
+        let sub = fx.root.join("u/sub");
+        let old = mtime_of(&sub);
+        fs::write(&outside, b"new").unwrap();
+        set_mtime(&outside, cutoff - 5_000_000_000);
+        let target = sub.join(if replace { "f" } else { "g" });
+        fs::rename(&outside, &target).unwrap();
+        set_mtime(&sub, old);
+        let report = apply(&run, &planned).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert_eq!(
+            report.deferred,
+            vec![(fx.root.join("u"), "deferred:changed".into())]
+        );
+    }
+}
+
+#[test]
+fn expired_staged_write_restoring_old_mtime_restores() {
+    let fx = Fx::new("restored-mtime-staged");
+    fx.file("u/f");
+    let cutoff = age();
+    let mut run = clean_run(&fx, cutoff);
+    run.hooks.after_stage = Box::new(|_, item| {
+        let f = item.join("f");
+        let old = mtime_of(&f);
+        fs::write(&f, b"rewritten").unwrap();
+        set_mtime(&f, old);
+    });
+    let report = sweep(&run).unwrap();
+    assert_eq!(fs::read(fx.root.join("u/f")).unwrap(), b"rewritten");
+    assert_eq!(
+        report.deferred,
+        vec![(fx.root.join("u"), "deferred:restored:fresh-content".into())]
+    );
+    assert!(rows(&fx).is_empty());
+}
+
+#[test]
+fn expired_staged_top_level_file_write_restoring_old_mtime_restores() {
+    let fx = Fx::new("restored-mtime-staged-file");
+    fx.file("f");
+    let cutoff = age();
+    let mut run = clean_run(&fx, cutoff);
+    run.hooks.after_stage = Box::new(|_, item| {
+        let old = mtime_of(item);
+        fs::write(item, b"rewritten").unwrap();
+        set_mtime(item, old);
+    });
+    let report = sweep(&run).unwrap();
+    assert_eq!(fs::read(fx.root.join("f")).unwrap(), b"rewritten");
+    assert_eq!(
+        report.deferred,
+        vec![(fx.root.join("f"), "deferred:restored:fresh-content".into())]
+    );
+    assert!(rows(&fx).is_empty());
+}
+
+#[test]
+fn expired_top_level_file_write_restoring_old_mtime_before_rename_defers() {
+    let fx = Fx::new("restored-mtime-before-rename");
+    let file = fx.file("f");
+    let cutoff = age();
+    let mut run = clean_run(&fx, cutoff);
+    let planned = plan(&run).unwrap();
+    assert_eq!(planned.removals, vec![file.clone()]);
+    let once = std::sync::atomic::AtomicBool::new(true);
+    run.hooks.open = Box::new(move |paths| {
+        if once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let old = mtime_of(paths[0]);
+            fs::write(paths[0], b"rewritten").unwrap();
+            set_mtime(paths[0], old);
+        }
+        Ok(false)
+    });
+    let report = apply(&run, &planned).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"rewritten");
+    assert_eq!(report.deferred, vec![(file, "deferred:changed".into())]);
+    assert!(rows(&fx).is_empty());
+}
+
+#[test]
+fn expired_recovery_restores_a_downtime_write_with_old_mtime() {
+    let fx = Fx::new("restored-mtime-recovery");
+    let (item, nonce) = stage(&fx, dead_pid(), "deleting", "late", true);
+    let old = mtime_of(&item.join("f"));
+    set_newest(&fx, &nonce, now_ns());
+    std::thread::sleep(Duration::from_millis(50));
+    fs::write(item.join("f"), b"authored while down").unwrap();
+    set_mtime(&item.join("f"), old);
+    let cutoff = age();
+    sweep(&clean_run(&fx, cutoff)).unwrap();
+    assert_eq!(
+        fs::read(fx.root.join("late/f")).unwrap(),
+        b"authored while down"
+    );
+    assert!(rows(&fx).is_empty());
+}
+
+fn future_dated_unit(fx: &Fx) -> i64 {
+    fx.file("u/old");
+    fs::create_dir(fx.root.join("u/later")).unwrap();
+    set_mtime(&fx.root.join("u/later"), now_ns() + 86_400_000_000_000);
+    age()
+}
+
+#[test]
+fn expired_future_dated_dir_with_write_after_plan_is_preserved() {
+    let fx = Fx::new("future-dir-after-plan");
+    let run = clean_run(&fx, future_dated_unit(&fx));
+    let planned = plan(&run).unwrap();
+    fs::write(fx.root.join("u/fresh"), b"new").unwrap();
+    apply(&run, &planned).unwrap();
+    assert_eq!(fs::read(fx.root.join("u/fresh")).unwrap(), b"new");
+    assert!(rows(&fx).is_empty());
+}
+
+#[test]
+fn expired_future_dated_dir_with_write_after_staging_is_preserved() {
+    let fx = Fx::new("future-dir-after-stage");
+    let mut run = clean_run(&fx, future_dated_unit(&fx));
+    run.hooks.after_stage = Box::new(|_, item| fs::write(item.join("fresh"), b"new").unwrap());
+    sweep(&run).unwrap();
+    // Never staged (so no write lands) or restored with the write: either way kept.
+    assert!(fx.root.join("u/old").exists());
+    let fresh = fx.root.join("u/fresh");
+    assert!(!fresh.exists() || fs::read(&fresh).unwrap() == b"new");
+    assert!(rows(&fx).is_empty());
+}
+
+#[test]
+fn expired_future_dated_dir_with_write_during_recovery_is_preserved() {
+    let fx = Fx::new("future-dir-recovery");
+    let cutoff = future_dated_unit(&fx);
+    let mut run = clean_run(&fx, cutoff);
+    run.hooks.crash = Box::new(|point| point == "staged");
+    let _ = sweep(&run);
+    let dir = fx.root.join(".diskm-expired");
+    let mut fresh = fx.root.join("u/fresh");
+    for entry in fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(nonce) = name.strip_suffix(".intent") {
+            // Interrupted mid-deletion, as finish() leaves it, by a now-dead process.
+            let mut intent: Intent =
+                serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
+            intent.state = "deleting".into();
+            fs::write(entry.path(), serde_json::to_vec(&intent).unwrap()).unwrap();
+            let dead = nonce.replacen(
+                &format!("{}-", std::process::id()),
+                &format!("{}-", dead_pid()),
+                1,
+            );
+            fs::rename(dir.join(nonce), dir.join(&dead)).unwrap();
+            fs::rename(entry.path(), dir.join(format!("{dead}.intent"))).unwrap();
+            fresh = dir.join(dead).join("item/fresh");
+        }
+    }
+    fs::write(&fresh, b"new").unwrap();
+    sweep(&clean_run(&fx, cutoff)).unwrap();
+    assert_eq!(fs::read(fx.root.join("u/fresh")).unwrap(), b"new");
+    assert!(rows(&fx).is_empty());
+}
+
+/// A hardlinked file rewritten (old mtime restored) while the plan walk is
+/// between its two links: the walk saw one link stale and the other changed.
+#[test]
+fn expired_hardlink_rewritten_mid_walk_is_kept() {
+    let fx = Fx::new("hardlink-mid-walk");
+    let probe = fx.root.join("atime-probe");
+    fs::create_dir(&probe).unwrap();
+    set_mtime(&probe, now_ns() - 10_000_000_000);
+    let at = |p: &Path| {
+        fs::metadata(p)
+            .map(|m| (m.atime(), m.atime_nsec()))
+            .unwrap()
+    };
+    let before = at(&probe);
+    fs::read_dir(&probe).unwrap().for_each(drop);
+    if at(&probe) == before {
+        return; // directory reads leave no atime (noatime, APFS): no sync point
+    }
+    fs::remove_dir(&probe).unwrap();
+    let u = fx.root.join("u");
+    fs::create_dir(&u).unwrap();
+    // Names whose directory order puts the slow subdirectory between the links.
+    let (a, q, b) = (0..)
+        .map(|i| {
+            (
+                u.join(format!("a{i}")),
+                u.join(format!("q{i}")),
+                u.join(format!("b{i}")),
+            )
+        })
+        .find(|(a, q, b)| {
+            fs::write(a, b"x").unwrap();
+            fs::hard_link(a, b).unwrap();
+            fs::create_dir(q).unwrap();
+            let order: Vec<_> = fs::read_dir(&u)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            let at = |p: &PathBuf| order.iter().position(|o| o == p).unwrap();
+            let fit = (at(a) < at(q)) == (at(q) < at(b));
+            if !fit {
+                for p in [a, b] {
+                    fs::remove_file(p).unwrap();
+                }
+                fs::remove_dir(q).unwrap();
+            }
+            fit
+        })
+        .unwrap();
+    for i in 0..20_000 {
+        fs::write(q.join(i.to_string()), b"x").unwrap();
+    }
+    let cutoff = age();
+    set_mtime(&q, cutoff - 10_000_000_000); // old atime: the walk's read_dir renews it
+    let (old, link, dir) = (mtime_of(&a), a.clone(), q.clone());
+    let writer = std::thread::spawn(move || {
+        let (before, until) = (at(&dir), Instant::now() + Duration::from_secs(60));
+        while at(&dir) == before {
+            assert!(
+                Instant::now() < until,
+                "the walk never read the subdirectory"
+            );
+        }
+        fs::write(&link, b"rewritten").unwrap();
+        set_mtime(&link, old);
+    });
+    let run = clean_run(&fx, cutoff);
+    let planned = plan(&run).unwrap();
+    writer.join().unwrap();
+    let report = apply(&run, &planned).unwrap();
+    assert_eq!(fs::read(&b).unwrap(), b"rewritten", "{:?}", report.deferred);
+    assert!(rows(&fx).is_empty());
 }
