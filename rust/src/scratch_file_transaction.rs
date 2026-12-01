@@ -143,7 +143,11 @@ fn remove_from_parent(
         return Ok(Outcome::Changed);
     }
     let stage = CString::new(stage_name.as_bytes())?;
-    verify_parent(root, relative, parent)?;
+    match verify_parent(root, relative, parent) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Outcome::AlreadyAbsent),
+        Err(error) => return Err(error),
+    }
     if unsafe { libc::mkdirat(anchor.as_raw_fd(), stage.as_ptr(), 0o700) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -198,7 +202,12 @@ fn remove_from_parent(
     }
     let allocated_bytes = staged.metadata()?.blocks().saturating_mul(512);
     if unsafe { libc::unlinkat(private_fd, c"item".as_ptr(), 0) } != 0 {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::NotFound {
+            let _ = remove_stage_dir(anchor, &stage);
+            return Ok(Outcome::AlreadyAbsent);
+        }
+        return Err(error);
     }
     Ok(Outcome::Removed {
         allocated_bytes,
@@ -211,7 +220,10 @@ fn remove_from_parent(
 
 fn remove_stage_dir(parent: &File, stage: &CString) -> io::Result<()> {
     if unsafe { libc::unlinkat(parent.as_raw_fd(), stage.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::NotFound {
+            return Err(error);
+        }
     }
     parent.sync_all()
 }

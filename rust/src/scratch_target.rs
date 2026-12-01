@@ -175,9 +175,16 @@ pub(crate) fn recover_sweeps(state: &Path, root: &Path) -> io::Result<Vec<serde_
     };
     let mut results = Vec::new();
     for attempt in attempts {
-        let attempt = attempt?;
-        if !attempt.file_type()?.is_dir() {
-            continue;
+        let attempt = match attempt {
+            Ok(attempt) => attempt,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        match attempt.file_type() {
+            Ok(kind) if kind.is_dir() => {}
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
         }
         let path = attempt.path();
         let resume = path.join("resume.json");

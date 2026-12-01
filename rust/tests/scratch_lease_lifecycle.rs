@@ -1,6 +1,7 @@
+use diskm_shadow::scratch_expired::{sweep, Hooks, Run};
 use diskm_shadow::scratch_target::check_completed_build;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -241,4 +242,116 @@ fn unfinished_temp_file_is_kept() {
     let verdict = in_fixture_env(&f, || check_completed_build(&root, &file));
     let _ = fs::remove_file(&file);
     assert_eq!(verdict, Err("kept:build-not-completed"));
+}
+
+fn mutate_lease_record(f: &Fixture, field: &str, delta: u64) {
+    let dir = f.state.join("scratch-runs");
+    let record = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| {
+            p.extension().is_some_and(|e| e == "json")
+                && !p.to_string_lossy().ends_with(".finished.json")
+        })
+        .expect("saved scratch-runs lease json");
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    let old = json[field].as_u64().unwrap();
+    json[field] = serde_json::json!(old + delta);
+    fs::write(&record, serde_json::to_vec(&json).unwrap()).unwrap();
+}
+
+fn future_cutoff_ns() -> i64 {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        + std::time::Duration::from_secs(3600);
+    i64::try_from(dur.as_nanos()).unwrap()
+}
+
+#[test]
+fn reboot_dev_shift_allows_lease_finish_and_expired_sweep() {
+    let mut f = fixture("dev-shift-exited");
+    let run = allocate(&mut f, "build", &[]);
+    let root = PathBuf::from(lease(&f, &run)["lease"]["root"].as_str().unwrap());
+    mutate_lease_record(&f, "device", 1);
+
+    // scratch-lease and scratch-finish must succeed despite st_dev shift.
+    let inspected = lease(&f, &run);
+    assert_eq!(inspected["owner_process_state"], "exited");
+    let finished = finish(&f, &run, "completed");
+    assert!(
+        finished.status.success(),
+        "{}",
+        String::from_utf8_lossy(&finished.stderr)
+    );
+
+    // scratch-sweep --expired marks the stale run eligible (not deferred:lease-unavailable).
+    let dev = fs::symlink_metadata(&root).unwrap().dev();
+    let mut sweep_run = Run::new(&root, dev, future_cutoff_ns());
+    sweep_run.paths = vec![run.clone()];
+    sweep_run.hooks = Hooks {
+        open: Box::new(|_| Ok(false)),
+        ..Hooks::default()
+    };
+    let report = in_fixture_env(&f, || sweep(&sweep_run).unwrap());
+    assert_eq!(
+        report.would_remove,
+        vec![run.clone()],
+        "kept={:?} deferred={:?}",
+        report.kept,
+        report.deferred
+    );
+    assert!(report.deferred.is_empty(), "{:?}", report.deferred);
+    assert!(report.kept.is_empty(), "{:?}", report.kept);
+}
+
+#[test]
+fn reboot_dev_shift_protects_live_owner_and_inode_mismatch_still_rejects() {
+    let mut f = fixture("dev-shift-live-and-ino");
+    let pid = std::process::id().to_string();
+    let run = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    let root = PathBuf::from(lease(&f, &run)["lease"]["root"].as_str().unwrap());
+    mutate_lease_record(&f, "device", 1);
+
+    let dev = fs::symlink_metadata(&root).unwrap().dev();
+    let mut sweep_run = Run::new(&root, dev, future_cutoff_ns());
+    sweep_run.paths = vec![run.clone()];
+    sweep_run.hooks = Hooks {
+        open: Box::new(|_| Ok(false)),
+        ..Hooks::default()
+    };
+    let report = in_fixture_env(&f, || sweep(&sweep_run).unwrap());
+    assert!(report.removed.is_empty());
+    assert_eq!(
+        report
+            .kept
+            .get("kept:protected-subtree:kept:live-or-unknown-owner"),
+        Some(&1),
+        "kept={:?} deferred={:?}",
+        report.kept,
+        report.deferred
+    );
+
+    // Mutating inode must still fail lease verification.
+    mutate_lease_record(&f, "inode", 1);
+    let err = diskm(&f, &["scratch-lease", run.to_str().unwrap()]);
+    assert!(!err.status.success());
+    let stderr = String::from_utf8_lossy(&err.stderr);
+    assert!(
+        stderr.contains("lease does not match the current bundle identity"),
+        "{stderr}"
+    );
+    let report = in_fixture_env(&f, || sweep(&sweep_run).unwrap());
+    assert!(report.removed.is_empty());
+    assert_eq!(
+        report
+            .kept
+            .get("kept:protected-subtree:deferred:lease-unavailable"),
+        Some(&1),
+        "deferred={:?} kept={:?}",
+        report.deferred,
+        report.kept
+    );
+    assert!(!report.complete());
 }
