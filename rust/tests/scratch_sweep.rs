@@ -3,6 +3,7 @@
 //! without starving paths behind a held prefix.
 use diskm_shadow::{preview, scan, scratch_sweep};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -189,4 +190,26 @@ fn small_discovery_queue_is_kept_whole() {
     ));
     assert_eq!(paths, all);
     assert!(gaps.is_empty());
+}
+
+/// A persisted queue whose head names files a later sweep already removed, or
+/// files inside a repository, must not starve the removable tail: each run
+/// qualifies one deadline-bounded batch, so pruning those first lets that batch
+/// reach the removable file.
+#[test]
+fn stale_queue_head_cannot_starve_qualification() {
+    let fixture = fixture("stale-head", 1);
+    let run = fixture.paths[0].parent().unwrap();
+    let repo = run.join("checkout");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let held = repo.join("held");
+    fs::write(&held, b"x").unwrap();
+    let gone = fixture.root.join("runs/20261101/repo/removed/file");
+    let mut queue = vec![gone, held, fixture.paths[0].clone()];
+    let device = fs::metadata(&fixture.root).unwrap().dev();
+    let mut holds = BTreeMap::new();
+    scratch_sweep::prune_queue(&fixture.root, device, &mut queue, &mut holds);
+    assert_eq!(verdicts(&fixture, &queue, true), ["remove"]);
+    let expected = [("kept:repository-use-worktree-route", 1), ("missing", 1)];
+    assert_eq!(holds, BTreeMap::from(expected));
 }
