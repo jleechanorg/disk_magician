@@ -12,7 +12,7 @@ use std::io::{self, Write};
 use std::net::{IpAddr, ToSocketAddrs};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use std::{collections::BTreeMap, fs, process::Command};
 
 /// What one complete walk of a unit saw.
@@ -868,12 +868,9 @@ fn judge(
     path: PathBuf,
     obs: Observation,
 ) -> io::Result<()> {
-    let (t, metadata) = (&obs.tally, obs.newest.max(obs.newest_file)); // age: file mtime
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    let now = now.map_or(0, |d| d.as_nanos() as i64); // future times would mask changes
-    let stale = obs.complete
-        && metadata <= now
-        && [metadata, t.content][usize::from(t.files[0] > 0)] < run.cutoff;
+    let (t, m) = (&obs.tally, obs.newest.max(obs.newest_file)); // age: file mtime
+    let n = UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos() as i64); // a future m hides changes
+    let stale = obs.complete && m <= n && [m, t.content][usize::from(t.files[0] > 0)] < run.cutoff;
     let held = protection(run, known, &path, &obs, &[&path], stale)?;
     let reason = match held {
         Some((reason, true)) => format!("kept:protected-subtree:{reason}"),
@@ -884,7 +881,7 @@ fn judge(
             Some(Ok(true)) => "deferred:open-file".into(),
             Some(Err(error)) => format!("deferred:probe-error:{error}"),
             _ => {
-                plan.metadata.insert(path.clone(), metadata);
+                plan.metadata.insert(path.clone(), m);
                 plan.removals.push(path);
                 return Ok(());
             }
