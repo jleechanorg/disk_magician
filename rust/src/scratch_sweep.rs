@@ -106,11 +106,7 @@ fn run_root(options: &Options) -> io::Result<(Value, bool)> {
     };
     job_receipt::publish_terminal(
         &state,
-        if options.system_tmp {
-            "tmp_sweep"
-        } else {
-            "scratch_sweep"
-        },
+        ["scratch_sweep", "tmp_sweep"][usize::from(options.system_tmp)],
         started,
         completion,
         precondition,
@@ -190,11 +186,9 @@ fn sweep(
             checkpoint.as_deref(),
         )?
     };
-    let tag = if root == scratch_lease::temp_path()? {
-        ""
-    } else {
-        "-user"
-    };
+    let tag = (root != scratch_lease::temp_path()?)
+        .then_some("-user")
+        .unwrap_or_default();
     let cursor = (options.clean && options.system_tmp && options.paths.is_empty())
         .then(|| state.join(format!("tmp-cursor{tag}.json")));
     if let Some(path) = &cursor {
@@ -210,9 +204,7 @@ fn sweep(
     }
     let one = !options.paths.is_empty();
     let qualification = qualify_queue(&paths, &root, cutoff, scan_options, options.limit, one)?;
-    let checked = qualification
-        .as_ref()
-        .map_or(0, |report| report.entries.len());
+    let checked = qualification.as_ref().map_or(0, |r| r.entries.len());
     let unchecked = paths.len() - checked;
     if let Some(path) = cursor.filter(|_| checked > 0) {
         preview::write_checkpoint(
@@ -283,22 +275,12 @@ fn sweep(
         true,
         None,
     )?;
-    advance_queue(
-        checkpoint.as_deref(),
-        &paths,
-        checked,
-        applied
-            .pending_paths
-            .iter()
-            .map(|relative| root.join(relative)),
-    )?;
+    let retry = applied.pending_paths.iter().map(|path| root.join(path));
+    advance_queue(checkpoint.as_deref(), &paths, checked, retry)?;
     result["status"] = json!(&applied.status);
     result["attempt"] = json!(attempt);
-    result["removed"] = json!(applied
-        .receipts
-        .iter()
-        .filter(|row| row.result == "removed")
-        .count());
+    let removed = applied.receipts.iter().filter(|r| r.result == "removed");
+    result["removed"] = json!(removed.count());
     result["apply"] = serde_json::to_value(&applied)?;
     result["volume_used_delta_bytes"] = json!(applied
         .used_before_bytes
@@ -526,10 +508,8 @@ pub fn prune_queue(root: &Path, device: u64, paths: &mut Vec<PathBuf>, holds: &m
         let dir = path.parent().unwrap_or(root);
         let verdict = *(verdicts.entry(dir.to_path_buf()))
             .or_insert_with(|| preview::check_verdict_path(root, dir, device));
-        let reason = verdict.filter(|reason| !reason.starts_with("deferred:"));
-        reason
-            .inspect(|r| *holds.entry(r).or_default() += 1)
-            .is_none()
+        let held = verdict.filter(|reason| !reason.starts_with("deferred:"));
+        held.map(|r| *holds.entry(r).or_default() += 1).is_none()
     });
 }
 
