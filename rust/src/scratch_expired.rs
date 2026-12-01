@@ -869,7 +869,11 @@ fn judge(
     obs: Observation,
 ) -> io::Result<()> {
     let (t, metadata) = (&obs.tally, obs.newest.max(obs.newest_file)); // age: file mtime
-    let stale = obs.complete && [metadata, t.content][usize::from(t.files[0] > 0)] < run.cutoff;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let now = now.map_or(0, |d| d.as_nanos() as i64); // future times would mask changes
+    let stale = obs.complete
+        && metadata <= now
+        && [metadata, t.content][usize::from(t.files[0] > 0)] < run.cutoff;
     let held = protection(run, known, &path, &obs, &[&path], stale)?;
     let reason = match held {
         Some((reason, true)) => format!("kept:protected-subtree:{reason}"),
@@ -1325,8 +1329,8 @@ fn stage_unit(
         alts,
         blind,
     };
-    let planned = plan.metadata.get(path); // unchanged since an eligible plan: still stale
-    let stale = seen.complete && planned.is_some_and(|&m| seen.newest.max(seen.newest_file) <= m);
+    let (newest, planned) = (seen.newest.max(seen.newest_file), plan.metadata.get(path));
+    let stale = seen.complete && planned.map_or(newest < run.cutoff, |&m| newest <= m);
     let prot = protection(run, &known, path, &seen, &[path], true)?;
     if let Some(why) = match prot.as_ref().map(|(r, _)| r.as_str()) {
         Some(r) if incomplete_reason(r) => Some(format!("deferred:{r}")),

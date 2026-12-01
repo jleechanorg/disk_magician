@@ -4578,3 +4578,71 @@ fn expired_recovery_restores_a_downtime_write_with_old_mtime() {
     );
     assert!(rows(&fx).is_empty());
 }
+
+fn future_dated_unit(fx: &Fx) -> i64 {
+    fx.file("u/old");
+    fs::create_dir(fx.root.join("u/later")).unwrap();
+    set_mtime(&fx.root.join("u/later"), now_ns() + 86_400_000_000_000);
+    age()
+}
+
+#[test]
+fn expired_future_dated_dir_with_write_after_plan_is_preserved() {
+    let fx = Fx::new("future-dir-after-plan");
+    let run = clean_run(&fx, future_dated_unit(&fx));
+    let planned = plan(&run).unwrap();
+    fs::write(fx.root.join("u/fresh"), b"new").unwrap();
+    apply(&run, &planned).unwrap();
+    assert_eq!(fs::read(fx.root.join("u/fresh")).unwrap(), b"new");
+    assert!(rows(&fx).is_empty());
+}
+
+#[test]
+fn expired_future_dated_dir_with_write_after_staging_is_preserved() {
+    let fx = Fx::new("future-dir-after-stage");
+    let mut run = clean_run(&fx, future_dated_unit(&fx));
+    run.hooks.after_stage = Box::new(|_, item| fs::write(item.join("fresh"), b"new").unwrap());
+    sweep(&run).unwrap();
+    // Never staged (so no write lands) or restored with the write: either way kept.
+    assert!(fx.root.join("u/old").exists());
+    let fresh = fx.root.join("u/fresh");
+    assert!(!fresh.exists() || fs::read(&fresh).unwrap() == b"new");
+    assert!(rows(&fx).is_empty());
+}
+
+#[test]
+fn expired_future_dated_dir_with_write_during_recovery_is_preserved() {
+    let fx = Fx::new("future-dir-recovery");
+    let cutoff = future_dated_unit(&fx);
+    let mut run = clean_run(&fx, cutoff);
+    run.hooks.crash = Box::new(|point| point == "staged");
+    let _ = sweep(&run);
+    let dir = fx.root.join(".diskm-expired");
+    let mut fresh = fx.root.join("u/fresh");
+    for entry in fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(nonce) = name.strip_suffix(".intent") {
+            // Interrupted mid-deletion, as finish() leaves it, by a now-dead process.
+            let mut intent: Intent =
+                serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
+            intent.state = "deleting".into();
+            fs::write(entry.path(), serde_json::to_vec(&intent).unwrap()).unwrap();
+            let dead = nonce.replacen(
+                &format!("{}-", std::process::id()),
+                &format!("{}-", dead_pid()),
+                1,
+            );
+            fs::rename(dir.join(nonce), dir.join(&dead)).unwrap();
+            fs::rename(entry.path(), dir.join(format!("{dead}.intent"))).unwrap();
+            fresh = dir.join(dead).join("item/fresh");
+        }
+    }
+    fs::write(&fresh, b"new").unwrap();
+    sweep(&clean_run(&fx, cutoff)).unwrap();
+    assert_eq!(fs::read(fx.root.join("u/fresh")).unwrap(), b"new");
+    assert!(rows(&fx).is_empty());
+}
