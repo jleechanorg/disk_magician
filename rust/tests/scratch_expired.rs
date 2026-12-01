@@ -4456,3 +4456,54 @@ fn fully_readable_run_reports_no_unreadable_sources() {
     let plain = unit(&report, &fx.root.join("plain"));
     assert_eq!(plain["unreadable_sources"], serde_json::json!([]));
 }
+
+#[test]
+fn mirrors_and_worldarchitect_unknown_are_umbrellas_judged_per_child() {
+    let fx = Fx::new("umbrella-mirrors");
+    fx.file("mirrors/stale-id/payload");
+    init(&fx.root.join("mirrors/guarded-id/sub/repo"));
+    fx.file("worldarchitect.ai/unknown/stale-x/payload");
+    init(&fx.root.join("worldarchitect.ai/unknown/guarded-x/sub/repo"));
+    let cutoff = age();
+    fx.file("mirrors/fresh-id/recent");
+    fx.file("worldarchitect.ai/unknown/fresh-x/recent");
+
+    let run = clean_run(&fx, cutoff);
+    let planned = plan(&run).unwrap();
+    for (unit, why) in [
+        ("mirrors/fresh-id", "kept:fresh"),
+        ("worldarchitect.ai/unknown/fresh-x", "kept:fresh"),
+        ("mirrors/guarded-id", "kept:protected-descendant"),
+        (
+            "worldarchitect.ai/unknown/guarded-x",
+            "kept:protected-descendant",
+        ),
+    ] {
+        assert!(
+            kept(&planned, &fx.root.join(unit))
+                .unwrap()
+                .starts_with(why),
+            "{unit}"
+        );
+    }
+    let report = apply(&run, &planned).unwrap();
+    let mut removed: Vec<PathBuf> = report.removed.iter().map(|(p, _)| p.clone()).collect();
+    removed.sort();
+    assert_eq!(
+        removed,
+        vec![
+            fx.root.join("mirrors/stale-id"),
+            fx.root.join("worldarchitect.ai/unknown/stale-x"),
+        ]
+    );
+    assert!(fx.root.join("mirrors/fresh-id/recent").exists());
+    assert!(fx.root.join("mirrors/guarded-id/sub/repo/.git").exists());
+    assert!(fx
+        .root
+        .join("worldarchitect.ai/unknown/fresh-x/recent")
+        .exists());
+    assert!(fx
+        .root
+        .join("worldarchitect.ai/unknown/guarded-x/sub/repo/.git")
+        .exists());
+}
