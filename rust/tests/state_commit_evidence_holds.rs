@@ -180,6 +180,7 @@ fn one_request(_: &str) -> io::Result<Fetched> {
         requests: vec![PullRequest {
             url: "https://pr/9".into(),
             texts: vec!["evidence at /tmp/held/file.txt".into()],
+            updated_at: None,
         }],
         partitions: Vec::new(),
     })
@@ -297,4 +298,48 @@ fn a_manual_hold_written_during_the_fetch_survives() {
         "operator note"
     );
     assert!(holds.contains_key(Path::new("/private/tmp/held/file.txt")));
+}
+
+fn stale_and_recent_requests(_: &str) -> io::Result<Fetched> {
+    let now = std::time::SystemTime::now();
+    let floor = std::time::Duration::from_secs(
+        u64::from(diskm_shadow::time_windows::resolved_content_floor_hours()) * 3600,
+    );
+    let recent = evidence_holds::cutoff_iso_at(now + floor)?;
+    let stale = evidence_holds::cutoff_iso_at(now - std::time::Duration::from_secs(60))?;
+    Ok(Fetched {
+        requests: vec![
+            PullRequest {
+                url: "https://pr/stale".into(),
+                texts: vec!["stale evidence at /tmp/stale-pr/file.txt".into()],
+                updated_at: Some(stale),
+            },
+            PullRequest {
+                url: "https://pr/recent".into(),
+                texts: vec!["recent evidence at /tmp/recent-pr/file.txt".into()],
+                updated_at: Some(recent),
+            },
+        ],
+        partitions: Vec::new(),
+    })
+}
+
+#[test]
+fn refresh_skips_stale_open_prs_and_keeps_recent_open_prs() {
+    let root = temp("stale-pr-filter");
+    let state = root.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let (out, code) =
+        evidence_holds::refresh(Some(&state), "q", &roots(), stale_and_recent_requests).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(out["result"]["pull_requests"], 1);
+    let holds: Holds =
+        serde_json::from_slice(&fs::read(state.join("evidence-holds.json")).unwrap()).unwrap();
+    assert!(!holds.contains_key(Path::new("/private/tmp/stale-pr/file.txt")));
+    assert_eq!(
+        holds
+            .get(Path::new("/private/tmp/recent-pr/file.txt"))
+            .map(String::as_str),
+        Some("auto:https://pr/recent")
+    );
 }

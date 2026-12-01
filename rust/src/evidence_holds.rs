@@ -25,6 +25,7 @@ pub type Holds = BTreeMap<PathBuf, String>;
 pub struct PullRequest {
     pub url: String,
     pub texts: Vec<String>,
+    pub updated_at: Option<String>,
 }
 
 /// Pull requests plus one record per verified search partition.
@@ -132,7 +133,7 @@ fn graphql(query: &str, variables: &[(&str, &str)]) -> io::Result<Value> {
     Ok(value)
 }
 
-const SEARCH: &str = "query($q: String!, $after: String) { search(query: $q, type: ISSUE, first: 50, after: $after) { issueCount pageInfo { hasNextPage endCursor } nodes { ... on PullRequest { id url body comments(first: 100) { pageInfo { hasNextPage endCursor } nodes { body } } } } } }";
+const SEARCH: &str = "query($q: String!, $after: String) { search(query: $q, type: ISSUE, first: 50, after: $after) { issueCount pageInfo { hasNextPage endCursor } nodes { ... on PullRequest { id url updatedAt body comments(first: 100) { pageInfo { hasNextPage endCursor } nodes { body } } } } } }";
 const COMMENTS: &str = "query($id: ID!, $after: String) { node(id: $id) { ... on PullRequest { comments(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { body } } } } }";
 
 fn page(connection: &Value) -> io::Result<(Vec<Value>, Option<String>)> {
@@ -177,12 +178,31 @@ fn civil(days: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+/// RFC3339 UTC timestamp for `now - resolved_content_floor_hours()`.
+pub fn cutoff_iso_at(now: SystemTime) -> io::Result<String> {
+    let floor = u64::from(crate::time_windows::resolved_content_floor_hours()) * 3600;
+    let secs = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs()
+        .saturating_sub(floor);
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    Ok(format!(
+        "{}T{:02}:{:02}:{:02}Z",
+        civil(days),
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    ))
+}
+
 /// Every open pull request whose creation date falls in `from..=to` (days
 /// since the epoch). GitHub search returns at most 1,000 results, so a larger
 /// range is split in half until each part fits; a single day over the limit
 /// holds the refresh.
 fn fetch_range(
     query: &str,
+    cutoff: &str,
     from: i64,
     to: i64,
     requests: &mut Vec<PullRequest>,
@@ -206,11 +226,18 @@ fn fetch_range(
                 return Err(io::Error::other("one day exceeds GitHub's search limit"));
             }
             let middle = from + (to - from) / 2;
-            fetch_range(query, from, middle, requests, partitions)?;
-            return fetch_range(query, middle + 1, to, requests, partitions);
+            fetch_range(query, cutoff, from, middle, requests, partitions)?;
+            return fetch_range(query, cutoff, middle + 1, to, requests, partitions);
         }
         let (nodes, next) = page(search)?;
         for node in nodes.iter().filter(|node| node["url"].is_string()) {
+            fetched += 1;
+            let updated_at = node["updatedAt"]
+                .as_str()
+                .ok_or_else(|| io::Error::other("missing updatedAt"))?;
+            if updated_at < cutoff {
+                continue;
+            }
             let mut texts = vec![node["body"].as_str().unwrap_or_default().to_owned()];
             let (comments, mut cursor) = page(&node["comments"])?;
             texts.extend(bodies(&comments));
@@ -231,8 +258,8 @@ fn fetch_range(
             requests.push(PullRequest {
                 url: node["url"].as_str().unwrap_or_default().to_owned(),
                 texts,
+                updated_at: Some(updated_at.to_owned()),
             });
-            fetched += 1;
         }
         match next {
             Some(cursor) => after = Some(cursor),
@@ -250,9 +277,16 @@ fn fetch_range(
     }
 }
 
-/// Every open pull request for `query`, paginated through `gh api graphql`.
+/// Active open pull requests for `query` updated within `CONTENT_FLOOR_HOURS`.
 pub fn fetch_github(query: &str) -> io::Result<Fetched> {
-    let today = SystemTime::now()
+    let now = SystemTime::now();
+    let cutoff = cutoff_iso_at(now)?;
+    let scoped = if query.contains("updated:") {
+        query.to_owned()
+    } else {
+        format!("{query} updated:>={cutoff}")
+    };
+    let today = now
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(io::Error::other)?
         .as_secs() as i64
@@ -260,7 +294,14 @@ pub fn fetch_github(query: &str) -> io::Result<Fetched> {
     // GitHub launched in 2008; nothing can be older than 2008-01-01.
     let mut requests = Vec::new();
     let mut partitions = Vec::new();
-    fetch_range(query, 13_879, today + 1, &mut requests, &mut partitions)?;
+    fetch_range(
+        &scoped,
+        &cutoff,
+        13_879,
+        today + 1,
+        &mut requests,
+        &mut partitions,
+    )?;
     Ok(Fetched {
         requests,
         partitions,
@@ -337,8 +378,18 @@ pub fn refresh(
         return hold("existing_holds_unreadable");
     };
     let existing = existing.unwrap_or_default();
+    let cutoff = cutoff_iso_at(started)?;
     let mut fresh = BTreeMap::new();
+    let mut active_prs = 0usize;
     for request in &requests {
+        if request
+            .updated_at
+            .as_deref()
+            .is_some_and(|updated| updated < cutoff.as_str())
+        {
+            continue;
+        }
+        active_prs += 1;
         for text in &request.texts {
             for found in extract(text, roots) {
                 fresh.entry(found).or_insert_with(|| request.url.clone());
@@ -351,7 +402,7 @@ pub fn refresh(
         .values()
         .filter(|value| !value.starts_with(AUTO))
         .count();
-    let result = json!({"status": "refreshed", "pull_requests": requests.len(), "automatic": merged.len() - manual, "manual": manual, "path": path, "partitions": partitions});
+    let result = json!({"status": "refreshed", "pull_requests": active_prs, "automatic": merged.len() - manual, "manual": manual, "path": path, "partitions": partitions});
     let receipt = job_receipt::publish_terminal(
         &state,
         "evidence-holds",

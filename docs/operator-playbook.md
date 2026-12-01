@@ -544,29 +544,31 @@ children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
   ancestors.
 - **Protected descendants.** A protected descendant blocks removal of every
   ancestor up to the Scratch root and is an opaque, indivisible subtree: any
-  top-level `evidence/` tree of the Scratch root (a directory merely named
-  `evidence` deeper inside a candidate, such as a repository's tracked
-  `docs/evidence`, protects nothing), any path equal to, inside or containing an
-  `evidence-holds.json` entry, evidence runs, runs whose lease owner is live or
-  unknown (any lease kind or completion state) or unreadable, and any Git
-  repository whose commits are not independently proven recoverable (every
-  remote an independent hosted remote, live `git ls-remote` tips, no unpushed
-  commits or stash; linked worktrees and repositories with external worktrees
-  or alternates are always protected). Each candidate is judged **whole**: a
-  candidate with fresh content, or containing a protected descendant, is kept
-  whole, and its stale children are never removed beside it. This is the
-  protection for active workspaces.
+  path equal to, inside or containing an `evidence-holds.json` entry (active
+  open PRs updated within `CONTENT_FLOOR_HOURS`, plus manual holds), and runs
+  whose lease owner is live, unknown, or unreadable. Scratch `evidence/` trees
+  and `--kind evidence` runs expire on the same `CONTENT_FLOOR_HOURS` floor
+  unless actively held in `evidence-holds.json`. Unreadable paths defer only
+  their own candidate (`deferred:incomplete`) and never blind unrelated
+  candidates. Each candidate is judged **whole**: a candidate with fresh
+  content, or containing a protected descendant, is kept whole, and its stale
+  children are never removed beside it. This is the protection for active
+  workspaces.
 - Removal is staged (`<root>/.diskm-expired/`), rechecked on the staged tree
-  (open files, holds, Git proof, newest content) and restored on any doubt;
-  interrupted stages are recovered at the next run. Dirty working-tree edits in
-  an otherwise unheld candidate are disposable (see `AGENTS.md`).
+  (open files, holds, active lease, newest content) and restored on any doubt;
+  interrupted stages are recovered at the next run. Before deleting a verified
+  staged unit, any repository inside it with unpushed commits on `HEAD` gets a
+  best-effort push (existing non-`main`/`master` branch, else
+  `refs/heads/diskm-archive/<unit>-<short-sha>`) whose failure never aborts
+  deletion. Dirty working-tree edits in an otherwise unheld candidate are
+  disposable (see `AGENTS.md`).
 - The native cleaner reads no machine-local safety config; protection is the
   verified registered-root scope plus the holds above.
-- **Accepted residual risks** (operator, 2026-11-22): (a) a repository outside
-  Scratch that borrows objects from a Scratch clone (`git clone --shared` or
-  manual alternates) and needs objects no longer reachable from that clone's
-  refs or reflog; (b) a public-address remote that itself borrows objects from
-  the clone. The job cannot enumerate borrowers outside Scratch.
+- **Accepted residual risks** (operator, 2026-11-22, updated 2026-12-01):
+  (a) a repository outside Scratch or inside an unreadable directory that
+  borrows objects from a Scratch clone (`git clone --shared` or manual
+  alternates); (b) a best-effort remote push that fails or is offline before
+  deletion.
 
 ### The measurement rule — measure every file, 100 MiB stop floor (hard)
 
