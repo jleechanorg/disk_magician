@@ -15,10 +15,10 @@ use std::process::{Command, ExitCode};
 use std::time::{Duration, SystemTime};
 
 pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
-    let cmd = args.first()?.to_str()?;
-    if !matches!(cmd, "worktree-slim" | "worktree-archive") {
-        return None;
-    }
+    let cmd = args
+        .first()?
+        .to_str()
+        .filter(|c| matches!(*c, "worktree-slim" | "worktree-archive"))?;
     Some(match run(cmd, &args[1..]) {
         Ok(rep) => {
             println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
@@ -42,33 +42,32 @@ fn bad(m: &str) -> io::Error {
 fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
     let (mut roots, mut excl, mut clean, mut push) = (Vec::new(), Vec::new(), false, false);
     let (mut cfg, mut state_dir, mut sfx, mut days) = (None, None, None, WORKTREE_FLOOR_DAYS);
-    let mut i = 0;
-    while i < args.len() {
-        let s = args[i].to_str().ok_or_else(|| bad("non-UTF-8 arg"))?;
-        let val = |idx: &mut usize| -> io::Result<String> {
-            *idx += 1;
-            args.get(*idx)
-                .and_then(|v| v.to_str())
-                .filter(|v| !v.is_empty())
-                .map(str::to_owned)
-                .ok_or_else(|| bad(s))
-        };
+    let mut it = args.iter();
+    let val = |it: &mut std::slice::Iter<'_, OsString>, f: &str| -> io::Result<String> {
+        it.next()
+            .and_then(|v| v.to_str())
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| bad(f))
+    };
+    while let Some(a) = it.next() {
+        let s = a.to_str().ok_or_else(|| bad("non-UTF-8 arg"))?;
         match s {
-            "--root" => roots.push(PathBuf::from(val(&mut i)?)),
-            "--state-dir" => state_dir = Some(PathBuf::from(val(&mut i)?)),
+            "--root" => roots.push(PathBuf::from(val(&mut it, s)?)),
+            "--state-dir" => state_dir = Some(PathBuf::from(val(&mut it, s)?)),
             "--clean" => clean = true,
-            "--config" if cmd == "worktree-slim" => cfg = Some(PathBuf::from(val(&mut i)?)),
-            "--exclude" if cmd == "worktree-slim" => excl.push(norm_rel(&val(&mut i)?)?),
+            "--config" if cmd == "worktree-slim" => cfg = Some(PathBuf::from(val(&mut it, s)?)),
+            "--exclude" if cmd == "worktree-slim" => excl.push(norm_rel(&val(&mut it, s)?)?),
             "--push-only" if cmd == "worktree-archive" => push = true,
             "--min-days" if cmd == "worktree-archive" => {
-                days = val(&mut i)?
+                days = val(&mut it, s)?
                     .parse()
                     .ok()
                     .filter(|n| *n > 0)
                     .ok_or_else(|| bad("bad --min-days"))?
             }
             "--archive-suffix" if cmd == "worktree-archive" => {
-                let v = val(&mut i)?;
+                let v = val(&mut it, s)?;
                 if v.starts_with('-')
                     || v.contains("..")
                     || v.contains(':')
@@ -80,7 +79,6 @@ fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
             }
             _ => return Err(bad(s)),
         }
-        i += 1;
     }
     if push && clean {
         return Err(bad("--push-only conflicts with --clean"));
@@ -133,14 +131,12 @@ fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
 
 fn norm_rel(raw: &str) -> io::Result<String> {
     let c = raw.trim_end_matches('/');
-    if raw.starts_with('/')
-        || c.is_empty()
-        || c.contains('\0')
-        || c.split('/').any(|p| p.is_empty() || p == "." || p == "..")
-    {
-        return Err(bad("invalid exclude"));
-    }
-    Ok(c.to_owned())
+    (!raw.starts_with('/')
+        && !c.is_empty()
+        && !c.contains('\0')
+        && !c.split('/').any(|p| matches!(p, "" | "." | "..")))
+    .then(|| c.to_owned())
+    .ok_or_else(|| bad("invalid exclude"))
 }
 
 fn discover(roots: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
@@ -155,10 +151,7 @@ fn discover(roots: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let Ok(rd) = fs::read_dir(d) else {
-            return Ok(());
-        };
-        for e in rd {
+        for e in fs::read_dir(d).into_iter().flatten() {
             let e = e?;
             let p = e.path();
             if e.file_name() != ".git"
@@ -187,67 +180,52 @@ fn discover(roots: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
 }
 
 fn git_out(d: &Path, a: &[&str]) -> Option<String> {
-    let (st, out, _) = run_capture(
-        Command::new("git").arg("-C").arg(d).args(a),
-        None,
-        GIT_REMOTE_PROBE_TIMEOUT,
-    )
-    .ok()?;
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(d).args(a);
+    let (st, out, _) = run_capture(&mut cmd, None, GIT_REMOTE_PROBE_TIMEOUT).ok()?;
     st.success()
         .then(|| String::from_utf8_lossy(&out).into_owned())
 }
 
 fn bytes_at(p: &Path) -> u64 {
-    let Ok(m) = fs::symlink_metadata(p) else {
-        return 0;
-    };
-    if m.is_file() {
-        m.len()
-    } else if m.is_dir() {
-        fs::read_dir(p)
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.is_file() => m.len(),
+        Ok(m) if m.is_dir() => fs::read_dir(p)
             .into_iter()
             .flatten()
             .flatten()
             .map(|e| bytes_at(&e.path()))
-            .sum()
-    } else {
-        0
+            .sum(),
+        _ => 0,
     }
 }
 
 fn load_cfg(explicit: Option<&Path>) -> io::Result<BTreeMap<String, Vec<String>>> {
-    let fb = std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join(".config/disk-magician/config.json"));
-    let Some(p) = explicit
-        .map(Path::to_path_buf)
-        .or_else(|| fb.filter(|x| x.exists()))
-        .or_else(|| {
-            Path::new("config.json.template")
-                .exists()
-                .then(|| PathBuf::from("config.json.template"))
-        })
-    else {
-        return Ok(BTreeMap::new());
+    let parse = |b: &[u8]| -> io::Result<BTreeMap<String, Vec<String>>> {
+        serde_json::from_slice::<Value>(b)
+            .map_err(io::Error::other)?
+            .get("worktree_sparse_excludes")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .map(|(k, v)| {
+                let a = v.as_array().into_iter().flatten().filter_map(Value::as_str);
+                Ok((k.clone(), a.map(norm_rel).collect::<io::Result<Vec<_>>>()?))
+            })
+            .collect()
     };
-    let val: Value = serde_json::from_slice(&fs::read(p)?).map_err(io::Error::other)?;
-    let mut map = BTreeMap::new();
-    for (k, v) in val
-        .get("worktree_sparse_excludes")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-    {
-        map.insert(
-            k.clone(),
-            v.as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(norm_rel)
-                .collect::<io::Result<Vec<_>>>()?,
-        );
+    let home_cfg = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".config/disk-magician/config.json"));
+    let path = explicit
+        .map(Path::to_path_buf)
+        .or_else(|| home_cfg.filter(|x| x.exists()));
+    if let Some(p) = path {
+        let map = parse(&fs::read(p)?)?;
+        if explicit.is_some() || !map.is_empty() {
+            return Ok(map);
+        }
     }
-    Ok(map)
+    parse(include_bytes!("../../config.json.template"))
 }
 
 fn slim_one(
@@ -269,48 +247,42 @@ fn slim_one(
     let ex = if !cli.is_empty() {
         cli.to_vec()
     } else {
-        let k1 = wt
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str());
-        k1.and_then(|k| cfg.get(k))
+        wt.parent()
+            .and_then(Path::file_name)
+            .and_then(OsStr::to_str)
+            .and_then(|k| cfg.get(k))
             .cloned()
             .or_else(|| {
                 let c = git_out(wt, &["rev-parse", "--git-common-dir"])?;
-                let p = Path::new(c.trim());
-                fs::canonicalize(if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    wt.join(p)
-                })
-                .ok()?
-                .parent()?
-                .file_name()?
-                .to_str()
-                .and_then(|k| cfg.get(k))
-                .cloned()
+                fs::canonicalize(wt.join(c.trim()))
+                    .ok()?
+                    .parent()?
+                    .file_name()?
+                    .to_str()
+                    .and_then(|k| cfg.get(k))
+                    .cloned()
             })
             .unwrap_or_default()
     };
     if ex.is_empty() {
         return Err("no_excludes");
     }
-    let before: u64 = ex.iter().map(|d| bytes_at(&wt.join(d))).sum();
+    let ex_bytes = || -> u64 { ex.iter().map(|d| bytes_at(&wt.join(d))).sum() };
+    let before = ex_bytes();
     if !clean {
         return Ok(
             json!({"path": wt, "status": "candidate", "reason": null, "excludes": ex, "apparent_delta_bytes": before}),
         );
     }
-    let mut args = vec!["sparse-checkout", "set", "--no-cone", "/*"]
+    let mut args: Vec<String> = ["sparse-checkout", "set", "--no-cone", "/*"]
         .into_iter()
         .map(str::to_owned)
-        .collect::<Vec<_>>();
+        .collect();
     args.extend(ex.iter().map(|d| format!("!/{d}/")));
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    git_out(wt, &refs).ok_or("sparse_checkout_failed")?;
-    let after: u64 = ex.iter().map(|d| bytes_at(&wt.join(d))).sum();
+    git_out(wt, &args.iter().map(String::as_str).collect::<Vec<_>>())
+        .ok_or("sparse_checkout_failed")?;
     Ok(
-        json!({"path": wt, "status": "slimmed", "reason": null, "excludes": ex, "apparent_delta_bytes": before.saturating_sub(after)}),
+        json!({"path": wt, "status": "slimmed", "reason": null, "excludes": ex, "apparent_delta_bytes": before.saturating_sub(ex_bytes())}),
     )
 }
 
@@ -330,9 +302,6 @@ fn archive_one(
     {
         return Err("ao_owned");
     }
-    if !matches!(live_cwd_in(&canon), Ok(false)) || !matches!(open_paths(&canon), Ok(false)) {
-        return Err("open_files");
-    }
     let held = holds.as_ref().map_or(true, |o| {
         o.as_ref().is_some_and(|m| {
             m.keys().any(|k| {
@@ -347,7 +316,7 @@ fn archive_one(
     });
     let ok_lease = |p: &Path| {
         matches!(
-            legacy_lease(p, None, true),
+            legacy_lease(p, None, false),
             Ok(None | Some(LegacyLease::Worktree { owner_live: false }))
         )
     };
@@ -372,6 +341,9 @@ fn archive_one(
         return Err("dirty");
     }
     scan_tree(wt, cut)?;
+    if !matches!(live_cwd_in(&canon), Ok(false)) || !matches!(open_paths(&canon), Ok(false)) {
+        return Err("open_files");
+    }
     if mode == 0 {
         return Ok(json!({"path": wt, "status": "candidate", "reason": null}));
     }
@@ -380,7 +352,7 @@ fn archive_one(
     }
     let name = wt
         .file_name()
-        .and_then(|n| n.to_str())
+        .and_then(OsStr::to_str)
         .ok_or("invalid_name")?;
     let tgt = sfx.map_or_else(|| name.to_owned(), |x| format!("{name}-{x}"));
     let rref = format!("refs/heads/archive/{tgt}");
@@ -405,23 +377,20 @@ fn archive_one(
     if mode == 1 {
         return Ok(json!({"path": wt, "status": "pushed", "reason": null, "ref": rref}));
     }
-    git_out(
-        &main.ok_or("remove_failed")?,
-        &["worktree", "remove", "--", &s],
-    )
-    .ok_or("remove_failed")?;
+    let m = main.ok_or("remove_failed")?;
+    git_out(&m, &["worktree", "remove", "--", &s]).ok_or("remove_failed")?;
     if let (Ok(log), Ok(ts)) = (
         deletion_log_path(),
         job_receipt::timestamp(SystemTime::now()),
     ) {
-        let mut row = Some((
-            log,
-            format!(
-                "{ts}\tdiskm\tworktree_remove\t0\t{}\t{rref}\n",
-                s.replace(['\t', '\r', '\n'], " ")
-            ),
-        ));
-        let _ = flush_audit(&mut row, false);
+        let cs = s.replace(['\t', '\r', '\n'], " ");
+        let _ = flush_audit(
+            &mut Some((
+                log,
+                format!("{ts}\tdiskm\tworktree_remove\t0\t{cs}\t{rref}\n"),
+            )),
+            false,
+        );
     }
     Ok(json!({"path": wt, "status": "archived", "reason": null, "ref": rref}))
 }
@@ -435,11 +404,30 @@ fn scan_tree(wt: &Path, cut: SystemTime) -> Result<(), &'static str> {
             if d == wt && nm == ".git" {
                 continue;
             }
+            let p = e.path();
             let n = nm.to_string_lossy();
-            if n == ".env" || n.starts_with(".env.") {
+            let safe_tpl = [
+                ".env.test",
+                ".env.schema",
+                ".example",
+                ".sample",
+                ".template",
+                ".dist",
+            ]
+            .iter()
+            .any(|s| n.ends_with(s));
+            if (n == ".env" || n.starts_with(".env."))
+                && !safe_tpl
+                && !p
+                    .strip_prefix(wt)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .is_some_and(|r| {
+                        git_out(wt, &["ls-files", "--error-unmatch", "--", r]).is_some()
+                    })
+            {
                 return Err("secret_env");
             }
-            let p = e.path();
             let m = fs::symlink_metadata(&p).map_err(|_| "too_recent")?;
             if m.is_dir() && !m.file_type().is_symlink() {
                 st.push(p);
