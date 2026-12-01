@@ -4712,6 +4712,20 @@ fn expired_future_dated_dir_with_write_during_recovery_is_preserved() {
 #[test]
 fn expired_hardlink_rewritten_mid_walk_is_kept() {
     let fx = Fx::new("hardlink-mid-walk");
+    let probe = fx.root.join("atime-probe");
+    fs::create_dir(&probe).unwrap();
+    set_mtime(&probe, now_ns() - 10_000_000_000);
+    let at = |p: &Path| {
+        fs::metadata(p)
+            .map(|m| (m.atime(), m.atime_nsec()))
+            .unwrap()
+    };
+    let before = at(&probe);
+    fs::read_dir(&probe).unwrap().for_each(drop);
+    if at(&probe) == before {
+        return; // directory reads leave no atime (noatime, APFS): no sync point
+    }
+    fs::remove_dir(&probe).unwrap();
     let u = fx.root.join("u");
     fs::create_dir(&u).unwrap();
     // Names whose directory order puts the slow subdirectory between the links.
@@ -4749,13 +4763,8 @@ fn expired_hardlink_rewritten_mid_walk_is_kept() {
     set_mtime(&q, cutoff - 10_000_000_000); // old atime: the walk's read_dir renews it
     let (old, link, dir) = (mtime_of(&a), a.clone(), q.clone());
     let writer = std::thread::spawn(move || {
-        let atime = |p: &Path| {
-            fs::metadata(p)
-                .map(|m| (m.atime(), m.atime_nsec()))
-                .unwrap()
-        };
-        let (before, until) = (atime(&dir), Instant::now() + Duration::from_secs(60));
-        while atime(&dir) == before {
+        let (before, until) = (at(&dir), Instant::now() + Duration::from_secs(60));
+        while at(&dir) == before {
             assert!(
                 Instant::now() < until,
                 "the walk never read the subdirectory"
