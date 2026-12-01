@@ -19,6 +19,8 @@ struct Discovery(
     #[serde(default)] Vec<PathBuf>,
 );
 
+pub type Holds = BTreeMap<&'static str, usize>;
+
 #[derive(Clone)]
 pub struct Options {
     pub clean: bool,
@@ -391,7 +393,7 @@ fn discover_temp(
     root: &Path,
     device: u64,
     cutoff: i64,
-    holds: &mut BTreeMap<&'static str, usize>,
+    holds: &mut Holds,
 ) -> io::Result<Vec<PathBuf>> {
     let mut old = Vec::new();
     for entry in fs::read_dir(root)? {
@@ -422,7 +424,7 @@ fn discover(
     device: u64,
     cutoff: i64,
     options: scan::ScanOptions,
-    holds: &mut BTreeMap<&'static str, usize>,
+    holds: &mut Holds,
     checkpoint: Option<&Path>,
 ) -> io::Result<(Vec<PathBuf>, bool, Vec<scan::ScanGap>)> {
     let runs = root.join("runs");
@@ -435,12 +437,14 @@ fn discover(
     };
     let mut previous = Vec::new();
     let mut report = if let Some(path) = checkpoint {
-        let saved =
+        let mut saved =
             preview::load_checkpoint::<Discovery>(path)?.filter(|saved| saved.0 == identity);
-        if let Some(Discovery(_, gaps, pending)) =
-            saved.as_ref().filter(|saved| !saved.2.is_empty())
-        {
-            return Ok((pending.clone(), gaps.is_empty(), gaps.clone()));
+        if let Some(saved) = saved.as_mut().filter(|saved| !saved.2.is_empty()) {
+            prune_queue(root, device, &mut saved.2, holds);
+            preview::write_checkpoint(path, &*saved)?;
+            if !saved.2.is_empty() {
+                return Ok((saved.2.clone(), saved.1.is_empty(), saved.1.clone()));
+            }
         }
         let deferred = saved.map(|saved| saved.1).unwrap_or_default();
         previous.clone_from(&deferred);
@@ -506,12 +510,27 @@ fn discover(
             Err(reason) => *holds.entry(reason).or_default() += 1,
         }
     }
+    prune_queue(root, device, &mut paths, holds);
     let budget = preview::CHECKPOINT_MAX_BYTES / 2;
     let truncated = bound_queue(&mut paths, &previous, &mut report.gaps, budget);
     if let Some(path) = checkpoint {
         preview::write_checkpoint(path, &(identity, &report.gaps, &paths))?;
     }
     Ok((paths, report.complete && !truncated, report.gaps))
+}
+
+/// Drops queued files whose directory is gone, a repository or otherwise kept.
+pub fn prune_queue(root: &Path, device: u64, paths: &mut Vec<PathBuf>, holds: &mut Holds) {
+    let mut verdicts = HashMap::new();
+    paths.retain(|path| {
+        let dir = path.parent().unwrap_or(root);
+        let verdict = *(verdicts.entry(dir.to_path_buf()))
+            .or_insert_with(|| preview::check_verdict_path(root, dir, device));
+        let reason = verdict.filter(|reason| !reason.starts_with("deferred:"));
+        reason
+            .inspect(|r| *holds.entry(r).or_default() += 1)
+            .is_none()
+    });
 }
 
 fn advance_queue(
