@@ -4386,7 +4386,10 @@ fn hidden_borrower_holds_lender(name: &str, link: fn(&Path, &Path, &Path)) {
     if fs::read_dir(&hidden).is_ok() {
         return;
     }
-    let run = git_run(&fx, age(), Some(bare.clone()));
+    fx.file("evidence/e");
+    let cutoff = age();
+    fx.file("fresh/f");
+    let run = git_run(&fx, cutoff, Some(bare.clone()));
     let planned = plan(&run).unwrap();
     assert!(!planned.removals.contains(&fx.root.join("lender")));
     assert!(
@@ -4407,7 +4410,13 @@ fn hidden_borrower_holds_lender(name: &str, link: fn(&Path, &Path, &Path)) {
             .any(|s| s.starts_with(hidden.to_str().unwrap())),
         "{sources}"
     );
-    let mut clean = git_run(&fx, age(), Some(bare));
+    // Units held for unrelated reasons do not blame the unreadable directory.
+    for other in ["fresh", "evidence"] {
+        let unrelated = &unit(&report, &fx.root.join(other))["unreadable_sources"];
+        assert!(unrelated.is_null(), "{other}: {report}");
+    }
+    assert_eq!(report["unreadable_sources"], sources, "{report}");
+    let mut clean = git_run(&fx, cutoff, Some(bare));
     clean.clean = true;
     let swept = apply(&clean, &plan(&clean).unwrap()).unwrap();
     assert!(swept.removed.is_empty(), "{:?}", swept.removed);
@@ -4454,7 +4463,7 @@ fn fully_readable_run_reports_no_unreadable_sources() {
     fx.file("plain/f");
     let report = units_of(&fx, age());
     let plain = unit(&report, &fx.root.join("plain"));
-    assert_eq!(plain["unreadable_sources"], serde_json::json!([]));
+    assert!(plain["unreadable_sources"].is_null(), "{report}");
 }
 
 #[test]
