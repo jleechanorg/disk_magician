@@ -13,7 +13,7 @@ use std::hash::{BuildHasher, BuildHasherDefault as Hashes, DefaultHasher};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use std::{collections::BTreeMap, fs, process::Command};
 
 /// What one complete walk of a unit saw.
@@ -243,13 +243,14 @@ fn run_lease(root: &Path, run: &Path, actual: &Path) -> Option<&'static str> {
     }
 }
 
-/// Injection points for tests (lease, open, after_stage, crash).
+/// Injection points for tests (lease, open, after_stage, crash, before_observe).
 #[allow(clippy::type_complexity)]
 pub struct Hooks {
     pub lease: Box<dyn Fn(&Path, &Path, &Path) -> Option<&'static str>>,
     pub open: Box<dyn Fn(&[&Path]) -> io::Result<bool>>,
     pub after_stage: Box<dyn Fn(&Path, &Path)>,
     pub crash: Box<dyn Fn(&str) -> bool>,
+    pub before_observe: Option<fn(&Path)>,
 }
 
 impl Default for Hooks {
@@ -259,6 +260,7 @@ impl Default for Hooks {
             open: Box::new(open_paths_any),
             after_stage: Box::new(|_, _| {}),
             crash: Box::new(|_| false),
+            before_observe: None,
         }
     }
 }
@@ -513,12 +515,26 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
         }
         found.retain(|path| run.paths.contains(path));
     }
-    let (device, deadline, cutoff) = (run.device, run.deadline, run.cutoff);
-    let observed =
-        crate::scan::parallel(&found, None, |path| observe(path, device, deadline, cutoff));
+    let (device, cutoff, before_observe) = (run.device, run.cutoff, run.hooks.before_observe);
+    let now = Instant::now();
+    let remaining = run.deadline.saturating_duration_since(now);
+    let observe_deadline = if remaining > Duration::from_secs(10) {
+        let evict_reserve = (remaining / 4).clamp(Duration::from_secs(5), Duration::from_secs(120));
+        now + remaining.saturating_sub(evict_reserve)
+    } else {
+        run.deadline
+    };
+    let observed = crate::scan::parallel(&found, None, |path| {
+        if let Some(hook) = before_observe {
+            hook(path);
+        }
+        observe(path, device, observe_deadline, cutoff)
+    });
+    let observe_timed_out = Instant::now() >= observe_deadline;
     let holds = read_holds(&run.holds)?;
     let mut unreadable_sources = Vec::new();
     let mut plan = Plan::default();
+    let mut removal_bytes = BTreeMap::new();
     for (path, seen) in found.into_iter().zip(observed) {
         unreadable_sources.extend(
             seen.gaps
@@ -527,9 +543,10 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
                 .cloned(),
         );
         let (t, removals) = (&seen.tally, plan.removals.len());
+        let bytes = t.bytes[0];
         let mut unit = json!({"path": path.to_string_lossy(), "newest_content_ns": t.content,
             "newest_metadata_ns": seen.newest.max(seen.newest_file), "files": t.files[0],
-            "old_files": t.files[1], "bytes": t.bytes[0], "old_bytes": t.bytes[1],
+            "old_files": t.files[1], "bytes": bytes, "old_bytes": t.bytes[1],
             "gaps": seen.gaps.iter().take(3).collect::<Vec<_>>()});
         if Instant::now() >= run.deadline {
             plan.kept.push((path, "deferred:incomplete".into()));
@@ -537,6 +554,11 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
             judge(run, &holds, &mut plan, path, seen)?;
         }
         let eligible = plan.removals.len() > removals;
+        if eligible {
+            if let Some(removed_path) = plan.removals.last() {
+                removal_bytes.insert(removed_path.clone(), bytes);
+            }
+        }
         unit["eligible_bytes"] = json!(unit["bytes"].as_u64().filter(|_| eligible).unwrap_or(0));
         let why = match plan.kept.last() {
             Some((_, why)) if !eligible => why.as_str(),
@@ -546,8 +568,12 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
         unit["disposition"] = json!(why);
         plan.units.push(unit);
     }
-    (plan.timed_out, plan.unreadable_sources) =
-        (Instant::now() >= run.deadline, unreadable_sources);
+    plan.removals
+        .sort_by(|a, b| removal_bytes[b].cmp(&removal_bytes[a]));
+    (plan.timed_out, plan.unreadable_sources) = (
+        observe_timed_out || Instant::now() >= run.deadline,
+        unreadable_sources,
+    );
     Ok(plan)
 }
 

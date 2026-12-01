@@ -3326,3 +3326,34 @@ fn expired_clean_skips_vanished_candidate_and_removes_siblings() {
         vec![(sweep_gone, "deferred:vanished".to_string())]
     );
 }
+
+#[test]
+fn deadline_on_slow_unit_still_evicts_clean_siblings_largest_first() {
+    let fx = Fx::new("deadline-streaming-evict");
+    fx.file("slow/payload");
+    fs::write(fx.file("small/payload"), vec![b's'; 128]).unwrap();
+    fs::write(fx.file("large/payload"), vec![b'l'; 8192]).unwrap();
+    let cutoff = age();
+    let mut run = clean_run(&fx, cutoff);
+    run.deadline = Instant::now() + Duration::from_secs(11);
+    run.hooks.before_observe = Some(|path| {
+        if path.file_name().is_some_and(|n| n == "slow") {
+            std::thread::sleep(Duration::from_millis(6200));
+        }
+    });
+    let report = sweep(&run).unwrap();
+    assert!(report.timed_out && !report.complete());
+    assert!(
+        report
+            .unreadable_sources
+            .iter()
+            .any(|s| s.ends_with(": deadline")),
+        "{:?}",
+        report.unreadable_sources
+    );
+    assert!(fx.root.join("slow").exists());
+    assert!(!fx.root.join("large").exists());
+    assert!(!fx.root.join("small").exists());
+    let removed: Vec<PathBuf> = report.removed.into_iter().map(|(p, _)| p).collect();
+    assert_eq!(removed, vec![fx.root.join("large"), fx.root.join("small")]);
+}
