@@ -4622,6 +4622,49 @@ fn expired_staged_write_restoring_old_mtime_restores() {
 }
 
 #[test]
+fn expired_staged_top_level_file_write_restoring_old_mtime_restores() {
+    let fx = Fx::new("restored-mtime-staged-file");
+    fx.file("f");
+    let cutoff = age();
+    let mut run = clean_run(&fx, cutoff);
+    run.hooks.after_stage = Box::new(|_, item| {
+        let old = mtime_of(item);
+        fs::write(item, b"rewritten").unwrap();
+        set_mtime(item, old);
+    });
+    let report = sweep(&run).unwrap();
+    assert_eq!(fs::read(fx.root.join("f")).unwrap(), b"rewritten");
+    assert_eq!(
+        report.deferred,
+        vec![(fx.root.join("f"), "deferred:restored:fresh-content".into())]
+    );
+    assert!(rows(&fx).is_empty());
+}
+
+#[test]
+fn expired_top_level_file_write_restoring_old_mtime_before_rename_defers() {
+    let fx = Fx::new("restored-mtime-before-rename");
+    let file = fx.file("f");
+    let cutoff = age();
+    let mut run = clean_run(&fx, cutoff);
+    let planned = plan(&run).unwrap();
+    assert_eq!(planned.removals, vec![file.clone()]);
+    let once = std::sync::atomic::AtomicBool::new(true);
+    run.hooks.open = Box::new(move |paths| {
+        if once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let old = mtime_of(paths[0]);
+            fs::write(paths[0], b"rewritten").unwrap();
+            set_mtime(paths[0], old);
+        }
+        Ok(false)
+    });
+    let report = apply(&run, &planned).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"rewritten");
+    assert_eq!(report.deferred, vec![(file, "deferred:changed".into())]);
+    assert!(rows(&fx).is_empty());
+}
+
+#[test]
 fn expired_recovery_restores_a_downtime_write_with_old_mtime() {
     let fx = Fx::new("restored-mtime-recovery");
     let (item, nonce) = stage(&fx, dead_pid(), "deleting", "late", true);

@@ -911,11 +911,8 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
         found.retain(|path| run.paths.contains(path));
         hidden.clear();
     }
-    let items: Vec<(PathBuf, bool)> = found
-        .into_iter()
-        .map(|p| (p, true))
-        .chain(hidden.into_iter().map(|p| (p, false)))
-        .collect();
+    let mut items: Vec<_> = found.into_iter().map(|p| (p, true)).collect();
+    items.extend(hidden.into_iter().map(|p| (p, false)));
     let (device, deadline, cutoff) = (run.device, run.deadline, run.cutoff);
     let observed = crate::scan::parallel(&items, None, |(path, _)| {
         observe(path, device, deadline, cutoff)
@@ -1089,7 +1086,8 @@ fn staged_ok(
     let original = run.root.join(&intent.original);
     let info = fs::symlink_metadata(item)?;
     let seen = observe(item, run.device, run.deadline, run.cutoff);
-    let newest = [seen.newest_file, seen.newest][usize::from(intent.state == "staged")];
+    let staged = i64::from(intent.state == "staged"); // a staged file's ctime is its rename
+    let newest = seen.newest_file.max(seen.newest * staged);
     if let Some(reason) = match () {
         _ if (info.dev(), info.ino()) != (intent.device, intent.inode) => Some("identity".into()),
         _ if !seen.complete => Some(format!(
@@ -1353,7 +1351,7 @@ fn stage_unit(
         .strip_prefix(&run.root)
         .map_err(io::Error::other)?
         .to_path_buf();
-    let intent = Intent {
+    let mut intent = Intent {
         state: "staged".into(),
         original,
         device: info.dev(),
@@ -1364,12 +1362,20 @@ fn stage_unit(
     };
     write_intent(&intent_path, &intent)?;
     let item = stage.join("item");
-    if let Err(error) = fs::rename(path, &item) {
+    let ok =
+        info.is_dir() || fs::symlink_metadata(path).is_ok_and(|m| sig(path, &m) == seen.digest);
+    let moved = ok.then(|| fs::rename(path, &item));
+    if let Err(error) = moved.unwrap_or(Err(io::ErrorKind::Other.into())) {
         let _ = fs::remove_file(&intent_path).and(fs::remove_dir(&stage));
-        let denied = error.kind() == io::ErrorKind::PermissionDenied;
-        let reason = "deferred:permission-denied".into();
-        denied.then(|| report.deferred.push((path.into(), reason)));
-        return if denied { Ok(None) } else { Err(error) };
+        let defer = !ok || error.kind() == io::ErrorKind::PermissionDenied;
+        let reason = ["deferred:changed", "deferred:permission-denied"][usize::from(ok)];
+        defer.then(|| report.deferred.push((path.into(), reason.into())));
+        return if defer { Ok(None) } else { Err(error) };
+    }
+    if !info.is_dir() {
+        let m = fs::symlink_metadata(&item)?; // a file's rename reset its ctime: record it
+        intent.newest = intent.newest.max(nanos(m.ctime(), m.ctime_nsec()));
+        write_intent(&intent_path, &intent)?;
     }
     (run.hooks.after_stage)(path, &item);
     crashed(run, "staged")?;
@@ -1415,20 +1421,15 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
             continue;
         }
         let stage = dir.join(name);
-        if fs::symlink_metadata(&stage)
-            .is_ok_and(|m| m.file_type().is_symlink() || m.dev() != run.device)
-        {
+        let odd_stage = |m: fs::Metadata| m.file_type().is_symlink() || m.dev() != run.device;
+        if fs::symlink_metadata(&stage).is_ok_and(odd_stage) {
             return Err(io::Error::other("unsafe stage"));
         }
         let item = stage.join("item");
         let mut intent: Intent =
             serde_json::from_slice(&fs::read(&intent_path)?).map_err(io::Error::other)?;
-        if intent.original.as_os_str().is_empty()
-            || !intent
-                .original
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)))
-        {
+        let odd = |c: Component| !matches!(c, Component::Normal(_));
+        if intent.original.as_os_str().is_empty() || intent.original.components().any(odd) {
             return Err(io::Error::other("unsafe original path"));
         }
         let present = existing(&item)?.is_some();
