@@ -316,9 +316,14 @@ fn read_holds(path: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 fn sorted_children(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut c: Vec<_> = fs::read_dir(dir)?
-        .map(|e| e.map(|e| e.path()))
-        .collect::<io::Result<_>>()?;
+    let mut c = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        match entry {
+            Ok(entry) => c.push(entry.path()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+    }
     c.sort();
     Ok(c)
 }
@@ -351,13 +356,19 @@ fn candidates(run: &Run) -> io::Result<Vec<PathBuf>> {
             if tmp_keep(&path, uid(run), run.device)? {
                 acc.push(path);
             }
-        } else if name == STAGES
+            continue;
+        }
+        if name == STAGES
             || name.as_encoded_bytes().starts_with(b".")
             || crate::scan::is_unreadable_macos_volume_metadata(&path, name)
         {
             continue;
-        } else if (name == "runs" || UMBRELLAS.split(' ').any(|u| run.root.join(u) == path))
-            && fs::symlink_metadata(&path)?.is_dir()
+        }
+        let Some(meta) = existing(&path)? else {
+            continue;
+        };
+        if (name == "runs" || UMBRELLAS.split(' ').any(|u| run.root.join(u) == path))
+            && meta.is_dir()
         {
             let lvl = if name == "runs" { 0 } else { 2 };
             descend(&run.root, &path, lvl, &mut acc)?;
@@ -374,6 +385,7 @@ fn candidates(run: &Run) -> io::Result<Vec<PathBuf>> {
 fn descend(root: &Path, dir: &Path, lvl: u32, acc: &mut Vec<PathBuf>) -> io::Result<()> {
     let children = match sorted_children(dir) {
         Ok(children) => children,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             acc.push(dir.to_path_buf());
             return Ok(());
@@ -387,9 +399,10 @@ fn descend(root: &Path, dir: &Path, lvl: u32, acc: &mut Vec<PathBuf>) -> io::Res
         {
             continue;
         }
-        if (lvl < 2 || UMBRELLAS.split(' ').any(|u| root.join(u) == path))
-            && fs::symlink_metadata(&path)?.is_dir()
-        {
+        let Some(meta) = existing(&path)? else {
+            continue;
+        };
+        if (lvl < 2 || UMBRELLAS.split(' ').any(|u| root.join(u) == path)) && meta.is_dir() {
             descend(root, &path, (lvl + 1).min(2), acc)?;
         } else {
             acc.push(path);
@@ -456,6 +469,10 @@ fn judge(
     path: PathBuf,
     obs: Observation,
 ) -> io::Result<()> {
+    if existing(&path)?.is_none() {
+        plan.kept.push((path, "deferred:vanished".into()));
+        return Ok(());
+    }
     let (t, m) = (&obs.tally, obs.newest.max(obs.newest_file)); // age: file mtime
     let stale =
         obs.complete && m < obs.start && [m, t.content][usize::from(t.files[0] > 0)] < run.cutoff;
@@ -628,9 +645,20 @@ fn allocated(path: &Path) -> u64 {
 }
 
 fn make_writable(path: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(path)?.is_dir() {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-        for child in sorted_children(path)? {
+    let Some(info) = existing(path)? else {
+        return Ok(());
+    };
+    if info.is_dir() {
+        match fs::set_permissions(path, fs::Permissions::from_mode(0o700)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            other => other?,
+        }
+        let children = match sorted_children(path) {
+            Ok(children) => children,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for child in children {
             make_writable(&child)?;
         }
     }
@@ -724,12 +752,17 @@ fn finish(run: &Run, s: &Path, ip: &Path, i: &mut Intent, r: &mut Report) -> io:
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 return restore(run, s, ip, i, "permission-denied", r);
             }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             other => other?,
         }
     }
     crashed(run, "removed")?;
     crate::scratch_target::flush_audit(&mut Some((run.log.clone(), i.row.clone())), true)?;
-    fs::remove_file(ip)?;
+    if let Err(e) = fs::remove_file(ip) {
+        if e.kind() != io::ErrorKind::NotFound {
+            return Err(e);
+        }
+    }
     let _ = fs::remove_dir(s);
     r.removed.push((run.root.join(&i.original), i.bytes));
     Ok(())
@@ -772,13 +805,22 @@ fn stage_unit(
     path: &Path,
     report: &mut Report,
 ) -> io::Result<Option<Staged>> {
+    if existing(path)?.is_none() {
+        report
+            .deferred
+            .push((path.to_path_buf(), "deferred:vanished".into()));
+        return Ok(None);
+    }
     let seen = observe(path, run.device, run.deadline, run.cutoff);
     let holds = read_holds(&run.holds)?;
     let stale = seen.complete && plan.metadata.get(path) == Some(&seen.digest);
     let prot = protection(run, &holds, path, true)?;
+    let gone = || existing(path).map(|found| found.is_none());
     if let Some(why) = match prot.as_ref().map(|(r, _)| r.as_str()) {
+        Some(_) if gone()? => Some("deferred:vanished".into()),
         Some(r) if incomplete_reason(r) => Some(format!("deferred:{r}")),
         Some(_) => Some("deferred:changed".into()),
+        None if !seen.complete && gone()? => Some("deferred:vanished".into()),
         None if !seen.complete => Some("deferred:incomplete".into()),
         None if !stale => Some("deferred:changed".into()),
         None => match (run.hooks.open)(&[path]) {
@@ -790,7 +832,12 @@ fn stage_unit(
         report.deferred.push((path.to_path_buf(), why));
         return Ok(None);
     }
-    let info = fs::symlink_metadata(path)?;
+    let Some(info) = existing(path)? else {
+        report
+            .deferred
+            .push((path.to_path_buf(), "deferred:vanished".into()));
+        return Ok(None);
+    };
     let (pid, now) = (std::process::id(), epoch_ns(SystemTime::now()).unwrap_or(0));
     let name = format!("{pid}-{now}");
     let dir = safe_stages(run, true)?.ok_or_else(|| io::Error::other("missing staging root"))?;
@@ -816,13 +863,26 @@ fn stage_unit(
     let moved = ok.then(|| fs::rename(path, &item));
     if let Err(error) = moved.unwrap_or(Err(io::ErrorKind::Other.into())) {
         let _ = fs::remove_file(&intent_path).and(fs::remove_dir(&stage));
-        let defer = !ok || error.kind() == io::ErrorKind::PermissionDenied;
-        let reason = ["deferred:changed", "deferred:permission-denied"][usize::from(ok)];
+        let vanished = error.kind() == io::ErrorKind::NotFound || gone().unwrap_or(false);
+        let defer = !ok || vanished || error.kind() == io::ErrorKind::PermissionDenied;
+        let reason = if vanished {
+            "deferred:vanished"
+        } else if !ok {
+            "deferred:changed"
+        } else {
+            "deferred:permission-denied"
+        };
         defer.then(|| report.deferred.push((path.into(), reason.into())));
         return if defer { Ok(None) } else { Err(error) };
     }
     if !info.is_dir() {
-        let m = fs::symlink_metadata(&item)?; // a file's rename reset its ctime: record it
+        let Some(m) = existing(&item)? else {
+            let _ = fs::remove_file(&intent_path).and(fs::remove_dir(&stage));
+            report
+                .deferred
+                .push((path.to_path_buf(), "deferred:vanished".into()));
+            return Ok(None);
+        }; // a file's rename reset its ctime: record it
         intent.newest = intent.newest.max(nanos(m.ctime(), m.ctime_nsec()));
         write_intent(&intent_path, &intent)?;
     }
@@ -856,7 +916,12 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
     let Some(dir) = safe_stages(run, false)? else {
         return Ok(());
     };
-    for intent_path in sorted_children(&dir)? {
+    let intents = match sorted_children(&dir) {
+        Ok(children) => children,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for intent_path in intents {
         let f = intent_path.file_name().and_then(|n| n.to_str());
         let Some(name) = f.and_then(|n| n.strip_suffix(".intent")) else {
             continue;
@@ -875,8 +940,12 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
             return Err(io::Error::other("unsafe stage"));
         }
         let item = stage.join("item");
-        let mut intent: Intent =
-            serde_json::from_slice(&fs::read(&intent_path)?).map_err(io::Error::other)?;
+        let bytes = match fs::read(&intent_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let mut intent: Intent = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
         let odd = |c: Component| !matches!(c, Component::Normal(_));
         if intent.original.as_os_str().is_empty() || intent.original.components().any(odd) {
             return Err(io::Error::other("unsafe original path"));
@@ -896,7 +965,11 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
             let c = cause.unwrap_or_default();
             restore(run, &stage, &intent_path, &intent, &c, report)?;
         } else {
-            fs::remove_file(&intent_path)?;
+            if let Err(error) = fs::remove_file(&intent_path) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    return Err(error);
+                }
+            }
             let _ = fs::remove_dir(&stage);
         }
     }

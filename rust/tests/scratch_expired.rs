@@ -3253,3 +3253,76 @@ fn expired_hardlink_rewritten_mid_walk_is_kept() {
     assert_eq!(fs::read(&b).unwrap(), b"rewritten", "{:?}", report.deferred);
     assert!(rows(&fx).is_empty());
 }
+
+#[test]
+fn expired_clean_skips_vanished_candidate_and_removes_siblings() {
+    let fx = Fx::new("vanished");
+    let vanish_before = fx
+        .file("vanish-before/payload")
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let vanish_open = fx
+        .file("vanish-open/payload")
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let vanish_file = fx.file("vanish-file");
+    let keep = fx.file("keep/payload").parent().unwrap().to_path_buf();
+    let cutoff = age();
+
+    // 1. Vanishing after plan() and vanishing mid-stage_unit() (inside hooks.open)
+    let mut run = clean_run(&fx, cutoff);
+    let target_dir = vanish_open.clone();
+    let target_file = vanish_file.clone();
+    run.hooks.open = Box::new(move |paths| {
+        if paths == [target_dir.as_path()] {
+            let _ = fs::remove_dir_all(&target_dir);
+        } else if paths == [target_file.as_path()] {
+            let _ = fs::remove_file(&target_file);
+        }
+        Ok(false)
+    });
+    let planned = plan(&run).unwrap();
+    assert_eq!(planned.removals.len(), 4);
+    fs::remove_dir_all(&vanish_before).unwrap();
+
+    let report = apply(&run, &planned).unwrap();
+    assert!(report.complete(), "{:?}", report.deferred);
+    assert!(!keep.exists());
+    assert_eq!(report.removed.len(), 1);
+    assert_eq!(report.removed[0].0, keep);
+    for gone in [&vanish_before, &vanish_open, &vanish_file] {
+        assert!(
+            report
+                .deferred
+                .iter()
+                .any(|(path, reason)| path == gone && reason == "deferred:vanished"),
+            "missing deferred:vanished for {}: {:?}",
+            gone.display(),
+            report.deferred
+        );
+    }
+
+    // 2. Full sweep() when a candidate vanishes right before rename/stat in hooks.open
+    let fx2 = Fx::new("vanished-sweep");
+    let sweep_gone = fx2.file("gone/payload").parent().unwrap().to_path_buf();
+    let sweep_keep = fx2.file("keep/payload").parent().unwrap().to_path_buf();
+    let mut run2 = clean_run(&fx2, age());
+    let gone_clone = sweep_gone.clone();
+    run2.hooks.open = Box::new(move |paths| {
+        if paths == [gone_clone.as_path()] {
+            let _ = fs::remove_dir_all(&gone_clone);
+        }
+        Ok(false)
+    });
+    let report2 = sweep(&run2).unwrap();
+    assert!(report2.complete(), "{:?}", report2.deferred);
+    assert!(!sweep_keep.exists());
+    assert_eq!(report2.removed.len(), 1);
+    assert_eq!(report2.removed[0].0, sweep_keep);
+    assert_eq!(
+        report2.deferred,
+        vec![(sweep_gone, "deferred:vanished".to_string())]
+    );
+}
