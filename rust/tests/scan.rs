@@ -84,3 +84,24 @@ fn skips_unreadable_macos_volume_metadata_at_root() {
         .iter()
         .any(|g| g.kind == ScanGapKind::ReadDirectory && g.path.ends_with("restricted")));
 }
+
+#[test]
+fn scan_completes_on_clean_nested_directory() {
+    let root = TempRoot::new("clean-nested");
+    fs::create_dir_all(root.0.join("a/b")).unwrap();
+    fs::write(root.0.join("a/b/data.bin"), vec![1u8; 4096]).unwrap();
+
+    let (report, inventory) = scan_with_age_inventory(
+        &root.0,
+        ScanOptions {
+            deadline: Duration::from_secs(10),
+            max_entries: 1000,
+        },
+    )
+    .unwrap();
+
+    assert!(report.complete);
+    assert!(inventory.complete);
+    assert!(report.gaps.is_empty());
+    assert!(report.apparent_bytes >= 4096);
+}

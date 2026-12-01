@@ -540,6 +540,7 @@ fn scan_internal(
         let parent_path = nodes[parent].path.clone();
         let entries = match fs::read_dir(&parent_path) {
             Ok(entries) => entries,
+            Err(e) if parent != 0 && e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => {
                 nodes[parent].complete = false;
                 gap(
@@ -565,6 +566,7 @@ fn scan_internal(
             }
             let entry = match entry {
                 Ok(e) => e,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => {
                     nodes[parent].complete = false;
                     gap(
@@ -595,6 +597,7 @@ fn scan_internal(
             }
             let metadata = match fs::symlink_metadata(&path) {
                 Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => {
                     nodes[parent].complete = false;
                     gap(&mut gaps, &path, ScanGapKind::Metadata, e.to_string());

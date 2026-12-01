@@ -606,3 +606,108 @@ fn archive_pushes_detached_head_checks_collision_and_removes() {
     .trim()
     .is_empty());
 }
+
+#[test]
+fn slim_falls_back_to_template_excludes_when_config_omits_them() {
+    let root = temp_root("slim-fallback");
+    let wt_root = root.0.join("worktrees");
+    let state = root.0.join("state");
+    let fake_home = root.0.join("home");
+    let empty_cwd = root.0.join("empty_cwd");
+    fs::create_dir_all(fake_home.join(".config/disk-magician")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&empty_cwd).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // User config exists but omits `worktree_sparse_excludes`.
+    fs::write(
+        fake_home.join(".config/disk-magician/config.json"),
+        serde_json::to_vec(&json!({ "library_frontier_enabled": true })).unwrap(),
+    )
+    .unwrap();
+
+    let (_orig, roadmap) = init_origin_and_repo(&root.0, "roadmap");
+    git(&roadmap, &["config", "extensions.worktreeConfig", "true"]);
+    fs::create_dir_all(roadmap.join("dashboards/prw/telemetry")).unwrap();
+    fs::write(
+        roadmap.join("dashboards/prw/telemetry/big.bin"),
+        vec![b'a'; 4096],
+    )
+    .unwrap();
+    git(&roadmap, &["add", "."]);
+    git(&roadmap, &["commit", "-q", "-m", "add telemetry"]);
+
+    let wt_clean = wt_root.join("roadmap/wt-clean");
+    add_worktree(&roadmap, &wt_clean, "b-clean");
+
+    let dry = run_diskm(
+        &[
+            "worktree-slim",
+            "--root",
+            wt_root.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+        ],
+        &[("HOME", fake_home.to_str().unwrap())],
+        Some(&empty_cwd),
+    );
+    assert_eq!(find_wt(&dry, &wt_clean)["status"], "candidate");
+    let excludes = find_wt(&dry, &wt_clean)["excludes"].as_array().unwrap();
+    assert!(excludes.iter().any(|v| v == "dashboards/prw/telemetry"));
+}
+
+#[test]
+fn archive_allows_env_templates_and_tracked_env_and_ignores_unrelated_corrupt_lease() {
+    let root = temp_root("archive-env-lease");
+    let wt_root = root.0.join("worktrees");
+    let state = root.0.join("state");
+    fs::create_dir_all(state.join("worktree_leases")).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (_origin, repo) = init_origin_and_repo(&root.0, "app");
+
+    // 1. Safe template .env files + tracked .env.ci should NOT block archival.
+    let wt_safe = wt_root.join("app/wt-safe-env");
+    add_worktree(&repo, &wt_safe, "b-safe-env");
+    fs::write(wt_safe.join(".env.example"), "FOO=bar\n").unwrap();
+    fs::write(wt_safe.join(".env.sample"), "FOO=bar\n").unwrap();
+    fs::write(wt_safe.join(".env.template"), "FOO=bar\n").unwrap();
+    fs::write(wt_safe.join(".env.test"), "FOO=test\n").unwrap();
+    fs::write(wt_safe.join(".env.ci"), "CI=1\n").unwrap();
+    git(&wt_safe, &["add", "."]);
+    git(
+        &wt_safe,
+        &["commit", "-q", "-m", "add env templates and tracked ci"],
+    );
+    age_files(&wt_safe, 10);
+
+    // 2. Untracked .env.local MUST still block archival with secret_env.
+    let wt_secret = wt_root.join("app/wt-real-secret");
+    add_worktree(&repo, &wt_secret, "b-real-secret");
+    fs::write(wt_secret.join(".gitignore"), ".env.local\n").unwrap();
+    git(&wt_secret, &["add", ".gitignore"]);
+    git(&wt_secret, &["commit", "-q", "-m", "gitignore"]);
+    fs::write(wt_secret.join(".env.local"), "API_KEY=secret\n").unwrap();
+    age_files(&wt_secret, 10);
+
+    // 3. An unrelated corrupt JSON file in worktree_leases must NOT poison other worktrees.
+    fs::write(
+        state.join("worktree_leases/corrupt.json"),
+        b"{not valid json",
+    )
+    .unwrap();
+
+    let dry = run_diskm(
+        &[
+            "worktree-archive",
+            "--root",
+            wt_root.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+        ],
+        &[("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap())],
+        None,
+    );
+    assert_eq!(find_wt(&dry, &wt_safe)["status"], "candidate");
+    assert_eq!(find_wt(&dry, &wt_secret)["reason"], "secret_env");
+}

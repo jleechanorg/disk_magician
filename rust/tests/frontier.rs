@@ -421,3 +421,29 @@ fn frontier_reports_cross_device_mount_without_blocking_same_filesystem_sample()
         .any(|gap| { gap["kind"] == "cross_device" && gap["path"] == "/dev/shm" }));
     assert!(history::qualifying_sample(&report, "fixture", 7).is_some());
 }
+
+#[test]
+fn multilevel_parallel_frontier_completes_nested_tree_accurately() {
+    let tmp = TempDir::new("multilevel");
+    let fixture = tmp.0.join("fixture");
+    // Mimic /System/Volumes/Data/Users/<user>/{a,b,c} nesting (single top-level dir with multiple nested subdirs).
+    write_mb_file(&fixture.join("users/alice/docs/f1.bin"), 2);
+    write_mb_file(&fixture.join("users/alice/cache/f2.bin"), 3);
+    write_mb_file(&fixture.join("users/bob/work/f3.bin"), 2);
+
+    let (ledger, complete) = frontier::run(&frontier::Options {
+        root: Some(fixture.clone()),
+        min_mb: 1,
+        deadline: Duration::from_secs(10),
+        output: None,
+        state_dir: None,
+    })
+    .unwrap();
+
+    assert!(complete);
+    assert_eq!(ledger["mode"], "complete");
+    assert!(ledger["gaps"].as_array().unwrap().is_empty());
+    let measured_kb = ledger["measured_total_kb"].as_u64().unwrap();
+    assert!(measured_kb >= 7 * 1024, "measured_kb={measured_kb}");
+    assert!(history::qualifying_sample(&ledger, "c1", 7).is_some());
+}

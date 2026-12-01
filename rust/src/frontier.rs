@@ -53,29 +53,38 @@ fn add_file(p: &Path, m: &FsMeta, hl: &Hl, b: &mut Vec<Value>, o: &mut Vec<Value
     }
     (fa, fl)
 }
+fn opt<T>(r: io::Result<T>, acc: &mut Acc, p: &Path, k: ScanGapKind, m: &str) -> Option<T> {
+    match r {
+        Ok(v) => Some(v),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => {
+            pgap(acc, p, k, m);
+            None
+        }
+    }
+}
+fn fail_dir(acc: &mut Acc, p: &Path, k: ScanGapKind, m: &str, root: bool) -> (u64, u64) {
+    pgap(acc, p, k, m);
+    acc.4 += u64::from(root);
+    acc.5 += u64::from(root);
+    (0, 0)
+}
 fn walk(
     dir: &Path,
     metadata: &FsMeta,
-    cfg: (bool, u64, Option<Instant>),
+    cfg: (usize, u64, Option<Instant>),
     hl: &Hl,
     acc: &mut Acc,
 ) -> (u64, u64) {
-    let (root, min_b, end) = cfg;
+    let (depth, min_b, end) = cfg;
+    let root = depth == 0;
     if exp(end) {
-        pgap(acc, dir, Deadline, "deadline exceeded");
-        if root {
-            acc.4 += 1;
-            acc.5 += 1;
-        }
-        return (0, 0);
+        return fail_dir(acc, dir, Deadline, "deadline exceeded", root);
     }
-    let Ok(rd) = fs::read_dir(dir) else {
-        pgap(acc, dir, ReadDirectory, "read_dir failed");
-        if root {
-            acc.4 += 1;
-            acc.5 += 1;
-        }
-        return (0, 0);
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if !root && e.kind() == io::ErrorKind::NotFound => return (0, 0),
+        Err(_) => return fail_dir(acc, dir, ReadDirectory, "read_dir failed", root),
     };
     let g0 = acc.3.len();
     let (mut app, mut alloc) = (metadata.len(), scan::allocated_bytes(metadata));
@@ -85,13 +94,11 @@ fn walk(
             pgap(acc, dir, Deadline, "deadline exceeded");
             break;
         }
-        let Ok(e) = entry else {
-            pgap(acc, dir, ReadDirectory, "entry failed");
+        let Some(e) = opt(entry, acc, dir, ReadDirectory, "entry failed") else {
             continue;
         };
         let p = e.path();
-        let Ok(m) = fs::symlink_metadata(&p) else {
-            pgap(acc, &p, Metadata, "lstat failed");
+        let Some(m) = opt(fs::symlink_metadata(&p), acc, &p, Metadata, "lstat failed") else {
             continue;
         };
         if m.dev() != metadata.dev() {
@@ -106,21 +113,22 @@ fn walk(
             alloc += fl;
         }
     }
-    if root {
-        let errs = (acc.3.len() - g0) as u64;
-        acc.4 += dirs.len() as u64 + errs;
-        acc.5 += errs;
-        let walked = crate::scan::parallel(&dirs, None, |(path, metadata)| {
+    if root || (depth < 3 && dirs.len() > 1) {
+        if root {
+            let errs = (acc.3.len() - g0) as u64;
+            acc.4 += dirs.len() as u64 + errs;
+            acc.5 += errs;
+        }
+        for (ca, cl, c) in crate::scan::parallel(&dirs, (!root).then_some(4), |(path, metadata)| {
             let mut c = Acc::default();
-            let (ca, cl) = walk(path, metadata, (false, min_b, end), hl, &mut c);
+            let (ca, cl) = walk(path, metadata, (depth + 1, min_b, end), hl, &mut c);
             (ca, cl, c)
-        });
-        for (ca, cl, c) in walked {
-            acc.5 += u64::from(!c.3.is_empty());
+        }) {
+            acc.5 += u64::from(root && !c.3.is_empty());
             app += ca;
             alloc += cl;
             acc.0.extend(c.0);
-            acc.1.extend(c.1);
+            (if root { &mut acc.1 } else { &mut sub_b }).extend(c.1);
             acc.2.extend(c.2);
             acc.3.extend(c.3);
             acc.6.extend(c.6);
@@ -128,7 +136,7 @@ fn walk(
     } else {
         for (sub, metadata) in dirs {
             let saved = std::mem::take(&mut acc.1);
-            let (ca, cl) = walk(&sub, &metadata, (false, min_b, end), hl, acc);
+            let (ca, cl) = walk(&sub, &metadata, (depth + 1, min_b, end), hl, acc);
             app += ca;
             alloc += cl;
             sub_b.extend(std::mem::replace(&mut acc.1, saved));
@@ -148,9 +156,8 @@ pub fn run(options: &Options) -> io::Result<(Value, bool)> {
     let end = Instant::now().checked_add(options.deadline);
     let cwd = std::env::current_dir()?;
     let data = Path::new("/System/Volumes/Data");
-    let mac = cfg!(target_os = "macos") && data.is_dir();
     let mut root = cwd.join(options.root.as_deref().unwrap_or(Path::new("/")));
-    if mac && root == Path::new("/") {
+    if cfg!(target_os = "macos") && data.is_dir() && root == Path::new("/") {
         root = data.into();
     }
     let metadata = fs::symlink_metadata(&root)?;
@@ -158,32 +165,34 @@ pub fn run(options: &Options) -> io::Result<(Value, bool)> {
         return Err(io::Error::other("frontier root must be a directory"));
     }
     let cap = status::status(&root, None)?.capacity;
-    let host_s =
-        String::from_utf8(Command::new("hostname").output()?.stdout).map_err(io::Error::other)?;
-    let host = host_s.trim();
+    let host_out = Command::new("hostname").output()?.stdout;
+    let host = std::str::from_utf8(&host_out)
+        .map_err(io::Error::other)?
+        .trim();
     if host.is_empty() {
         return Err(io::Error::other("cannot identify host"));
     }
     let captured_at = job_receipt::timestamp(SystemTime::now())?;
-    let (hl, mut acc) = (Mutex::new(HashSet::new()), Acc::default());
+    let mut acc = Acc::default();
     let total_b = walk(
         &root,
         &metadata,
-        (true, options.min_mb.saturating_mul(MIB), end),
-        &hl,
+        (0, options.min_mb.saturating_mul(MIB), end),
+        &Mutex::new(HashSet::new()),
         &mut acc,
     )
     .1;
-    let sort = |l: &mut [Value], k: &str| {
+    for (l, k) in [
+        (&mut acc.0, "size_mb"),
+        (&mut acc.1, "measured_kb"),
+        (&mut acc.2, "measured_kb"),
+    ] {
         l.sort_by(|a, b| {
             b[k].as_u64()
                 .cmp(&a[k].as_u64())
                 .then_with(|| a["path"].as_str().cmp(&b["path"].as_str()))
         });
-    };
-    sort(&mut acc.0, "size_mb");
-    sort(&mut acc.1, "measured_kb");
-    sort(&mut acc.2, "measured_kb");
+    }
     let complete = acc.3.is_empty();
     let mode = if complete { "complete" } else { "partial" };
     let fda = if acc.3.iter().any(|g| g.1 != Deadline) {
