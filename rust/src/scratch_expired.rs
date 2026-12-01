@@ -146,11 +146,8 @@ fn git_stores(entry: &Path) -> io::Result<Vec<PathBuf>> {
 
 fn gitfile_target(file: &Path) -> Option<PathBuf> {
     let text = fs::read_to_string(file).ok()?;
-    resolve(
-        &file
-            .parent()?
-            .join(text.trim().strip_prefix("gitdir:")?.trim()),
-    )
+    let target = text.trim().strip_prefix("gitdir:")?.trim();
+    resolve(&file.parent()?.join(target))
 }
 
 fn collect_stores(entry: &Path, found: &mut Observation) {
@@ -165,9 +162,8 @@ fn collect_stores(entry: &Path, found: &mut Observation) {
             found.repos.push(store.clone());
         }
         if let Err(e) = read_alternates(&store).map(|p| found.alternates.extend(p)) {
-            found
-                .gaps
-                .push(format!("{}: alternates: {e}", store.display()));
+            let gap = format!("{}: alternates: {e}", store.display());
+            found.gaps.push(gap);
         }
         found.stores.push(store);
     }
@@ -481,10 +477,7 @@ fn git_protected(
             .iter()
             .any(|p| t.starts_with(p.join(relative).join("objects")))
     };
-    if alts
-        .iter()
-        .any(|(file, target)| lent(target) && !inside(file))
-    {
+    if alts.iter().any(|(f, t)| lent(t) && !inside(f)) {
         return Some("kept:git-alternates-dependent");
     }
     if readable(git_dir, 0).is_err() {
@@ -683,6 +676,7 @@ pub struct Plan {
     pub blind: bool,
     pub timed_out: bool,
     pub units: Vec<Value>,
+    pub unreadable_sources: Vec<String>,
 }
 
 fn read_holds(path: &Path) -> io::Result<Vec<PathBuf>> {
@@ -946,22 +940,24 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
         let mut unit = json!({"path": path.to_string_lossy(), "newest_content_ns": t.content,
             "newest_metadata_ns": seen.newest.max(seen.newest_file), "files": t.files[0],
             "old_files": t.files[1], "bytes": t.bytes[0], "old_bytes": t.bytes[1],
-            "gaps": seen.gaps.iter().take(3).collect::<Vec<_>>(), "unreadable_sources": blind_by});
-        let bytes = t.bytes[0];
+            "gaps": seen.gaps.iter().take(3).collect::<Vec<_>>()});
         if Instant::now() >= run.deadline {
             plan.kept.push((path, "deferred:incomplete".into()));
         } else {
             judge(run, &known, &mut plan, path, seen)?;
         }
         let eligible = plan.removals.len() > removals;
-        unit["eligible_bytes"] = json!(if eligible { bytes } else { 0 });
-        unit["disposition"] = match plan.kept.last() {
-            Some((_, why)) if !eligible => json!(why),
-            _ => json!("eligible"),
+        unit["eligible_bytes"] = json!(unit["bytes"].as_u64().filter(|_| eligible).unwrap_or(0));
+        let why = match plan.kept.last() {
+            Some((_, why)) if !eligible => why.as_str(),
+            _ => "eligible",
         };
+        let held = why.ends_with("incomplete-alternates-scan");
+        unit["unreadable_sources"] = json!(held.then_some(&blind_by));
+        unit["disposition"] = json!(why);
         plan.units.push(unit);
     }
-    plan.timed_out = Instant::now() >= run.deadline;
+    (plan.timed_out, plan.unreadable_sources) = (Instant::now() >= run.deadline, blind_by);
     Ok(plan)
 }
 
@@ -988,6 +984,7 @@ pub struct Report {
     pub interrupted: Vec<String>,
     pub timed_out: bool,
     pub units: Vec<Value>,
+    pub unreadable_sources: Vec<String>,
 }
 
 const LIST_CAP: usize = 500;
@@ -1014,7 +1011,8 @@ impl Report {
         json!({"removed": cap("removed", rem), "would_remove": cap("would_remove", wr),
             "deferred": cap("deferred", def), "interrupted": cap("interrupted", int),
             "units": cap("units", self.units.clone()), "kept": self.kept, "timed_out": self.timed_out,
-            "totals": crate::expired_report::totals(&self.units), "truncated": truncated})
+            "totals": crate::expired_report::totals(&self.units), "truncated": truncated,
+            "unreadable_sources": self.unreadable_sources})
     }
 
     pub fn complete(&self) -> bool {
@@ -1467,6 +1465,7 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
     let mut report = Report {
         timed_out: plan.timed_out,
         units: plan.units.clone(),
+        unreadable_sources: plan.unreadable_sources.clone(),
         kept: blind.into_iter().collect(),
         ..Report::default()
     };
