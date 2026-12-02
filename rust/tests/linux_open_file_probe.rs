@@ -323,6 +323,11 @@ fn real_linux_expired_sweep_parity_with_controls_and_terminal_receipt() {
     run.clean = true;
     run.log = state.root.join("deletions.tsv");
     run.holds = state.root.join("evidence-holds.json");
+    fs::write(
+        &run.holds,
+        format!(r#"{{"{}": "pr"}}"#, ev_dir.join("evidence").display()),
+    )
+    .unwrap();
 
     let started = SystemTime::now();
     let t0 = std::time::Instant::now();
@@ -348,8 +353,16 @@ fn real_linux_expired_sweep_parity_with_controls_and_terminal_receipt() {
         !eligible.exists(),
         "eligible disposable dir must be removed"
     );
-    assert_eq!(report.removed.len(), 1);
-    assert_eq!(report.removed[0].0, eligible);
+    assert!(
+        !git_dir.exists(),
+        "unpushed git dir must be removed after best-effort push"
+    );
+    assert_eq!(report.removed.len(), 2);
+    let mut removed: Vec<_> = report.removed.iter().map(|(p, _)| p.clone()).collect();
+    removed.sort();
+    let mut expected = vec![eligible.clone(), git_dir.clone()];
+    expected.sort();
+    assert_eq!(removed, expected);
     assert!(
         open_dir.join("f.txt").exists(),
         "open-file control must be retained"
@@ -361,10 +374,6 @@ fn real_linux_expired_sweep_parity_with_controls_and_terminal_receipt() {
     assert!(
         ev_dir.join("evidence/proof.txt").exists(),
         "evidence control must be retained"
-    );
-    assert!(
-        git_dir.join("f.txt").exists(),
-        "unpushed git control must be retained"
     );
 
     let doc = job_receipt::publish_terminal(

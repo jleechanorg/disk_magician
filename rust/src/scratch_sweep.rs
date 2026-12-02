@@ -1,8 +1,7 @@
 //! One native Scratch pressure pass. All mutation uses the exact actuator.
 
-use crate::{
-    job_receipt, preview, scan, scratch_lease, scratch_manifest, scratch_target, volume_config,
-};
+use crate::scan::{self, ScanGap as Gap};
+use crate::{job_receipt, preview, scratch_lease, scratch_manifest, scratch_target, volume_config};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -20,9 +19,13 @@ struct Discovery(
     #[serde(default)] Vec<PathBuf>,
 );
 
+pub type Holds = BTreeMap<&'static str, usize>;
+
+#[derive(Clone)]
 pub struct Options {
     pub clean: bool,
     pub system_tmp: bool,
+    pub tmp_root: Option<PathBuf>,
     pub min_hours: u32,
     pub limit: usize,
     pub deadline: Duration,
@@ -37,6 +40,7 @@ impl Default for Options {
         Self {
             clean: false,
             system_tmp: false,
+            tmp_root: None,
             min_hours: crate::time_windows::CONTENT_FLOOR_HOURS,
             limit: 1000,
             deadline: crate::time_windows::SCAN_DEADLINE,
@@ -47,6 +51,43 @@ impl Default for Options {
 }
 
 pub fn run(options: &Options) -> io::Result<(Value, bool)> {
+    if !options.system_tmp || options.tmp_root.is_some() {
+        return run_root(options);
+    }
+    let roots = scratch_lease::temp_roots()?;
+    let resolve = |path: &PathBuf| match (path.parent().map(fs::canonicalize), path.file_name()) {
+        (Some(Ok(parent)), Some(name)) => parent.join(name),
+        _ => path.clone(),
+    };
+    let paths: Vec<_> = options.paths.iter().map(resolve).collect();
+    if (paths.iter()).any(|path| !roots.iter().any(|root| path.starts_with(root))) {
+        let reason = "not an exact expired Scratch candidate";
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, reason));
+    }
+    let (mut reports, mut complete) = (Vec::new(), true);
+    for root in roots {
+        let own: Vec<_> = (paths.iter())
+            .filter(|path| path.starts_with(&root))
+            .cloned()
+            .collect();
+        if own.is_empty() && !paths.is_empty() {
+            continue;
+        }
+        let (report, done) = run_root(&Options {
+            tmp_root: Some(root),
+            paths: own,
+            ..options.clone()
+        })?;
+        reports.push(report);
+        complete &= done;
+    }
+    Ok(match reports.len() {
+        1 => (reports.remove(0), complete),
+        _ => (json!({"roots": reports}), complete),
+    })
+}
+
+fn run_root(options: &Options) -> io::Result<(Value, bool)> {
     let started = SystemTime::now();
     let state = job_receipt::state_dir(None)?;
     let mut precondition = Value::Null;
@@ -65,11 +106,7 @@ pub fn run(options: &Options) -> io::Result<(Value, bool)> {
     };
     job_receipt::publish_terminal(
         &state,
-        if options.system_tmp {
-            "tmp_sweep"
-        } else {
-            "scratch_sweep"
-        },
+        ["scratch_sweep", "tmp_sweep"][usize::from(options.system_tmp)],
         started,
         completion,
         precondition,
@@ -86,7 +123,10 @@ fn sweep(
     precondition: &mut Value,
 ) -> io::Result<(Value, bool)> {
     let (root, device) = if options.system_tmp {
-        let root = scratch_lease::temp_path()?;
+        let root = options
+            .tmp_root
+            .clone()
+            .map_or_else(scratch_lease::temp_path, Ok)?;
         (root.clone(), fs::symlink_metadata(&root)?.dev())
     } else {
         preview::registered_scratch().map_err(|e| {
@@ -146,8 +186,13 @@ fn sweep(
             checkpoint.as_deref(),
         )?
     };
+    let tag = if root != scratch_lease::temp_path()? {
+        "-user"
+    } else {
+        ""
+    };
     let cursor = (options.clean && options.system_tmp && options.paths.is_empty())
-        .then(|| state.join("tmp-cursor.json"));
+        .then(|| state.join(format!("tmp-cursor{tag}.json")));
     if let Some(path) = &cursor {
         if let Some(Some((hours, next))) = preview::load_checkpoint::<Option<(u32, PathBuf)>>(path)?
         {
@@ -159,31 +204,9 @@ fn sweep(
             }
         }
     }
-    let start_checks = Instant::now();
-    let mut qualification: Option<scratch_manifest::QualificationReport> = None;
-    for batch in paths.chunks(options.limit) {
-        let report = scratch_manifest::qualify_under_roots(
-            batch,
-            cutoff,
-            scan_options,
-            1,
-            vec![root.clone()],
-            Some(root.clone()),
-        )?;
-        let ready = report.entries.iter().any(|row| row.verdict == "remove");
-        if let Some(total) = &mut qualification {
-            total.complete &= report.complete;
-            total.entries.extend(report.entries);
-        } else {
-            qualification = Some(report);
-        }
-        if ready || !options.paths.is_empty() || start_checks.elapsed() >= options.deadline {
-            break;
-        }
-    }
-    let checked = qualification
-        .as_ref()
-        .map_or(0, |report| report.entries.len());
+    let one = !options.paths.is_empty();
+    let qualification = qualify_queue(&paths, &root, cutoff, scan_options, options.limit, one)?;
+    let checked = qualification.as_ref().map_or(0, |r| r.entries.len());
     let unchecked = paths.len() - checked;
     if let Some(path) = cursor.filter(|_| checked > 0) {
         preview::write_checkpoint(
@@ -210,7 +233,13 @@ fn sweep(
     if !options.clean {
         return Ok((result, plan_complete));
     }
-    if eligible.is_empty() {
+    let manifest = if eligible.is_empty() {
+        None
+    } else {
+        let nominated: Vec<_> = eligible.iter().map(|row| row.path.clone()).collect();
+        scratch_manifest::create_available_in(&nominated, cutoff, options.system_tmp)?
+    };
+    let Some(manifest) = manifest else {
         advance_queue(checkpoint.as_deref(), &paths, checked, std::iter::empty())?;
         result["status"] = json!(if options.system_tmp {
             "age_pass"
@@ -218,9 +247,7 @@ fn sweep(
             "pressure_unresolved"
         });
         return Ok((result, options.system_tmp && plan_complete && recovered));
-    }
-    let nominated: Vec<_> = eligible.iter().map(|row| row.path.clone()).collect();
-    let manifest = scratch_manifest::create_in(&nominated, cutoff, options.system_tmp)?;
+    };
     let state = state.canonicalize()?;
     if state.starts_with(&root) {
         return Err(io::Error::other("sweep state must be outside Scratch"));
@@ -254,22 +281,12 @@ fn sweep(
         true,
         None,
     )?;
-    advance_queue(
-        checkpoint.as_deref(),
-        &paths,
-        checked,
-        applied
-            .pending_paths
-            .iter()
-            .map(|relative| root.join(relative)),
-    )?;
+    let retry = applied.pending_paths.iter().map(|path| root.join(path));
+    advance_queue(checkpoint.as_deref(), &paths, checked, retry)?;
     result["status"] = json!(&applied.status);
     result["attempt"] = json!(attempt);
-    result["removed"] = json!(applied
-        .receipts
-        .iter()
-        .filter(|row| row.result == "removed")
-        .count());
+    let removed = applied.receipts.iter().filter(|r| r.result == "removed");
+    result["removed"] = json!(removed.count());
     result["apply"] = serde_json::to_value(&applied)?;
     result["volume_used_delta_bytes"] = json!(applied
         .used_before_bytes
@@ -281,6 +298,61 @@ fn sweep(
         applied.target_reached
     };
     Ok((result, complete && recovered))
+}
+
+/// Qualifies the queue batch by batch until it is exhausted or the deadline passes.
+pub fn qualify_queue(
+    paths: &[PathBuf],
+    root: &Path,
+    cutoff: i64,
+    scan_options: scan::ScanOptions,
+    limit: usize,
+    single_batch: bool,
+) -> io::Result<Option<scratch_manifest::QualificationReport>> {
+    let start = Instant::now();
+    let mut qualification: Option<scratch_manifest::QualificationReport> = None;
+    for batch in paths.chunks(limit) {
+        let (all, one) = (vec![root.to_path_buf()], Some(root.to_path_buf()));
+        let r = scratch_manifest::qualify_under_roots(batch, cutoff, scan_options, 1, all, one)?;
+        if let Some(total) = &mut qualification {
+            total.complete &= r.complete;
+            total.entries.extend(r.entries);
+        } else {
+            qualification = Some(r);
+        }
+        if single_batch || start.elapsed() >= scan_options.deadline {
+            break;
+        }
+    }
+    Ok(qualification)
+}
+
+/// Keeps the paths that fit `budget` bytes, resuming where the last truncation stopped (so a
+/// held prefix cannot starve the rest), and records the first dropped path as an entry-limit gap.
+pub fn bound_queue(
+    paths: &mut Vec<PathBuf>,
+    old: &[Gap],
+    gaps: &mut Vec<Gap>,
+    mut budget: u64,
+) -> bool {
+    let resume = (old.iter()).rfind(|gap| gap.kind == scan::ScanGapKind::EntryLimit);
+    let at = resume.and_then(|gap| paths.iter().position(|path| *path == Path::new(&gap.path)));
+    paths.rotate_left(at.unwrap_or(0));
+    let keep = (paths.iter())
+        .take_while(|path| {
+            let size = serde_json::to_string(path).map_or(u64::MAX, |text| text.len() as u64 + 1);
+            budget.checked_sub(size).map(|left| budget = left).is_some()
+        })
+        .count();
+    let gap = paths.get(keep).map(|next| Gap {
+        path: next.display().to_string(),
+        path_bytes_hex: None,
+        kind: scan::ScanGapKind::EntryLimit,
+        message: "discovery queue truncated to fit the resume checkpoint".into(),
+    });
+    paths.truncate(keep);
+    gaps.extend(gap.clone());
+    gap.is_some()
 }
 
 fn capacity_target(root: &Path, device: u64, precondition: &mut Value) -> io::Result<Option<u64>> {
@@ -309,16 +381,17 @@ fn discover_temp(
     root: &Path,
     device: u64,
     cutoff: i64,
-    holds: &mut BTreeMap<&'static str, usize>,
+    holds: &mut Holds,
 ) -> io::Result<Vec<PathBuf>> {
     let mut old = Vec::new();
     for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        if !entry
-            .file_name()
-            .as_encoded_bytes()
-            .starts_with(b"diskm-temp-")
-        {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let name = entry.file_name();
+        if !name.as_encoded_bytes().starts_with(b"diskm-temp-") {
             continue;
         }
         let metadata = match fs::symlink_metadata(entry.path()) {
@@ -343,7 +416,7 @@ fn discover(
     device: u64,
     cutoff: i64,
     options: scan::ScanOptions,
-    holds: &mut BTreeMap<&'static str, usize>,
+    holds: &mut Holds,
     checkpoint: Option<&Path>,
 ) -> io::Result<(Vec<PathBuf>, bool, Vec<scan::ScanGap>)> {
     let runs = root.join("runs");
@@ -354,15 +427,19 @@ fn discover(
         }
         _ => return Err(io::Error::other("invalid native runs directory")),
     };
-    let report = if let Some(path) = checkpoint {
-        let saved =
+    let mut previous = Vec::new();
+    let mut report = if let Some(path) = checkpoint {
+        let mut saved =
             preview::load_checkpoint::<Discovery>(path)?.filter(|saved| saved.0 == identity);
-        if let Some(Discovery(_, gaps, pending)) =
-            saved.as_ref().filter(|saved| !saved.2.is_empty())
-        {
-            return Ok((pending.clone(), gaps.is_empty(), gaps.clone()));
+        if let Some(saved) = saved.as_mut().filter(|saved| !saved.2.is_empty()) {
+            prune_queue(root, device, &mut saved.2, holds);
+            preview::write_checkpoint(path, &*saved)?;
+            if !saved.2.is_empty() {
+                return Ok((saved.2.clone(), saved.1.is_empty(), saved.1.clone()));
+            }
         }
         let deferred = saved.map(|saved| saved.1).unwrap_or_default();
+        previous.clone_from(&deferred);
         let retryable = |gap: &scan::ScanGap| {
             gap.path_bytes_hex.is_none() && gap.kind == scan::ScanGapKind::Deadline
         };
@@ -373,10 +450,17 @@ fn discover(
             .collect();
         targets.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
         targets.dedup();
-        let (mut report, _) = if targets.is_empty() {
-            (scan::scan(&runs, options)?, Vec::new())
+        let scan_result = if targets.is_empty() {
+            scan::scan(&runs, options).map(|report| (report, Vec::new()))
         } else {
-            preview::scan_frontiers(&runs, device, &targets, options.deadline)?
+            preview::scan_frontiers(&runs, device, &targets, options.deadline)
+        };
+        let (mut report, _) = match scan_result {
+            Ok(found) => found,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok((Vec::new(), true, Vec::new()))
+            }
+            Err(error) => return Err(error),
         };
         if !targets.is_empty() {
             report
@@ -386,7 +470,13 @@ fn discover(
         }
         report
     } else {
-        scan::scan(&runs, options)?
+        match scan::scan(&runs, options) {
+            Ok(report) => report,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok((Vec::new(), true, Vec::new()))
+            }
+            Err(error) => return Err(error),
+        }
     };
     let mut old: Vec<_> = report
         .files
@@ -425,10 +515,25 @@ fn discover(
             Err(reason) => *holds.entry(reason).or_default() += 1,
         }
     }
+    prune_queue(root, device, &mut paths, holds);
+    let budget = preview::CHECKPOINT_MAX_BYTES / 2;
+    let truncated = bound_queue(&mut paths, &previous, &mut report.gaps, budget);
     if let Some(path) = checkpoint {
         preview::write_checkpoint(path, &(identity, &report.gaps, &paths))?;
     }
-    Ok((paths, report.complete, report.gaps))
+    Ok((paths, report.complete && !truncated, report.gaps))
+}
+
+/// Drops queued files whose directory is gone, a repository or otherwise kept.
+pub fn prune_queue(root: &Path, device: u64, paths: &mut Vec<PathBuf>, holds: &mut Holds) {
+    let mut verdicts = HashMap::new();
+    paths.retain(|path| {
+        let dir = path.parent().unwrap_or(root);
+        let verdict = *(verdicts.entry(dir.to_path_buf()))
+            .or_insert_with(|| preview::check_verdict_path(root, dir, device));
+        let held = verdict.filter(|reason| !reason.starts_with("deferred:"));
+        held.map(|r| *holds.entry(r).or_default() += 1).is_none()
+    });
 }
 
 fn advance_queue(

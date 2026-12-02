@@ -1,5 +1,6 @@
 //! Commit native state into the backup repository for bounded publication.
 
+use crate::history::{LEDGER_PATH, MAX_LEDGER_BYTES};
 use crate::job_receipt::{self, Completion};
 use crate::state_publish;
 use serde_json::{json, Value};
@@ -46,13 +47,6 @@ pub fn commit(
     {
         return hold("operation_in_progress");
     }
-    let staged = state_publish::git(repo, &["diff", "--cached", "--name-only", "-z"])?;
-    if staged
-        .split('\0')
-        .any(|path| !path.is_empty() && !ALLOWLIST.contains(&path))
-    {
-        return hold("unrelated_staged_changes");
-    }
     // Every check above and below runs before the first write.
     let mut copies = Vec::new();
     for relative in ALLOWLIST {
@@ -62,9 +56,25 @@ pub fn commit(
         let Ok(bytes) = job_receipt::read_bounded(&state.join(relative), MAX_FILE_BYTES) else {
             return hold("source_unreadable");
         };
-        copies.push((repo.join(relative), bytes));
+        copies.push((*relative, repo.join(relative), bytes));
     }
-    for (target, bytes) in copies {
+    if let Ok(bytes) = job_receipt::read_bounded(&state.join(LEDGER_PATH), MAX_LEDGER_BYTES) {
+        let eligible = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|ledger| crate::history::qualifying_sample(&ledger, "", 30))
+            .is_some();
+        if eligible && inside_without_links(repo, Path::new(LEDGER_PATH))? {
+            copies.push((LEDGER_PATH, repo.join(LEDGER_PATH), bytes));
+        }
+    }
+    let staged = state_publish::git(repo, &["diff", "--cached", "--name-only", "-z"])?;
+    if staged
+        .split('\0')
+        .any(|path| !path.is_empty() && !copies.iter().any(|(relative, _, _)| *relative == path))
+    {
+        return hold("unrelated_staged_changes");
+    }
+    for (_, target, bytes) in &copies {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -80,15 +90,16 @@ pub fn commit(
             .create_new(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&temporary)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
-        fs::rename(&temporary, &target)?;
+        fs::rename(&temporary, target)?;
     }
+    let paths: Vec<_> = copies.iter().map(|(path, _, _)| *path).collect();
     let mut add = vec!["add", "--"];
-    add.extend(ALLOWLIST);
+    add.extend(paths.iter().copied());
     state_publish::git(repo, &add)?;
     let mut unchanged = vec!["diff", "--cached", "--quiet", "--"];
-    unchanged.extend(ALLOWLIST);
+    unchanged.extend(paths.iter().copied());
     if state_publish::git_ok(repo, &unchanged)? {
         return Ok(Ok(None));
     }
@@ -107,7 +118,7 @@ pub fn commit(
         &message,
         "--",
     ];
-    commit.extend(ALLOWLIST);
+    commit.extend(paths);
     state_publish::git(repo, &commit)?;
     Ok(Ok(Some(
         state_publish::git(repo, &["rev-parse", "HEAD"])?

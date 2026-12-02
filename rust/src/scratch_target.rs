@@ -126,7 +126,7 @@ fn read_manifest(path: &Path, digest: &str) -> io::Result<Manifest> {
 }
 
 fn mounted_usage(root: &Root, filesystem_id: Option<&str>) -> io::Result<(String, u64)> {
-    if root.path == scratch_lease::temp_path()? {
+    if scratch_lease::is_temp_root(&root.path) {
         let directory = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -175,9 +175,16 @@ pub(crate) fn recover_sweeps(state: &Path, root: &Path) -> io::Result<Vec<serde_
     };
     let mut results = Vec::new();
     for attempt in attempts {
-        let attempt = attempt?;
-        if !attempt.file_type()?.is_dir() {
-            continue;
+        let attempt = match attempt {
+            Ok(attempt) => attempt,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        match attempt.file_type() {
+            Ok(kind) if kind.is_dir() => {}
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
         }
         let path = attempt.path();
         let resume = path.join("resume.json");
@@ -686,8 +693,7 @@ pub(crate) fn check_build_lease(root: &Path, relative: &Path) -> Result<(), &'st
 pub(crate) fn build_bundle(root: &Path, relative: &Path) -> Result<PathBuf, &'static str> {
     let parts: Vec<_> = relative.components().collect();
     if let [Component::Normal(name)] = parts.as_slice() {
-        if name.as_encoded_bytes().starts_with(b"diskm-temp-")
-            && scratch_lease::temp_path().is_ok_and(|temporary| root == temporary)
+        if name.as_encoded_bytes().starts_with(b"diskm-temp-") && scratch_lease::is_temp_root(root)
         {
             return Ok(root.join(name));
         }

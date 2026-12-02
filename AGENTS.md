@@ -60,34 +60,42 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   list includes `~/.codex/sessions*`, `~/.codex/state*.sqlite`,
   `~/.codex/log`, and `~/.claude/projects`. Never replace a mutable tool
   state root with a symlink to another live state root.
-- Expired Scratch sweep (operator decision 2026-11-22; scheduled on the
-  `EXPIRED_SWEEP_INTERVAL` cadence, `diskm scratch-sweep --expired --clean`):
+- Expired Scratch sweep (operator decision 2026-11-22, updated 2026-12-01;
+  scheduled on the `EXPIRED_SWEEP_INTERVAL` cadence,
+  `diskm scratch-sweep --expired --clean`):
   idle Scratch content is removed on a schedule, whatever the Scratch fill
   level. A registered-Scratch folder whose newest content is past the content
-  floor is removed whole unless a hold applies (live or unknown lease owner,
-  evidence, `evidence-holds.json`, open files or working directories,
-  unrecoverable Git work, incomplete observation).
+  floor (`CONTENT_FLOOR_HOURS`, including `evidence/` and `--kind evidence`
+  runs) is removed whole unless a hold applies (live or unknown lease owner,
+  `evidence-holds.json` for active open PRs updated within `CONTENT_FLOOR_HOURS`
+  plus manual holds, open files or working directories, or incomplete
+  observation of that candidate itself). An unreadable candidate is kept as
+  `deferred:incomplete` and never blinds unrelated candidates. During
+  `--clean`, any repository inside the staged unit with unpushed commits on
+  `HEAD` receives a best-effort push (existing non-`main`/`master` branch, else
+  `refs/heads/diskm-archive/<unit>-<short-sha>`) before removal; push failures
+  never block deletion.
   Candidates are only direct children of the Scratch root, run directories
   under `runs/<date>/<repo>/<run>`, and direct children of the shared umbrella
-  containers `tmp/` and `worldarchitect.ai/` (operator decision 2026-11-26;
-  the umbrella containers themselves are never deleted), each judged whole: a
+  containers `tmp/` and `worldarchitect.ai/` (operator decision 2026-11-26)
+  and `mirrors/` and `worldarchitect.ai/unknown/` (operator decision
+  2026-11-30; the umbrella containers themselves are never deleted), each
+  judged whole: a
   fresh candidate, or one containing a protected descendant, is kept whole and
   its stale children are never removed. This is the protection for active
   workspaces.
-  - **Dirty-work scope, exactly:** uncommitted working-tree edits inside a
-    Scratch candidate that is otherwise unheld (every commit independently
-    proven recoverable, stale past the floor) are disposable. Leased runs are
-    governed by their lease verdicts first.
+  - **Dirty-work scope, exactly:** uncommitted working-tree edits and unpushed
+    or unreferenced Git state (after best-effort push) inside a stale Scratch
+    candidate that is otherwise unheld are disposable. Leased runs are governed
+    by their live-owner lease verdicts.
   - **Secrets:** the secrets rule covers credential stores outside Scratch's
     disposable namespace. Scratch is declared disposable; the job does no
     keyword or pattern routing for secrets.
   - **Machine-local safety rules:** the native cleaner reads none; protection
     is the verified registered-Scratch-root scope plus the holds above.
-  - **Accepted residual risks:** (a) a repository outside Scratch that borrows
-    objects from a Scratch clone and needs objects no longer reachable from
-    that clone's refs or reflog; (b) a public-address remote that itself
-    borrows objects from the clone. Both need the operator to have shared a
-    clone's object store deliberately.
+  - **Accepted residual risks:** (a) a repository outside Scratch or inside an
+    unreadable directory that borrows objects from a Scratch clone; (b) a
+    best-effort remote push that fails or is offline before deletion.
 - Allocate worktrees via `diskm worktree-new`. Use
   `diskm scratch-new <repo> <purpose> --kind build` for disposable run output
   and retain the returned producer lease until the run finishes. Publish
@@ -111,9 +119,9 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
 
 ## Rust migration production LOC budget
 
-The Rust migration's agreed maximum is **14,300 physical production lines** (raised from 14,100 on the operator's 2026-11-26 approval; 14,100 had been raised from 14,000 on 2026-11-25, and 14,000 from 13,500 on 2026-11-23) across tracked Rust source files anywhere under the rust directory. Unit test implementations belong under rust/tests. Other tracked production sources there count toward the existing-code net-growth budget.
+The Rust migration's agreed maximum is **14,695 physical production lines** (raised from 14,667 with operator approval 2026-12-01 for the Linux pressure-cleaner fix, PR #450; 14,667 had been raised from 14,600 with operator approval 2026-11-29 for the read-only reclaim report, PR #444; 14,600 had been raised from 14,300 with operator approval for Phase 4 native `diskm frontier` / `disk_magician-5fba`; 14,300 had been raised from 14,100 on 2026-11-26, 14,100 from 14,000 on 2026-11-25, and 14,000 from 13,500 on 2026-11-23) across tracked Rust source files anywhere under the rust directory. Unit test implementations belong under rust/tests. Other tracked production sources there count toward the existing-code net-growth budget.
 
-- Rust production may not exceed 14,300 lines.
+- Rust production may not exceed 14,695 lines.
 - Existing non-generated production code may grow by at most 250 net lines per pull request compared with the PR base. Production source additions and deletions both count. Unit tests, test fixtures, documentation, `.github` tooling, and the generated `src/disk_magician/` package mirror are excluded.
 
 To change either limit, update the policy and the shared values in `.github/workflows/loc-budget.yml` in the same reviewed change.

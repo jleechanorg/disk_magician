@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CHECKPOINT_VERSION: u32 = 1;
-const CHECKPOINT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub const CHECKPOINT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Serialize)]
 pub struct Report {

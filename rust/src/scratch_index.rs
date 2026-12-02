@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::error::Error;
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -93,7 +93,6 @@ pub struct Page {
 
 pub struct ScratchIndex {
     connection: Connection,
-    path: PathBuf,
 }
 
 #[derive(Debug)]
@@ -173,7 +172,7 @@ impl ScratchIndex {
             connection.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
         }
         connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))?;
-        let mut index = Self { connection, path };
+        let mut index = Self { connection };
         index.initialize_schema()?;
         Ok(index)
     }
@@ -195,11 +194,7 @@ impl ScratchIndex {
             return Err(IndexError::UnsupportedSchema(version));
         }
         connection.execute_batch("PRAGMA query_only=ON;")?;
-        Ok(Self { connection, path })
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
+        Ok(Self { connection })
     }
 
     fn initialize_schema(&mut self) -> Result<(), IndexError> {

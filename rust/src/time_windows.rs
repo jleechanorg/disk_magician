@@ -21,7 +21,7 @@ pub fn resolved_content_floor_hours() -> u32 {
 
 /// Bounded scan budget for `scan`, `scratch-qualify`, `scratch-sweep` and
 /// manifest qualification. `--deadline-ms` overrides it.
-pub const SCAN_DEADLINE: Duration = Duration::from_secs(30);
+pub const SCAN_DEADLINE: Duration = Duration::from_secs(120);
 
 /// Budget for `scratch-index refresh`. `--deadline-ms` overrides it.
 pub const INDEX_REFRESH_DEADLINE: Duration = Duration::from_secs(120);

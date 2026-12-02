@@ -79,13 +79,11 @@ pub fn resolve_host_temp_scopes() -> io::Result<HostTempScopes> {
             source: RootSource::Tmp,
         });
     }
-    if cfg!(target_os = "macos") {
-        if let Some(root) = user_temp_root()? {
-            candidates.push(RootScope {
-                path: root,
-                source: RootSource::UserTmp,
-            });
-        }
+    if let Some(root) = user_temp_root()? {
+        candidates.push(RootScope {
+            path: root,
+            source: RootSource::UserTmp,
+        });
     }
     let agent_cache = std::env::var_os("DISK_MAGICIAN_AGENT_CACHE_SCRATCH_OVERRIDE")
         .map(PathBuf::from)
@@ -114,9 +112,12 @@ fn private_tmp_root() -> Option<PathBuf> {
     std::env::split_paths(&candidates).find_map(|candidate| existing_canonical(&candidate))
 }
 
-fn user_temp_root() -> io::Result<Option<PathBuf>> {
+pub(crate) fn user_temp_root() -> io::Result<Option<PathBuf>> {
     if let Some(root) = std::env::var_os("DISK_MAGICIAN_DARWIN_USER_TEMP_DIR_OVERRIDE") {
         return Ok(existing_canonical(&PathBuf::from(root)));
+    }
+    if !cfg!(target_os = "macos") {
+        return Ok(None);
     }
     let output = Command::new("getconf")
         .arg("DARWIN_USER_TEMP_DIR")

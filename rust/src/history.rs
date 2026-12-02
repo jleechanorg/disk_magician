@@ -5,9 +5,9 @@ use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
 
-const LEDGER_PATH: &str = "ledger/topdown-5g.json";
+pub(crate) const LEDGER_PATH: &str = "ledger/topdown-5g.json";
 const SNAPSHOT_PATH: &str = "snapshots/disk_snapshot.json";
-const MAX_LEDGER_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_LEDGER_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -115,7 +115,7 @@ fn read_history(
         let candidate = if source == SNAPSHOT_PATH {
             capacity_sample(&ledger, commit, days)
         } else {
-            qualifying_sample(&ledger, commit, days)
+            qualifying_candidate(&ledger, commit, days)
         };
         if let Some(candidate) = candidate {
             candidates.push(candidate);
@@ -264,7 +264,11 @@ fn git_blob_json(state_repo: &Path, object: &str) -> std::io::Result<Value> {
     Ok(serde_json::from_slice(&output.stdout).unwrap_or(Value::Null))
 }
 
-fn qualifying_sample(ledger: &Value, commit: &str, days: u32) -> Option<Candidate> {
+pub fn qualifying_sample(ledger: &Value, commit: &str, days: u32) -> Option<FloorSample> {
+    qualifying_candidate(ledger, commit, days).map(|candidate| candidate.sample)
+}
+
+fn qualifying_candidate(ledger: &Value, commit: &str, days: u32) -> Option<Candidate> {
     if !complete_and_balanced(ledger) {
         return None;
     }

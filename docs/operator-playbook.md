@@ -434,6 +434,24 @@ XDG default.
 | `ledger/topdown-5g.json` | `diskm history diff`, `growth-top10`, ledger freshness | ≥5 GiB buckets from a **complete** `diskm frontier` run; empty until one succeeds |
 | `config/config.json` | config chain fallback | copy — see the trap below |
 
+For a native history sample, run `diskm frontier --state-dir <runtime-state-dir>`
+without an alternate root, then run the existing `diskm state-commit --repo
+<backup-repo> --state-dir <runtime-state-dir>` workflow. Check
+`diskm history --state-dir <backup-repo> --days 7 --json` for the observed
+span and sample count. Use `--output <diagnostic-report>` for an alternate
+root. Partial scans identify the paths they could not measure and cannot
+substitute for a complete history sample. The operator runs the frontier
+collector explicitly unless a host has a configured collector.
+
+The native frontier measures one filesystem: macOS defaults to
+`/System/Volumes/Data`, and Linux defaults to `/`. A child whose metadata
+reports a different filesystem is listed in `excluded_mounts` and is not
+traversed; these boundaries do not by themselves make the selected filesystem
+scan partial. Unreadable directories, metadata failures, enumeration errors,
+and deadlines inside the selected filesystem remain gaps and prevent a
+complete history sample.
+
+
 ### Trap: the state repo's config copy is overwritten every snapshot
 
 `scripts/snapshot_commit.sh` (`cp "$CFG" "$STATE_DIR/config/config.json"`) refreshes
@@ -512,35 +530,45 @@ under `runs/<date>/<repo>/<run>` (operator decision 2026-11-22), and direct
 children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
 (operator decision 2026-11-26; the umbrella directories themselves stay):
 
-- **Folder rule.** A candidate whose newest content (max of mtime and ctime
-  over everything strictly under it, excluding `.git` contents, plus the root's
-  own mtime) is past the content floor is removed **whole**, even when it holds
-  old files beside newer ones. Content is judged only from a complete walk; any
+- **Folder rule.** A candidate whose newest content (the newest regular-file
+  mtime strictly under it, excluding `.git` contents; a candidate with no
+  regular file falls back to the max of mtime and ctime over every entry plus
+  the root's own mtime) is past the content floor is removed **whole**, even
+  when it holds old files beside newer ones. Ctime and directory times are
+  change detection, not age: a candidate with any timestamp at or after the
+  start of its walk is not eligible, staging re-walks it and defers it unless
+  every entry's path, inode, mtime, ctime and size match the plan (so a
+  hardlink rewritten mid-walk or a restored mtime defers it), and the staged
+  and recovery checks still compare them with the persisted intent. Content is judged only from a complete walk; any
   unreadable path, device crossing or deadline defers the candidate and all its
   ancestors.
 - **Protected descendants.** A protected descendant blocks removal of every
   ancestor up to the Scratch root and is an opaque, indivisible subtree: any
-  `evidence` component, any path equal to, inside or containing an
-  `evidence-holds.json` entry, evidence runs, runs whose lease owner is live or
-  unknown (any lease kind or completion state) or unreadable, and any Git
-  repository whose commits are not independently proven recoverable (every
-  remote an independent hosted remote, live `git ls-remote` tips, no unpushed
-  commits or stash; linked worktrees and repositories with external worktrees
-  or alternates are always protected). Each candidate is judged **whole**: a
-  candidate with fresh content, or containing a protected descendant, is kept
-  whole, and its stale children are never removed beside it. This is the
-  protection for active workspaces.
+  path equal to, inside or containing an `evidence-holds.json` entry (active
+  open PRs updated within `CONTENT_FLOOR_HOURS`, plus manual holds), and runs
+  whose lease owner is live, unknown, or unreadable. Scratch `evidence/` trees
+  and `--kind evidence` runs expire on the same `CONTENT_FLOOR_HOURS` floor
+  unless actively held in `evidence-holds.json`. Unreadable paths defer only
+  their own candidate (`deferred:incomplete`) and never blind unrelated
+  candidates. Each candidate is judged **whole**: a candidate with fresh
+  content, or containing a protected descendant, is kept whole, and its stale
+  children are never removed beside it. This is the protection for active
+  workspaces.
 - Removal is staged (`<root>/.diskm-expired/`), rechecked on the staged tree
-  (open files, holds, Git proof, newest content) and restored on any doubt;
-  interrupted stages are recovered at the next run. Dirty working-tree edits in
-  an otherwise unheld candidate are disposable (see `AGENTS.md`).
+  (open files, holds, active lease, newest content) and restored on any doubt;
+  interrupted stages are recovered at the next run. Before deleting a verified
+  staged unit, any repository inside it with unpushed commits on `HEAD` gets a
+  best-effort push (existing non-`main`/`master` branch, else
+  `refs/heads/diskm-archive/<unit>-<short-sha>`) whose failure never aborts
+  deletion. Dirty working-tree edits in an otherwise unheld candidate are
+  disposable (see `AGENTS.md`).
 - The native cleaner reads no machine-local safety config; protection is the
   verified registered-root scope plus the holds above.
-- **Accepted residual risks** (operator, 2026-11-22): (a) a repository outside
-  Scratch that borrows objects from a Scratch clone (`git clone --shared` or
-  manual alternates) and needs objects no longer reachable from that clone's
-  refs or reflog; (b) a public-address remote that itself borrows objects from
-  the clone. The job cannot enumerate borrowers outside Scratch.
+- **Accepted residual risks** (operator, 2026-11-22, updated 2026-12-01):
+  (a) a repository outside Scratch or inside an unreadable directory that
+  borrows objects from a Scratch clone (`git clone --shared` or manual
+  alternates); (b) a best-effort remote push that fails or is offline before
+  deletion.
 
 ### The measurement rule — measure every file, 100 MiB stop floor (hard)
 

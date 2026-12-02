@@ -173,7 +173,7 @@ fn device(m: &Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
     m.dev()
 }
-fn allocated_bytes(m: &Metadata) -> u64 {
+pub(crate) fn allocated_bytes(m: &Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
     m.blocks().saturating_mul(512)
 }
@@ -244,12 +244,12 @@ fn modified_epoch_seconds(m: &Metadata) -> Option<i64> {
     .ok()
 }
 
-fn time_epoch_nanos(value: std::time::SystemTime) -> Option<i64> {
+pub(crate) fn time_epoch_nanos(value: std::time::SystemTime) -> Option<i64> {
     let nanos = value.duration_since(UNIX_EPOCH).ok()?.as_nanos();
     i64::try_from(nanos).ok()
 }
 
-fn created_epoch_nanos(metadata: &Metadata) -> Option<i64> {
+pub(crate) fn created_epoch_nanos(metadata: &Metadata) -> Option<i64> {
     time_epoch_nanos(metadata.created().ok()?)
 }
 
@@ -540,6 +540,7 @@ fn scan_internal(
         let parent_path = nodes[parent].path.clone();
         let entries = match fs::read_dir(&parent_path) {
             Ok(entries) => entries,
+            Err(e) if parent != 0 && e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => {
                 nodes[parent].complete = false;
                 gap(
@@ -565,6 +566,7 @@ fn scan_internal(
             }
             let entry = match entry {
                 Ok(e) => e,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => {
                     nodes[parent].complete = false;
                     gap(
@@ -595,6 +597,7 @@ fn scan_internal(
             }
             let metadata = match fs::symlink_metadata(&path) {
                 Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => {
                     nodes[parent].complete = false;
                     gap(&mut gaps, &path, ScanGapKind::Metadata, e.to_string());
@@ -863,4 +866,28 @@ fn report(
         directories,
         gaps,
     }
+}
+
+/// Map `work` over `items` on up to `jobs` threads (default min(cores, 8)), in order.
+pub fn parallel<T: Sync, R: Send>(
+    items: &[T],
+    jobs: Option<usize>,
+    work: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let next = AtomicUsize::new(0);
+    let slots: Vec<_> = items.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.unwrap_or(cores.min(8)).min(items.len()) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Relaxed);
+                let Some(item) = items.get(i) else { break };
+                *slots[i].lock().unwrap() = Some(work(item));
+            });
+        }
+    });
+    (slots.into_iter())
+        .map(|slot| slot.into_inner().unwrap().unwrap())
+        .collect()
 }

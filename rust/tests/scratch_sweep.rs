@@ -1,0 +1,359 @@
+//! Native Scratch pressure pass: one run qualifies every batch it can check
+//! before its deadline, and the persisted discovery queue fits its checkpoint
+//! without starving paths behind a held prefix.
+use diskm_shadow::{preview, scan, scratch_manifest, scratch_sweep, scratch_target};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Qualification reads the process-wide state-dir variable.
+static STATE_ENV: Mutex<()> = Mutex::new(());
+
+struct Fixture {
+    _guard: MutexGuard<'static, ()>,
+    base: PathBuf,
+    root: PathBuf,
+    paths: Vec<PathBuf>,
+    cutoff: i64,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+/// `files` stale files in a completed legacy build run whose owner exited.
+fn fixture(name: &str, files: usize) -> Fixture {
+    let guard = STATE_ENV
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let base = fs::canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join(format!("diskm-sweep-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let (root, state) = (base.join("scratch"), base.join("state"));
+    let run = root.join("runs/20261101/repo/build-done");
+    fs::create_dir_all(&run).unwrap();
+    fs::create_dir_all(state.join("worktree_leases")).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    let paths: Vec<PathBuf> = (0..files)
+        .map(|index| {
+            let path = run.join(format!("file-{index}"));
+            fs::write(&path, b"x").unwrap();
+            path
+        })
+        .collect();
+    let mut child = Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    let metadata = fs::metadata(&run).unwrap();
+    let owner = json!({"pid": pid, "start_epoch": 1, "comm": "codex"});
+    let record = json!({"schema_version": 1, "path": run, "creator": "scratch-new",
+        "kind": "build", "owner": owner, "owners": [owner], "checkout_dev": metadata.dev(),
+        "checkout_ino": metadata.ino(), "released_at": null});
+    let lease = state.join("worktree_leases/build-done.json");
+    fs::write(lease, serde_json::to_vec(&record).unwrap()).unwrap();
+    std::env::set_var("DISK_MAGICIAN_STATE_DIR", &state);
+    std::thread::sleep(Duration::from_secs(2));
+    let cutoff = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        - 1;
+    Fixture {
+        _guard: guard,
+        base,
+        root,
+        paths,
+        cutoff,
+    }
+}
+
+/// Qualifies `paths` in batches of two and returns each verdict.
+fn verdicts(fixture: &Fixture, paths: &[PathBuf], single_batch: bool) -> Vec<String> {
+    let options = scan::ScanOptions {
+        deadline: Duration::from_secs(60),
+        max_entries: usize::MAX,
+    };
+    let report = scratch_sweep::qualify_queue(
+        paths,
+        &fixture.root,
+        fixture.cutoff,
+        options,
+        2,
+        single_batch,
+    );
+    let report = report.unwrap().unwrap();
+    report.entries.into_iter().map(|row| row.verdict).collect()
+}
+
+fn queue_bytes(paths: &[PathBuf]) -> u64 {
+    (paths.iter())
+        .map(|path| serde_json::to_string(path).unwrap().len() as u64 + 1)
+        .sum()
+}
+
+#[test]
+fn one_run_qualifies_every_batch_within_its_deadline() {
+    let fixture = fixture("batches", 5);
+    assert_eq!(verdicts(&fixture, &fixture.paths, false), ["remove"; 5]);
+}
+
+#[test]
+fn explicit_paths_stay_one_batch() {
+    let fixture = fixture("explicit", 5);
+    assert_eq!(verdicts(&fixture, &fixture.paths, true), ["remove"; 2]);
+}
+
+/// The two oldest files are hardlinked, so qualification keeps them. They fill
+/// the bounded queue on the first discovery; after that queue drains, the next
+/// rescan must resume past them so the younger removable file is qualified,
+/// and the held files are still kept whenever they come round again.
+#[test]
+fn rescan_resumes_past_a_held_prefix() {
+    let fixture = fixture("held-prefix", 3);
+    let links = fixture.base.join("links");
+    fs::create_dir_all(&links).unwrap();
+    for (index, path) in fixture.paths[..2].iter().enumerate() {
+        fs::hard_link(path, links.join(index.to_string())).unwrap();
+    }
+    let budget = queue_bytes(&fixture.paths[..2]);
+    let (mut saved, mut seen) = (Vec::new(), Vec::new());
+    for _cycle in 0..3 {
+        let (mut queue, mut gaps) = (fixture.paths.clone(), Vec::new());
+        assert!(scratch_sweep::bound_queue(
+            &mut queue, &saved, &mut gaps, budget
+        ));
+        assert!(queue_bytes(&queue) <= budget);
+        let verdicts = verdicts(&fixture, &queue, false);
+        seen.extend(queue.into_iter().zip(verdicts));
+        saved = gaps;
+    }
+    let tail = &fixture.paths[2];
+    assert!(
+        seen.contains(&(tail.clone(), "remove".to_string())),
+        "{seen:?}"
+    );
+    for (path, verdict) in &seen {
+        if path != tail {
+            assert_eq!(verdict, "kept:hardlink", "{}", path.display());
+        }
+    }
+    assert!(
+        seen.iter()
+            .filter(|(path, _)| path == &fixture.paths[0])
+            .count()
+            >= 2
+    );
+}
+
+#[test]
+fn discovery_queue_fits_the_resume_checkpoint() {
+    let runs = PathBuf::from("/scratch/runs");
+    let name = "x".repeat(240);
+    let all: Vec<PathBuf> = (0..300_000)
+        .map(|index| runs.join(format!("{index:06}-{name}")))
+        .collect();
+    let (mut paths, mut gaps) = (all.clone(), Vec::new());
+    let budget = preview::CHECKPOINT_MAX_BYTES / 2;
+    assert!(scratch_sweep::bound_queue(
+        &mut paths,
+        &[],
+        &mut gaps,
+        budget
+    ));
+    let bytes = serde_json::to_vec(&((0u64, 0u64), &gaps, &paths)).unwrap();
+    assert!(bytes.len() as u64 <= preview::CHECKPOINT_MAX_BYTES);
+    assert!(!paths.is_empty() && all.starts_with(&paths));
+    let next = Path::new(&gaps[0].path);
+    assert_eq!(gaps[0].kind, scan::ScanGapKind::EntryLimit);
+    assert_eq!(next, all[paths.len()]);
+}
+
+#[test]
+fn small_discovery_queue_is_kept_whole() {
+    let runs = PathBuf::from("/scratch/runs");
+    let all: Vec<_> = (0..3).map(|index| runs.join(format!("f{index}"))).collect();
+    let (mut paths, mut gaps) = (all.clone(), Vec::new());
+    assert!(!scratch_sweep::bound_queue(
+        &mut paths,
+        &[],
+        &mut gaps,
+        1 << 20
+    ));
+    assert_eq!(paths, all);
+    assert!(gaps.is_empty());
+}
+
+/// A persisted queue whose head names files a later sweep already removed, or
+/// files inside a repository, must not starve the removable tail: each run
+/// qualifies one deadline-bounded batch, so pruning those first lets that batch
+/// reach the removable file.
+#[test]
+fn stale_queue_head_cannot_starve_qualification() {
+    let fixture = fixture("stale-head", 1);
+    let run = fixture.paths[0].parent().unwrap();
+    let repo = run.join("checkout");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let held = repo.join("held");
+    fs::write(&held, b"x").unwrap();
+    let gone = fixture.root.join("runs/20261101/repo/removed/file");
+    let mut queue = vec![gone, held, fixture.paths[0].clone()];
+    let device = fs::metadata(&fixture.root).unwrap().dev();
+    let mut holds = BTreeMap::new();
+    scratch_sweep::prune_queue(&fixture.root, device, &mut queue, &mut holds);
+    assert_eq!(verdicts(&fixture, &queue, true), ["remove"]);
+    let expected = [("kept:repository-use-worktree-route", 1), ("missing", 1)];
+    assert_eq!(holds, BTreeMap::from(expected));
+}
+
+struct EnvRestore(&'static str, Option<std::ffi::OsString>);
+
+impl EnvRestore {
+    fn set(key: &'static str, value: &Path) -> Self {
+        let prev = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self(key, prev)
+    }
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        match &self.1 {
+            Some(prev) => std::env::set_var(self.0, prev),
+            None => std::env::remove_var(self.0),
+        }
+    }
+}
+
+#[test]
+fn pressure_sweep_skips_vanished_files_without_crashing() {
+    let _guard = STATE_ENV
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let base = fs::canonicalize(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap()
+        .join(format!("diskm-pressure-vanish-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let user_tmp = fs::canonicalize({
+        let dir = base.join("user-tmp");
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    })
+    .unwrap();
+    let state = base.join("state");
+    fs::create_dir_all(state.join("worktree_leases")).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let _e1 = EnvRestore::set("DISK_MAGICIAN_STATE_DIR", &state);
+    let _e2 = EnvRestore::set("DISK_MAGICIAN_DELETION_LOG", &base.join("deletions.log"));
+    let _e3 = EnvRestore::set("DISK_MAGICIAN_DARWIN_USER_TEMP_DIR_OVERRIDE", &user_tmp);
+
+    let mut child = Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    let add_temp = |name: &str| {
+        let path = user_tmp.join(name);
+        fs::write(&path, b"stale").unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        let owner = json!({"pid": pid, "start_epoch": 1, "comm": "codex"});
+        let record = json!({"schema_version": 1, "path": path, "creator": "scratch-new",
+            "kind": "build", "owner": owner, "owners": [owner], "checkout_dev": meta.dev(),
+            "checkout_ino": meta.ino(), "released_at": null});
+        fs::write(
+            state.join(format!("worktree_leases/{name}.json")),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        path
+    };
+
+    let gone_early = user_tmp.join("diskm-temp-gone-early");
+    let vanish_before_apply = add_temp("diskm-temp-vanish-apply");
+    let survivor = add_temp("diskm-temp-survivor");
+    let auto_sweep = add_temp("diskm-temp-auto");
+    std::thread::sleep(Duration::from_secs(2));
+    let cutoff = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        - 1;
+
+    // 1. All nominated paths missing => create_available_in returns Ok(None) and sweep finishes cleanly.
+    assert!(
+        scratch_manifest::create_available_in(std::slice::from_ref(&gone_early), cutoff, true)
+            .unwrap()
+            .is_none()
+    );
+    let (body, complete) = scratch_sweep::run(&scratch_sweep::Options {
+        clean: true,
+        system_tmp: true,
+        tmp_root: Some(user_tmp.clone()),
+        min_hours: 0,
+        paths: vec![gone_early.clone()],
+        ..scratch_sweep::Options::default()
+    })
+    .unwrap();
+    assert!(!complete, "{body}");
+    assert_eq!(body["status"], "age_pass");
+    assert_eq!(body["removed"], 0);
+
+    // 2. One nominated path vanished before manifest creation; manifest still builds for live siblings.
+    let partial = scratch_manifest::create_available_in(
+        &[gone_early, vanish_before_apply.clone(), survivor.clone()],
+        cutoff,
+        true,
+    )
+    .unwrap()
+    .expect("remaining entries should build manifest");
+
+    // 3. One entry in the built manifest vanishes before scratch_target::apply runs.
+    let manifest_path = base.join("manifest.json");
+    let resume_path = base.join("resume.json");
+    let bytes = serde_json::to_vec(&partial).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    fs::write(&manifest_path, &bytes).unwrap();
+    fs::remove_file(&vanish_before_apply).unwrap();
+
+    let report =
+        scratch_target::apply(&manifest_path, &digest, &resume_path, 1, &[], true, None).unwrap();
+    assert!(report.complete, "{}", report.status);
+    assert!(!survivor.exists());
+    assert!(
+        report
+            .receipts
+            .iter()
+            .any(|r| r.path == "diskm-temp-vanish-apply" && r.result == "already-absent"),
+        "{:?}",
+        report.receipts
+    );
+    assert!(
+        report
+            .receipts
+            .iter()
+            .any(|r| r.path == "diskm-temp-survivor" && r.result == "removed"),
+        "{:?}",
+        report.receipts
+    );
+
+    // 4. Full scratch_sweep::run discovery + --clean path still cleans remaining stale temp file.
+    let (body, complete) = scratch_sweep::run(&scratch_sweep::Options {
+        clean: true,
+        system_tmp: true,
+        tmp_root: Some(user_tmp),
+        min_hours: 0,
+        ..scratch_sweep::Options::default()
+    })
+    .unwrap();
+    assert!(complete, "{body}");
+    assert!(!auto_sweep.exists(), "{body}");
+    assert_eq!(body["removed"], 1, "{body}");
+    let _ = fs::remove_dir_all(&base);
+}
