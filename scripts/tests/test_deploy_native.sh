@@ -5,11 +5,15 @@ repo=$(cd "$(dirname "$0")/../.." && pwd -P)
 scratch=${DISKM_SCRATCH:?set DISKM_SCRATCH to the verified mounted Scratch volume}
 case "$scratch" in /Volumes/diskm-scratch|"$HOME"/Scratch) ;; *) exit 75 ;; esac
 fake="$scratch/.agent-scratch/deploy-native-test-$$"
+cleanup() {
+  case "${fake:-}" in
+    "$scratch/.agent-scratch/deploy-native-test-"*) rm -rf -- "$fake" ;;
+  esac
+}
+trap cleanup EXIT
 mkdir -p "$fake/bin" "$fake/home/Scratch/runs" "$fake/home/.local/bin" "$fake/home/.disk_magician_state" "$fake/home/.config/systemd/user"
-export DISKM_DEPLOY_TESTING=1
 unset DISKM_SCRATCH
 export HOME="$fake/home"
-export DISKM_DEPLOY_TEST_BUILD_ROOT="$HOME/Scratch/runs/deploy"
 export DISKM_DEPLOY_TEST_ROOT="$fake"
 export BASH_ENV=/dev/null
 
@@ -27,7 +31,7 @@ cat > "$fake/bin/diskm" <<'SH'
 #!/usr/bin/env bash
 case "$1" in
   scratch-dir) printf '%s\n' "$HOME/Scratch" ;;
-  scratch-new) mkdir -p "$HOME/Scratch/runs/deploy"; printf '%s\n' "$HOME/Scratch/runs/deploy" ;;
+  scratch-new) mkdir -p "$HOME/Scratch/runs/deploy"; (cd "$HOME/Scratch/runs/deploy" && pwd -P) ;;
   scratch-finish) ;;
   time-windows) cat "$DISKM_DEPLOY_TEST_ROOT/windows.json" ;;
   *) exit 0 ;;
@@ -90,7 +94,16 @@ test "$(readlink "$HOME/.local/bin/diskm")" = "$(readlink "$HOME/.local/bin/disk
 grep -q '"source_sha"' "$HOME/.disk_magician_state/deployed.json"
 grep -q '"extra": "retained"' "$HOME/.disk_magician_state/deployed.json"
 grep -q 'OnUnitActiveSec=60s' "$HOME/.config/systemd/user/diskm-scratch-expired.timer"
+grep -Fq "Environment=DISK_MAGICIAN_CONFIG=$HOME/.config/disk-magician/config.json" "$HOME/.config/systemd/user/diskm-scratch-expired.service"
+grep -Fq "Environment=DISK_MAGICIAN_STATE_DIR=$HOME/.disk_magician_state" "$HOME/.config/systemd/user/diskm-scratch-expired.service"
 ! grep -q -- 'enable --now' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log"
+
+mkdir -p "$HOME/.config/disk-magician"
+printf '{}\n' > "$HOME/.config/disk-magician/linux-scratch.json"
+DISK_MAGICIAN_STATE_DIR="$fake/custom-state" scripts/deploy_native.sh
+grep -Fq "Environment=DISK_MAGICIAN_CONFIG=$HOME/.config/disk-magician/linux-scratch.json" "$HOME/.config/systemd/user/diskm-scratch-expired.service"
+grep -Fq "Environment=DISK_MAGICIAN_STATE_DIR=$fake/custom-state" "$HOME/.config/systemd/user/diskm-scratch-expired.service"
+grep -q '"source_sha"' "$fake/custom-state/deployed.json"
 scripts/deploy_native.sh
 
 old_diskm=$(readlink "$HOME/.local/bin/diskm")
@@ -120,7 +133,6 @@ export FAIL_ACTIVATION=0
 export FAKE_PLATFORM=Darwin
 export FAKE_LAUNCHD_LOADED=1
 export HOME="$fake/home-mac"
-export DISKM_DEPLOY_TEST_BUILD_ROOT="$HOME/Scratch/runs/deploy"
 mkdir -p "$HOME/Scratch/runs" "$HOME/.local/bin" "$HOME/.disk_magician_state"
 ln -s /old/diskm "$HOME/.local/bin/diskm"
 ln -s /old/magician "$HOME/.local/bin/disk-magician"

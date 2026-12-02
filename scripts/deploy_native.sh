@@ -18,13 +18,7 @@ home=$(cd "$HOME" && pwd -P)
 platform=$(uname -s)
 case "$platform" in Darwin|Linux) ;; *) printf 'unsupported platform: %s\n' "$platform" >&2; exit 2 ;; esac
 
-scratch=${DISKM_SCRATCH:-$(diskm scratch-dir)}
-case "$scratch" in "$home"/Scratch|"$home"/Scratch/*|/Volumes/diskm-scratch|/Volumes/diskm-scratch/*) ;; *) printf 'unregistered Scratch path: %s\n' "$scratch" >&2; exit 75 ;; esac
-if [ "${DISKM_DEPLOY_TESTING:-0}" = 1 ]; then
-  build_root=${DISKM_DEPLOY_TEST_BUILD_ROOT:?test build root required}
-else
-  build_root=$(diskm scratch-new "$repo" deploy-native-build --kind build)
-fi
+build_root=$(diskm scratch-new "$repo" deploy-native-build --kind build)
 case "$build_root" in "$home"/Scratch/runs/*|/Volumes/diskm-scratch/runs/*) ;; *) printf 'unregistered build path: %s\n' "$build_root" >&2; exit 75 ;; esac
 export CARGO_TARGET_DIR="$build_root/target"
 backups=()
@@ -71,9 +65,7 @@ finish() {
   local status=$?
   if [ "$status" -ne 0 ] && [ "$committed" -eq 0 ] && [ -n "${backups[0]-}" ]; then rollback; fi
   for backup in ${backups[@]+"${backups[@]}"}; do rm -f "$backup"; done
-  if [ "${DISKM_DEPLOY_TESTING:-0}" != 1 ]; then
-    diskm scratch-finish "$build_root" "$([ "$status" -eq 0 ] && echo completed || echo abandoned)" >/dev/null 2>&1 || true
-  fi
+  diskm scratch-finish "$build_root" "$([ "$status" -eq 0 ] && echo completed || echo abandoned)" >/dev/null 2>&1 || true
   exit "$status"
 }
 trap finish EXIT
@@ -118,6 +110,11 @@ done
 if [ "$platform" = Linux ]; then
   unit_dir="$home/.config/systemd/user"
   mkdir -p "$unit_dir"
+  if [ -f "$home/.config/disk-magician/linux-scratch.json" ]; then
+    linux_config="$home/.config/disk-magician/linux-scratch.json"
+  else
+    linux_config="$home/.config/disk-magician/config.json"
+  fi
   for unit in diskm-scratch-expired.service diskm-scratch-expired.timer diskm-scratch-reclaim.service diskm-scratch-reclaim.timer diskm-temp-clean.service diskm-temp-clean.timer; do
     template="$repo/systemd/$unit.in"
     [ -f "$template" ] || continue
@@ -126,8 +123,8 @@ if [ "$platform" = Linux ]; then
       if systemctl --user is-active --quiet "$unit"; then loaded_jobs+=("$unit"); fi ;;
     esac
     python3 "$repo/scripts/render_template.py" "$template" "$unit_dir/$unit" --diskm "$libexec/diskm" \
-      --set CONFIG_PATH="$home/.config/disk-magician/linux-scratch.json" \
-      --set STATE_PATH="$home/.disk_magician_state" \
+      --set CONFIG_PATH="$linux_config" \
+      --set STATE_PATH="$metadata_dir" \
       --set DELETION_LOG="$home/.local/state/disk-magician/deletions.log"
   done
   systemctl --user daemon-reload
@@ -147,12 +144,7 @@ else
     snapshot "$agent_dir/$label.plist"
     touched_jobs+=("$label")
     if launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; then loaded_jobs+=("$label"); fi
-    args=("$repo/scripts/render_template.py" "$template" "$agent_dir/$label.plist" --diskm "$libexec/diskm")
-    case "$job" in
-      scratch-pressure|scratch-expired|evidence-holds|state-commit|tmp-scratch)
-        args+=(--set STATE_PATH="$home/.disk_magician_state") ;;
-    esac
-    python3 "${args[@]}"
+    python3 "$repo/scripts/render_template.py" "$template" "$agent_dir/$label.plist" --diskm "$libexec/diskm"
     if [[ " ${loaded_jobs[*]-} " == *" $label "* ]]; then
       launchctl bootout "gui/$(id -u)/$label"
       launchctl bootstrap "gui/$(id -u)" "$agent_dir/$label.plist"
