@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/../.." && pwd -P)
+scratch=${DISKM_SCRATCH:?set DISKM_SCRATCH to the verified mounted Scratch volume}
+case "$scratch" in /Volumes/diskm-scratch|"$HOME"/Scratch) ;; *) exit 75 ;; esac
+fake="$scratch/.agent-scratch/deploy-native-test-$$"
+cleanup() {
+  case "${fake:-}" in
+    "$scratch/.agent-scratch/deploy-native-test-"*) rm -rf -- "$fake" ;;
+  esac
+}
+trap cleanup EXIT
+mkdir -p "$fake/bin" "$fake/home/Scratch/runs" "$fake/home/.local/bin" "$fake/home/.disk_magician_state" "$fake/home/.config/systemd/user"
+unset DISKM_SCRATCH
+export HOME="$fake/home"
+export DISKM_DEPLOY_TEST_ROOT="$fake"
+export BASH_ENV=/dev/null
+
+python3 - "$fake/windows.json" "$repo" <<'PY'
+import json, re, sys
+from pathlib import Path
+repo = Path(sys.argv[2])
+names = set()
+for path in [*repo.glob("systemd/*.in"), *repo.glob("launchd/*.template")]:
+    names.update(re.findall(r"@([A-Z_]+_SECONDS)@", path.read_text()))
+Path(sys.argv[1]).write_text(json.dumps({name: 60 for name in names}))
+PY
+
+cat > "$fake/bin/diskm" <<'SH'
+#!/usr/bin/env bash
+case "$1" in
+  scratch-dir) printf '%s\n' "$HOME/Scratch" ;;
+  scratch-new) mkdir -p "$HOME/Scratch/runs/deploy"; (cd "$HOME/Scratch/runs/deploy" && pwd -P) ;;
+  scratch-finish) ;;
+  time-windows) cat "$DISKM_DEPLOY_TEST_ROOT/windows.json" ;;
+  *) exit 0 ;;
+esac
+SH
+cat > "$fake/bin/cargo" <<'SH'
+#!/usr/bin/env bash
+if [ "${FAIL_BUILD:-0}" = 1 ]; then
+  rm -f "$CARGO_TARGET_DIR/release/diskm"
+  exit 1
+fi
+mkdir -p "$CARGO_TARGET_DIR/release"
+cat > "$CARGO_TARGET_DIR/release/diskm" <<'BIN'
+#!/usr/bin/env bash
+case "$1" in --help) echo diskm ;; time-windows) cat "$DISKM_DEPLOY_TEST_ROOT/windows.json" ;; esac
+BIN
+chmod +x "$CARGO_TARGET_DIR/release/diskm"
+SH
+cat > "$fake/bin/systemctl" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$DISKM_DEPLOY_TEST_ROOT/systemctl.log"
+if [ "$1" = --user ] && [ "$2" = is-active ]; then
+  [ -f "$DISKM_DEPLOY_TEST_ROOT/timer-active" ]
+  exit
+fi
+if [ "${FAIL_ACTIVATION:-0}" = 1 ] && [ "$1" = --user ] && [ "$2" = try-restart ]; then
+  rm -f "$DISKM_DEPLOY_TEST_ROOT/timer-active"
+  exit 1
+fi
+if [ "$1" = --user ] && [ "$2" = start ]; then : > "$DISKM_DEPLOY_TEST_ROOT/timer-active"; fi
+SH
+cat > "$fake/bin/uname" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "${FAKE_PLATFORM:-Linux}"
+SH
+cat > "$fake/bin/launchctl" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
+case "$1" in
+  print) [ "${FAKE_LAUNCHD_LOADED:-0}" = 1 ] ;;
+  bootstrap)
+    if [ "${FAIL_ACTIVATION:-0}" = 1 ] && [ ! -e "$DISKM_DEPLOY_TEST_ROOT/launchctl-failed-once" ]; then
+      : > "$DISKM_DEPLOY_TEST_ROOT/launchctl-failed-once"
+      exit 1
+    fi
+    ;;
+  *) ;;
+esac
+SH
+chmod +x "$fake/bin/"*
+export PATH="$fake/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+ln -s /old/diskm "$HOME/.local/bin/diskm"
+ln -s /old/magician "$HOME/.local/bin/disk-magician"
+printf '%s\n' '{"source_sha":"old","binary_path":"/old/diskm","installed_version":"old","extra":"retained"}' > "$HOME/.disk_magician_state/deployed.json"
+printf '%s\n' 'old unit' > "$HOME/.config/systemd/user/diskm-scratch-expired.timer"
+
+scripts/deploy_native.sh
+test "$(readlink "$HOME/.local/bin/diskm")" = "$(readlink "$HOME/.local/bin/disk-magician")"
+grep -q '"source_sha"' "$HOME/.disk_magician_state/deployed.json"
+grep -q '"extra": "retained"' "$HOME/.disk_magician_state/deployed.json"
+grep -q 'OnUnitActiveSec=60s' "$HOME/.config/systemd/user/diskm-scratch-expired.timer"
+grep -Fq "Environment=DISK_MAGICIAN_CONFIG=$HOME/.config/disk-magician/config.json" "$HOME/.config/systemd/user/diskm-scratch-expired.service"
+grep -Fq "Environment=DISK_MAGICIAN_STATE_DIR=$HOME/.disk_magician_state" "$HOME/.config/systemd/user/diskm-scratch-expired.service"
+! grep -q -- 'enable --now' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log"
+
+mkdir -p "$HOME/.config/disk-magician"
+printf '{}\n' > "$HOME/.config/disk-magician/linux-scratch.json"
+DISK_MAGICIAN_STATE_DIR="$fake/custom-state" scripts/deploy_native.sh
+grep -Fq "Environment=DISK_MAGICIAN_CONFIG=$HOME/.config/disk-magician/linux-scratch.json" "$HOME/.config/systemd/user/diskm-scratch-expired.service"
+grep -Fq "Environment=DISK_MAGICIAN_STATE_DIR=$fake/custom-state" "$HOME/.config/systemd/user/diskm-scratch-expired.service"
+grep -q '"source_sha"' "$fake/custom-state/deployed.json"
+scripts/deploy_native.sh
+
+old_diskm=$(readlink "$HOME/.local/bin/diskm")
+old_metadata=$(cat "$HOME/.disk_magician_state/deployed.json")
+old_timer=$(cat "$HOME/.config/systemd/user/diskm-scratch-expired.timer")
+export FAIL_BUILD=1
+if scripts/deploy_native.sh; then
+  printf '%s\n' 'build failure unexpectedly succeeded' >&2
+  exit 1
+fi
+unset FAIL_BUILD
+test "$(readlink "$HOME/.local/bin/diskm")" = "$old_diskm"
+test "$(cat "$HOME/.disk_magician_state/deployed.json")" = "$old_metadata"
+export DISKM_DEPLOY_TEST_ROOT="$fake"
+export FAIL_ACTIVATION=1
+: > "$DISKM_DEPLOY_TEST_ROOT/timer-active"
+if scripts/deploy_native.sh; then
+  printf '%s\n' 'activation failure unexpectedly succeeded' >&2
+  exit 1
+fi
+test "$(readlink "$HOME/.local/bin/diskm")" = "$old_diskm"
+test "$(cat "$HOME/.disk_magician_state/deployed.json")" = "$old_metadata"
+test "$(cat "$HOME/.config/systemd/user/diskm-scratch-expired.timer")" = "$old_timer"
+test -f "$DISKM_DEPLOY_TEST_ROOT/timer-active"
+
+export FAIL_ACTIVATION=0
+export FAKE_PLATFORM=Darwin
+export FAKE_LAUNCHD_LOADED=1
+export HOME="$fake/home-mac"
+mkdir -p "$HOME/Scratch/runs" "$HOME/.local/bin" "$HOME/.disk_magician_state"
+ln -s /old/diskm "$HOME/.local/bin/diskm"
+ln -s /old/magician "$HOME/.local/bin/disk-magician"
+printf '%s\n' '{"source_sha":"old","extra":"retained"}' > "$HOME/.disk_magician_state/deployed.json"
+scripts/deploy_native.sh
+grep -q 'bootstrap gui/' "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
+old_plist=$(cat "$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-snapshot.plist")
+old_diskm=$(readlink "$HOME/.local/bin/diskm")
+old_metadata=$(cat "$HOME/.disk_magician_state/deployed.json")
+export FAIL_ACTIVATION=1
+if scripts/deploy_native.sh; then
+  printf '%s\n' 'launchd activation failure unexpectedly succeeded' >&2
+  exit 1
+fi
+test "$(readlink "$HOME/.local/bin/diskm")" = "$old_diskm"
+test "$(cat "$HOME/.disk_magician_state/deployed.json")" = "$old_metadata"
+test "$(cat "$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-snapshot.plist")" = "$old_plist"
+printf '%s\n' 'deployment success, repeat, and failed-activation rollback passed'
