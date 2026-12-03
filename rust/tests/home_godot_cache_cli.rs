@@ -100,6 +100,22 @@ impl Fixture {
         .unwrap();
     }
 
+    fn add_nested_project(&self, imported: &Path) -> String {
+        let project = imported.parent().and_then(Path::parent).unwrap();
+        let nested = project.join("assets/nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("project.godot"), "config_version=5\n").unwrap();
+        fs::write(nested.join("asset.png"), b"nested project source").unwrap();
+        fs::write(
+            nested.join("asset.png.import"),
+            "[remap]\ndest_files=[\"res://.godot/imported/nested-hash.ctex\"]\n[deps]\nsource_file=\"res://asset.png\"\n",
+        )
+        .unwrap();
+        git(&project, &["add", "assets/nested"]);
+        git(&project, &["commit", "-qm", "nested Godot project"]);
+        git(&project, &["rev-parse", "HEAD"]).trim().to_owned()
+    }
+
     fn run(&self, clean: bool) -> Value {
         let mut command = Command::new(env!("CARGO_BIN_EXE_diskm"));
         command
@@ -171,7 +187,7 @@ fn clean_removes_only_old_source_backed_idle_import_cache() {
     let fx = Fixture::new();
     let (eligible, eligible_head) = fx.project(
         "eligible",
-        &[("asset-hash.ctex", false), ("asset-hash.ctex.md5", false)],
+        &[("asset-hash.ctex", false), ("asset-hash.md5", false)],
         false,
         Some(b"source asset"),
         "asset.png",
@@ -192,7 +208,10 @@ fn clean_removes_only_old_source_backed_idle_import_cache() {
     );
     let (unmatched, unmatched_head) = fx.project(
         "unmatched",
-        &[("historical-output.ctex", false)],
+        &[
+            ("historical-output.ctex", false),
+            ("historical-output.md5", false),
+        ],
         false,
         Some(b"source asset"),
         "asset.png",
@@ -297,6 +316,63 @@ fn clean_removes_only_old_source_backed_idle_import_cache() {
     assert!(lfs_cache.exists());
     assert!(missing.exists());
     assert!(linked_cache.exists());
+}
+
+#[test]
+fn nested_godot_import_sidecar_cannot_authorize_outer_cache_output() {
+    let fx = Fixture::new();
+    let (cache, _) = fx.project(
+        "nested-collision",
+        &[("nested-hash.ctex", false)],
+        false,
+        Some(b"root project source"),
+        "asset.png",
+    );
+    let head = fx.add_nested_project(&cache);
+    fx.configure(vec![entry(&cache, &head)]);
+
+    let preview = fx.run(false);
+    let report = &preview["report"];
+    assert!(
+        !report["would_remove"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(cache)),
+        "nested project output must not authorize the parent cache: {report}"
+    );
+    assert!(
+        report["units"].as_array().unwrap().iter().any(|unit| {
+            unit["path"] == json!(cache) && unit["disposition"] == "kept:unmatched-import"
+        }),
+        "cache should be rejected when only a nested project maps its output: {report}"
+    );
+}
+
+#[test]
+fn configured_cache_parent_traversal_is_rejected() {
+    let fx = Fixture::new();
+    let (cache, head) = fx.project(
+        "path-check",
+        &[("asset-hash.ctex", false)],
+        false,
+        Some(b"source asset"),
+        "asset.png",
+    );
+    let outside = fx
+        .scratch
+        .join("wyrm-path-check/../../outside/.godot/imported");
+    fx.configure(vec![entry(&outside, &head)]);
+    let output = Command::new(env!("CARGO_BIN_EXE_diskm"))
+        .env("HOME", &fx.home)
+        .env("DISK_MAGICIAN_STATE_DIR", &fx.state)
+        .env_remove("DISK_MAGICIAN_CONFIG")
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["home-godot-cache"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid Wyrm Godot cache"));
+    assert!(cache.exists());
 }
 
 #[test]

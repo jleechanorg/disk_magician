@@ -36,6 +36,52 @@ fn mac_timer_targets_data() {
 }
 
 #[test]
+fn reclaim_ledger_resolves_configured_state_paths() {
+    let root = std::env::temp_dir().join(format!("diskm-state-paths-{}", std::process::id()));
+    let home = root.join("home");
+    let config = root.join("xdg/disk-magician/config.json");
+    let absolute = root.join("absolute-state");
+    let cases = [
+        ("~".to_owned(), home.clone()),
+        (
+            "~/state/disk-magician".to_owned(),
+            home.join("state/disk-magician"),
+        ),
+        (
+            "state/disk-magician".to_owned(),
+            home.join("state/disk-magician"),
+        ),
+        (absolute.to_string_lossy().into_owned(), absolute),
+    ];
+
+    for (index, (configured, state)) in cases.iter().enumerate() {
+        let ledger = state.join("reclaim/known-reclaim-dirs.md");
+        fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+        let marker = format!("resolved-state-case-{index}");
+        fs::write(&ledger, &marker).unwrap();
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(
+            &config,
+            serde_json::json!({"state_repo_path": configured}).to_string(),
+        )
+        .unwrap();
+
+        let output = Command::new(env!("CARGO_BIN_EXE_diskm"))
+            .args(["reclaim-ledger", "--read-existing"])
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", root.join("xdg"))
+            .env_remove("DISK_MAGICIAN_CONFIG")
+            .env_remove("DISK_MAGICIAN_STATE_REPO")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains(&ledger.display().to_string()), "{stdout}");
+        assert!(stdout.contains(&marker), "{stdout}");
+    }
+}
+
+#[test]
 fn capacity_history_compares_a_month_and_reports_its_scope() {
     let root = std::env::temp_dir().join(format!("diskm-capacity-history-{}", std::process::id()));
     fs::create_dir_all(root.join("snapshots")).unwrap();

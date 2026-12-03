@@ -16,11 +16,25 @@ pub struct Candidate {
     pub source_head: String,
 }
 
+impl Candidate {
+    fn wyrm_root(&self, root: &Path) -> Option<PathBuf> {
+        let rel = self.path.strip_prefix(root).ok()?;
+        let mut components = rel.components();
+        let first = components.next()?;
+        if !matches!(first, std::path::Component::Normal(n) if n.as_bytes().starts_with(b"wyrm-"))
+            || !components.all(|c| matches!(c, std::path::Component::Normal(_)))
+            || !rel.ends_with(".godot/imported")
+        {
+            return None;
+        }
+        Some(root.join(first))
+    }
+}
+
 pub fn root(home: &Path) -> io::Result<(PathBuf, u64)> {
     let root = home.join("scratch");
     let meta = fs::symlink_metadata(&root)?;
     if !meta.is_dir()
-        || meta.file_type().is_symlink()
         || meta.uid() != unsafe { libc::geteuid() }
         || meta.dev() != fs::symlink_metadata(home)?.dev()
         || fs::canonicalize(&root)? != root
@@ -32,7 +46,10 @@ pub fn root(home: &Path) -> io::Result<(PathBuf, u64)> {
     Ok((root, meta.dev()))
 }
 
-pub fn candidates(home: &Path, root: &Path) -> io::Result<Vec<Candidate>> {
+pub fn candidates(root: &Path) -> io::Result<Vec<Candidate>> {
+    let home = root
+        .parent()
+        .ok_or_else(|| io::Error::other("missing home directory"))?;
     let config = crate::volume_config::configuration(home)?;
     let Some(entries) = config.get("home_godot_cache_candidates") else {
         return Ok(Vec::new());
@@ -41,14 +58,9 @@ pub fn candidates(home: &Path, root: &Path) -> io::Result<Vec<Candidate>> {
         serde_json::from_value(entries.clone()).map_err(io::Error::other)?;
     let mut seen = BTreeSet::new();
     for candidate in &candidates {
-        let relative = candidate
-            .path
-            .strip_prefix(root)
-            .map_err(|_| io::Error::other("Godot cache is outside ~/scratch"))?;
         if candidate.source_head.len() != 40
             || !candidate.source_head.bytes().all(|b| b.is_ascii_hexdigit())
-            || !matches!(relative.components().next(), Some(std::path::Component::Normal(n)) if n.as_bytes().starts_with(b"wyrm-"))
-            || !candidate.path.ends_with(".godot/imported")
+            || candidate.wyrm_root(root).is_none()
             || !seen.insert(candidate.path.clone())
         {
             return Err(io::Error::other("invalid Wyrm Godot cache entry"));
@@ -58,20 +70,16 @@ pub fn candidates(home: &Path, root: &Path) -> io::Result<Vec<Candidate>> {
 }
 
 pub fn present(candidate: &Candidate, root: &Path) -> bool {
-    let Ok(relative) = candidate.path.strip_prefix(root) else {
-        return false;
-    };
-    let mut path = root.to_path_buf();
-    for component in relative.components() {
-        path.push(component);
-        match fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
-            Err(_) => return true,
-            Ok(meta) if meta.file_type().is_symlink() => return true,
-            Ok(_) => {}
-        }
+    // A missing leaf is normal after cleanup. Keep broken symlink ancestors visible for inspection.
+    match fs::symlink_metadata(&candidate.path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => candidate
+            .path
+            .ancestors()
+            .skip(1)
+            .take_while(|p| *p != root)
+            .any(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink())),
+        _ => true,
     }
-    true
 }
 
 fn git(repo: &Path, args: &[&str], deadline: Instant) -> io::Result<String> {
@@ -95,67 +103,70 @@ fn git(repo: &Path, args: &[&str], deadline: Instant) -> io::Result<String> {
     String::from_utf8(stdout).map_err(io::Error::other)
 }
 
-fn destinations(lines: &str, project: &Path, repo: &Path, deadline: Instant) -> BTreeSet<String> {
-    let mut imports =
-        std::collections::BTreeMap::<String, (Option<String>, BTreeSet<String>)>::new();
-    for line in lines.lines() {
-        let Some((file, rest)) = line.strip_prefix("HEAD:").unwrap_or(line).split_once(':') else {
+/// Each block is one tracked .import file from git grep --heading --break.
+fn destinations(
+    lines: &str,
+    project: &Path,
+    repo: &Path,
+    tracked: &BTreeSet<&str>,
+) -> BTreeSet<String> {
+    let mut outputs = BTreeSet::new();
+    for block in lines.trim_end().split("\n\n") {
+        let mut fields = block.lines();
+        let Some(sidecar) = fields.next().and_then(|s| s.strip_prefix("HEAD:")) else {
             continue;
         };
-        let Some((_, field)) = rest.split_once(':') else {
-            continue;
-        };
-        let record = imports.entry(file.to_owned()).or_default();
-        if let Some(source) = field
-            .strip_prefix("source_file=\"res://")
-            .and_then(|s| s.split_once('"').map(|(p, _)| p))
+        let sidecar = repo.join(sidecar);
+        if !sidecar.starts_with(project)
+            || sidecar
+                .ancestors()
+                .skip(1)
+                .take_while(|p| *p != project)
+                .any(|p| p.join("project.godot").is_file())
         {
-            record.0 = Some(source.to_owned());
+            continue;
         }
-        if let Some(mut tail) = field.strip_prefix("dest_files=") {
-            while let Some(pos) = tail.find("\"res://.godot/imported/") {
-                tail = &tail[pos + 1..];
-                let Some(end) = tail.find('"') else { break };
-                record
-                    .1
-                    .insert(tail[..end].trim_start_matches("res://").to_owned());
-                tail = &tail[end + 1..];
+        let Some(source) = fields.clone().find_map(|l| {
+            l.strip_prefix("source_file=\"res://")
+                .and_then(|s| s.strip_suffix('"'))
+        }) else {
+            continue;
+        };
+        let path = project.join(source);
+        if !path.starts_with(project)
+            || !path
+                .strip_prefix(repo)
+                .ok()
+                .and_then(Path::to_str)
+                .is_some_and(|s| tracked.contains(s))
+            || fs::canonicalize(&path).ok().as_deref() != Some(path.as_path())
+            || !path.is_file()
+        {
+            continue;
+        }
+        let mut header = Vec::new();
+        if fs::File::open(&path)
+            .and_then(|f| f.take(44).read_to_end(&mut header))
+            .is_err()
+            || header.starts_with(b"version https://git-lfs.github.com/spec/v1")
+        {
+            continue;
+        }
+        if let Some(dest) = fields.find_map(|l| l.strip_prefix("dest_files=")) {
+            if let Ok(paths) = serde_json::from_str::<Vec<String>>(dest) {
+                for output in paths
+                    .iter()
+                    .filter_map(|p| p.strip_prefix("res://.godot/imported/"))
+                {
+                    if let Some((stem, _)) = output.rsplit_once('.') {
+                        outputs.insert(format!("{stem}.md5"));
+                    }
+                    outputs.insert(output.to_owned());
+                }
             }
         }
     }
-    imports
-        .into_iter()
-        .filter_map(|(_, (source, outputs))| {
-            let source = source?;
-            let relative = Path::new(&source);
-            if relative
-                .components()
-                .any(|c| !matches!(c, std::path::Component::Normal(_)))
-            {
-                return None;
-            }
-            let path = project.join(relative);
-            let meta = fs::symlink_metadata(&path).ok()?;
-            if !meta.is_file()
-                || meta.file_type().is_symlink()
-                || !fs::canonicalize(&path).ok()?.starts_with(project)
-            {
-                return None;
-            }
-            let rel = path.strip_prefix(repo).ok()?.to_str()?;
-            if git(repo, &["ls-files", "--error-unmatch", "--", rel], deadline).is_err() {
-                return None;
-            }
-            let mut file = fs::File::open(path).ok()?;
-            let mut header = [0u8; 44];
-            let count = file.read(&mut header).ok()?;
-            if header[..count].starts_with(b"version https://git-lfs.github.com/spec/v1") {
-                return None;
-            }
-            Some(outputs)
-        })
-        .flatten()
-        .collect()
+    outputs
 }
 
 /// The configured path and source revision are the owner-reviewed cache manifest.
@@ -165,27 +176,14 @@ pub fn validate(
     device: u64,
     observed: &Path,
     deadline: Instant,
-) -> Result<PathBuf, &'static str> {
+) -> Result<(), &'static str> {
     let cache = &candidate.path;
-    let relative = cache
-        .strip_prefix(root)
-        .map_err(|_| "kept:outside-wyrm-root")?;
-    if !matches!(relative.components().next(), Some(std::path::Component::Normal(name)) if name.as_bytes().starts_with(b"wyrm-"))
-        || !cache.ends_with(".godot/imported")
-    {
-        return Err("kept:wrong-godot-cache-shape");
-    }
-    let mut ancestor = root.to_path_buf();
-    for component in relative
-        .components()
-        .take(relative.components().count().saturating_sub(1))
-    {
-        ancestor.push(component);
-        let item = fs::symlink_metadata(&ancestor).map_err(|_| "deferred:cache-unavailable")?;
-        if item.file_type().is_symlink()
-            || item.dev() != device
-            || item.uid() != unsafe { libc::geteuid() }
-        {
+    let wyrm = candidate
+        .wyrm_root(root)
+        .ok_or("kept:wrong-godot-cache-shape")?;
+    for ancestor in cache.ancestors().skip(1).take_while(|p| *p != root) {
+        let item = fs::symlink_metadata(ancestor).map_err(|_| "deferred:cache-unavailable")?;
+        if !item.is_dir() || item.dev() != device || item.uid() != unsafe { libc::geteuid() } {
             return Err("kept:cache-ancestor-identity");
         }
     }
@@ -193,17 +191,14 @@ pub fn validate(
         .parent()
         .and_then(Path::parent)
         .ok_or("kept:wrong-godot-cache-shape")?;
-    let content = observed;
-    let meta = fs::symlink_metadata(content).map_err(|_| "deferred:cache-unavailable")?;
+    let meta = fs::symlink_metadata(observed).map_err(|_| "deferred:cache-unavailable")?;
     let marker = fs::symlink_metadata(project.join("project.godot"))
         .map_err(|_| "kept:source-project-missing")?;
     if !meta.is_dir()
-        || meta.file_type().is_symlink()
         || meta.dev() != device
         || !marker.is_file()
-        || marker.file_type().is_symlink()
         || marker.dev() != device
-        || (content == cache && fs::canonicalize(cache).ok().as_deref() != Some(cache.as_path()))
+        || (observed == cache && fs::canonicalize(cache).ok().as_deref() != Some(cache.as_path()))
         || fs::canonicalize(project).ok().as_deref() != Some(project)
     {
         return Err("kept:cache-source-identity");
@@ -213,25 +208,16 @@ pub fn validate(
             .map_err(|_| "deferred:git-source-check")?
             .trim(),
     );
-    let wyrm = root.join(
-        relative
-            .components()
-            .next()
-            .ok_or("kept:outside-wyrm-root")?,
-    );
     if !repo.starts_with(&wyrm) || fs::canonicalize(&repo).ok().as_deref() != Some(repo.as_path()) {
         return Err("kept:source-outside-wyrm-root");
     }
-    if git(&repo, &["rev-parse", "HEAD"], deadline)
+    let repo_git = |args: &[&str]| git(&repo, args, deadline);
+    if repo_git(&["rev-parse", "HEAD"])
         .map_err(|_| "deferred:git-source-check")?
         .trim()
         != candidate.source_head
-        || !git(
-            &repo,
-            &["status", "--porcelain", "--untracked-files=normal"],
-            deadline,
-        )
-        .is_ok_and(|status| status.trim().is_empty())
+        || !repo_git(&["status", "--porcelain", "--untracked-files=normal"])
+            .is_ok_and(|status| status.trim().is_empty())
     {
         return Err("kept:source-changed");
     }
@@ -240,65 +226,60 @@ pub fn validate(
         .map_err(|_| "kept:cache-outside-source")?;
     let cache_rel = cache_rel.to_str().ok_or("kept:non-utf8-source")?;
     let ignore_probe = format!("{cache_rel}/.diskm-cache-probe");
-    if git(
-        &repo,
-        &["check-ignore", "--no-index", "--quiet", "--", &ignore_probe],
-        deadline,
-    )
-    .is_err()
-        || !git(&repo, &["ls-files", "--", cache_rel], deadline)
-            .is_ok_and(|files| files.trim().is_empty())
+    if repo_git(&["check-ignore", "--no-index", "--quiet", "--", &ignore_probe]).is_err()
+        || !repo_git(&["ls-files", "--", cache_rel]).is_ok_and(|files| files.trim().is_empty())
     {
         return Err("kept:cache-tracked-or-not-ignored");
     }
-    let sidecars = git(
-        &repo,
-        &[
-            "grep",
-            "-I",
-            "-n",
-            "-E",
-            "^(source_file|dest_files)=",
-            "HEAD",
-            "--",
-            "*.import",
-        ],
-        deadline,
-    )
-    .map_err(|_| "kept:source-import-map-unavailable")?;
-    let outputs = destinations(&sidecars, project, &repo, deadline);
+    let grep = [
+        "grep",
+        "--no-color",
+        "--heading",
+        "--break",
+        "-I",
+        "-E",
+        "^(source_file|dest_files)=",
+        "HEAD",
+        "--",
+        "*.import",
+    ];
+    let sidecars = repo_git(&grep).map_err(|_| "kept:source-import-map-unavailable")?;
+    let index =
+        repo_git(&["ls-files", "-z"]).map_err(|_| "kept:source-tracked-files-unavailable")?;
+    let tracked = index.split('\0').collect();
+    let outputs = destinations(&sidecars, project, &repo, &tracked);
     if outputs.is_empty() {
         return Err("kept:source-import-map-empty");
     }
     if crate::scratch_lease::live_cwd_in(&repo).map_err(|_| "deferred:source-use-unavailable")? {
         return Err("deferred:source-in-use");
     }
-    if Instant::now() >= deadline {
+    let open_probe_timeout = crate::time_windows::OPEN_FILE_PROBE_TIMEOUT
+        .min(deadline.saturating_duration_since(Instant::now()));
+    if open_probe_timeout.is_zero() {
         return Err("deferred:deadline");
     }
-    if crate::scratch_file_transaction::open_paths_any(&[&repo, observed])
-        .map_err(|_| "deferred:open-probe")?
+    if crate::scratch_file_transaction::open_paths_any_with_timeout(
+        &[&repo, observed],
+        open_probe_timeout,
+    )
+    .map_err(|_| "deferred:open-probe")?
     {
         return Err("deferred:source-or-cache-in-use");
     }
     let mut files = 0usize;
-    for entry in fs::read_dir(content).map_err(|_| "deferred:cache-unreadable")? {
+    for entry in fs::read_dir(observed).map_err(|_| "deferred:cache-unreadable")? {
+        if Instant::now() >= deadline {
+            return Err("deferred:deadline");
+        }
         let entry = entry.map_err(|_| "deferred:cache-unreadable")?;
         let meta = fs::symlink_metadata(entry.path()).map_err(|_| "deferred:cache-unreadable")?;
-        if !meta.is_file()
-            || meta.file_type().is_symlink()
-            || meta.dev() != device
-            || meta.uid() != unsafe { libc::geteuid() }
-        {
+        if !meta.is_file() || meta.dev() != device || meta.uid() != unsafe { libc::geteuid() } {
             return Err("kept:unexpected-cache-entry");
         }
         let name = entry.file_name();
         let name = name.to_str().ok_or("kept:non-utf8-cache")?;
-        let matched = name.strip_suffix(".md5").map_or_else(
-            || outputs.contains(&format!(".godot/imported/{name}")),
-            |stem| outputs.contains(&format!(".godot/imported/{stem}")),
-        );
-        if !matched {
+        if !outputs.contains(name) {
             return Err("kept:unmatched-import");
         }
         files += 1;
@@ -306,5 +287,5 @@ pub fn validate(
     if files == 0 {
         return Err("kept:empty-cache");
     }
-    Ok(repo)
+    Ok(())
 }

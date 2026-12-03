@@ -62,6 +62,11 @@ try {
   const delta = after.legacy - before.legacy;
   console.log("Rust production LOC: " + after.rust + " / " + rustLimit);
   console.log("Legacy production net delta: " + delta + " / +" + legacyLimit);
+  if (process.env.NET_PROD_LIMIT) {
+    const total = delta + after.rust - before.rust;
+    console.log("Total production net delta: " + total + " / +" + process.env.NET_PROD_LIMIT);
+    if (total > Number(process.env.NET_PROD_LIMIT)) throw new Error("Production net growth exceeded");
+  }
   if (after.rust > rustLimit || delta > legacyLimit) throw new Error("LOC budget exceeded");
 } catch (error) {
   console.error("LOC budget: " + error.message);

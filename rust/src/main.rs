@@ -79,7 +79,6 @@ enum Operation {
         host_temp: bool,
     },
     ScratchSweep(scratch_sweep::Options),
-    HomeGodotCache(scratch_sweep::Options),
     StatePublish(state_publish::Options),
     StateCommit(state_commit::Options),
     EvidenceHoldsRefresh {
@@ -149,8 +148,8 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> 
         "state-commit" => return parse_state_commit(args),
         "evidence-holds" => return parse_evidence_holds(args),
         "scratch-manifest" => return parse_scratch_nomination(args, false),
-        "scratch-sweep" => return parse_scratch_sweep(args),
-        "home-godot-cache" => return parse_home_godot_cache(args),
+        "scratch-sweep" => return parse_scratch_sweep(args, false),
+        "home-godot-cache" => return parse_scratch_sweep(args, true),
         "scratch-qualify" => return parse_scratch_nomination(args, true),
         "scratch-target-apply" => return parse_scratch_target_apply(args),
         "status" | "scan" | "history" | "preview" => {}
@@ -290,26 +289,37 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> 
     }
 }
 
-fn parse_scratch_sweep(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> {
+fn parse_scratch_sweep(
+    mut args: impl Iterator<Item = OsString>,
+    home_godot_cache: bool,
+) -> Result<Operation, String> {
     let mut options = scratch_sweep::Options {
         limit: 0,
+        expired: home_godot_cache,
+        home_godot_cache,
         ..Default::default()
     };
     let mut deadline_set = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
+            Some("--help" | "-h") if home_godot_cache => return Ok(Operation::Help),
             Some("--clean") => options.clean = true,
-            Some("--expired") => options.expired = true,
-            Some("--root") => options.system_tmp = parse_temp_root(&mut args)?,
+            Some("--expired") if !home_godot_cache => options.expired = true,
+            Some("--root") if !home_godot_cache => options.system_tmp = parse_temp_root(&mut args)?,
             Some("--min-hours") => options.min_hours = positive(&mut args, "--min-hours")?,
-            Some("--max-candidates") => options.limit = positive(&mut args, "--max-candidates")?,
+            Some("--max-candidates") if !home_godot_cache => {
+                options.limit = positive(&mut args, "--max-candidates")?
+            }
             Some("--deadline-ms") => {
                 deadline_set = true;
                 options.deadline = Duration::from_millis(positive(&mut args, "--deadline-ms")?)
             }
-            Some("--path") => options
+            Some("--path") if !home_godot_cache => options
                 .paths
                 .push(required_value(&mut args, "--path")?.into()),
+            _ if home_godot_cache => {
+                return Err(format!("unexpected home-godot-cache argument {arg:?}"))
+            }
             _ => return Err(format!("unexpected scratch-sweep argument {arg:?}")),
         }
     }
@@ -325,28 +335,6 @@ fn parse_scratch_sweep(mut args: impl Iterator<Item = OsString>) -> Result<Opera
         options.limit = scratch_sweep::Options::default().limit;
     }
     Ok(Operation::ScratchSweep(options))
-}
-
-fn parse_home_godot_cache(args: impl Iterator<Item = OsString>) -> Result<Operation, String> {
-    let mut args = args;
-    let mut options = scratch_sweep::Options {
-        expired: true,
-        home_godot_cache: true,
-        deadline: time_windows::EXPIRED_SWEEP_DEADLINE,
-        ..Default::default()
-    };
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("--help" | "-h") => return Ok(Operation::Help),
-            Some("--clean") => options.clean = true,
-            Some("--min-hours") => options.min_hours = positive(&mut args, "--min-hours")?,
-            Some("--deadline-ms") => {
-                options.deadline = Duration::from_millis(positive(&mut args, "--deadline-ms")?)
-            }
-            _ => return Err(format!("unexpected home-godot-cache argument {arg:?}")),
-        }
-    }
-    Ok(Operation::HomeGodotCache(options))
 }
 
 fn parse_state_publish(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> {
@@ -687,6 +675,11 @@ fn print_json(report: &impl Serialize) -> io::Result<()> {
     output.write_all(b"\n")
 }
 
+fn print_json_status(report: &impl Serialize, code: u8) -> io::Result<u8> {
+    print_json(report)?;
+    Ok(code)
+}
+
 fn run(operation: Operation) -> io::Result<u8> {
     match operation {
         Operation::Snapshot {
@@ -727,17 +720,18 @@ fn run(operation: Operation) -> io::Result<u8> {
         }
         Operation::Scan { root, options } => {
             let report = scan::scan(&root, options)?;
-            print_json(&report)?;
-            if !report.complete {
-                return Ok(TEMPORARY_FAILURE);
-            }
+            return print_json_status(
+                &report,
+                if report.complete {
+                    0
+                } else {
+                    TEMPORARY_FAILURE
+                },
+            );
         }
         Operation::Frontier(options) => {
             let (report, complete) = frontier::run(&options)?;
-            print_json(&report)?;
-            if !complete {
-                return Ok(TEMPORARY_FAILURE);
-            }
+            return print_json_status(&report, if complete { 0 } else { TEMPORARY_FAILURE });
         }
         Operation::ScratchQualify {
             cutoff,
@@ -758,10 +752,7 @@ fn run(operation: Operation) -> io::Result<u8> {
         }
         Operation::StateCommit(options) => {
             let (report, code) = state_commit::run(&options)?;
-            print_json(&report)?;
-            if code != 0 {
-                return Ok(code);
-            }
+            return print_json_status(&report, code);
         }
         Operation::EvidenceHoldsRefresh { state_dir, query } => {
             let roots = evidence_holds::default_roots();
@@ -771,19 +762,13 @@ fn run(operation: Operation) -> io::Result<u8> {
                 &roots,
                 evidence_holds::fetch_github,
             )?;
-            print_json(&report)?;
-            if code != 0 {
-                return Ok(code);
-            }
+            return print_json_status(&report, code);
         }
         Operation::StatePublish(options) => {
             let (report, code) = state_publish::run(&options)?;
-            print_json(&report)?;
-            if code != 0 {
-                return Ok(code);
-            }
+            return print_json_status(&report, code);
         }
-        Operation::HomeGodotCache(options) | Operation::ScratchSweep(options) => {
+        Operation::ScratchSweep(options) => {
             let (report, complete) = match scratch_sweep::run(&options) {
                 Err(error) if options.expired && error.kind() == io::ErrorKind::InvalidInput => {
                     eprintln!("diskm: {error}");
@@ -791,10 +776,7 @@ fn run(operation: Operation) -> io::Result<u8> {
                 }
                 result => result?,
             };
-            print_json(&report)?;
-            if !complete {
-                return Ok(TEMPORARY_FAILURE);
-            }
+            return print_json_status(&report, if complete { 0 } else { TEMPORARY_FAILURE });
         }
         Operation::ScratchManifest {
             cutoff,

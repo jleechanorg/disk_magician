@@ -53,16 +53,6 @@ impl Default for Options {
 }
 
 pub fn run(options: &Options) -> io::Result<(Value, bool)> {
-    if options.home_godot_cache {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .ok_or_else(|| io::Error::other("HOME is unset"))?;
-        let (root, _) = crate::home_godot_cache::root(&home)?;
-        return run_root(&Options {
-            tmp_root: Some(root),
-            ..options.clone()
-        });
-    }
     if !options.system_tmp || options.tmp_root.is_some() {
         return run_root(options);
     }
