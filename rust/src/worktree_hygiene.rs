@@ -247,7 +247,7 @@ fn slim_one(
     clean: bool,
     deadline: Instant,
 ) -> Result<Value, &'static str> {
-    let git = |dir, args| git_out(dir, args, deadline);
+    let git = |dir: &Path, args: &[&str]| git_out(dir, args, deadline);
     if git(wt, &["config", "--bool", "extensions.worktreeConfig"])
         .as_deref()
         .map(str::trim)
@@ -309,7 +309,7 @@ fn archive_one(
     holds: &io::Result<Option<BTreeMap<PathBuf, String>>>,
     deadline: Instant,
 ) -> Result<Value, &'static str> {
-    let git = |dir, args| git_out(dir, args, deadline);
+    let git = |dir: &Path, args: &[&str]| git_out(dir, args, deadline);
     let canon = fs::canonicalize(wt).unwrap_or_else(|_| wt.to_path_buf());
     let s = wt.to_string_lossy();
     if s.contains("/.ao/")
