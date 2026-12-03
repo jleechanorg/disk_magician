@@ -515,27 +515,15 @@ pub(crate) fn apply_with_deadline(
                     state.native_stage_identity = Some(identity);
                     write_state(resume_path, &state, false)
                 };
-                let result = if open_probe_timeout == crate::time_windows::OPEN_FILE_PROBE_TIMEOUT {
-                    scratch_file_transaction::remove_exact(
-                        &root.path,
-                        root.dev,
-                        root.ino,
-                        Path::new(&path),
-                        expected,
-                        OsStr::new(&stage),
-                        bind_stage,
-                    )
-                } else {
-                    scratch_file_transaction::remove_exact_with_timeout(
-                        &root.path,
-                        (root.dev, root.ino),
-                        Path::new(&path),
-                        expected,
-                        OsStr::new(&stage),
-                        open_probe_timeout,
-                        bind_stage,
-                    )
-                };
+                let result = scratch_file_transaction::remove_exact(
+                    &root.path,
+                    (root.dev, root.ino),
+                    Path::new(&path),
+                    expected,
+                    OsStr::new(&stage),
+                    open_probe_timeout,
+                    bind_stage,
+                );
                 match result {
                     Ok(Outcome::Removed {
                         parent_synced: true,

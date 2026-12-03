@@ -67,17 +67,17 @@ pub fn run(options: &Options) -> io::Result<(Value, bool)> {
     let deadline = Instant::now() + options.deadline;
     let (mut reports, mut complete) = (Vec::new(), true);
     for root in roots {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            complete = false;
-            reports.push(json!({"root":root,"status":"deadline","removed":0}));
-            continue;
-        }
         let own: Vec<_> = (paths.iter())
             .filter(|path| path.starts_with(&root))
             .cloned()
             .collect();
         if own.is_empty() && !paths.is_empty() {
+            continue;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            complete = false;
+            reports.push(json!({"root":root,"status":"deadline","removed":0}));
             continue;
         }
         let (report, done) = run_root(&Options {

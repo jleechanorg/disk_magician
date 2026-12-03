@@ -85,29 +85,9 @@ pub enum Outcome {
     },
 }
 
-/// Remove one nominated single-link regular file from the captured Scratch root.
-/// This helper neither qualifies age nor establishes lease or evidence policy.
-pub fn remove_exact(
-    root: &Path,
-    root_device: u64,
-    root_inode: u64,
-    relative: &Path,
-    expected: FileIdentity,
-    stage_name: &OsStr,
-    bind_stage: impl FnOnce((u64, u64)) -> io::Result<()>,
-) -> io::Result<Outcome> {
-    remove_exact_with_timeout(
-        root,
-        (root_device, root_inode),
-        relative,
-        expected,
-        stage_name,
-        crate::time_windows::OPEN_FILE_PROBE_TIMEOUT,
-        bind_stage,
-    )
-}
-
-pub(crate) fn remove_exact_with_timeout(
+/// Remove one nominated single-link regular file within the remaining sweep
+/// budget. This helper neither qualifies age nor establishes lease or evidence policy.
+pub(crate) fn remove_exact(
     root: &Path,
     root_identity: (u64, u64),
     relative: &Path,
@@ -512,8 +492,11 @@ pub(crate) fn open_file_processes_with_timeout(
 ) -> io::Result<Vec<u32>> {
     #[cfg(target_os = "linux")]
     {
-        let _ = timeout;
-        open_pids_in_proc(Path::new("/proc"), path)
+        open_pids_in_proc_until(
+            Path::new("/proc"),
+            path,
+            Some(std::time::Instant::now() + timeout),
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -535,7 +518,7 @@ pub(crate) fn open_file_processes_with_timeout(
 /// A failed or timed-out probe is an error.
 pub fn open_paths(path: &Path) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
-    return open_pids_in_proc(Path::new("/proc"), path).map(|pids| !pids.is_empty());
+    return open_paths_any_with_timeout(&[path], crate::time_windows::OPEN_FILE_PROBE_TIMEOUT);
     #[cfg(not(target_os = "linux"))]
     open_paths_any_with(&[path], default_lsof())
 }
@@ -593,6 +576,17 @@ fn inspect_proc_pid(dir: &Path, matches: &impl Fn(&[u8]) -> bool) -> io::Result<
 /// Scan a Linux `/proc`-shaped tree for processes referencing `path` via
 /// `cwd`, `root`, `exe`, `fd/*`, or `maps`. Fails closed on read/empty errors.
 pub fn open_pids_in_proc(proc_root: &Path, path: &Path) -> io::Result<Vec<u32>> {
+    open_pids_in_proc_until(proc_root, path, None)
+}
+
+pub(crate) fn open_pids_in_proc_until(
+    proc_root: &Path,
+    path: &Path,
+    deadline: Option<std::time::Instant>,
+) -> io::Result<Vec<u32>> {
+    if deadline.is_some_and(|limit| std::time::Instant::now() >= limit) {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "probe timeout"));
+    }
     fn trim(b: &[u8]) -> &[u8] {
         b.strip_suffix(b"/")
             .filter(|s| !s.is_empty())
@@ -611,6 +605,9 @@ pub fn open_pids_in_proc(proc_root: &Path, path: &Path) -> io::Result<Vec<u32>> 
     let (require_self, self_pid) = (proc_root == Path::new("/proc"), std::process::id());
     let (mut pids, mut readable, mut saw_self) = (Vec::new(), 0usize, false);
     for entry in fs::read_dir(proc_root)? {
+        if deadline.is_some_and(|limit| std::time::Instant::now() >= limit) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "probe timeout"));
+        }
         let entry = entry?;
         let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
             continue;
@@ -660,30 +657,23 @@ fn unescape_lsof(s: &[u8]) -> Vec<u8> {
 }
 
 pub fn open_paths_any(paths: &[&Path]) -> io::Result<bool> {
-    #[cfg(target_os = "linux")]
-    {
-        for path in paths {
-            if !open_pids_in_proc(Path::new("/proc"), path)?.is_empty() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-    #[cfg(not(target_os = "linux"))]
-    open_paths_any_with(paths, default_lsof())
+    open_paths_any_with_timeout(paths, crate::time_windows::OPEN_FILE_PROBE_TIMEOUT)
 }
 
-/// Probe open paths using a caller's remaining operation budget.
+/// Probe all paths against one absolute end time.
 pub fn open_paths_any_with_timeout(paths: &[&Path], timeout: Duration) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
-        let _ = timeout;
+        let deadline = std::time::Instant::now() + timeout;
+        let mut seen = Vec::new();
         for path in paths {
-            if !open_pids_in_proc(Path::new("/proc"), path)?.is_empty() {
-                return Ok(true);
-            }
+            seen.extend(open_pids_in_proc_until(
+                Path::new("/proc"),
+                path,
+                Some(deadline),
+            )?);
         }
-        Ok(false)
+        Ok(!seen.is_empty())
     }
     #[cfg(not(target_os = "linux"))]
     open_paths_any_with_limit(paths, default_lsof(), timeout)

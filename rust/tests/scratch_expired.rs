@@ -2,8 +2,8 @@
 //! two seconds pass, and the cutoff is one second ago, so every fixture is
 //! stale by both mtime and ctime until a test touches it.
 use diskm_shadow::scratch_expired::{
-    apply, lease_protects, observe, open_paths_any_with, plan, run_capture, sweep, Intent, Report,
-    Run,
+    apply, lease_protects, observe, open_paths_any_with, open_paths_any_with_timeout, plan,
+    run_capture, sweep, Intent, Report, Run,
 };
 use diskm_shadow::scratch_lease::{BundleKind, OwnerProcessState};
 use diskm_shadow::time_windows::OPEN_FILE_PROBE_TIMEOUT;
@@ -144,6 +144,12 @@ fn deadline_marks_incomplete() {
     let fx = Fx::new("deadline");
     fx.file("u/f");
     assert!(!observe(&fx.root.join("u"), fx.device(), Instant::now(), 0).complete);
+}
+
+#[test]
+fn zero_open_file_probe_budget_fails_closed() {
+    let error = open_paths_any_with_timeout(&[Path::new("/tmp")], Duration::ZERO).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
 }
 
 #[test]
