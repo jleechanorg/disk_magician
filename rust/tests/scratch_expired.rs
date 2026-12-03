@@ -805,6 +805,23 @@ fn staged_tree_with_fresh_content_restores() {
 }
 
 #[test]
+fn content_created_during_open_probe_restores_staged_tree() {
+    let fx = Fx::new("fresh-during-probe");
+    fx.file("a/f");
+    let cutoff = age();
+    let mut run = clean_run(&fx, cutoff);
+    run.hooks.open = Box::new(|paths, _timeout| {
+        if paths[0].file_name().is_some_and(|name| name == "item") {
+            fs::write(paths[0].join("late"), b"new")?;
+        }
+        Ok(false)
+    });
+    sweep(&run).unwrap();
+    assert!(fx.root.join("a/f").exists());
+    assert!(fx.root.join("a/late").exists());
+}
+
+#[test]
 fn hold_added_after_stage_restores() {
     let fx = Fx::new("hold-after-stage");
     fx.file("a/f");

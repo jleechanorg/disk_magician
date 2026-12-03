@@ -476,17 +476,10 @@ pub(crate) fn apply_with_deadline(
         if used <= state.target_used_bytes {
             break;
         }
-        let open_probe_timeout = match deadline {
-            Some(deadline) => {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    deadline_expired = true;
-                    break;
-                }
-                crate::time_windows::OPEN_FILE_PROBE_TIMEOUT.min(remaining)
-            }
-            None => crate::time_windows::OPEN_FILE_PROBE_TIMEOUT,
-        };
+        if deadline.is_some_and(|limit| std::time::Instant::now() >= limit) {
+            deadline_expired = true;
+            break;
+        }
         let Some(path) = state.pending_paths.front().cloned() else {
             break;
         };
@@ -521,7 +514,7 @@ pub(crate) fn apply_with_deadline(
                     Path::new(&path),
                     expected,
                     OsStr::new(&stage),
-                    open_probe_timeout,
+                    deadline,
                     bind_stage,
                 );
                 match result {
@@ -564,6 +557,7 @@ pub(crate) fn apply_with_deadline(
                 }
             }
         };
+        deadline_expired |= deadline.is_some_and(|limit| std::time::Instant::now() >= limit);
         state.native_stage = None;
         state.native_stage_identity = None;
         state.pending_paths.pop_front();

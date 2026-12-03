@@ -93,7 +93,7 @@ pub(crate) fn remove_exact(
     relative: &Path,
     expected: FileIdentity,
     stage_name: &OsStr,
-    open_probe_timeout: Duration,
+    operation_deadline: Option<Instant>,
     bind_stage: impl FnOnce((u64, u64)) -> io::Result<()>,
 ) -> io::Result<Outcome> {
     validate_basename(stage_name)?;
@@ -106,7 +106,7 @@ pub(crate) fn remove_exact(
         match open_parent(root, root_identity.0, root_identity.1, relative) {
             Ok(result) => result,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(Outcome::AlreadyAbsent)
+                return Ok(Outcome::AlreadyAbsent);
             }
             Err(error) => return Err(error),
         };
@@ -121,7 +121,7 @@ pub(crate) fn remove_exact(
         (root, relative),
         expected,
         stage_name,
-        open_probe_timeout,
+        operation_deadline,
         bind_stage,
     )
 }
@@ -132,7 +132,7 @@ fn remove_from_parent(
     root_and_relative: (&Path, &Path),
     expected: FileIdentity,
     stage_name: &OsStr,
-    open_probe_timeout: Duration,
+    operation_deadline: Option<Instant>,
     bind_stage: impl FnOnce((u64, u64)) -> io::Result<()>,
 ) -> io::Result<Outcome> {
     let (root, relative) = root_and_relative;
@@ -184,8 +184,8 @@ fn remove_from_parent(
     let stage_path = root.join(stage_name);
     verify_parent(root, relative, parent)?;
     verify_parent(root, &Path::new(stage_name).join("item"), &private)?;
-    let pids = match open_file_processes_with_timeout(&stage_path.join("item"), open_probe_timeout)
-    {
+    let probe_deadline = bounded_probe_deadline(operation_deadline);
+    let pids = match open_file_processes_until(&stage_path.join("item"), probe_deadline) {
         Ok(pids) => pids
             .into_iter()
             .filter(|pid| *pid != std::process::id())
@@ -193,7 +193,7 @@ fn remove_from_parent(
         Err(error) => {
             return restore(Outcome::DeferredCheck {
                 reason: error.to_string(),
-            })
+            });
         }
     };
     if !pids.is_empty() {
@@ -490,17 +490,27 @@ pub(crate) fn open_file_processes_with_timeout(
     path: &Path,
     timeout: Duration,
 ) -> io::Result<Vec<u32>> {
+    open_file_processes_until(path, Instant::now() + timeout)
+}
+
+pub(crate) fn open_file_processes_until(path: &Path, deadline: Instant) -> io::Result<Vec<u32>> {
     #[cfg(target_os = "linux")]
     {
-        open_pids_in_proc_until(
-            Path::new("/proc"),
-            path,
-            Some(std::time::Instant::now() + timeout),
-        )
+        open_pids_in_proc_until(Path::new("/proc"), path, Some(deadline))
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let Some(stdout) = run_lsof(default_lsof(), &["-nP", "-t", "--"], &[path], true, timeout)?
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "probe timeout"));
+        }
+        let Some(stdout) = run_lsof(
+            default_lsof(),
+            &["-nP", "-t", "--"],
+            &[path],
+            true,
+            remaining,
+        )?
         else {
             return Ok(Vec::new());
         };
@@ -512,6 +522,11 @@ pub(crate) fn open_file_processes_with_timeout(
             .then_some(pids)
             .ok_or_else(|| io::Error::other("lsof exited successfully without a process list"))
     }
+}
+
+fn bounded_probe_deadline(operation_deadline: Option<Instant>) -> Instant {
+    let probe_deadline = Instant::now() + crate::time_windows::OPEN_FILE_PROBE_TIMEOUT;
+    operation_deadline.map_or(probe_deadline, |deadline| deadline.min(probe_deadline))
 }
 
 /// Whether any process has a file or working directory at or under `path`.
@@ -532,6 +547,14 @@ fn proc_opt<T>(res: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
+fn check_proc_deadline(deadline: Option<Instant>) -> io::Result<()> {
+    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+        Err(io::Error::new(io::ErrorKind::TimedOut, "probe timeout"))
+    } else {
+        Ok(())
+    }
+}
+
 fn proc_match(entry: &[u8], prefix: &[u8]) -> bool {
     (prefix == b"/" && entry.starts_with(b"/"))
         || entry
@@ -539,10 +562,16 @@ fn proc_match(entry: &[u8], prefix: &[u8]) -> bool {
             .is_some_and(|r| r.is_empty() || r.starts_with(b"/") || r == b" (deleted)")
 }
 
-fn inspect_proc_pid(dir: &Path, matches: &impl Fn(&[u8]) -> bool) -> io::Result<(bool, bool)> {
+fn inspect_proc_pid(
+    dir: &Path,
+    matches: &impl Fn(&[u8]) -> bool,
+    deadline: Option<Instant>,
+) -> io::Result<(bool, bool)> {
+    check_proc_deadline(deadline)?;
     let mut seen = false;
     let hit_link = |p: std::path::PathBuf| matches(p.as_os_str().as_bytes());
     for link in ["cwd", "root", "exe"] {
+        check_proc_deadline(deadline)?;
         if let Some(target) = proc_opt(fs::read_link(dir.join(link)))? {
             seen = true;
             if hit_link(target) {
@@ -550,26 +579,33 @@ fn inspect_proc_pid(dir: &Path, matches: &impl Fn(&[u8]) -> bool) -> io::Result<
             }
         }
     }
+    check_proc_deadline(deadline)?;
     if let Some(fds) = proc_opt(fs::read_dir(dir.join("fd")))? {
         seen = true;
         for entry in fds {
+            check_proc_deadline(deadline)?;
             let Some(e) = proc_opt(entry)? else { continue };
             if proc_opt(fs::read_link(e.path()))?.is_some_and(hit_link) {
                 return Ok((true, true));
             }
         }
     }
+    check_proc_deadline(deadline)?;
     if let Some(bytes) = proc_opt(fs::read(dir.join("maps")))? {
         seen = true;
-        if bytes.split(|&b| b == b'\n').any(|l| {
-            l.splitn(6, |&b| b == b' ')
+        for line in bytes.split(|&b| b == b'\n') {
+            check_proc_deadline(deadline)?;
+            if line
+                .splitn(6, |&b| b == b' ')
                 .nth(5)
                 .map(<[u8]>::trim_ascii_start)
                 .is_some_and(|p| p.starts_with(b"/") && matches(p))
-        }) {
-            return Ok((true, true));
+            {
+                return Ok((true, true));
+            }
         }
     }
+    check_proc_deadline(deadline)?;
     Ok((false, seen))
 }
 
@@ -584,9 +620,7 @@ pub(crate) fn open_pids_in_proc_until(
     path: &Path,
     deadline: Option<std::time::Instant>,
 ) -> io::Result<Vec<u32>> {
-    if deadline.is_some_and(|limit| std::time::Instant::now() >= limit) {
-        return Err(io::Error::new(io::ErrorKind::TimedOut, "probe timeout"));
-    }
+    check_proc_deadline(deadline)?;
     fn trim(b: &[u8]) -> &[u8] {
         b.strip_suffix(b"/")
             .filter(|s| !s.is_empty())
@@ -597,6 +631,7 @@ pub(crate) fn open_pids_in_proc_until(
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path"));
     }
     let canon = fs::canonicalize(path).ok();
+    check_proc_deadline(deadline)?;
     let canon = canon
         .as_deref()
         .map(|p| trim(p.as_os_str().as_bytes()))
@@ -605,20 +640,19 @@ pub(crate) fn open_pids_in_proc_until(
     let (require_self, self_pid) = (proc_root == Path::new("/proc"), std::process::id());
     let (mut pids, mut readable, mut saw_self) = (Vec::new(), 0usize, false);
     for entry in fs::read_dir(proc_root)? {
-        if deadline.is_some_and(|limit| std::time::Instant::now() >= limit) {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "probe timeout"));
-        }
+        check_proc_deadline(deadline)?;
         let entry = entry?;
         let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
             continue;
         };
-        let (matched, seen) = inspect_proc_pid(&entry.path(), &matches)?;
+        let (matched, seen) = inspect_proc_pid(&entry.path(), &matches, deadline)?;
         if matched {
             pids.push(pid);
         }
         readable += usize::from(seen);
         saw_self |= seen && pid == self_pid;
     }
+    check_proc_deadline(deadline)?;
     if readable == 0 || (require_self && !saw_self) {
         return Err(io::Error::other("proc scan read no process"));
     }
@@ -662,9 +696,12 @@ pub fn open_paths_any(paths: &[&Path]) -> io::Result<bool> {
 
 /// Probe all paths against one absolute end time.
 pub fn open_paths_any_with_timeout(paths: &[&Path], timeout: Duration) -> io::Result<bool> {
+    open_paths_any_until(paths, Instant::now() + timeout)
+}
+
+pub(crate) fn open_paths_any_until(paths: &[&Path], deadline: Instant) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
-        let deadline = std::time::Instant::now() + timeout;
         let mut seen = Vec::new();
         for path in paths {
             seen.extend(open_pids_in_proc_until(
@@ -676,7 +713,13 @@ pub fn open_paths_any_with_timeout(paths: &[&Path], timeout: Duration) -> io::Re
         Ok(!seen.is_empty())
     }
     #[cfg(not(target_os = "linux"))]
-    open_paths_any_with_limit(paths, default_lsof(), timeout)
+    {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "probe timeout"));
+        }
+        open_paths_any_with_limit(paths, default_lsof(), remaining)
+    }
 }
 
 /// As `open_paths_any`, with the `lsof` executable named. The listing must parse.

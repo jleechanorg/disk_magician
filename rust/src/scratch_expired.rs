@@ -846,39 +846,63 @@ enum Verdict {
 
 fn staged_ok(run: &Run, item: &Path, intent: &Intent) -> io::Result<Verdict> {
     use Verdict::Fail;
-    let short = |r: &str| r.split_once(':').map_or(r, |(_, s)| s).to_owned();
     let original = run.root.join(&intent.original);
-    let info = fs::symlink_metadata(item)?;
-    let seen = observe(item, run.device, run.deadline, run.cutoff);
-    let staged = i64::from(intent.state == "staged"); // a staged file's ctime is its rename
-    let newest = seen.newest_file.max(seen.newest * staged);
-    if let Some(reason) = match () {
-        _ if (info.dev(), info.ino()) != (intent.device, intent.inode) => Some("identity".into()),
-        _ if !seen.complete => Some(format!(
-            "incomplete:{}",
-            seen.gaps.first().map_or("", String::as_str)
-        )),
-        _ if newest > intent.newest => Some("fresh-content".into()),
-        _ => None,
-    } {
-        return Ok(Fail(reason));
-    }
-    let holds = read_holds(&run.holds)?;
-    if holds
-        .iter()
-        .any(|h| original.starts_with(h) || h.starts_with(&original))
-    {
-        return Ok(Fail("hold".into()));
-    }
-    if let Some(reason) = lease_of(run, &original, item) {
-        return Ok(Fail(format!("lease-{}", short(reason))));
-    }
+    let seen = match staged_observation(run, item, &original, intent, None)? {
+        Ok(seen) => seen,
+        Err(reason) => return Ok(Fail(reason)),
+    };
     match probe_open(run, &[item, &original]) {
         Ok(false) => {}
         Ok(true) => return Ok(Fail("open-file".into())),
         Err(error) => return Ok(Fail(format!("probe-error:{error}"))),
     }
-    Ok(Verdict::Pass(seen.repos))
+    // The open-file probe may take most of the run budget. Rewalk afterwards:
+    // a file created and closed while lsof ran must not be judged from stale
+    // pre-probe evidence.
+    let after = match staged_observation(run, item, &original, intent, Some(seen.digest))? {
+        Ok(seen) => seen,
+        Err(reason) => return Ok(Fail(reason)),
+    };
+    Ok(Verdict::Pass(after.repos))
+}
+
+fn staged_observation(
+    run: &Run,
+    item: &Path,
+    original: &Path,
+    intent: &Intent,
+    expected_digest: Option<u64>,
+) -> io::Result<Result<Observation, String>> {
+    let info = fs::symlink_metadata(item)?;
+    if (info.dev(), info.ino()) != (intent.device, intent.inode) {
+        return Ok(Err("identity".into()));
+    }
+    let seen = observe(item, run.device, run.deadline, run.cutoff);
+    if !seen.complete {
+        return Ok(Err(format!(
+            "incomplete:{}",
+            seen.gaps.first().map_or("", String::as_str)
+        )));
+    }
+    let staged = i64::from(intent.state == "staged"); // a staged file's ctime is its rename
+    if expected_digest.is_some_and(|digest| digest != seen.digest) {
+        return Ok(Err("changed-during-probe".into()));
+    }
+    if seen.newest_file.max(seen.newest * staged) > intent.newest {
+        return Ok(Err("fresh-content".into()));
+    }
+    let holds = read_holds(&run.holds)?;
+    if holds
+        .iter()
+        .any(|h| original.starts_with(h) || h.starts_with(original))
+    {
+        return Ok(Err("hold".into()));
+    }
+    if let Some(reason) = lease_of(run, original, item) {
+        let short = reason.split_once(':').map_or(reason, |(_, s)| s);
+        return Ok(Err(format!("lease-{short}")));
+    }
+    Ok(Ok(seen))
 }
 
 /// Metadata of `path`, or `None` only when it is truly absent.

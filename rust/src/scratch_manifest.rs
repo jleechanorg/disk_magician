@@ -6,6 +6,7 @@ use std::fs::{self, Metadata};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::time::Instant;
 
 const NANOS_PER_SECOND: i64 = 1_000_000_000;
 
@@ -257,6 +258,7 @@ pub(crate) fn qualify_under_roots(
             Ok((root, metadata.dev(), metadata.ino()))
         })
         .collect::<io::Result<Vec<_>>>()?;
+    let probe_deadline = Instant::now() + scan_options.deadline;
     #[cfg(target_os = "macos")]
     let path_alias = identities
         .iter()
@@ -281,7 +283,13 @@ pub(crate) fn qualify_under_roots(
             && qualification.verdict == "age_qualified_policy_pending"
         {
             qualification.verdict = if qualification.kind == "regular_file" {
-                crate::preview::managed_file_verdict(root, path, *device, cutoff_epoch_seconds)
+                crate::preview::managed_file_verdict_until(
+                    root,
+                    path,
+                    *device,
+                    cutoff_epoch_seconds,
+                    probe_deadline,
+                )
             } else {
                 "kept:native-file-only"
             }

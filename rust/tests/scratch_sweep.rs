@@ -126,6 +126,25 @@ fn explicit_paths_stay_one_batch() {
     assert_eq!(verdicts(&fixture, &fixture.paths, true), ["remove"; 2]);
 }
 
+#[test]
+fn expired_qualification_budget_does_not_start_another_batch() {
+    let fixture = fixture("zero-budget", 2);
+    let options = scan::ScanOptions {
+        deadline: Duration::ZERO,
+        max_entries: usize::MAX,
+    };
+    let report = scratch_sweep::qualify_queue(
+        &fixture.paths,
+        &fixture.root,
+        fixture.cutoff,
+        options,
+        1,
+        false,
+    )
+    .unwrap();
+    assert!(report.is_none());
+}
+
 /// The two oldest files are hardlinked, so qualification keeps them. They fill
 /// the bounded queue on the first discovery; after that queue drains, the next
 /// rescan must resume past them so the younger removable file is qualified,

@@ -1,7 +1,7 @@
 //! Native worktree hygiene: sparse-checkout slimming and gated archive-push.
 
 use crate::job_receipt::{self, Completion};
-use crate::scratch_file_transaction::{open_paths, run_capture};
+use crate::scratch_file_transaction::run_capture;
 use crate::scratch_lease::{legacy_lease, live_cwd_in, LegacyLease};
 use crate::scratch_target::{deletion_log_path, flush_audit};
 use crate::time_windows::{GIT_REMOTE_PROBE_TIMEOUT, WORKTREE_FLOOR_DAYS};
@@ -357,8 +357,22 @@ fn archive_one(
         return Err("dirty");
     }
     scan_tree(wt, cut, deadline)?;
-    if !matches!(live_cwd_in(&canon), Ok(false)) || !matches!(open_paths(&canon), Ok(false)) {
+    if !matches!(live_cwd_in(&canon), Ok(false)) {
         return Err("open_files");
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("deadline");
+    }
+    if !matches!(
+        crate::scratch_file_transaction::open_paths_any_with_timeout(&[&canon], remaining),
+        Ok(false)
+    ) {
+        return Err(if Instant::now() >= deadline {
+            "deadline"
+        } else {
+            "open_files"
+        });
     }
     if mode == 0 {
         return Ok(json!({"path": wt, "status": "candidate", "reason": null}));
@@ -418,6 +432,9 @@ fn scan_tree(wt: &Path, cut: SystemTime, deadline: Instant) -> Result<(), &'stat
             return Err("deadline");
         }
         for e in fs::read_dir(&d).map_err(|_| "too_recent")? {
+            if Instant::now() >= deadline {
+                return Err("deadline");
+            }
             let e = e.map_err(|_| "too_recent")?;
             let nm = e.file_name();
             if d == wt && nm == ".git" {

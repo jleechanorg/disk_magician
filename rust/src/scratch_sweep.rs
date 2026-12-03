@@ -150,6 +150,16 @@ fn sweep(
         return crate::scratch_expired::run(state, options, &root, device, precondition);
     }
     let operation_deadline = Instant::now() + options.deadline;
+    // Keep one third of the job window for staging/removal/finalization. A
+    // pressure queue that is large or expensive to inspect must not consume
+    // the entire run before the actuator gets a chance to reclaim anything.
+    let qualification_deadline = if options.clean {
+        operation_deadline
+            .checked_sub(options.deadline / 3)
+            .unwrap_or(operation_deadline)
+    } else {
+        operation_deadline
+    };
     let recovery = if options.clean && options.paths.is_empty() {
         scratch_target::recover_sweeps(state, &root)?
     } else {
@@ -180,14 +190,14 @@ fn sweep(
     let discovery_options = scan::ScanOptions {
         deadline: scan_options
             .deadline
-            .min(operation_deadline.saturating_duration_since(Instant::now())),
+            .min(qualification_deadline.saturating_duration_since(Instant::now())),
         ..scan_options
     };
     let (mut paths, scan_complete, gaps) = if !options.paths.is_empty() {
         (options.paths.clone(), true, Vec::new())
     } else if options.system_tmp {
         let (paths, complete) =
-            discover_temp(&root, device, cutoff, operation_deadline, &mut holds)?;
+            discover_temp(&root, device, cutoff, qualification_deadline, &mut holds)?;
         let gaps = if complete {
             Vec::new()
         } else {
@@ -231,7 +241,7 @@ fn sweep(
     let qualification_options = scan::ScanOptions {
         deadline: scan_options
             .deadline
-            .min(operation_deadline.saturating_duration_since(Instant::now())),
+            .min(qualification_deadline.saturating_duration_since(Instant::now())),
         ..scan_options
     };
     let qualification = qualify_queue(
@@ -349,10 +359,25 @@ pub fn qualify_queue(
     single_batch: bool,
 ) -> io::Result<Option<scratch_manifest::QualificationReport>> {
     let start = Instant::now();
+    let deadline = start + scan_options.deadline;
     let mut qualification: Option<scratch_manifest::QualificationReport> = None;
     for batch in paths.chunks(limit) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
         let (all, one) = (vec![root.to_path_buf()], Some(root.to_path_buf()));
-        let r = scratch_manifest::qualify_under_roots(batch, cutoff, scan_options, 1, all, one)?;
+        let r = scratch_manifest::qualify_under_roots(
+            batch,
+            cutoff,
+            scan::ScanOptions {
+                deadline: remaining,
+                ..scan_options
+            },
+            1,
+            all,
+            one,
+        )?;
         if let Some(total) = &mut qualification {
             total.complete &= r.complete;
             total.entries.extend(r.entries);
