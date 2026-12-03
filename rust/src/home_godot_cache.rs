@@ -143,7 +143,7 @@ fn destinations(lines: &str, project: &Path, repo: &Path, deadline: Instant) -> 
                 return None;
             }
             let rel = path.strip_prefix(repo).ok()?.to_str()?;
-            if !git(repo, &["ls-files", "--error-unmatch", "--", rel], deadline).is_ok() {
+            if git(repo, &["ls-files", "--error-unmatch", "--", rel], deadline).is_err() {
                 return None;
             }
             let mut file = fs::File::open(path).ok()?;
@@ -240,12 +240,12 @@ pub fn validate(
         .map_err(|_| "kept:cache-outside-source")?;
     let cache_rel = cache_rel.to_str().ok_or("kept:non-utf8-source")?;
     let ignore_probe = format!("{cache_rel}/.diskm-cache-probe");
-    if !git(
+    if git(
         &repo,
         &["check-ignore", "--no-index", "--quiet", "--", &ignore_probe],
         deadline,
     )
-    .is_ok()
+    .is_err()
         || !git(&repo, &["ls-files", "--", cache_rel], deadline)
             .is_ok_and(|files| files.trim().is_empty())
     {
