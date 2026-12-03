@@ -1,7 +1,7 @@
 //! Native worktree hygiene: sparse-checkout slimming and gated archive-push.
 
 use crate::job_receipt::{self, Completion};
-use crate::scratch_file_transaction::{open_paths, run_capture};
+use crate::scratch_file_transaction::run_capture;
 use crate::scratch_lease::{legacy_lease, live_cwd_in, LegacyLease};
 use crate::scratch_target::{deletion_log_path, flush_audit};
 use crate::time_windows::{GIT_REMOTE_PROBE_TIMEOUT, WORKTREE_FLOOR_DAYS};
@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
     let cmd = args
@@ -22,7 +22,7 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
     Some(match run(cmd, &args[1..]) {
         Ok(rep) => {
             println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
-            ExitCode::SUCCESS
+            ExitCode::from(if rep["timed_out"] == true { 75 } else { 0 })
         }
         Err(e) => {
             eprintln!("diskm {cmd}: {e}");
@@ -40,6 +40,7 @@ fn bad(m: &str) -> io::Error {
 }
 
 fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
+    let deadline = Instant::now() + crate::time_windows::EXPIRED_SWEEP_DEADLINE;
     let (mut roots, mut excl, mut clean, mut push) = (Vec::new(), Vec::new(), false, false);
     let (mut cfg, mut state_dir, mut sfx, mut days) = (None, None, None, WORKTREE_FLOOR_DAYS);
     let mut it = args.iter();
@@ -89,14 +90,14 @@ fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
     let started = SystemTime::now();
     let state = job_receipt::state_dir(state_dir.as_deref())?;
     let wts = discover(&roots)?;
-    let report = if cmd == "worktree-slim" {
+    let mut report = if cmd == "worktree-slim" {
         let map = if excl.is_empty() {
             load_cfg(cfg.as_deref())?
         } else {
             BTreeMap::new()
         };
         let rows: Vec<Value> = crate::scan::parallel(&wts, Some(4), |wt| {
-            slim_one(wt, &excl, &map, clean).unwrap_or_else(|r| json!({"path": wt, "status": "skipped", "reason": r, "excludes": [], "apparent_delta_bytes": 0}))
+            slim_one(wt, &excl, &map, clean, deadline).unwrap_or_else(|r| json!({"path": wt, "status": "skipped", "reason": r, "excludes": [], "apparent_delta_bytes": 0}))
         });
         json!({"clean": clean, "count": rows.len(), "worktrees": rows})
     } else {
@@ -110,18 +111,25 @@ fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
         let rows: Vec<Value> = wts
             .iter()
             .map(|wt| {
-                archive_one(wt, cut, mode, app, sfx.as_deref(), &holds)
+                archive_one(wt, cut, mode, app, sfx.as_deref(), &holds, deadline)
                     .unwrap_or_else(|r| json!({"path": wt, "status": "skipped", "reason": r}))
             })
             .collect();
         let m = ["dry_run", "push_only", "clean"][mode];
         json!({"mode": m, "min_days": days, "worktrees": rows})
     };
+    let timed_out = Instant::now() >= deadline;
+    report["timed_out"] = json!(timed_out);
+    let completion = if timed_out {
+        Completion::Partial("deadline")
+    } else {
+        Completion::Success
+    };
     job_receipt::publish_terminal(
         &state,
         cmd,
         started,
-        Completion::Success,
+        completion,
         json!({}),
         report.clone(),
         json!({}),
@@ -179,10 +187,14 @@ fn discover(roots: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-fn git_out(d: &Path, a: &[&str]) -> Option<String> {
+fn git_out(d: &Path, a: &[&str], deadline: Instant) -> Option<String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return None;
+    }
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(d).args(a);
-    let (st, out, _) = run_capture(&mut cmd, None, GIT_REMOTE_PROBE_TIMEOUT).ok()?;
+    let (st, out, _) = run_capture(&mut cmd, None, GIT_REMOTE_PROBE_TIMEOUT.min(remaining)).ok()?;
     st.success()
         .then(|| String::from_utf8_lossy(&out).into_owned())
 }
@@ -233,15 +245,17 @@ fn slim_one(
     cli: &[String],
     cfg: &BTreeMap<String, Vec<String>>,
     clean: bool,
+    deadline: Instant,
 ) -> Result<Value, &'static str> {
-    if git_out(wt, &["config", "--bool", "extensions.worktreeConfig"])
+    let git = |dir: &Path, args: &[&str]| git_out(dir, args, deadline);
+    if git(wt, &["config", "--bool", "extensions.worktreeConfig"])
         .as_deref()
         .map(str::trim)
         != Some("true")
     {
         return Err("missing_worktree_config");
     }
-    if !git_out(wt, &["status", "--porcelain"]).is_some_and(|s| s.trim().is_empty()) {
+    if !git(wt, &["status", "--porcelain"]).is_some_and(|s| s.trim().is_empty()) {
         return Err("dirty");
     }
     let ex = if !cli.is_empty() {
@@ -253,7 +267,7 @@ fn slim_one(
             .and_then(|k| cfg.get(k))
             .cloned()
             .or_else(|| {
-                let c = git_out(wt, &["rev-parse", "--git-common-dir"])?;
+                let c = git(wt, &["rev-parse", "--git-common-dir"])?;
                 fs::canonicalize(wt.join(c.trim()))
                     .ok()?
                     .parent()?
@@ -279,7 +293,7 @@ fn slim_one(
         .map(str::to_owned)
         .collect();
     args.extend(ex.iter().map(|d| format!("!/{d}/")));
-    git_out(wt, &args.iter().map(String::as_str).collect::<Vec<_>>())
+    git(wt, &args.iter().map(String::as_str).collect::<Vec<_>>())
         .ok_or("sparse_checkout_failed")?;
     Ok(
         json!({"path": wt, "status": "slimmed", "reason": null, "excludes": ex, "apparent_delta_bytes": before.saturating_sub(ex_bytes())}),
@@ -293,7 +307,9 @@ fn archive_one(
     app: bool,
     sfx: Option<&str>,
     holds: &io::Result<Option<BTreeMap<PathBuf, String>>>,
+    deadline: Instant,
 ) -> Result<Value, &'static str> {
+    let git = |dir: &Path, args: &[&str]| git_out(dir, args, deadline);
     let canon = fs::canonicalize(wt).unwrap_or_else(|_| wt.to_path_buf());
     let s = wt.to_string_lossy();
     if s.contains("/.ao/")
@@ -323,7 +339,7 @@ fn archive_one(
     if held || !ok_lease(wt) || !ok_lease(&canon) {
         return Err("held");
     }
-    let list = git_out(wt, &["worktree", "list", "--porcelain"]).ok_or("locked")?;
+    let list = git(wt, &["worktree", "list", "--porcelain"]).ok_or("locked")?;
     let (mut main, mut cur, mut lock, mut found) = (None, false, false, false);
     for l in list.lines() {
         if let Some(p) = l.strip_prefix("worktree ") {
@@ -337,12 +353,26 @@ fn archive_one(
     if !found || lock {
         return Err("locked");
     }
-    if !git_out(wt, &["status", "--porcelain"]).is_some_and(|o| o.trim().is_empty()) {
+    if !git(wt, &["status", "--porcelain"]).is_some_and(|o| o.trim().is_empty()) {
         return Err("dirty");
     }
-    scan_tree(wt, cut)?;
-    if !matches!(live_cwd_in(&canon), Ok(false)) || !matches!(open_paths(&canon), Ok(false)) {
+    scan_tree(wt, cut, deadline)?;
+    if !matches!(live_cwd_in(&canon), Ok(false)) {
         return Err("open_files");
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("deadline");
+    }
+    if !matches!(
+        crate::scratch_file_transaction::open_paths_any_with_timeout(&[&canon], remaining),
+        Ok(false)
+    ) {
+        return Err(if Instant::now() >= deadline {
+            "deadline"
+        } else {
+            "open_files"
+        });
     }
     if mode == 0 {
         return Ok(json!({"path": wt, "status": "candidate", "reason": null}));
@@ -357,28 +387,28 @@ fn archive_one(
     let tgt = sfx.map_or_else(|| name.to_owned(), |x| format!("{name}-{x}"));
     let rref = format!("refs/heads/archive/{tgt}");
     let tref = format!("refs/remotes/origin/archive/{tgt}");
-    let ls = git_out(wt, &["ls-remote", "--heads", "origin", &rref]).ok_or("remote_error")?;
+    let ls = git(wt, &["ls-remote", "--heads", "origin", &rref]).ok_or("remote_error")?;
     let mut push = true;
     if !ls.trim().is_empty() {
-        git_out(
+        git(
             wt,
             &["fetch", "--no-tags", "origin", &format!("{rref}:{tref}")],
         )
         .ok_or("remote_error")?;
-        if git_out(wt, &["merge-base", "--is-ancestor", "HEAD", &tref]).is_some() {
+        if git(wt, &["merge-base", "--is-ancestor", "HEAD", &tref]).is_some() {
             push = false;
-        } else if git_out(wt, &["merge-base", "--is-ancestor", &tref, "HEAD"]).is_none() {
+        } else if git(wt, &["merge-base", "--is-ancestor", &tref, "HEAD"]).is_none() {
             return Err("ref_collision");
         }
     }
     if push {
-        git_out(wt, &["push", "origin", &format!("HEAD:{rref}")]).ok_or("push_failed")?;
+        git(wt, &["push", "origin", &format!("HEAD:{rref}")]).ok_or("push_failed")?;
     }
     if mode == 1 {
         return Ok(json!({"path": wt, "status": "pushed", "reason": null, "ref": rref}));
     }
     let m = main.ok_or("remove_failed")?;
-    git_out(&m, &["worktree", "remove", "--", &s]).ok_or("remove_failed")?;
+    git(&m, &["worktree", "remove", "--", &s]).ok_or("remove_failed")?;
     if let (Ok(log), Ok(ts)) = (
         deletion_log_path(),
         job_receipt::timestamp(SystemTime::now()),
@@ -395,10 +425,16 @@ fn archive_one(
     Ok(json!({"path": wt, "status": "archived", "reason": null, "ref": rref}))
 }
 
-fn scan_tree(wt: &Path, cut: SystemTime) -> Result<(), &'static str> {
+fn scan_tree(wt: &Path, cut: SystemTime, deadline: Instant) -> Result<(), &'static str> {
     let (mut st, mut seen, mut rec) = (vec![wt.to_path_buf()], false, false);
     while let Some(d) = st.pop() {
+        if Instant::now() >= deadline {
+            return Err("deadline");
+        }
         for e in fs::read_dir(&d).map_err(|_| "too_recent")? {
+            if Instant::now() >= deadline {
+                return Err("deadline");
+            }
             let e = e.map_err(|_| "too_recent")?;
             let nm = e.file_name();
             if d == wt && nm == ".git" {
@@ -423,7 +459,7 @@ fn scan_tree(wt: &Path, cut: SystemTime) -> Result<(), &'static str> {
                     .ok()
                     .and_then(Path::to_str)
                     .is_some_and(|r| {
-                        git_out(wt, &["ls-files", "--error-unmatch", "--", r]).is_some()
+                        git_out(wt, &["ls-files", "--error-unmatch", "--", r], deadline).is_some()
                     })
             {
                 return Err("secret_env");

@@ -2,10 +2,11 @@
 //! two seconds pass, and the cutoff is one second ago, so every fixture is
 //! stale by both mtime and ctime until a test touches it.
 use diskm_shadow::scratch_expired::{
-    apply, lease_protects, observe, open_paths_any_with, plan, run_capture, sweep, Intent, Report,
-    Run,
+    apply, lease_protects, observe, open_paths_any_with, open_paths_any_with_timeout, plan,
+    run_capture, sweep, Intent, Report, Run,
 };
 use diskm_shadow::scratch_lease::{BundleKind, OwnerProcessState};
+use diskm_shadow::time_windows::OPEN_FILE_PROBE_TIMEOUT;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -143,6 +144,32 @@ fn deadline_marks_incomplete() {
     let fx = Fx::new("deadline");
     fx.file("u/f");
     assert!(!observe(&fx.root.join("u"), fx.device(), Instant::now(), 0).complete);
+}
+
+#[test]
+fn zero_open_file_probe_budget_fails_closed() {
+    let error = open_paths_any_with_timeout(&[Path::new("/tmp")], Duration::ZERO).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+}
+
+#[test]
+fn open_file_probe_is_capped_by_remaining_sweep_budget() {
+    let fx = Fx::new("open-probe-deadline");
+    fx.file("a/f");
+    let mut run = run_for(&fx, age());
+    run.deadline = Instant::now() + Duration::from_secs(10);
+    let observed = std::rc::Rc::new(std::cell::Cell::new(Duration::ZERO));
+    let saved = observed.clone();
+    run.hooks.open = Box::new(move |_, timeout| {
+        saved.set(timeout);
+        Ok(false)
+    });
+
+    let _ = plan(&run).unwrap();
+
+    assert!(!observed.get().is_zero());
+    assert!(observed.get() <= Duration::from_secs(10));
+    assert!(observed.get() <= OPEN_FILE_PROBE_TIMEOUT);
 }
 
 // ---- planning ----
@@ -564,7 +591,7 @@ fn clean_run(fx: &Fx, cutoff: i64) -> Run {
     let mut run = run_for(fx, cutoff);
     run.clean = true;
     run.log = log_of(fx);
-    run.hooks.open = Box::new(|_| Ok(false));
+    run.hooks.open = Box::new(|_, _timeout| Ok(false));
     run
 }
 
@@ -638,13 +665,14 @@ fn dry_run_lists_only_candidates_with_a_successful_open_file_check() {
     fx.file("unknown/f");
     let cutoff = age();
     let mut run = run_for(&fx, cutoff);
-    run.hooks.open = Box::new(
-        |paths| match paths[0].file_name().and_then(|name| name.to_str()) {
-            Some("open") => Ok(true),
-            Some("unknown") => Err(std::io::Error::other("probe unavailable")),
-            _ => Ok(false),
-        },
-    );
+    run.hooks.open =
+        Box::new(
+            |paths, _timeout| match paths[0].file_name().and_then(|name| name.to_str()) {
+                Some("open") => Ok(true),
+                Some("unknown") => Err(std::io::Error::other("probe unavailable")),
+                _ => Ok(false),
+            },
+        );
 
     let report = sweep(&run).unwrap();
 
@@ -759,7 +787,7 @@ fn probe_failure_restores() {
     fx.file("a/f");
     let cutoff = age();
     let mut run = clean_run(&fx, cutoff);
-    run.hooks.open = Box::new(|_| Err(std::io::Error::other("lsof failed")));
+    run.hooks.open = Box::new(|_, _timeout| Err(std::io::Error::other("lsof failed")));
     let report = sweep(&run).unwrap();
     assert!(fx.root.join("a/f").exists() && report.removed.is_empty());
     assert!(rows(&fx).is_empty());
@@ -774,6 +802,23 @@ fn staged_tree_with_fresh_content_restores() {
     run.hooks.after_stage = Box::new(|_, item| fs::write(item.join("late"), b"new").unwrap());
     sweep(&run).unwrap();
     assert!(fx.root.join("a/f").exists() && fx.root.join("a/late").exists());
+}
+
+#[test]
+fn content_created_during_open_probe_restores_staged_tree() {
+    let fx = Fx::new("fresh-during-probe");
+    fx.file("a/f");
+    let cutoff = age();
+    let mut run = clean_run(&fx, cutoff);
+    run.hooks.open = Box::new(|paths, _timeout| {
+        if paths[0].file_name().is_some_and(|name| name == "item") {
+            fs::write(paths[0].join("late"), b"new")?;
+        }
+        Ok(false)
+    });
+    sweep(&run).unwrap();
+    assert!(fx.root.join("a/f").exists());
+    assert!(fx.root.join("a/late").exists());
 }
 
 #[test]
@@ -865,7 +910,7 @@ fn interrupted_staged_dead_pid_is_restored_not_deleted() {
     let (item, _) = stage(&fx, dead_pid(), "staged", "back", true);
     let cutoff = age();
     let mut run = clean_run(&fx, cutoff);
-    run.hooks.open = Box::new(|_| Ok(false));
+    run.hooks.open = Box::new(|_, _timeout| Ok(false));
     sweep(&run).unwrap();
     assert!(fx.root.join("back/f").exists() && !item.exists());
     assert!(rows(&fx).is_empty());
@@ -962,7 +1007,9 @@ fn open_file_in_the_candidate_restores() {
     let mut child = keep_alive(&format!("exec 3< '{}'; sleep 30", file.display()));
     let cutoff = age();
     let mut run = clean_run(&fx, cutoff);
-    run.hooks.open = Box::new(diskm_shadow::scratch_expired::open_paths_any);
+    run.hooks.open = Box::new(|paths, timeout| {
+        diskm_shadow::scratch_expired::open_paths_any_with_timeout(paths, timeout)
+    });
     let report = sweep(&run).unwrap();
     child.kill().unwrap();
     child.wait().unwrap();
@@ -976,7 +1023,9 @@ fn process_working_directory_in_the_candidate_restores() {
     let mut child = keep_alive(&format!("cd '{}' && sleep 30", fx.root.join("a").display()));
     let cutoff = age();
     let mut run = clean_run(&fx, cutoff);
-    run.hooks.open = Box::new(diskm_shadow::scratch_expired::open_paths_any);
+    run.hooks.open = Box::new(|paths, timeout| {
+        diskm_shadow::scratch_expired::open_paths_any_with_timeout(paths, timeout)
+    });
     let report = sweep(&run).unwrap();
     child.kill().unwrap();
     child.wait().unwrap();
@@ -1174,7 +1223,7 @@ fn restore_never_overwrites_a_destination_created_during_the_restore() {
     fx.file("a");
     let cutoff = age();
     let mut run = clean_run(&fx, cutoff);
-    run.hooks.open = Box::new(|p| {
+    run.hooks.open = Box::new(|p, _timeout| {
         if p.iter()
             .any(|p| p.to_string_lossy().contains(".diskm-expired"))
         {
@@ -1283,8 +1332,9 @@ fn a_candidate_missing_from_a_partial_listing_is_kept() {
     let lsof = fake_lsof(&fx, "printf 'p1\\nn/elsewhere\\n'\nexit 1");
     let cutoff = age();
     let mut run = clean_run(&fx, cutoff);
-    run.hooks.open =
-        Box::new(move |paths| diskm_shadow::scratch_expired::open_paths_any_with(paths, &lsof));
+    run.hooks.open = Box::new(move |paths, _timeout| {
+        diskm_shadow::scratch_expired::open_paths_any_with(paths, &lsof)
+    });
     let report = sweep(&run).unwrap();
     assert!(fx.root.join("a/f").exists() && report.removed.is_empty());
 }
@@ -1502,13 +1552,13 @@ fn restore_cause(setup: impl FnOnce(&mut Run)) -> String {
 #[test]
 fn a_restored_tree_reports_its_cause() {
     assert_eq!(
-        restore_cause(|run| run.hooks.open = Box::new(|p| Ok(p
+        restore_cause(|run| run.hooks.open = Box::new(|p, _timeout| Ok(p
             .iter()
             .any(|p| p.to_string_lossy().contains(".diskm-expired"))))),
         "deferred:restored:open-file"
     );
     assert_eq!(
-        restore_cause(|run| run.hooks.open = Box::new(|p| {
+        restore_cause(|run| run.hooks.open = Box::new(|p, _timeout| {
             if p.iter()
                 .any(|p| p.to_string_lossy().contains(".diskm-expired"))
             {
@@ -1541,7 +1591,7 @@ fn each_tree_is_checked_right_after_it_is_staged_and_repo_less_trees_skip_the_sc
             path.file_name().unwrap().to_str().unwrap()
         ));
     });
-    run.hooks.open = Box::new(move |paths| {
+    run.hooks.open = Box::new(move |paths, _timeout| {
         probed.borrow_mut().push(format!("open:{}", paths.len()));
         Ok(false)
     });
@@ -1611,7 +1661,7 @@ fn open_file_check_also_checks_original_path_when_staged() {
     fx.file("sockdir/sock");
     let mut run = clean_run(&fx, age());
     let orig = target.clone();
-    run.hooks.open = Box::new(move |paths| Ok(paths.contains(&orig.as_path())));
+    run.hooks.open = Box::new(move |paths, _timeout| Ok(paths.contains(&orig.as_path())));
     let report = sweep(&run).unwrap();
     assert!(target.exists() && report.removed.is_empty());
 }
@@ -1683,7 +1733,7 @@ fn pre_stage_open_check_skips_staging() {
     let mut run = clean_run(&fx, age());
     let staged = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = staged.clone();
-    run.hooks.open = Box::new(|_| Ok(true));
+    run.hooks.open = Box::new(|_, _timeout| Ok(true));
     run.hooks.after_stage = Box::new(move |_, _| {
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
     });
@@ -1983,7 +2033,7 @@ fn eligible_unit_needs_two_fresh_open_listings_not_three() {
     let mut run = clean_run(&fx, cutoff);
     let calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
     let observed = calls.clone();
-    run.hooks.open = Box::new(move |_| {
+    run.hooks.open = Box::new(move |_, _timeout| {
         observed.set(observed.get() + 1);
         Ok(false)
     });
@@ -2076,7 +2126,7 @@ fn umbrella_containers_descend_one_level_and_preserve_umbrella_dir() {
         .to_string(),
     )
     .unwrap();
-    run.hooks.open = Box::new(move |paths| Ok(paths.contains(&open_target.as_path())));
+    run.hooks.open = Box::new(move |paths, _timeout| Ok(paths.contains(&open_target.as_path())));
 
     let planned = plan(&run).unwrap();
     let mut removals = planned.removals.clone();
@@ -2187,7 +2237,7 @@ fn system_tmp_expired_sweeps_stale_user_entries_and_preserves_protected() {
             .to_string(),
     )
     .unwrap();
-    run.hooks.open = Box::new(move |paths| Ok(paths.contains(&open_target.as_path())));
+    run.hooks.open = Box::new(move |paths, _timeout| Ok(paths.contains(&open_target.as_path())));
 
     let report = sweep(&run).unwrap();
     let _ = fs::remove_file(&run.holds);
@@ -3221,7 +3271,7 @@ fn expired_top_level_file_write_restoring_old_mtime_before_rename_defers() {
     let planned = plan(&run).unwrap();
     assert_eq!(planned.removals, vec![file.clone()]);
     let once = std::sync::atomic::AtomicBool::new(true);
-    run.hooks.open = Box::new(move |paths| {
+    run.hooks.open = Box::new(move |paths, _timeout| {
         if once.swap(false, std::sync::atomic::Ordering::SeqCst) {
             let old = mtime_of(paths[0]);
             fs::write(paths[0], b"rewritten").unwrap();
@@ -3416,7 +3466,7 @@ fn expired_clean_skips_vanished_candidate_and_removes_siblings() {
     let mut run = clean_run(&fx, cutoff);
     let target_dir = vanish_open.clone();
     let target_file = vanish_file.clone();
-    run.hooks.open = Box::new(move |paths| {
+    run.hooks.open = Box::new(move |paths, _timeout| {
         if paths == [target_dir.as_path()] {
             let _ = fs::remove_dir_all(&target_dir);
         } else if paths == [target_file.as_path()] {
@@ -3451,7 +3501,7 @@ fn expired_clean_skips_vanished_candidate_and_removes_siblings() {
     let sweep_keep = fx2.file("keep/payload").parent().unwrap().to_path_buf();
     let mut run2 = clean_run(&fx2, age());
     let gone_clone = sweep_gone.clone();
-    run2.hooks.open = Box::new(move |paths| {
+    run2.hooks.open = Box::new(move |paths, _timeout| {
         if paths == [gone_clone.as_path()] {
             let _ = fs::remove_dir_all(&gone_clone);
         }

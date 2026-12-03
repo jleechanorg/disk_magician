@@ -3,7 +3,8 @@
 use crate::scan::{created_epoch_nanos as born, time_epoch_nanos as epoch_ns};
 use crate::scratch_file_transaction::rename_noreplace;
 pub use crate::scratch_file_transaction::{
-    open_paths, open_paths_any, open_paths_any_with, open_pids_in_proc, run_capture,
+    open_paths, open_paths_any, open_paths_any_with, open_paths_any_with_timeout,
+    open_pids_in_proc, run_capture,
 };
 use crate::scratch_lease::{self, BundleKind, LegacyLease, OwnerProcessState};
 use crate::time_windows::GIT_REMOTE_PROBE_TIMEOUT;
@@ -247,7 +248,7 @@ fn run_lease(root: &Path, run: &Path, actual: &Path) -> Option<&'static str> {
 #[allow(clippy::type_complexity)]
 pub struct Hooks {
     pub lease: Box<dyn Fn(&Path, &Path, &Path) -> Option<&'static str>>,
-    pub open: Box<dyn Fn(&[&Path]) -> io::Result<bool>>,
+    pub open: Box<dyn Fn(&[&Path], Duration) -> io::Result<bool>>,
     pub after_stage: Box<dyn Fn(&Path, &Path)>,
     pub crash: Box<dyn Fn(&str) -> bool>,
     pub before_observe: Option<fn(&Path)>,
@@ -257,7 +258,7 @@ impl Default for Hooks {
     fn default() -> Self {
         Self {
             lease: Box::new(run_lease),
-            open: Box::new(open_paths_any),
+            open: Box::new(crate::scratch_file_transaction::open_paths_any_with_timeout),
             after_stage: Box::new(|_, _| {}),
             crash: Box::new(|_| false),
             before_observe: None,
@@ -312,6 +313,17 @@ impl Run {
             self.deadline,
         )
     }
+}
+
+fn probe_open(run: &Run, paths: &[&Path]) -> io::Result<bool> {
+    let remaining = run.deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "sweep deadline"));
+    }
+    (run.hooks.open)(
+        paths,
+        crate::time_windows::OPEN_FILE_PROBE_TIMEOUT.min(remaining),
+    )
 }
 
 #[derive(Default)]
@@ -641,7 +653,7 @@ fn judge(
         Some((reason, false)) => format!("kept:protected-descendant:{reason}"),
         None if !obs.complete => "deferred:incomplete".into(),
         None if !stale => "kept:fresh".into(),
-        None => match (!run.clean).then(|| (run.hooks.open)(&[&path])) {
+        None => match (!run.clean).then(|| probe_open(run, &[&path])) {
             Some(Ok(true)) => "deferred:open-file".into(),
             Some(Err(error)) => format!("deferred:probe-error:{error}"),
             _ => {
@@ -865,42 +877,66 @@ enum Verdict {
 
 fn staged_ok(run: &Run, item: &Path, intent: &Intent) -> io::Result<Verdict> {
     use Verdict::Fail;
-    let short = |r: &str| r.split_once(':').map_or(r, |(_, s)| s).to_owned();
     let original = run.root.join(&intent.original);
-    if let Err(reason) = run.validate_home(&original, item) {
-        return Ok(Fail(short(reason)));
-    }
-    let info = fs::symlink_metadata(item)?;
-    let seen = observe(item, run.device, run.deadline, run.cutoff);
-    let staged = i64::from(intent.state == "staged"); // a staged file's ctime is its rename
-    let newest = seen.newest_file.max(seen.newest * staged);
-    if let Some(reason) = match () {
-        _ if (info.dev(), info.ino()) != (intent.device, intent.inode) => Some("identity".into()),
-        _ if !seen.complete => Some(format!(
-            "incomplete:{}",
-            seen.gaps.first().map_or("", String::as_str)
-        )),
-        _ if newest > intent.newest => Some("fresh-content".into()),
-        _ => None,
-    } {
-        return Ok(Fail(reason));
-    }
-    let holds = read_holds(&run.holds)?;
-    if holds
-        .iter()
-        .any(|h| original.starts_with(h) || h.starts_with(&original))
-    {
-        return Ok(Fail("hold".into()));
-    }
-    if let Some(reason) = lease_of(run, &original, item) {
-        return Ok(Fail(format!("lease-{}", short(reason))));
-    }
-    match (run.hooks.open)(&[item, &original]) {
+    let seen = match staged_observation(run, item, &original, intent, None)? {
+        Ok(seen) => seen,
+        Err(reason) => return Ok(Fail(reason)),
+    };
+    match probe_open(run, &[item, &original]) {
         Ok(false) => {}
         Ok(true) => return Ok(Fail("open-file".into())),
         Err(error) => return Ok(Fail(format!("probe-error:{error}"))),
     }
-    Ok(Verdict::Pass(seen.repos))
+    // The open-file probe may take most of the run budget. Rewalk afterwards:
+    // a file created and closed while lsof ran must not be judged from stale
+    // pre-probe evidence.
+    if let Err(reason) = run.validate_home(&original, item) {
+        return Ok(Fail(short(reason)));
+    }
+    let after = match staged_observation(run, item, &original, intent, Some(seen.digest))? {
+        Ok(seen) => seen,
+        Err(reason) => return Ok(Fail(reason)),
+    };
+    Ok(Verdict::Pass(after.repos))
+}
+
+fn staged_observation(
+    run: &Run,
+    item: &Path,
+    original: &Path,
+    intent: &Intent,
+    expected_digest: Option<u64>,
+) -> io::Result<Result<Observation, String>> {
+    let info = fs::symlink_metadata(item)?;
+    if (info.dev(), info.ino()) != (intent.device, intent.inode) {
+        return Ok(Err("identity".into()));
+    }
+    let seen = observe(item, run.device, run.deadline, run.cutoff);
+    if !seen.complete {
+        return Ok(Err(format!(
+            "incomplete:{}",
+            seen.gaps.first().map_or("", String::as_str)
+        )));
+    }
+    let staged = i64::from(intent.state == "staged"); // a staged file's ctime is its rename
+    if expected_digest.is_some_and(|digest| digest != seen.digest) {
+        return Ok(Err("changed-during-probe".into()));
+    }
+    if seen.newest_file.max(seen.newest * staged) > intent.newest {
+        return Ok(Err("fresh-content".into()));
+    }
+    let holds = read_holds(&run.holds)?;
+    if holds
+        .iter()
+        .any(|h| original.starts_with(h) || h.starts_with(original))
+    {
+        return Ok(Err("hold".into()));
+    }
+    if let Some(reason) = lease_of(run, original, item) {
+        let short = reason.split_once(':').map_or(reason, |(_, s)| s);
+        return Ok(Err(format!("lease-{short}")));
+    }
+    Ok(Ok(seen))
 }
 
 /// Metadata of `path`, or `None` only when it is truly absent.
@@ -1045,7 +1081,7 @@ fn stage_unit(
         None if !seen.complete && gone()? => Some("deferred:vanished".into()),
         None if !seen.complete => Some("deferred:incomplete".into()),
         None if !stale => Some("deferred:changed".into()),
-        None => match (run.hooks.open)(&[path]) {
+        None => match probe_open(run, &[path]) {
             Ok(true) => Some("deferred:open-file".into()),
             Err(e) => Some(format!("deferred:probe-error:{e}")),
             Ok(false) => None,

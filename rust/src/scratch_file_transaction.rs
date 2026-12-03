@@ -85,28 +85,31 @@ pub enum Outcome {
     },
 }
 
-/// Remove one nominated single-link regular file from the captured Scratch root.
-/// This helper neither qualifies age nor establishes lease or evidence policy.
-pub fn remove_exact(
+/// Remove one nominated single-link regular file within the remaining sweep
+/// budget. This helper neither qualifies age nor establishes lease or evidence policy.
+pub(crate) fn remove_exact(
     root: &Path,
-    root_device: u64,
-    root_inode: u64,
+    root_identity: (u64, u64),
     relative: &Path,
     expected: FileIdentity,
     stage_name: &OsStr,
+    operation_deadline: Option<Instant>,
     bind_stage: impl FnOnce((u64, u64)) -> io::Result<()>,
 ) -> io::Result<Outcome> {
     validate_basename(stage_name)?;
-    if expected.device != root_device || expected.link_count != 1 {
+    if expected.device != root_identity.0 || expected.link_count != 1 {
         return Ok(Outcome::Unsupported {
             reason: "only nominated single-link files on the Scratch device are supported".into(),
         });
     }
-    let (anchor, parent, source) = match open_parent(root, root_device, root_inode, relative) {
-        Ok(result) => result,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Outcome::AlreadyAbsent),
-        Err(error) => return Err(error),
-    };
+    let (anchor, parent, source) =
+        match open_parent(root, root_identity.0, root_identity.1, relative) {
+            Ok(result) => result,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Outcome::AlreadyAbsent);
+            }
+            Err(error) => return Err(error),
+        };
     if !protected_anchor(&anchor)? {
         return Ok(Outcome::Unsupported {
             reason: "unsafe-staging-root".into(),
@@ -115,10 +118,10 @@ pub fn remove_exact(
     remove_from_parent(
         (&anchor, &parent),
         &source,
-        root,
-        relative,
+        (root, relative),
         expected,
         stage_name,
+        operation_deadline,
         bind_stage,
     )
 }
@@ -126,12 +129,13 @@ pub fn remove_exact(
 fn remove_from_parent(
     directories: (&File, &File),
     original: &CString,
-    root: &Path,
-    relative: &Path,
+    root_and_relative: (&Path, &Path),
     expected: FileIdentity,
     stage_name: &OsStr,
+    operation_deadline: Option<Instant>,
     bind_stage: impl FnOnce((u64, u64)) -> io::Result<()>,
 ) -> io::Result<Outcome> {
+    let (root, relative) = root_and_relative;
     let (anchor, parent) = directories;
     let parent_fd = parent.as_raw_fd();
     let source = match open_regular(parent_fd, original) {
@@ -180,7 +184,8 @@ fn remove_from_parent(
     let stage_path = root.join(stage_name);
     verify_parent(root, relative, parent)?;
     verify_parent(root, &Path::new(stage_name).join("item"), &private)?;
-    let pids = match open_file_processes(&stage_path.join("item")) {
+    let probe_deadline = bounded_probe_deadline(operation_deadline);
+    let pids = match open_file_processes_until(&stage_path.join("item"), probe_deadline) {
         Ok(pids) => pids
             .into_iter()
             .filter(|pid| *pid != std::process::id())
@@ -188,7 +193,7 @@ fn remove_from_parent(
         Err(error) => {
             return restore(Outcome::DeferredCheck {
                 reason: error.to_string(),
-            })
+            });
         }
     };
     if !pids.is_empty() {
@@ -477,12 +482,25 @@ fn rename_exclusive(
     }
 }
 
-pub(crate) fn open_file_processes(path: &Path) -> io::Result<Vec<u32>> {
+pub(crate) fn open_file_processes_until(path: &Path, deadline: Instant) -> io::Result<Vec<u32>> {
     #[cfg(target_os = "linux")]
-    return open_pids_in_proc(Path::new("/proc"), path);
+    {
+        open_pids_in_proc_until(Path::new("/proc"), path, Some(deadline))
+    }
     #[cfg(not(target_os = "linux"))]
     {
-        let Some(stdout) = run_lsof(default_lsof(), &["-nP", "-t", "--"], &[path], true)? else {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "probe timeout"));
+        }
+        let Some(stdout) = run_lsof(
+            default_lsof(),
+            &["-nP", "-t", "--"],
+            &[path],
+            true,
+            remaining,
+        )?
+        else {
             return Ok(Vec::new());
         };
         let pids: Vec<u32> = stdout
@@ -495,11 +513,16 @@ pub(crate) fn open_file_processes(path: &Path) -> io::Result<Vec<u32>> {
     }
 }
 
+fn bounded_probe_deadline(operation_deadline: Option<Instant>) -> Instant {
+    let probe_deadline = Instant::now() + crate::time_windows::OPEN_FILE_PROBE_TIMEOUT;
+    operation_deadline.map_or(probe_deadline, |deadline| deadline.min(probe_deadline))
+}
+
 /// Whether any process has a file or working directory at or under `path`.
 /// A failed or timed-out probe is an error.
 pub fn open_paths(path: &Path) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
-    return open_pids_in_proc(Path::new("/proc"), path).map(|pids| !pids.is_empty());
+    return open_paths_any_with_timeout(&[path], crate::time_windows::OPEN_FILE_PROBE_TIMEOUT);
     #[cfg(not(target_os = "linux"))]
     open_paths_any_with(&[path], default_lsof())
 }
@@ -513,6 +536,14 @@ fn proc_opt<T>(res: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
+fn check_proc_deadline(deadline: Option<Instant>) -> io::Result<()> {
+    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+        Err(io::Error::new(io::ErrorKind::TimedOut, "probe timeout"))
+    } else {
+        Ok(())
+    }
+}
+
 fn proc_match(entry: &[u8], prefix: &[u8]) -> bool {
     (prefix == b"/" && entry.starts_with(b"/"))
         || entry
@@ -520,10 +551,16 @@ fn proc_match(entry: &[u8], prefix: &[u8]) -> bool {
             .is_some_and(|r| r.is_empty() || r.starts_with(b"/") || r == b" (deleted)")
 }
 
-fn inspect_proc_pid(dir: &Path, matches: &impl Fn(&[u8]) -> bool) -> io::Result<(bool, bool)> {
+fn inspect_proc_pid(
+    dir: &Path,
+    matches: &impl Fn(&[u8]) -> bool,
+    deadline: Option<Instant>,
+) -> io::Result<(bool, bool)> {
+    check_proc_deadline(deadline)?;
     let mut seen = false;
     let hit_link = |p: std::path::PathBuf| matches(p.as_os_str().as_bytes());
     for link in ["cwd", "root", "exe"] {
+        check_proc_deadline(deadline)?;
         if let Some(target) = proc_opt(fs::read_link(dir.join(link)))? {
             seen = true;
             if hit_link(target) {
@@ -531,32 +568,48 @@ fn inspect_proc_pid(dir: &Path, matches: &impl Fn(&[u8]) -> bool) -> io::Result<
             }
         }
     }
+    check_proc_deadline(deadline)?;
     if let Some(fds) = proc_opt(fs::read_dir(dir.join("fd")))? {
         seen = true;
         for entry in fds {
+            check_proc_deadline(deadline)?;
             let Some(e) = proc_opt(entry)? else { continue };
             if proc_opt(fs::read_link(e.path()))?.is_some_and(hit_link) {
                 return Ok((true, true));
             }
         }
     }
+    check_proc_deadline(deadline)?;
     if let Some(bytes) = proc_opt(fs::read(dir.join("maps")))? {
         seen = true;
-        if bytes.split(|&b| b == b'\n').any(|l| {
-            l.splitn(6, |&b| b == b' ')
+        for line in bytes.split(|&b| b == b'\n') {
+            check_proc_deadline(deadline)?;
+            if line
+                .splitn(6, |&b| b == b' ')
                 .nth(5)
                 .map(<[u8]>::trim_ascii_start)
                 .is_some_and(|p| p.starts_with(b"/") && matches(p))
-        }) {
-            return Ok((true, true));
+            {
+                return Ok((true, true));
+            }
         }
     }
+    check_proc_deadline(deadline)?;
     Ok((false, seen))
 }
 
 /// Scan a Linux `/proc`-shaped tree for processes referencing `path` via
 /// `cwd`, `root`, `exe`, `fd/*`, or `maps`. Fails closed on read/empty errors.
 pub fn open_pids_in_proc(proc_root: &Path, path: &Path) -> io::Result<Vec<u32>> {
+    open_pids_in_proc_until(proc_root, path, None)
+}
+
+pub(crate) fn open_pids_in_proc_until(
+    proc_root: &Path,
+    path: &Path,
+    deadline: Option<std::time::Instant>,
+) -> io::Result<Vec<u32>> {
+    check_proc_deadline(deadline)?;
     fn trim(b: &[u8]) -> &[u8] {
         b.strip_suffix(b"/")
             .filter(|s| !s.is_empty())
@@ -567,6 +620,7 @@ pub fn open_pids_in_proc(proc_root: &Path, path: &Path) -> io::Result<Vec<u32>> 
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path"));
     }
     let canon = fs::canonicalize(path).ok();
+    check_proc_deadline(deadline)?;
     let canon = canon
         .as_deref()
         .map(|p| trim(p.as_os_str().as_bytes()))
@@ -575,17 +629,19 @@ pub fn open_pids_in_proc(proc_root: &Path, path: &Path) -> io::Result<Vec<u32>> 
     let (require_self, self_pid) = (proc_root == Path::new("/proc"), std::process::id());
     let (mut pids, mut readable, mut saw_self) = (Vec::new(), 0usize, false);
     for entry in fs::read_dir(proc_root)? {
+        check_proc_deadline(deadline)?;
         let entry = entry?;
         let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
             continue;
         };
-        let (matched, seen) = inspect_proc_pid(&entry.path(), &matches)?;
+        let (matched, seen) = inspect_proc_pid(&entry.path(), &matches, deadline)?;
         if matched {
             pids.push(pid);
         }
         readable += usize::from(seen);
         saw_self |= seen && pid == self_pid;
     }
+    check_proc_deadline(deadline)?;
     if readable == 0 || (require_self && !saw_self) {
         return Err(io::Error::other("proc scan read no process"));
     }
@@ -624,22 +680,48 @@ fn unescape_lsof(s: &[u8]) -> Vec<u8> {
 }
 
 pub fn open_paths_any(paths: &[&Path]) -> io::Result<bool> {
+    open_paths_any_with_timeout(paths, crate::time_windows::OPEN_FILE_PROBE_TIMEOUT)
+}
+
+/// Probe all paths against one absolute end time.
+pub fn open_paths_any_with_timeout(paths: &[&Path], timeout: Duration) -> io::Result<bool> {
+    open_paths_any_until(paths, Instant::now() + timeout)
+}
+
+pub(crate) fn open_paths_any_until(paths: &[&Path], deadline: Instant) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
+        let mut seen = Vec::new();
         for path in paths {
-            if !open_pids_in_proc(Path::new("/proc"), path)?.is_empty() {
-                return Ok(true);
-            }
+            seen.extend(open_pids_in_proc_until(
+                Path::new("/proc"),
+                path,
+                Some(deadline),
+            )?);
         }
-        Ok(false)
+        Ok(!seen.is_empty())
     }
     #[cfg(not(target_os = "linux"))]
-    open_paths_any_with(paths, default_lsof())
+    {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "probe timeout"));
+        }
+        open_paths_any_with_limit(paths, default_lsof(), remaining)
+    }
 }
 
 /// As `open_paths_any`, with the `lsof` executable named. The listing must parse.
 pub fn open_paths_any_with(paths: &[&Path], lsof: &Path) -> io::Result<bool> {
-    let Some(listing) = run_lsof(lsof, &["-nP", "-F", "n"], paths, false)? else {
+    open_paths_any_with_limit(paths, lsof, crate::time_windows::OPEN_FILE_PROBE_TIMEOUT)
+}
+
+pub fn open_paths_any_with_limit(
+    paths: &[&Path],
+    lsof: &Path,
+    timeout: Duration,
+) -> io::Result<bool> {
+    let Some(listing) = run_lsof(lsof, &["-nP", "-F", "n"], paths, false, timeout)? else {
         return Err(io::Error::other("lsof listed nothing"));
     };
     let (mut found, mut processes) = (false, false);
@@ -765,12 +847,12 @@ fn run_lsof(
     args: &[&str],
     targets: &[&Path],
     scoped: bool,
+    timeout: Duration,
 ) -> io::Result<Option<String>> {
     let mut cmd = Command::new(lsof);
     cmd.args(args)
         .args(targets.iter().take(usize::from(scoped)));
-    let (status, stdout, stderr) =
-        run_capture(&mut cmd, None, crate::time_windows::OPEN_FILE_PROBE_TIMEOUT)?;
+    let (status, stdout, stderr) = run_capture(&mut cmd, None, timeout)?;
     let stdout = String::from_utf8_lossy(&stdout).into_owned();
     if status.success() && !stdout.is_empty() && lsof_stderr_ok(&stderr, targets) {
         return Ok(Some(stdout));

@@ -78,8 +78,16 @@ fn expired_sweep_windows_are_listed() {
         diskm_shadow::time_windows::listing().into_iter().collect();
     let secs = |name: &str| listing[name].as_secs();
     assert_eq!(secs("EXPIRED_SWEEP_INTERVAL"), 3600);
-    assert_eq!(secs("EXPIRED_SWEEP_DEADLINE"), 600);
-    assert_eq!(secs("GIT_REMOTE_PROBE_TIMEOUT"), 20);
+    assert_eq!(secs("EXPIRED_SWEEP_DEADLINE"), 3600);
+    assert_eq!(secs("SCAN_DEADLINE"), 1800);
+    assert_eq!(secs("INDEX_REFRESH_DEADLINE"), 1800);
+    assert_eq!(secs("PREVIEW_CHECK_WINDOW"), 1800);
+    assert_eq!(secs("OPEN_FILE_PROBE_TIMEOUT"), 1800);
+    assert_eq!(secs("VOLUME_PROBE_TIMEOUT"), 1800);
+    assert_eq!(secs("GIT_REMOTE_PROBE_TIMEOUT"), 1800);
+    assert_eq!(secs("SERVICE_SHUTDOWN_GRACE"), 300);
+    assert_eq!(secs("EXPIRED_SWEEP_SERVICE_TIMEOUT"), 3900);
+    assert_eq!(secs("SCRATCH_RECLAIM_TIMEOUT"), 2100);
 }
 
 #[test]
@@ -108,6 +116,15 @@ fn expired_templates_run_the_expired_sweep() {
         assert!(
             text.contains("--root") && text.contains("system-tmp"),
             "{template} must target --root system-tmp"
+        );
+    }
+    for template in [
+        "systemd/diskm-scratch-expired.service.in",
+        "systemd/diskm-temp-clean.service.in",
+    ] {
+        assert!(
+            read(template).contains("TimeoutStartSec=@EXPIRED_SWEEP_SERVICE_TIMEOUT_SECONDS@"),
+            "{template} must leave time for the one-hour operation and receipt grace"
         );
     }
     let timer = read("systemd/diskm-scratch-expired.timer.in");

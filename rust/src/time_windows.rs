@@ -21,19 +21,19 @@ pub fn resolved_content_floor_hours() -> u32 {
 
 /// Bounded scan budget for `scan`, `scratch-qualify`, `scratch-sweep` and
 /// manifest qualification. `--deadline-ms` overrides it.
-pub const SCAN_DEADLINE: Duration = Duration::from_secs(120);
+pub const SCAN_DEADLINE: Duration = Duration::from_secs(30 * 60);
 
 /// Budget for `scratch-index refresh`. `--deadline-ms` overrides it.
-pub const INDEX_REFRESH_DEADLINE: Duration = Duration::from_secs(120);
+pub const INDEX_REFRESH_DEADLINE: Duration = Duration::from_secs(30 * 60);
 
 /// Upper bound for one subtree verification inside preview.
-pub const PREVIEW_CHECK_WINDOW: Duration = Duration::from_secs(12);
+pub const PREVIEW_CHECK_WINDOW: Duration = Duration::from_secs(30 * 60);
 
 /// Open-file probe (`lsof`) timeout during staged removal.
-pub const OPEN_FILE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+pub const OPEN_FILE_PROBE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// Scratch volume identity probe (`diskutil`/`blkid`) timeout.
-pub const VOLUME_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const VOLUME_PROBE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// Poll interval while waiting on any probe subprocess.
 pub const PROBE_POLL: Duration = Duration::from_millis(20);
@@ -56,14 +56,17 @@ pub const SCRATCH_PRESSURE_INTERVAL: Duration = Duration::from_secs(20 * 60);
 pub const TEMP_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub const STATE_COMMIT_INTERVAL: Duration = Duration::from_secs(30 * 60);
 pub const EVIDENCE_HOLDS_INTERVAL: Duration = Duration::from_secs(60 * 60);
-pub const SCRATCH_RECLAIM_TIMEOUT: Duration = Duration::from_secs(950);
+pub const SERVICE_SHUTDOWN_GRACE: Duration = Duration::from_secs(5 * 60);
+pub const SCRATCH_RECLAIM_TIMEOUT: Duration = SCAN_DEADLINE.saturating_add(SERVICE_SHUTDOWN_GRACE);
 pub const EXPIRED_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
-pub const EXPIRED_SWEEP_DEADLINE: Duration = Duration::from_secs(600);
+pub const EXPIRED_SWEEP_DEADLINE: Duration = Duration::from_secs(60 * 60);
+/// Service shutdown grace allows durable receipts and final staged-tree handling
+/// to finish after the one-hour work deadline.
 pub const EXPIRED_SWEEP_SERVICE_TIMEOUT: Duration =
-    EXPIRED_SWEEP_DEADLINE.saturating_add(SCAN_DEADLINE);
+    EXPIRED_SWEEP_DEADLINE.saturating_add(SERVICE_SHUTDOWN_GRACE);
 
 /// Timeout for one `git ls-remote` probe during expired-sweep Git protection.
-pub const GIT_REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+pub const GIT_REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const WORKTREE_FLOOR_DAYS: u32 = 7;
 pub const WORKTREE_HYGIENE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
@@ -94,6 +97,7 @@ pub fn listing() -> Vec<(&'static str, Duration)> {
         ("TEMP_SWEEP_INTERVAL", TEMP_SWEEP_INTERVAL),
         ("STATE_COMMIT_INTERVAL", STATE_COMMIT_INTERVAL),
         ("EVIDENCE_HOLDS_INTERVAL", EVIDENCE_HOLDS_INTERVAL),
+        ("SERVICE_SHUTDOWN_GRACE", SERVICE_SHUTDOWN_GRACE),
         ("SCRATCH_RECLAIM_TIMEOUT", SCRATCH_RECLAIM_TIMEOUT),
         ("EXPIRED_SWEEP_INTERVAL", EXPIRED_SWEEP_INTERVAL),
         ("EXPIRED_SWEEP_DEADLINE", EXPIRED_SWEEP_DEADLINE),

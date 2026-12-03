@@ -186,7 +186,7 @@ fn sweep_restores_when_proc_scan_sees_staged_rename_or_original_path() {
     run.clean = true;
     run.log = root.join(".audit.log");
     let proc_for_open = proc.root.clone();
-    run.hooks.open = Box::new(move |targets| {
+    run.hooks.open = Box::new(move |targets, _timeout| {
         for target in targets {
             if !open_pids_in_proc(&proc_for_open, target)?.is_empty() {
                 return Ok(true);

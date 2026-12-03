@@ -12,6 +12,19 @@ use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[test]
+fn host_pressure_reduces_the_effective_scratch_ceiling() {
+    let quota = 200 * (1 << 30);
+    let used = 35 * (1 << 30);
+    let available = 11 * (1 << 30);
+    let effective = scratch_sweep::effective_capacity(quota, used, available);
+    assert_eq!(
+        scratch_sweep::pressure_target(effective, used, 70, 50),
+        Some(23 * (1 << 30))
+    );
+    assert_eq!(scratch_sweep::pressure_target(quota, used, 70, 50), None);
+}
+
 /// Qualification reads the process-wide state-dir variable.
 static STATE_ENV: Mutex<()> = Mutex::new(());
 
@@ -111,6 +124,25 @@ fn one_run_qualifies_every_batch_within_its_deadline() {
 fn explicit_paths_stay_one_batch() {
     let fixture = fixture("explicit", 5);
     assert_eq!(verdicts(&fixture, &fixture.paths, true), ["remove"; 2]);
+}
+
+#[test]
+fn expired_qualification_budget_does_not_start_another_batch() {
+    let fixture = fixture("zero-budget", 2);
+    let options = scan::ScanOptions {
+        deadline: Duration::ZERO,
+        max_entries: usize::MAX,
+    };
+    let report = scratch_sweep::qualify_queue(
+        &fixture.paths,
+        &fixture.root,
+        fixture.cutoff,
+        options,
+        1,
+        false,
+    )
+    .unwrap();
+    assert!(report.is_none());
 }
 
 /// The two oldest files are hardlinked, so qualification keeps them. They fill
