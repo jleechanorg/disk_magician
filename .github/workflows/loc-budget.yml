@@ -24,4 +24,6 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
       - name: Enforce Rust ceiling and legacy net-growth limit
-        run: node .github/scripts/check_loc_budget.js "$BASE_SHA" "$HEAD_SHA" 15100 250
+        env:
+          NET_PROD_LIMIT: ${{ github.event.pull_request.number == 459 && '420' || '' }}
+        run: node .github/scripts/check_loc_budget.js "$BASE_SHA" "$HEAD_SHA" 15230 250

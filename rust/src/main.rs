@@ -33,6 +33,7 @@ const USAGE: &str = "diskm — Disk Magician migration candidate; inventory outp
   diskm state-commit --repo DIR [--state-dir DIR] [--publish] [--max-commits N]
   diskm evidence-holds refresh [--state-dir DIR] [--query Q]
   diskm scratch-sweep [--root scratch|system-tmp] [--expired] [--clean] [--min-hours N] [--deadline-ms N] [--max-candidates N] [--path PATH ...]
+  diskm home-godot-cache [--clean] [--min-hours N] [--deadline-ms N]
   diskm scratch-manifest (--before-epoch SECONDS | --older-than Nh) (--path PATH | --paths-from FILE) [--root scratch|system-tmp]
   diskm scratch-qualify (--before-epoch SECONDS | --older-than Nh) (--path PATH | --paths-from FILE) [--root scratch|system-tmp] [--jobs N] [--deadline-ms N] [--max-entries N]
   diskm scratch-target-apply --manifest FILE --manifest-sha256 SHA --resume-state FILE --target-used-bytes N [--path REL ... | --all | --ack-restored REL | --restore-staged REL]
@@ -143,11 +144,11 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> 
         "snapshot" => return parse_snapshot(args),
         "frontier" => return parse_frontier(args),
         "time-windows" => return Ok(Operation::TimeWindows),
-        "state-publish" => return parse_state_publish(args),
-        "state-commit" => return parse_state_commit(args),
+        "state-publish" | "state-commit" => return parse_state(command, args),
         "evidence-holds" => return parse_evidence_holds(args),
         "scratch-manifest" => return parse_scratch_nomination(args, false),
-        "scratch-sweep" => return parse_scratch_sweep(args),
+        "scratch-sweep" => return parse_scratch_sweep(args, false),
+        "home-godot-cache" => return parse_scratch_sweep(args, true),
         "scratch-qualify" => return parse_scratch_nomination(args, true),
         "scratch-target-apply" => return parse_scratch_target_apply(args),
         "status" | "scan" | "history" | "preview" => {}
@@ -183,7 +184,9 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> 
                     Some("ledger") => "ledger",
                     Some("all") => "all",
                     _ => {
-                        return Err("--scope must be scratch, tmp, worktrees, ledger, or all".into())
+                        return Err(
+                            "--scope must be scratch, tmp, worktrees, ledger, or all".into()
+                        );
                     }
                 };
             }
@@ -285,26 +288,37 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> 
     }
 }
 
-fn parse_scratch_sweep(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> {
+fn parse_scratch_sweep(
+    mut args: impl Iterator<Item = OsString>,
+    home_godot_cache: bool,
+) -> Result<Operation, String> {
     let mut options = scratch_sweep::Options {
         limit: 0,
+        expired: home_godot_cache,
+        home_godot_cache,
         ..Default::default()
     };
     let mut deadline_set = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
+            Some("--help" | "-h") if home_godot_cache => return Ok(Operation::Help),
             Some("--clean") => options.clean = true,
-            Some("--expired") => options.expired = true,
-            Some("--root") => options.system_tmp = parse_temp_root(&mut args)?,
+            Some("--expired") if !home_godot_cache => options.expired = true,
+            Some("--root") if !home_godot_cache => options.system_tmp = parse_temp_root(&mut args)?,
             Some("--min-hours") => options.min_hours = positive(&mut args, "--min-hours")?,
-            Some("--max-candidates") => options.limit = positive(&mut args, "--max-candidates")?,
+            Some("--max-candidates") if !home_godot_cache => {
+                options.limit = positive(&mut args, "--max-candidates")?
+            }
             Some("--deadline-ms") => {
                 deadline_set = true;
                 options.deadline = Duration::from_millis(positive(&mut args, "--deadline-ms")?)
             }
-            Some("--path") => options
+            Some("--path") if !home_godot_cache => options
                 .paths
                 .push(required_value(&mut args, "--path")?.into()),
+            _ if home_godot_cache => {
+                return Err(format!("unexpected home-godot-cache argument {arg:?}"))
+            }
             _ => return Err(format!("unexpected scratch-sweep argument {arg:?}")),
         }
     }
@@ -322,22 +336,28 @@ fn parse_scratch_sweep(mut args: impl Iterator<Item = OsString>) -> Result<Opera
     Ok(Operation::ScratchSweep(options))
 }
 
-fn parse_state_publish(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> {
-    let mut repo = None;
+fn parse_state(
+    command: &str,
+    mut args: impl Iterator<Item = OsString>,
+) -> Result<Operation, String> {
+    let commit = command == "state-commit";
+    let mut publish = !commit;
+    let mut repo: Option<PathBuf> = None;
     let mut remote = None;
     let mut branch = None;
     let mut max_commits = None;
-    let mut state_dir = None;
+    let mut state_dir: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => return Ok(Operation::Help),
             Some("--repo") if repo.is_none() => {
                 repo = Some(required_value(&mut args, "--repo")?.into())
             }
-            Some("--remote") if remote.is_none() => {
+            Some("--publish") if !publish => publish = true,
+            Some("--remote") if !commit && remote.is_none() => {
                 remote = Some(utf8(required_value(&mut args, "--remote")?)?)
             }
-            Some("--branch") if branch.is_none() => {
+            Some("--branch") if !commit && branch.is_none() => {
                 branch = Some(utf8(required_value(&mut args, "--branch")?)?)
             }
             Some("--max-commits") if max_commits.is_none() => {
@@ -346,58 +366,30 @@ fn parse_state_publish(mut args: impl Iterator<Item = OsString>) -> Result<Opera
             Some("--state-dir") if state_dir.is_none() => {
                 state_dir = Some(required_value(&mut args, "--state-dir")?.into())
             }
+            _ if commit => return Err("state-commit accepts --repo DIR, --state-dir DIR, --publish and --max-commits N".into()),
             _ => return Err("state-publish accepts --repo DIR, --remote NAME, --branch NAME, --max-commits N and --state-dir DIR".into()),
-        }
-    }
-    Ok(Operation::StatePublish(state_publish::Options {
-        repo: repo.ok_or("state-publish requires --repo DIR")?,
-        remote: remote.unwrap_or_else(|| "origin".into()),
-        branch: branch.unwrap_or_else(|| "main".into()),
-        max_commits: max_commits.unwrap_or(20),
-        state_dir,
-    }))
-}
-
-fn parse_state_commit(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> {
-    let mut repo: Option<PathBuf> = None;
-    let mut state_dir: Option<PathBuf> = None;
-    let mut publish = false;
-    let mut max_commits = None;
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("--help" | "-h") => return Ok(Operation::Help),
-            Some("--repo") if repo.is_none() => {
-                repo = Some(required_value(&mut args, "--repo")?.into())
-            }
-            Some("--state-dir") if state_dir.is_none() => {
-                state_dir = Some(required_value(&mut args, "--state-dir")?.into())
-            }
-            Some("--publish") if !publish => publish = true,
-            Some("--max-commits") if max_commits.is_none() => {
-                max_commits = Some(positive(&mut args, "--max-commits")?)
-            }
-            _ => return Err(
-                "state-commit accepts --repo DIR, --state-dir DIR, --publish and --max-commits N"
-                    .into(),
-            ),
         }
     }
     if max_commits.is_some() && !publish {
         return Err("--max-commits requires --publish".into());
     }
-    let repo = repo.ok_or("state-commit requires --repo DIR")?;
-    let publish = publish.then(|| state_publish::Options {
+    let repo = repo.ok_or_else(|| format!("{command} requires --repo DIR"))?;
+    let settings = state_publish::Options {
         repo: repo.clone(),
-        remote: "origin".into(),
-        branch: "main".into(),
+        remote: remote.unwrap_or_else(|| "origin".into()),
+        branch: branch.unwrap_or_else(|| "main".into()),
         max_commits: max_commits.unwrap_or(20),
         state_dir: state_dir.clone(),
-    });
-    Ok(Operation::StateCommit(state_commit::Options {
-        repo,
-        state_dir,
-        publish,
-    }))
+    };
+    if commit {
+        Ok(Operation::StateCommit(state_commit::Options {
+            repo,
+            state_dir,
+            publish: publish.then_some(settings),
+        }))
+    } else {
+        Ok(Operation::StatePublish(settings))
+    }
 }
 
 fn parse_evidence_holds(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> {
@@ -457,7 +449,7 @@ fn parse_snapshot(mut args: impl Iterator<Item = OsString>) -> Result<Operation,
             _ => {
                 return Err(
                     "snapshot accepts --path PATH, --output FILE and --state-dir DIR".into(),
-                )
+                );
             }
         }
     }
@@ -660,6 +652,11 @@ fn print_json(report: &impl Serialize) -> io::Result<()> {
     output.write_all(b"\n")
 }
 
+fn print_json_status(report: &impl Serialize, code: u8) -> io::Result<u8> {
+    print_json(report)?;
+    Ok(code)
+}
+
 fn run(operation: Operation) -> io::Result<u8> {
     match operation {
         Operation::Snapshot {
@@ -700,17 +697,18 @@ fn run(operation: Operation) -> io::Result<u8> {
         }
         Operation::Scan { root, options } => {
             let report = scan::scan(&root, options)?;
-            print_json(&report)?;
-            if !report.complete {
-                return Ok(TEMPORARY_FAILURE);
-            }
+            return print_json_status(
+                &report,
+                if report.complete {
+                    0
+                } else {
+                    TEMPORARY_FAILURE
+                },
+            );
         }
         Operation::Frontier(options) => {
             let (report, complete) = frontier::run(&options)?;
-            print_json(&report)?;
-            if !complete {
-                return Ok(TEMPORARY_FAILURE);
-            }
+            return print_json_status(&report, if complete { 0 } else { TEMPORARY_FAILURE });
         }
         Operation::ScratchQualify {
             cutoff,
@@ -731,10 +729,7 @@ fn run(operation: Operation) -> io::Result<u8> {
         }
         Operation::StateCommit(options) => {
             let (report, code) = state_commit::run(&options)?;
-            print_json(&report)?;
-            if code != 0 {
-                return Ok(code);
-            }
+            return print_json_status(&report, code);
         }
         Operation::EvidenceHoldsRefresh { state_dir, query } => {
             let roots = evidence_holds::default_roots();
@@ -744,17 +739,11 @@ fn run(operation: Operation) -> io::Result<u8> {
                 &roots,
                 evidence_holds::fetch_github,
             )?;
-            print_json(&report)?;
-            if code != 0 {
-                return Ok(code);
-            }
+            return print_json_status(&report, code);
         }
         Operation::StatePublish(options) => {
             let (report, code) = state_publish::run(&options)?;
-            print_json(&report)?;
-            if code != 0 {
-                return Ok(code);
-            }
+            return print_json_status(&report, code);
         }
         Operation::ScratchSweep(options) => {
             let (report, complete) = match scratch_sweep::run(&options) {
@@ -764,10 +753,7 @@ fn run(operation: Operation) -> io::Result<u8> {
                 }
                 result => result?,
             };
-            print_json(&report)?;
-            if !complete {
-                return Ok(TEMPORARY_FAILURE);
-            }
+            return print_json_status(&report, if complete { 0 } else { TEMPORARY_FAILURE });
         }
         Operation::ScratchManifest {
             cutoff,

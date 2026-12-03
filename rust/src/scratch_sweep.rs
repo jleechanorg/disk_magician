@@ -33,6 +33,7 @@ pub struct Options {
     /// Hourly mode: remove every expired folder of the registered Scratch
     /// root, whatever the capacity.
     pub expired: bool,
+    pub home_godot_cache: bool,
 }
 
 impl Default for Options {
@@ -46,6 +47,7 @@ impl Default for Options {
             deadline: crate::time_windows::SCAN_DEADLINE,
             paths: Vec::new(),
             expired: false,
+            home_godot_cache: false,
         }
     }
 }
@@ -114,7 +116,11 @@ fn run_root(options: &Options) -> io::Result<(Value, bool)> {
     };
     job_receipt::publish_terminal(
         &state,
-        ["scratch_sweep", "tmp_sweep"][usize::from(options.system_tmp)],
+        if options.home_godot_cache {
+            "home_godot_cache"
+        } else {
+            ["scratch_sweep", "tmp_sweep"][usize::from(options.system_tmp)]
+        },
         started,
         completion,
         precondition,
@@ -130,7 +136,12 @@ fn sweep(
     started: SystemTime,
     precondition: &mut Value,
 ) -> io::Result<(Value, bool)> {
-    let (root, device) = if options.system_tmp {
+    let (root, device) = if options.home_godot_cache {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| io::Error::other("HOME is unset"))?;
+        crate::home_godot_cache::root(&home)?
+    } else if options.system_tmp {
         let root = options
             .tmp_root
             .clone()
@@ -518,7 +529,7 @@ fn discover(
     let identity = match fs::symlink_metadata(&runs) {
         Ok(metadata) if metadata.is_dir() && metadata.dev() == device => (device, metadata.ino()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok((Vec::new(), true, Vec::new()))
+            return Ok((Vec::new(), true, Vec::new()));
         }
         _ => return Err(io::Error::other("invalid native runs directory")),
     };
@@ -553,7 +564,7 @@ fn discover(
         let (mut report, _) = match scan_result {
             Ok(found) => found,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok((Vec::new(), true, Vec::new()))
+                return Ok((Vec::new(), true, Vec::new()));
             }
             Err(error) => return Err(error),
         };
@@ -568,7 +579,7 @@ fn discover(
         match scan::scan(&runs, options) {
             Ok(report) => report,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok((Vec::new(), true, Vec::new()))
+                return Ok((Vec::new(), true, Vec::new()));
             }
             Err(error) => return Err(error),
         }

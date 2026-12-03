@@ -627,6 +627,7 @@ fn stage(fx: &Fx, pid: u32, state: &str, original: &str, with_item: bool) -> (Pa
         original: original.into(),
         device: info.dev(),
         inode: info.ino(),
+        parent_identity: None,
         newest: i64::MAX,
         bytes: 1024,
         row: format!(
@@ -2850,6 +2851,7 @@ fn resumed_partial_deletion_logs_its_row_once() {
         original: "part".into(),
         device: info.dev(),
         inode: info.ino(),
+        parent_identity: None,
         newest: 0,
         bytes: 1 << 20,
         row: format!(

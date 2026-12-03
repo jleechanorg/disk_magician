@@ -12,6 +12,14 @@ pub(crate) fn json_file(path: &Path) -> io::Result<Value> {
     serde_json::from_slice(&fs::read(path)?).map_err(io::Error::other)
 }
 
+pub(crate) fn expand_home_path(value: &str, home: &Path) -> PathBuf {
+    match value {
+        "~" => home.to_path_buf(),
+        path if path.starts_with("~/") => home.join(&path[2..]),
+        path => home.join(path),
+    }
+}
+
 pub(crate) fn configuration(home: &Path) -> io::Result<Value> {
     if let Some(path) = env::var_os("DISK_MAGICIAN_CONFIG").filter(|path| !path.is_empty()) {
         return json_file(Path::new(&path));
@@ -34,11 +42,7 @@ pub(crate) fn configuration(home: &Path) -> io::Result<Value> {
         overlay_state = document["state_repo_path"]
             .as_str()
             .filter(|path| !path.is_empty())
-            .map(|path| match path {
-                "~" => home.to_path_buf(),
-                path if path.starts_with("~/") => home.join(&path[2..]),
-                path => home.join(path),
-            });
+            .map(|path| expand_home_path(path, home));
     }
     let state = env::var_os("DISK_MAGICIAN_STATE_REPO")
         .map(PathBuf::from)

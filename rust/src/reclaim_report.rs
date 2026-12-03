@@ -1,7 +1,7 @@
 //! Read the published reclaim report without regenerating it.
 
 use crate::history::{parse_utc, unix_now};
-use crate::volume_config::{configuration, json_file};
+use crate::volume_config::{configuration, expand_home_path, json_file};
 use serde_json::Value;
 use std::env;
 use std::ffi::OsString;
@@ -49,11 +49,7 @@ fn configured_state(config: &Value, home: &Path) -> Option<PathBuf> {
         .get("state_repo_path")?
         .as_str()
         .filter(|path| !path.is_empty())?;
-    Some(match value {
-        "~" => home.to_path_buf(),
-        value if value.starts_with("~/") => home.join(&value[2..]),
-        value => home.join(value),
-    })
+    Some(expand_home_path(value, home))
 }
 
 fn default_state() -> PathBuf {

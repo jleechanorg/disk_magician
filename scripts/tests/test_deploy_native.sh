@@ -71,7 +71,7 @@ cat > "$fake/bin/launchctl" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
 case "$1" in
-  print) [ "${FAKE_LAUNCHD_LOADED:-0}" = 1 ] ;;
+  print) [[ "$2" != */com.jleechanorg.disk-magician-home-godot-cache ]] && [ "${FAKE_LAUNCHD_LOADED:-0}" = 1 ] ;;
   bootstrap)
     if [ "${FAIL_ACTIVATION:-0}" = 1 ] && [ ! -e "$DISKM_DEPLOY_TEST_ROOT/launchctl-failed-once" ]; then
       : > "$DISKM_DEPLOY_TEST_ROOT/launchctl-failed-once"
@@ -139,6 +139,9 @@ ln -s /old/magician "$HOME/.local/bin/disk-magician"
 printf '%s\n' '{"source_sha":"old","extra":"retained"}' > "$HOME/.disk_magician_state/deployed.json"
 scripts/deploy_native.sh
 grep -q 'bootstrap gui/' "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
+cache_plist="$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-home-godot-cache.plist"
+grep -Fq "bootstrap gui/$(id -u) $cache_plist" "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
+grep -Fq '<string>home-godot-cache</string>' "$cache_plist"
 old_plist=$(cat "$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-snapshot.plist")
 old_diskm=$(readlink "$HOME/.local/bin/diskm")
 old_metadata=$(cat "$HOME/.disk_magician_state/deployed.json")
