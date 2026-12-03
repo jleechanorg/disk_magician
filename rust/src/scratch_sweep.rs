@@ -58,14 +58,8 @@ pub fn run(options: &Options) -> io::Result<(Value, bool)> {
             .map(PathBuf::from)
             .ok_or_else(|| io::Error::other("HOME is unset"))?;
         let (root, _) = crate::home_godot_cache::root(&home)?;
-        let paths = crate::home_godot_cache::candidates(&home, &root)?
-            .into_iter()
-            .filter(|c| crate::home_godot_cache::present(c, &root))
-            .map(|c| c.path)
-            .collect();
         return run_root(&Options {
             tmp_root: Some(root),
-            paths,
             ..options.clone()
         });
     }
