@@ -482,17 +482,6 @@ fn rename_exclusive(
     }
 }
 
-pub(crate) fn open_file_processes(path: &Path) -> io::Result<Vec<u32>> {
-    open_file_processes_with_timeout(path, crate::time_windows::OPEN_FILE_PROBE_TIMEOUT)
-}
-
-pub(crate) fn open_file_processes_with_timeout(
-    path: &Path,
-    timeout: Duration,
-) -> io::Result<Vec<u32>> {
-    open_file_processes_until(path, Instant::now() + timeout)
-}
-
 pub(crate) fn open_file_processes_until(path: &Path, deadline: Instant) -> io::Result<Vec<u32>> {
     #[cfg(target_os = "linux")]
     {
