@@ -239,7 +239,20 @@ fn clean_removes_only_old_source_backed_idle_import_cache() {
     std::os::unix::fs::symlink(unmatched.parent().unwrap(), target.join(".godot")).unwrap();
     let linked_cache = target.join(".godot/imported");
 
+    let (held, _) = fx.project(
+        "held",
+        &[("asset-hash.ctex", false)],
+        false,
+        Some(b"source asset"),
+        "asset.png",
+    );
+    fs::write(
+        fx.state.join("evidence-holds.json"),
+        json!({held.to_str().unwrap(): "manual"}).to_string(),
+    )
+    .unwrap();
     fx.configure(vec![
+        entry(&held, &"0".repeat(40)),
         entry(&eligible, &eligible_head),
         entry(&fresh, &"0".repeat(40)),
         entry(&dirty, &dirty_head),
@@ -251,6 +264,10 @@ fn clean_removes_only_old_source_backed_idle_import_cache() {
 
     let preview = fx.run(false);
     let report = &preview["report"];
+    assert_eq!(
+        disposition(report, &held),
+        Some("kept:protected-subtree:pr-evidence")
+    );
     assert!(
         report["would_remove"]
             .as_array()

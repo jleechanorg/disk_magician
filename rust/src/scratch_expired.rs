@@ -668,13 +668,13 @@ fn judge(
     let (t, m) = (&obs.tally, obs.newest.max(obs.newest_file)); // age: file mtime
     let stale =
         obs.complete && m < obs.start && [m, t.content][usize::from(t.files[0] > 0)] < run.cutoff;
-    if stale {
+    let held = protection(run, holds, &path, stale)?;
+    if stale && held.is_none() {
         if let Err(reason) = run.validate_home(&path, &path) {
             plan.kept.push((path, reason.into()));
             return Ok(());
         }
     }
-    let held = protection(run, holds, &path, stale)?;
     let reason = match held {
         Some((reason, true)) => format!("kept:protected-subtree:{reason}"),
         Some((reason, false)) => format!("kept:protected-descendant:{reason}"),
