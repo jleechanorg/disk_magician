@@ -76,11 +76,14 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   `refs/heads/diskm-archive/<unit>-<short-sha>`) before removal; push failures
   never block deletion.
   Candidates are only direct children of the Scratch root, run directories
-  under `runs/<date>/<repo>/<run>`, and direct children of the shared umbrella
-  containers `tmp/` and `worldarchitect.ai/` (operator decision 2026-11-26)
-  and `mirrors/` and `worldarchitect.ai/unknown/` (operator decision
-  2026-11-30; the umbrella containers themselves are never deleted), each
-  judged whole: a
+  under `runs/<date>/<repo>/<run>`, and direct children of registered shared
+  containers. Defaults include `tmp/`, `worldarchitect.ai/`, `mirrors/`, and
+  `worldarchitect.ai/unknown/` (operator decisions 2026-11-26 and 2026-11-30),
+  plus `evidence/` and nested `evidence/worldai2d/` (operator request
+  2026-12-03). The machine config key `scratch_expired_candidate_containers`
+  adds relative paths to these mandatory defaults. A nested path requires its
+  parent to be registered explicitly. Registered containers are traversed,
+  and each one's direct children are independently judged whole: a
   fresh candidate, or one containing a protected descendant, is kept whole and
   its stale children are never removed. This is the protection for active
   workspaces.
