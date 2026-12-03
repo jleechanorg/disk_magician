@@ -315,6 +315,31 @@ impl Run {
     }
 }
 
+fn home_restore_parent_matches(run: &Run, original: &Path, identity: Option<(u64, u64)>) -> bool {
+    if run.home_cache_candidates.is_none() {
+        return true;
+    }
+    if crate::home_godot_cache::wyrm_root(original, &run.root).is_none() {
+        return false;
+    }
+    let Some(parent) = original.parent() else {
+        return false;
+    };
+    let Some(meta) = fs::symlink_metadata(parent).ok() else {
+        return false;
+    };
+    let current = (meta.dev(), meta.ino());
+    meta.is_dir()
+        && !meta.file_type().is_symlink()
+        && meta.uid() == uid(run)
+        && meta.dev() == run.device
+        && fs::canonicalize(parent).ok().as_deref() == Some(parent)
+        && identity.map_or_else(
+            || home_candidate(run, original).is_some(),
+            |id| id == current,
+        )
+}
+
 fn probe_open(run: &Run, paths: &[&Path]) -> io::Result<bool> {
     let remaining = run.deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -636,10 +661,6 @@ fn judge(
     path: PathBuf,
     obs: Observation,
 ) -> io::Result<()> {
-    if let Err(reason) = run.validate_home(&path, &path) {
-        plan.kept.push((path, reason.into()));
-        return Ok(());
-    }
     if existing(&path)?.is_none() {
         plan.kept.push((path, "deferred:vanished".into()));
         return Ok(());
@@ -647,6 +668,12 @@ fn judge(
     let (t, m) = (&obs.tally, obs.newest.max(obs.newest_file)); // age: file mtime
     let stale =
         obs.complete && m < obs.start && [m, t.content][usize::from(t.files[0] > 0)] < run.cutoff;
+    if stale {
+        if let Err(reason) = run.validate_home(&path, &path) {
+            plan.kept.push((path, reason.into()));
+            return Ok(());
+        }
+    }
     let held = protection(run, holds, &path, stale)?;
     let reason = match held {
         Some((reason, true)) => format!("kept:protected-subtree:{reason}"),
@@ -764,6 +791,8 @@ pub struct Intent {
     pub original: PathBuf,
     pub device: u64,
     pub inode: u64,
+    #[serde(default)]
+    pub parent_identity: Option<(u64, u64)>,
     pub newest: i64,
     pub bytes: u64,
     pub row: String,
@@ -1003,9 +1032,9 @@ fn finish(run: &Run, s: &Path, ip: &Path, i: &mut Intent, r: &mut Report) -> io:
 /// Put the staged item back; if its name is taken keep stage and intent.
 fn restore(run: &Run, s: &Path, ip: &Path, i: &Intent, c: &str, r: &mut Report) -> io::Result<()> {
     let original = run.root.join(&i.original);
-    if run.home_cache_candidates.is_some() && home_candidate(run, &original).is_none() {
+    if !home_restore_parent_matches(run, &original, i.parent_identity) {
         r.deferred
-            .push((original, "deferred:unreviewed-home-cache-stage".into()));
+            .push((original, "deferred:restore-parent-identity".into()));
         return Ok(());
     }
     crashed(run, "restore")?;
@@ -1111,6 +1140,15 @@ fn stage_unit(
         original,
         device: info.dev(),
         inode: info.ino(),
+        parent_identity: if run.home_cache_candidates.is_some() {
+            let parent = path
+                .parent()
+                .ok_or_else(|| io::Error::other("missing cache parent"))?;
+            let meta = fs::symlink_metadata(parent)?;
+            Some((meta.dev(), meta.ino()))
+        } else {
+            None
+        },
         newest: seen.newest,
         bytes: 0,
         row: String::new(),
@@ -1167,7 +1205,8 @@ fn safe_stages(run: &Run, create: bool) -> io::Result<Option<PathBuf>> {
     let Some(m) = existing(&dir)? else {
         return Ok(None);
     };
-    let bad = run.system_tmp && (m.uid() != uid(run) || m.mode() & 0o077 != 0);
+    let bad = (run.system_tmp || run.home_cache_candidates.is_some())
+        && (m.uid() != uid(run) || m.mode() & 0o077 != 0);
     if m.file_type().is_symlink() || !m.is_dir() || m.dev() != run.device || bad {
         return Err(io::Error::other("unsafe staging root"));
     }
@@ -1214,14 +1253,12 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
             return Err(io::Error::other("unsafe original path"));
         }
         let present = existing(&item)?.is_some();
-        if run.home_cache_candidates.is_some()
-            && home_candidate(run, &run.root.join(&intent.original)).is_none()
-        {
-            report.deferred.push((
-                run.root.join(&intent.original),
-                "deferred:unreviewed-home-cache-stage".into(),
-            ));
-            continue;
+        if run.home_cache_candidates.is_some() {
+            let original = run.root.join(&intent.original);
+            if present && home_candidate(run, &original).is_none() {
+                restore(run, &stage, &intent_path, &intent, "unenrolled", report)?;
+                continue;
+            }
         }
         let cause = if present && intent.state == "deleting" {
             match staged_ok(run, &item, &intent)? {

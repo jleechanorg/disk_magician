@@ -144,8 +144,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> 
         "snapshot" => return parse_snapshot(args),
         "frontier" => return parse_frontier(args),
         "time-windows" => return Ok(Operation::TimeWindows),
-        "state-publish" => return parse_state_publish(args),
-        "state-commit" => return parse_state_commit(args),
+        "state-publish" | "state-commit" => return parse_state(command, args),
         "evidence-holds" => return parse_evidence_holds(args),
         "scratch-manifest" => return parse_scratch_nomination(args, false),
         "scratch-sweep" => return parse_scratch_sweep(args, false),
@@ -337,22 +336,28 @@ fn parse_scratch_sweep(
     Ok(Operation::ScratchSweep(options))
 }
 
-fn parse_state_publish(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> {
-    let mut repo = None;
+fn parse_state(
+    command: &str,
+    mut args: impl Iterator<Item = OsString>,
+) -> Result<Operation, String> {
+    let commit = command == "state-commit";
+    let mut publish = !commit;
+    let mut repo: Option<PathBuf> = None;
     let mut remote = None;
     let mut branch = None;
     let mut max_commits = None;
-    let mut state_dir = None;
+    let mut state_dir: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => return Ok(Operation::Help),
             Some("--repo") if repo.is_none() => {
                 repo = Some(required_value(&mut args, "--repo")?.into())
             }
-            Some("--remote") if remote.is_none() => {
+            Some("--publish") if !publish => publish = true,
+            Some("--remote") if !commit && remote.is_none() => {
                 remote = Some(utf8(required_value(&mut args, "--remote")?)?)
             }
-            Some("--branch") if branch.is_none() => {
+            Some("--branch") if !commit && branch.is_none() => {
                 branch = Some(utf8(required_value(&mut args, "--branch")?)?)
             }
             Some("--max-commits") if max_commits.is_none() => {
@@ -361,58 +366,30 @@ fn parse_state_publish(mut args: impl Iterator<Item = OsString>) -> Result<Opera
             Some("--state-dir") if state_dir.is_none() => {
                 state_dir = Some(required_value(&mut args, "--state-dir")?.into())
             }
+            _ if commit => return Err("state-commit accepts --repo DIR, --state-dir DIR, --publish and --max-commits N".into()),
             _ => return Err("state-publish accepts --repo DIR, --remote NAME, --branch NAME, --max-commits N and --state-dir DIR".into()),
-        }
-    }
-    Ok(Operation::StatePublish(state_publish::Options {
-        repo: repo.ok_or("state-publish requires --repo DIR")?,
-        remote: remote.unwrap_or_else(|| "origin".into()),
-        branch: branch.unwrap_or_else(|| "main".into()),
-        max_commits: max_commits.unwrap_or(20),
-        state_dir,
-    }))
-}
-
-fn parse_state_commit(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> {
-    let mut repo: Option<PathBuf> = None;
-    let mut state_dir: Option<PathBuf> = None;
-    let mut publish = false;
-    let mut max_commits = None;
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("--help" | "-h") => return Ok(Operation::Help),
-            Some("--repo") if repo.is_none() => {
-                repo = Some(required_value(&mut args, "--repo")?.into())
-            }
-            Some("--state-dir") if state_dir.is_none() => {
-                state_dir = Some(required_value(&mut args, "--state-dir")?.into())
-            }
-            Some("--publish") if !publish => publish = true,
-            Some("--max-commits") if max_commits.is_none() => {
-                max_commits = Some(positive(&mut args, "--max-commits")?)
-            }
-            _ => return Err(
-                "state-commit accepts --repo DIR, --state-dir DIR, --publish and --max-commits N"
-                    .into(),
-            ),
         }
     }
     if max_commits.is_some() && !publish {
         return Err("--max-commits requires --publish".into());
     }
-    let repo = repo.ok_or("state-commit requires --repo DIR")?;
-    let publish = publish.then(|| state_publish::Options {
+    let repo = repo.ok_or_else(|| format!("{command} requires --repo DIR"))?;
+    let settings = state_publish::Options {
         repo: repo.clone(),
-        remote: "origin".into(),
-        branch: "main".into(),
+        remote: remote.unwrap_or_else(|| "origin".into()),
+        branch: branch.unwrap_or_else(|| "main".into()),
         max_commits: max_commits.unwrap_or(20),
         state_dir: state_dir.clone(),
-    });
-    Ok(Operation::StateCommit(state_commit::Options {
-        repo,
-        state_dir,
-        publish,
-    }))
+    };
+    if commit {
+        Ok(Operation::StateCommit(state_commit::Options {
+            repo,
+            state_dir,
+            publish: publish.then_some(settings),
+        }))
+    } else {
+        Ok(Operation::StatePublish(settings))
+    }
 }
 
 fn parse_evidence_holds(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> {

@@ -513,7 +513,7 @@ pub(crate) fn open_file_processes_until(path: &Path, deadline: Instant) -> io::R
     }
 }
 
-fn bounded_probe_deadline(operation_deadline: Option<Instant>) -> Instant {
+pub(crate) fn bounded_probe_deadline(operation_deadline: Option<Instant>) -> Instant {
     let probe_deadline = Instant::now() + crate::time_windows::OPEN_FILE_PROBE_TIMEOUT;
     operation_deadline.map_or(probe_deadline, |deadline| deadline.min(probe_deadline))
 }

@@ -169,9 +169,11 @@ fn git(path: &Path, args: &[&str]) -> String {
 }
 
 fn touch(path: PathBuf, old: bool) {
-    let date = if old { "202001010000" } else { "203001010000" };
+    if !old {
+        return;
+    }
     let output = Command::new("touch")
-        .args(["-t", date])
+        .args(["-t", "202001010000"])
         .arg(path)
         .output()
         .unwrap();
@@ -192,7 +194,7 @@ fn clean_removes_only_old_source_backed_idle_import_cache() {
         Some(b"source asset"),
         "asset.png",
     );
-    let (fresh, fresh_head) = fx.project(
+    let (fresh, _fresh_head) = fx.project(
         "fresh",
         &[("asset-hash.ctex", true)],
         false,
@@ -239,7 +241,7 @@ fn clean_removes_only_old_source_backed_idle_import_cache() {
 
     fx.configure(vec![
         entry(&eligible, &eligible_head),
-        entry(&fresh, &fresh_head),
+        entry(&fresh, &"0".repeat(40)),
         entry(&dirty, &dirty_head),
         entry(&unmatched, &unmatched_head),
         entry(&lfs_cache, &lfs_head),
@@ -262,6 +264,10 @@ fn clean_removes_only_old_source_backed_idle_import_cache() {
             .unwrap()
             .contains(&json!(fresh)),
         "fresh cache should be held: {report}"
+    );
+    assert!(
+        disposition(report, &fresh) == Some("kept:fresh"),
+        "fresh cache must skip expensive source Git/open validation: {report}"
     );
     assert!(
         !report["would_remove"]
@@ -420,6 +426,9 @@ fn staged_godot_cache_is_restored_after_interrupted_apply() {
     let recovered_stem = format!("2147483647-{suffix}");
     fs::rename(&intent, stages.join(format!("{recovered_stem}.intent"))).unwrap();
     fs::rename(&stage, stages.join(&recovered_stem)).unwrap();
+    // Enrollment may be withdrawn while the process is down. Recovery may
+    // restore only to the exact original parent captured when it staged.
+    run.home_cache_candidates = Some(vec![]);
     run.hooks.crash = Box::new(|_| false);
     let report =
         diskm_shadow::scratch_expired::apply(&run, &diskm_shadow::scratch_expired::Plan::default())
@@ -429,4 +438,107 @@ fn staged_godot_cache_is_restored_after_interrupted_apply() {
         report.deferred.iter().any(|(path, _)| path == &cache),
         "cache wasn't reported as restored"
     );
+}
+
+#[test]
+fn staged_godot_cache_is_not_restored_into_replaced_parent() {
+    let fx = Fixture::new();
+    let (cache, head) = fx.project(
+        "replaced-parent",
+        &[("asset-hash.ctex", false)],
+        false,
+        Some(b"source asset"),
+        "asset.png",
+    );
+    let parent = cache.parent().unwrap().to_path_buf();
+    let (root, device) = diskm_shadow::home_godot_cache::root(&fx.home).unwrap();
+    let mut run = diskm_shadow::scratch_expired::Run::new(&root, device, i64::MAX);
+    run.clean = true;
+    run.home_cache_candidates = Some(vec![diskm_shadow::home_godot_cache::Candidate {
+        path: cache.clone(),
+        source_head: head,
+    }]);
+    run.deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    run.log = fx.state.join("deletions.log");
+    run.holds = fx.state.join("evidence-holds.json");
+    run.hooks.crash = Box::new(|point| point == "staged");
+    let planned = diskm_shadow::scratch_expired::plan(&run).unwrap();
+    assert!(planned.removals.contains(&cache));
+    assert!(diskm_shadow::scratch_expired::apply(&run, &planned).is_err());
+    assert!(!cache.exists());
+
+    let stages = root.join(".diskm-home-godot-expired");
+    let intent = fs::read_dir(&stages)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "intent")
+        })
+        .unwrap();
+    let stage = intent.with_extension("");
+    let stem = intent.file_stem().unwrap().to_string_lossy();
+    let (_, suffix) = stem.split_once('-').unwrap();
+    let recovered_stem = format!("2147483647-{suffix}");
+    fs::rename(&intent, stages.join(format!("{recovered_stem}.intent"))).unwrap();
+    fs::rename(&stage, stages.join(&recovered_stem)).unwrap();
+
+    run.home_cache_candidates = Some(vec![]);
+    run.hooks.crash = Box::new(|_| false);
+    let recovered_intent = stages.join(format!("{recovered_stem}.intent"));
+    let original_record: Value =
+        serde_json::from_slice(&fs::read(&recovered_intent).unwrap()).unwrap();
+    let mut missing_identity = original_record.clone();
+    missing_identity["parent_identity"] = Value::Null;
+    fs::write(
+        &recovered_intent,
+        serde_json::to_vec(&missing_identity).unwrap(),
+    )
+    .unwrap();
+    let missing =
+        diskm_shadow::scratch_expired::apply(&run, &diskm_shadow::scratch_expired::Plan::default())
+            .unwrap();
+    assert!(
+        !cache.exists(),
+        "missing identity must not authorize restore"
+    );
+    assert!(missing
+        .deferred
+        .iter()
+        .any(|(path, reason)| { path == &cache && reason.contains("restore-parent-identity") }));
+    assert!(stages.join(&recovered_stem).join("item").exists());
+
+    fs::write(
+        &recovered_intent,
+        serde_json::to_vec(&original_record).unwrap(),
+    )
+    .unwrap();
+    // Keep the old directory alive under another name so the filesystem cannot
+    // recycle its inode for this replacement.
+    fs::rename(&parent, parent.with_file_name(".godot-retired")).unwrap();
+    fs::create_dir(&parent).unwrap();
+    let report =
+        diskm_shadow::scratch_expired::apply(&run, &diskm_shadow::scratch_expired::Plan::default())
+            .unwrap();
+    assert!(
+        !cache.exists(),
+        "must not restore into a replacement parent"
+    );
+    assert!(
+        report
+            .deferred
+            .iter()
+            .any(|(path, reason)| { path == &cache && reason.contains("restore-parent-identity") }),
+        "replacement parent must be reported and stage retained: {}",
+        report.summary()
+    );
+    assert!(stages.join(recovered_stem).join("item").exists());
+}
+
+fn disposition<'a>(report: &'a Value, path: &Path) -> Option<&'a str> {
+    report["units"].as_array()?.iter().find_map(|unit| {
+        (unit["path"] == path.to_string_lossy().as_ref())
+            .then(|| unit["disposition"].as_str())
+            .flatten()
+    })
 }

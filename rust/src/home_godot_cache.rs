@@ -16,19 +16,17 @@ pub struct Candidate {
     pub source_head: String,
 }
 
-impl Candidate {
-    fn wyrm_root(&self, root: &Path) -> Option<PathBuf> {
-        let rel = self.path.strip_prefix(root).ok()?;
-        let mut components = rel.components();
-        let first = components.next()?;
-        if !matches!(first, std::path::Component::Normal(n) if n.as_bytes().starts_with(b"wyrm-"))
-            || !components.all(|c| matches!(c, std::path::Component::Normal(_)))
-            || !rel.ends_with(".godot/imported")
-        {
-            return None;
-        }
-        Some(root.join(first))
+pub(crate) fn wyrm_root(path: &Path, root: &Path) -> Option<PathBuf> {
+    let rel = path.strip_prefix(root).ok()?;
+    let mut components = rel.components();
+    let first = components.next()?;
+    if !matches!(first, std::path::Component::Normal(n) if n.as_bytes().starts_with(b"wyrm-"))
+        || !components.all(|c| matches!(c, std::path::Component::Normal(_)))
+        || !rel.ends_with(".godot/imported")
+    {
+        return None;
     }
+    Some(root.join(first))
 }
 
 pub fn root(home: &Path) -> io::Result<(PathBuf, u64)> {
@@ -60,7 +58,7 @@ pub fn candidates(root: &Path) -> io::Result<Vec<Candidate>> {
     for candidate in &candidates {
         if candidate.source_head.len() != 40
             || !candidate.source_head.bytes().all(|b| b.is_ascii_hexdigit())
-            || candidate.wyrm_root(root).is_none()
+            || wyrm_root(&candidate.path, root).is_none()
             || !seen.insert(candidate.path.clone())
         {
             return Err(io::Error::other("invalid Wyrm Godot cache entry"));
@@ -108,7 +106,7 @@ fn destinations(
     lines: &str,
     project: &Path,
     repo: &Path,
-    tracked: &BTreeSet<&str>,
+    tracked: &BTreeSet<PathBuf>,
 ) -> BTreeSet<String> {
     let mut outputs = BTreeSet::new();
     for block in lines.trim_end().split("\n\n") {
@@ -134,11 +132,7 @@ fn destinations(
         };
         let path = project.join(source);
         if !path.starts_with(project)
-            || !path
-                .strip_prefix(repo)
-                .ok()
-                .and_then(Path::to_str)
-                .is_some_and(|s| tracked.contains(s))
+            || !tracked.contains(&path)
             || fs::canonicalize(&path).ok().as_deref() != Some(path.as_path())
             || !path.is_file()
         {
@@ -178,9 +172,7 @@ pub fn validate(
     deadline: Instant,
 ) -> Result<(), &'static str> {
     let cache = &candidate.path;
-    let wyrm = candidate
-        .wyrm_root(root)
-        .ok_or("kept:wrong-godot-cache-shape")?;
+    let wyrm = wyrm_root(cache, root).ok_or("kept:wrong-godot-cache-shape")?;
     for ancestor in cache.ancestors().skip(1).take_while(|p| *p != root) {
         let item = fs::symlink_metadata(ancestor).map_err(|_| "deferred:cache-unavailable")?;
         if !item.is_dir() || item.dev() != device || item.uid() != unsafe { libc::geteuid() } {
@@ -246,7 +238,7 @@ pub fn validate(
     let sidecars = repo_git(&grep).map_err(|_| "kept:source-import-map-unavailable")?;
     let index =
         repo_git(&["ls-files", "-z"]).map_err(|_| "kept:source-tracked-files-unavailable")?;
-    let tracked = index.split('\0').collect();
+    let tracked = index.split_terminator('\0').map(|p| repo.join(p)).collect();
     let outputs = destinations(&sidecars, project, &repo, &tracked);
     if outputs.is_empty() {
         return Err("kept:source-import-map-empty");
@@ -254,16 +246,9 @@ pub fn validate(
     if crate::scratch_lease::live_cwd_in(&repo).map_err(|_| "deferred:source-use-unavailable")? {
         return Err("deferred:source-in-use");
     }
-    let open_probe_timeout = crate::time_windows::OPEN_FILE_PROBE_TIMEOUT
-        .min(deadline.saturating_duration_since(Instant::now()));
-    if open_probe_timeout.is_zero() {
-        return Err("deferred:deadline");
-    }
-    if crate::scratch_file_transaction::open_paths_any_with_timeout(
-        &[&repo, observed],
-        open_probe_timeout,
-    )
-    .map_err(|_| "deferred:open-probe")?
+    let probe_end = crate::scratch_file_transaction::bounded_probe_deadline(Some(deadline));
+    if crate::scratch_file_transaction::open_paths_any_until(&[&repo, observed], probe_end)
+        .map_err(|_| "deferred:open-probe")?
     {
         return Err("deferred:source-or-cache-in-use");
     }
