@@ -291,7 +291,7 @@ fn reboot_dev_shift_allows_lease_finish_and_expired_sweep() {
     let mut sweep_run = Run::new(&root, dev, future_cutoff_ns());
     sweep_run.paths = vec![run.clone()];
     sweep_run.hooks = Hooks {
-        open: Box::new(|_| Ok(false)),
+        open: Box::new(|_, _timeout| Ok(false)),
         ..Hooks::default()
     };
     let report = in_fixture_env(&f, || sweep(&sweep_run).unwrap());
@@ -318,7 +318,7 @@ fn reboot_dev_shift_protects_live_owner_and_inode_mismatch_still_rejects() {
     let mut sweep_run = Run::new(&root, dev, future_cutoff_ns());
     sweep_run.paths = vec![run.clone()];
     sweep_run.hooks = Hooks {
-        open: Box::new(|_| Ok(false)),
+        open: Box::new(|_, _timeout| Ok(false)),
         ..Hooks::default()
     };
     let report = in_fixture_env(&f, || sweep(&sweep_run).unwrap());

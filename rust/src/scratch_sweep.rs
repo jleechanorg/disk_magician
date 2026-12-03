@@ -64,8 +64,15 @@ pub fn run(options: &Options) -> io::Result<(Value, bool)> {
         let reason = "not an exact expired Scratch candidate";
         return Err(io::Error::new(io::ErrorKind::InvalidInput, reason));
     }
+    let deadline = Instant::now() + options.deadline;
     let (mut reports, mut complete) = (Vec::new(), true);
     for root in roots {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            complete = false;
+            reports.push(json!({"root":root,"status":"deadline","removed":0}));
+            continue;
+        }
         let own: Vec<_> = (paths.iter())
             .filter(|path| path.starts_with(&root))
             .cloned()
@@ -76,6 +83,7 @@ pub fn run(options: &Options) -> io::Result<(Value, bool)> {
         let (report, done) = run_root(&Options {
             tmp_root: Some(root),
             paths: own,
+            deadline: remaining,
             ..options.clone()
         })?;
         reports.push(report);
@@ -141,6 +149,7 @@ fn sweep(
     if options.expired {
         return crate::scratch_expired::run(state, options, &root, device, precondition);
     }
+    let operation_deadline = Instant::now() + options.deadline;
     let recovery = if options.clean && options.paths.is_empty() {
         scratch_target::recover_sweeps(state, &root)?
     } else {
@@ -168,20 +177,34 @@ fn sweep(
     let mut holds = BTreeMap::new();
     let checkpoint = (options.clean && !options.system_tmp && options.paths.is_empty())
         .then(|| state.join("scratch-discovery.json"));
+    let discovery_options = scan::ScanOptions {
+        deadline: scan_options
+            .deadline
+            .min(operation_deadline.saturating_duration_since(Instant::now())),
+        ..scan_options
+    };
     let (mut paths, scan_complete, gaps) = if !options.paths.is_empty() {
         (options.paths.clone(), true, Vec::new())
     } else if options.system_tmp {
-        (
-            discover_temp(&root, device, cutoff, &mut holds)?,
-            true,
-            Vec::new(),
-        )
+        let (paths, complete) =
+            discover_temp(&root, device, cutoff, operation_deadline, &mut holds)?;
+        let gaps = if complete {
+            Vec::new()
+        } else {
+            vec![scan::ScanGap {
+                path: root.display().to_string(),
+                path_bytes_hex: None,
+                kind: scan::ScanGapKind::Deadline,
+                message: "temporary root discovery reached the operation deadline".into(),
+            }]
+        };
+        (paths, complete, gaps)
     } else {
         discover(
             &root,
             device,
             cutoff,
-            scan_options,
+            discovery_options,
             &mut holds,
             checkpoint.as_deref(),
         )?
@@ -205,7 +228,20 @@ fn sweep(
         }
     }
     let one = !options.paths.is_empty();
-    let qualification = qualify_queue(&paths, &root, cutoff, scan_options, options.limit, one)?;
+    let qualification_options = scan::ScanOptions {
+        deadline: scan_options
+            .deadline
+            .min(operation_deadline.saturating_duration_since(Instant::now())),
+        ..scan_options
+    };
+    let qualification = qualify_queue(
+        &paths,
+        &root,
+        cutoff,
+        qualification_options,
+        options.limit,
+        one,
+    )?;
     let checked = qualification.as_ref().map_or(0, |r| r.entries.len());
     let unchecked = paths.len() - checked;
     if let Some(path) = cursor.filter(|_| checked > 0) {
@@ -272,14 +308,17 @@ fn sweep(
     File::open(&attempt)?.sync_all()?;
     File::open(&work)?.sync_all()?;
     File::open(&state)?.sync_all()?;
-    let applied = scratch_target::apply(
+    let applied = scratch_target::apply_with_deadline(
         &manifest_path,
         &digest,
         &resume,
         target_used,
-        &[],
-        true,
+        scratch_target::Selection {
+            paths: &[],
+            all_entries: true,
+        },
         None,
+        Some(operation_deadline),
     )?;
     let retry = applied.pending_paths.iter().map(|path| root.join(path));
     advance_queue(checkpoint.as_deref(), &paths, checked, retry)?;
@@ -381,10 +420,16 @@ fn discover_temp(
     root: &Path,
     device: u64,
     cutoff: i64,
+    deadline: Instant,
     holds: &mut Holds,
-) -> io::Result<Vec<PathBuf>> {
+) -> io::Result<(Vec<PathBuf>, bool)> {
     let mut old = Vec::new();
+    let mut complete = true;
     for entry in fs::read_dir(root)? {
+        if Instant::now() >= deadline {
+            complete = false;
+            break;
+        }
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -405,10 +450,14 @@ fn discover_temp(
                 Ok(()) => old.push((metadata.mtime(), metadata.mtime_nsec(), path)),
                 Err(reason) => *holds.entry(reason).or_default() += 1,
             }
+            if Instant::now() >= deadline {
+                complete = false;
+                break;
+            }
         }
     }
     old.sort_unstable();
-    Ok(old.into_iter().map(|(_, _, path)| path).collect())
+    Ok((old.into_iter().map(|(_, _, path)| path).collect(), complete))
 }
 
 fn discover(

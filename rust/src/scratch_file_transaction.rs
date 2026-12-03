@@ -96,17 +96,40 @@ pub fn remove_exact(
     stage_name: &OsStr,
     bind_stage: impl FnOnce((u64, u64)) -> io::Result<()>,
 ) -> io::Result<Outcome> {
+    remove_exact_with_timeout(
+        root,
+        (root_device, root_inode),
+        relative,
+        expected,
+        stage_name,
+        crate::time_windows::OPEN_FILE_PROBE_TIMEOUT,
+        bind_stage,
+    )
+}
+
+pub(crate) fn remove_exact_with_timeout(
+    root: &Path,
+    root_identity: (u64, u64),
+    relative: &Path,
+    expected: FileIdentity,
+    stage_name: &OsStr,
+    open_probe_timeout: Duration,
+    bind_stage: impl FnOnce((u64, u64)) -> io::Result<()>,
+) -> io::Result<Outcome> {
     validate_basename(stage_name)?;
-    if expected.device != root_device || expected.link_count != 1 {
+    if expected.device != root_identity.0 || expected.link_count != 1 {
         return Ok(Outcome::Unsupported {
             reason: "only nominated single-link files on the Scratch device are supported".into(),
         });
     }
-    let (anchor, parent, source) = match open_parent(root, root_device, root_inode, relative) {
-        Ok(result) => result,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Outcome::AlreadyAbsent),
-        Err(error) => return Err(error),
-    };
+    let (anchor, parent, source) =
+        match open_parent(root, root_identity.0, root_identity.1, relative) {
+            Ok(result) => result,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Outcome::AlreadyAbsent)
+            }
+            Err(error) => return Err(error),
+        };
     if !protected_anchor(&anchor)? {
         return Ok(Outcome::Unsupported {
             reason: "unsafe-staging-root".into(),
@@ -115,10 +138,10 @@ pub fn remove_exact(
     remove_from_parent(
         (&anchor, &parent),
         &source,
-        root,
-        relative,
+        (root, relative),
         expected,
         stage_name,
+        open_probe_timeout,
         bind_stage,
     )
 }
@@ -126,12 +149,13 @@ pub fn remove_exact(
 fn remove_from_parent(
     directories: (&File, &File),
     original: &CString,
-    root: &Path,
-    relative: &Path,
+    root_and_relative: (&Path, &Path),
     expected: FileIdentity,
     stage_name: &OsStr,
+    open_probe_timeout: Duration,
     bind_stage: impl FnOnce((u64, u64)) -> io::Result<()>,
 ) -> io::Result<Outcome> {
+    let (root, relative) = root_and_relative;
     let (anchor, parent) = directories;
     let parent_fd = parent.as_raw_fd();
     let source = match open_regular(parent_fd, original) {
@@ -180,7 +204,8 @@ fn remove_from_parent(
     let stage_path = root.join(stage_name);
     verify_parent(root, relative, parent)?;
     verify_parent(root, &Path::new(stage_name).join("item"), &private)?;
-    let pids = match open_file_processes(&stage_path.join("item")) {
+    let pids = match open_file_processes_with_timeout(&stage_path.join("item"), open_probe_timeout)
+    {
         Ok(pids) => pids
             .into_iter()
             .filter(|pid| *pid != std::process::id())
@@ -478,11 +503,22 @@ fn rename_exclusive(
 }
 
 pub(crate) fn open_file_processes(path: &Path) -> io::Result<Vec<u32>> {
+    open_file_processes_with_timeout(path, crate::time_windows::OPEN_FILE_PROBE_TIMEOUT)
+}
+
+pub(crate) fn open_file_processes_with_timeout(
+    path: &Path,
+    timeout: Duration,
+) -> io::Result<Vec<u32>> {
     #[cfg(target_os = "linux")]
-    return open_pids_in_proc(Path::new("/proc"), path);
+    {
+        let _ = timeout;
+        open_pids_in_proc(Path::new("/proc"), path)
+    }
     #[cfg(not(target_os = "linux"))]
     {
-        let Some(stdout) = run_lsof(default_lsof(), &["-nP", "-t", "--"], &[path], true)? else {
+        let Some(stdout) = run_lsof(default_lsof(), &["-nP", "-t", "--"], &[path], true, timeout)?
+        else {
             return Ok(Vec::new());
         };
         let pids: Vec<u32> = stdout
@@ -637,9 +673,33 @@ pub fn open_paths_any(paths: &[&Path]) -> io::Result<bool> {
     open_paths_any_with(paths, default_lsof())
 }
 
+/// Probe open paths using a caller's remaining operation budget.
+pub fn open_paths_any_with_timeout(paths: &[&Path], timeout: Duration) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = timeout;
+        for path in paths {
+            if !open_pids_in_proc(Path::new("/proc"), path)?.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    open_paths_any_with_limit(paths, default_lsof(), timeout)
+}
+
 /// As `open_paths_any`, with the `lsof` executable named. The listing must parse.
 pub fn open_paths_any_with(paths: &[&Path], lsof: &Path) -> io::Result<bool> {
-    let Some(listing) = run_lsof(lsof, &["-nP", "-F", "n"], paths, false)? else {
+    open_paths_any_with_limit(paths, lsof, crate::time_windows::OPEN_FILE_PROBE_TIMEOUT)
+}
+
+pub fn open_paths_any_with_limit(
+    paths: &[&Path],
+    lsof: &Path,
+    timeout: Duration,
+) -> io::Result<bool> {
+    let Some(listing) = run_lsof(lsof, &["-nP", "-F", "n"], paths, false, timeout)? else {
         return Err(io::Error::other("lsof listed nothing"));
     };
     let (mut found, mut processes) = (false, false);
@@ -765,12 +825,12 @@ fn run_lsof(
     args: &[&str],
     targets: &[&Path],
     scoped: bool,
+    timeout: Duration,
 ) -> io::Result<Option<String>> {
     let mut cmd = Command::new(lsof);
     cmd.args(args)
         .args(targets.iter().take(usize::from(scoped)));
-    let (status, stdout, stderr) =
-        run_capture(&mut cmd, None, crate::time_windows::OPEN_FILE_PROBE_TIMEOUT)?;
+    let (status, stdout, stderr) = run_capture(&mut cmd, None, timeout)?;
     let stdout = String::from_utf8_lossy(&stdout).into_owned();
     if status.success() && !stdout.is_empty() && lsof_stderr_ok(&stderr, targets) {
         return Ok(Some(stdout));

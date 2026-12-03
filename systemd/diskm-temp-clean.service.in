@@ -6,3 +6,5 @@ After=local-fs.target
 Type=oneshot
 Environment=DISK_MAGICIAN_TRIGGER=timer
 ExecStart="%h/.local/bin/diskm" scratch-sweep --expired --root system-tmp --clean
+TimeoutStartSec=@EXPIRED_SWEEP_SERVICE_TIMEOUT_SECONDS@
+Restart=no

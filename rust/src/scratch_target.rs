@@ -112,6 +112,11 @@ pub struct Report {
     pub native_recovery_stage: Option<String>,
 }
 
+pub(crate) struct Selection<'a> {
+    pub(crate) paths: &'a [String],
+    pub(crate) all_entries: bool,
+}
+
 fn read_manifest(path: &Path, digest: &str) -> io::Result<Manifest> {
     // Hash and parse the same bytes, even if the path is replaced after open.
     let bytes = crate::job_receipt::read_bounded(path, MAX_MANIFEST_BYTES)?;
@@ -291,6 +296,29 @@ pub fn apply(
     all_entries: bool,
     recovery: Option<&RecoveryAction>,
 ) -> io::Result<Report> {
+    apply_with_deadline(
+        manifest_path,
+        digest,
+        resume_path,
+        target_used_bytes,
+        Selection {
+            paths: selected_paths,
+            all_entries,
+        },
+        recovery,
+        None,
+    )
+}
+
+pub(crate) fn apply_with_deadline(
+    manifest_path: &Path,
+    digest: &str,
+    resume_path: &Path,
+    target_used_bytes: u64,
+    selection: Selection<'_>,
+    recovery: Option<&RecoveryAction>,
+    deadline: Option<std::time::Instant>,
+) -> io::Result<Report> {
     if target_used_bytes == 0 {
         return Err(io::Error::other("target used bytes must be positive"));
     }
@@ -321,7 +349,7 @@ pub fn apply(
         }
     }
     let new_checkpoint = existing_state.is_none();
-    if existing_state.is_some() && (all_entries || !selected_paths.is_empty()) {
+    if existing_state.is_some() && (selection.all_entries || !selection.paths.is_empty()) {
         return Err(io::Error::other(
             "resume uses the persisted exact selection",
         ));
@@ -330,7 +358,7 @@ pub fn apply(
         let path = match action {
             RecoveryAction::Acknowledge(path) | RecoveryAction::Restore(path) => path.as_str(),
         };
-        if all_entries || !selected_paths.is_empty() {
+        if selection.all_entries || !selection.paths.is_empty() {
             return Err(io::Error::other(
                 "restored acknowledgment cannot select candidates",
             ));
@@ -378,8 +406,8 @@ pub fn apply(
     let initial_paths = if existing_state.is_none() {
         Some(selected_manifest_paths(
             &manifest,
-            selected_paths,
-            all_entries,
+            selection.paths,
+            selection.all_entries,
         )?)
     } else {
         None
@@ -443,10 +471,22 @@ pub fn apply(
         .iter()
         .map(|entry| (entry.path.as_str(), entry))
         .collect();
+    let mut deadline_expired = false;
     for _ in 0..state.pending_paths.len() {
         if used <= state.target_used_bytes {
             break;
         }
+        let open_probe_timeout = match deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    deadline_expired = true;
+                    break;
+                }
+                crate::time_windows::OPEN_FILE_PROBE_TIMEOUT.min(remaining)
+            }
+            None => crate::time_windows::OPEN_FILE_PROBE_TIMEOUT,
+        };
         let Some(path) = state.pending_paths.front().cloned() else {
             break;
         };
@@ -471,18 +511,31 @@ pub fn apply(
                 write_state(resume_path, &state, create)?;
                 create = false;
                 let root = state.root.clone();
-                let result = scratch_file_transaction::remove_exact(
-                    &root.path,
-                    root.dev,
-                    root.ino,
-                    Path::new(&path),
-                    expected,
-                    OsStr::new(&stage),
-                    |identity| {
-                        state.native_stage_identity = Some(identity);
-                        write_state(resume_path, &state, false)
-                    },
-                );
+                let bind_stage = |identity| {
+                    state.native_stage_identity = Some(identity);
+                    write_state(resume_path, &state, false)
+                };
+                let result = if open_probe_timeout == crate::time_windows::OPEN_FILE_PROBE_TIMEOUT {
+                    scratch_file_transaction::remove_exact(
+                        &root.path,
+                        root.dev,
+                        root.ino,
+                        Path::new(&path),
+                        expected,
+                        OsStr::new(&stage),
+                        bind_stage,
+                    )
+                } else {
+                    scratch_file_transaction::remove_exact_with_timeout(
+                        &root.path,
+                        (root.dev, root.ino),
+                        Path::new(&path),
+                        expected,
+                        OsStr::new(&stage),
+                        open_probe_timeout,
+                        bind_stage,
+                    )
+                };
                 match result {
                     Ok(Outcome::Removed {
                         parent_synced: true,
@@ -555,7 +608,11 @@ pub fn apply(
         }
     }
     state.used_after_bytes = Some(used);
-    state.status = settled_status(&state, used, "deferred:pending-paths");
+    state.status = if deadline_expired {
+        "deferred:deadline".into()
+    } else {
+        settled_status(&state, used, "deferred:pending-paths")
+    };
     write_state(resume_path, &state, create)?;
     Ok(report(state))
 }
