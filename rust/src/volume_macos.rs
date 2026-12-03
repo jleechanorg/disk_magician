@@ -11,6 +11,7 @@ pub(crate) struct ApfsScratch<'a> {
     pub(crate) device: &'a str,
     pub(crate) uuid: &'a str,
     pub(crate) allocated_bytes: Option<u64>,
+    pub(crate) capacity_free_bytes: Option<u64>,
     pub(crate) encrypted: bool,
 }
 
@@ -82,6 +83,7 @@ fn registered_scratch<'a>(
         device: required_text(volume, "DeviceIdentifier")?,
         uuid,
         allocated_bytes: volume["CapacityInUse"].as_u64(),
+        capacity_free_bytes: container["CapacityFree"].as_u64(),
         encrypted,
     })
 }
@@ -146,6 +148,7 @@ struct VerifiedMount {
     uuid: String,
     identity: (u64, u64),
     used: Option<u64>,
+    container_free: Option<u64>,
 }
 
 fn confirmed_absence(container: &Value) -> io::Result<()> {
@@ -291,6 +294,7 @@ fn verified_mount(expected: Option<&Path>, purpose: Purpose) -> io::Result<Optio
         uuid: scratch.uuid.to_owned(),
         identity,
         used: scratch.allocated_bytes,
+        container_free: scratch.capacity_free_bytes,
     }))
 }
 
@@ -349,6 +353,17 @@ pub(crate) fn mounted_usage(
     ino: u64,
     filesystem_id: Option<&str>,
 ) -> io::Result<(String, u64)> {
+    let (uuid, used, _) = mounted_capacity(path, dev, ino, filesystem_id)?;
+    Ok((uuid, used))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn mounted_capacity(
+    path: &Path,
+    dev: u64,
+    ino: u64,
+    filesystem_id: Option<&str>,
+) -> io::Result<(String, u64, Option<u64>)> {
     let mount = verified_mount(Some(path), Purpose::Usage)?
         .ok_or_else(|| invalid("registered APFS Scratch mount unavailable"))?;
     if mount.identity != (dev, ino) || filesystem_id.is_some_and(|expected| expected != mount.uuid)
@@ -358,7 +373,7 @@ pub(crate) fn mounted_usage(
     let used = mount
         .used
         .ok_or_else(|| invalid("Scratch APFS used-byte measurement unavailable"))?;
-    Ok((mount.uuid, used))
+    Ok((mount.uuid, used, mount.container_free))
 }
 
 #[cfg(target_os = "macos")]

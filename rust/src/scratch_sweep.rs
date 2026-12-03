@@ -403,17 +403,38 @@ fn capacity_target(root: &Path, device: u64, precondition: &mut Value) -> io::Re
         .and_then(|amount| amount.checked_mul(1 << 30))
         .ok_or_else(|| io::Error::other("invalid Scratch quota"))?;
     let trigger = scratch["trigger_pct"].as_u64().unwrap_or(70);
-    let target = scratch["target_pct"].as_u64().unwrap_or(50);
-    if target == 0 || target > trigger || trigger > 100 || quota == 0 {
+    let target_pct = scratch["target_pct"].as_u64().unwrap_or(50);
+    if target_pct == 0 || target_pct > trigger || trigger > 100 || quota == 0 {
         return Err(io::Error::other("invalid Scratch trigger or target"));
     }
-    let percent = |pct: u64| (u128::from(quota) * u128::from(pct) / 100) as u64;
-    let used = scratch_target::measure_usage(root, device)?;
+    #[cfg(target_os = "macos")]
+    let (used, effective_capacity) = {
+        let metadata = fs::symlink_metadata(root)?;
+        let (_, used, available) =
+            crate::volume_macos::mounted_capacity(root, device, metadata.ino(), None)?;
+        let available = available
+            .ok_or_else(|| io::Error::other("APFS container free-space measurement unavailable"))?;
+        precondition["container_available_bytes"] = json!(available);
+        (used, effective_capacity(quota, used, available))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (used, effective_capacity) = (scratch_target::measure_usage(root, device)?, quota);
+    let target = pressure_target(effective_capacity, used, trigger, target_pct);
     precondition["used_bytes"] = json!(used);
     precondition["quota_bytes"] = json!(quota);
+    precondition["effective_capacity_bytes"] = json!(effective_capacity);
     precondition["trigger_pct"] = json!(trigger);
-    precondition["target_pct"] = json!(target);
-    Ok((used > percent(trigger)).then(|| percent(target)))
+    precondition["target_pct"] = json!(target_pct);
+    Ok(target)
+}
+
+pub fn pressure_target(capacity: u64, used: u64, trigger_pct: u64, target_pct: u64) -> Option<u64> {
+    let percent = |pct: u64| (u128::from(capacity) * u128::from(pct) / 100) as u64;
+    (used > percent(trigger_pct)).then(|| percent(target_pct))
+}
+
+pub fn effective_capacity(quota: u64, used: u64, available: u64) -> u64 {
+    quota.min(used.saturating_add(available))
 }
 
 fn discover_temp(
