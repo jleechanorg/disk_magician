@@ -330,7 +330,16 @@ fn sorted_children(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(c)
 }
 
-const UMBRELLAS: &str = "tmp mirrors worldarchitect.ai worldarchitect.ai/unknown";
+// Authority: AGENTS.md Scratch expired-sweep scope, plus the user's request
+// to register Scratch/evidence/ and judge its descendants independently.
+const DEFAULT_CANDIDATE_CONTAINERS: &[&str] = &[
+    "tmp",
+    "mirrors",
+    "worldarchitect.ai",
+    "worldarchitect.ai/unknown",
+    "evidence",
+    "evidence/worldai2d",
+];
 
 fn uid(run: &Run) -> u32 {
     run.owner_uid.unwrap_or_else(|| unsafe { libc::geteuid() })
@@ -348,10 +357,19 @@ fn tmp_keep(path: &Path, owner: u32, dev: u64) -> io::Result<bool> {
 
 /// Candidates under the Scratch root: hidden entries, stages of this job, and
 /// unreadable macOS APFS volume metadata directories at the root are skipped.
-/// `runs/<date>/<repo>/<run>` descends to run level, and declared umbrella
-/// containers (`UMBRELLAS`) descend one level.
-fn candidates(run: &Run) -> io::Result<Vec<PathBuf>> {
+/// `runs/<date>/<repo>/<run>` descends to run level. Registered containers
+/// descend to their configured child candidates.
+fn candidates(run: &Run) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let mut acc = Vec::new();
+    let mut incomplete_containers = Vec::new();
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let containers = if run.system_tmp {
+        Vec::new()
+    } else {
+        candidate_containers(&home)?
+    };
     for path in sorted_children(&run.root)? {
         let name = path.file_name().unwrap_or_default();
         if run.system_tmp {
@@ -369,27 +387,106 @@ fn candidates(run: &Run) -> io::Result<Vec<PathBuf>> {
         let Some(meta) = existing(&path)? else {
             continue;
         };
-        if (name == "runs" || UMBRELLAS.split(' ').any(|u| run.root.join(u) == path))
-            && meta.is_dir()
+        if name == "runs" && meta.is_dir() {
+            descend_runs(&path, 3, &mut acc)?;
+        } else if registered_container(
+            &containers,
+            path.strip_prefix(&run.root).map_err(io::Error::other)?,
+        ) && meta.is_dir()
         {
-            let lvl = if name == "runs" { 0 } else { 2 };
-            descend(&run.root, &path, lvl, &mut acc)?;
+            descend_registered(
+                &run.root,
+                &path,
+                &containers,
+                &mut acc,
+                &mut incomplete_containers,
+            )?;
         } else {
             acc.push(path);
         }
     }
-    Ok(acc)
+    Ok((acc, incomplete_containers))
 }
 
-/// Descend container levels without adding the container itself as a candidate:
-/// `runs` starts at level 0 (`runs/<date>/<repo>/<run>`); umbrella containers
-/// start at level 2, and a nested umbrella descends one more level.
-fn descend(root: &Path, dir: &Path, lvl: u32, acc: &mut Vec<PathBuf>) -> io::Result<()> {
+fn registered_container(containers: &[String], relative: &Path) -> bool {
+    let Some(path) = relative.to_str() else {
+        return false;
+    };
+    containers.iter().any(|container| container == path)
+}
+
+fn candidate_containers(home: &Path) -> io::Result<Vec<String>> {
+    let config = crate::volume_config::configuration(home)?;
+    let mut containers: Vec<String> = DEFAULT_CANDIDATE_CONTAINERS
+        .iter()
+        .map(|path| (*path).to_owned())
+        .collect();
+    let Some(entries_value) = config.get("scratch_expired_candidate_containers") else {
+        return Ok(containers);
+    };
+    let entries = entries_value
+        .as_array()
+        .ok_or_else(|| io::Error::other("scratch_expired_candidate_containers must be an array"))?;
+    let mut additions = Vec::new();
+    for entry in entries {
+        let path = entry.as_str().ok_or_else(|| {
+            io::Error::other("Scratch candidate container entries must be non-empty paths")
+        })?;
+        let relative = Path::new(path);
+        if path.is_empty()
+            || relative.is_absolute()
+            || relative
+                .components()
+                .any(|component| !matches!(component, std::path::Component::Normal(_)))
+        {
+            return Err(io::Error::other("unsafe Scratch candidate container path"));
+        }
+        relative.to_str().ok_or_else(|| {
+            io::Error::other("Scratch candidate container path is not valid UTF-8")
+        })?;
+        let normalized = relative.to_str().ok_or_else(|| {
+            io::Error::other("Scratch candidate container path is not valid UTF-8")
+        })?;
+        if !containers.iter().any(|registered| registered == normalized)
+            && !additions.iter().any(|registered| registered == normalized)
+        {
+            additions.push(normalized.to_owned());
+        }
+    }
+    containers.extend(additions.iter().cloned());
+    for path in additions {
+        let relative = Path::new(&path);
+        if let Some(parent) = relative
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            let parent = parent.to_str().ok_or_else(|| {
+                io::Error::other("Scratch candidate container path is not valid UTF-8")
+            })?;
+            if !containers.iter().any(|registered| registered == parent) {
+                return Err(io::Error::other(format!(
+                    "Scratch candidate container parent must be registered first: {parent}"
+                )));
+            }
+        }
+    }
+    Ok(containers)
+}
+
+/// Descend registered containers without adding them as candidates. Nested
+/// registered containers start their own depth, such as evidence/worldai2d.
+fn descend_registered(
+    root: &Path,
+    dir: &Path,
+    containers: &[String],
+    acc: &mut Vec<PathBuf>,
+    incomplete: &mut Vec<PathBuf>,
+) -> io::Result<()> {
     let children = match sorted_children(dir) {
         Ok(children) => children,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            acc.push(dir.to_path_buf());
+            incomplete.push(dir.to_path_buf());
             return Ok(());
         }
         Err(error) => return Err(error),
@@ -404,8 +501,38 @@ fn descend(root: &Path, dir: &Path, lvl: u32, acc: &mut Vec<PathBuf>) -> io::Res
         let Some(meta) = existing(&path)? else {
             continue;
         };
-        if (lvl < 2 || UMBRELLAS.split(' ').any(|u| root.join(u) == path)) && meta.is_dir() {
-            descend(root, &path, (lvl + 1).min(2), acc)?;
+        let relative = path.strip_prefix(root).map_err(io::Error::other)?;
+        if registered_container(containers, relative) && meta.is_dir() {
+            descend_registered(root, &path, containers, acc, incomplete)?;
+        } else {
+            acc.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn descend_runs(dir: &Path, remaining: u32, acc: &mut Vec<PathBuf>) -> io::Result<()> {
+    let children = match sorted_children(dir) {
+        Ok(children) => children,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            acc.push(dir.to_path_buf());
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    for path in children {
+        if path
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+        {
+            continue;
+        }
+        let Some(metadata) = existing(&path)? else {
+            continue;
+        };
+        if remaining > 1 && metadata.is_dir() {
+            descend_runs(&path, remaining - 1, acc)?;
         } else {
             acc.push(path);
         }
@@ -500,7 +627,7 @@ fn judge(
 
 /// Judge every candidate under the Scratch root. Nothing is changed.
 pub fn plan(run: &Run) -> io::Result<Plan> {
-    let mut found = candidates(run)?;
+    let (mut found, incomplete_containers) = candidates(run)?;
     if !run.paths.is_empty() {
         if run.paths.iter().any(|path| {
             !found.contains(path)
@@ -535,6 +662,14 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
     let mut unreadable_sources = Vec::new();
     let mut plan = Plan::default();
     let mut removal_bytes = BTreeMap::new();
+    for path in incomplete_containers {
+        plan.kept.push((path.clone(), "deferred:incomplete".into()));
+        plan.units.push(json!({
+            "path": path.to_string_lossy(),
+            "disposition": "deferred:incomplete",
+            "gaps": ["registered container could not be enumerated"]
+        }));
+    }
     for (path, seen) in found.into_iter().zip(observed) {
         unreadable_sources.extend(
             seen.gaps

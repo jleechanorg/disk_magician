@@ -976,6 +976,7 @@
     "large_tmp_archive_max_hours": 168
   },
   "protected_tmp_roots": [],
+  "scratch_expired_candidate_containers": [],
   "scratch_container_roots": [
     "agent-scratch"
   ],

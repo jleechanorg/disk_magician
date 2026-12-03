@@ -231,11 +231,12 @@ fn stale_evidence_directory_expires_unless_held_by_evidence_holds() {
     assert_eq!(
         removals,
         vec![
-            fx.root.join("evidence"),
+            fx.root.join("evidence/top"),
             fx.root.join("tmp/wt2"),
             fx.root.join("wt"),
         ]
     );
+    assert!(fx.root.join("evidence").is_dir());
     assert_eq!(
         kept(&plan, &fx.root.join("evidence_held")),
         Some("kept:protected-subtree:pr-evidence")
@@ -2934,6 +2935,146 @@ fn mirrors_and_worldarchitect_unknown_are_umbrellas_judged_per_child() {
         .root
         .join("worldarchitect.ai/unknown/guarded-x/sub/held")
         .exists());
+}
+
+#[test]
+fn evidence_and_worldai2d_are_registered_candidate_containers() {
+    let fx = Fx::new("evidence-candidates");
+    fx.file("evidence/wyrm-stale/payload");
+    fx.file("evidence/wyrm-held/pr-review/reference");
+    fx.file("evidence/worldai2d/stale-run/payload");
+    fx.file("evidence/worldai2d/held-run/pr-review/reference");
+    let cutoff = age();
+    fx.file("evidence/wyrm-fresh/recent");
+    fx.file("evidence/worldai2d/fresh-run/recent");
+
+    let run = clean_run(&fx, cutoff);
+    fs::write(
+        &run.holds,
+        serde_json::json!({
+            fx.root.join("evidence/wyrm-held/pr-review/reference").to_str().unwrap(): "auto:https://pr/3",
+            fx.root.join("evidence/worldai2d/held-run/pr-review/reference").to_str().unwrap(): "auto:https://pr/4",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let planned = plan(&run).unwrap();
+    for (relative, reason) in [
+        ("evidence/wyrm-stale", "remove"),
+        ("evidence/wyrm-held", "kept:protected-descendant"),
+        ("evidence/wyrm-fresh", "kept:fresh"),
+        ("evidence/worldai2d/stale-run", "remove"),
+        ("evidence/worldai2d/held-run", "kept:protected-descendant"),
+        ("evidence/worldai2d/fresh-run", "kept:fresh"),
+    ] {
+        let path = fx.root.join(relative);
+        if reason == "remove" {
+            assert!(planned.removals.contains(&path), "{relative}");
+        } else {
+            assert!(
+                kept(&planned, &path).unwrap().starts_with(reason),
+                "{relative}"
+            );
+        }
+    }
+
+    let mut targeted = clean_run(&fx, cutoff);
+    targeted.paths = vec![fx.root.join("evidence/worldai2d/stale-run")];
+    assert_eq!(
+        plan(&targeted).unwrap().removals,
+        vec![fx.root.join("evidence/worldai2d/stale-run")]
+    );
+    targeted.paths = vec![fx.root.join("evidence")];
+    match plan(&targeted) {
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput),
+        Ok(_) => panic!("container itself must not be a registered candidate"),
+    }
+
+    let report = apply(&run, &planned).unwrap();
+    let mut removed: Vec<PathBuf> = report.removed.into_iter().map(|(path, _)| path).collect();
+    removed.sort();
+    assert_eq!(
+        removed,
+        vec![
+            fx.root.join("evidence/worldai2d/stale-run"),
+            fx.root.join("evidence/wyrm-stale")
+        ]
+    );
+    assert!(fx
+        .root
+        .join("evidence/wyrm-held/pr-review/reference")
+        .exists());
+    assert!(fx
+        .root
+        .join("evidence/worldai2d/held-run/pr-review/reference")
+        .exists());
+}
+
+#[test]
+fn configured_candidate_container_is_judged_per_child() {
+    const CHILD: &str = "DISKM_REGISTRY_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let root = PathBuf::from(std::env::var_os("DISKM_REGISTRY_TEST_ROOT").unwrap());
+        let scratch = root.join("scratch");
+        let cutoff = age();
+        fs::create_dir_all(scratch.join("custom/fresh")).unwrap();
+        fs::write(scratch.join("custom/fresh/recent"), b"fresh").unwrap();
+        let mut run = Run::new(
+            &scratch,
+            fs::symlink_metadata(&scratch).unwrap().dev(),
+            cutoff,
+        );
+        run.deadline = far();
+        run.holds = root.join("holds.json");
+        run.clean = true;
+
+        let stale = scratch.join("custom/stale");
+        let planned = plan(&run).unwrap();
+        assert!(planned.removals.contains(&stale));
+        assert_eq!(
+            kept(&planned, &scratch.join("custom/fresh")),
+            Some("kept:fresh")
+        );
+
+        run.paths = vec![stale.clone()];
+        assert_eq!(plan(&run).unwrap().removals, vec![stale]);
+        run.paths = vec![scratch.join("custom")];
+        assert!(
+            plan(&run).is_err(),
+            "registered containers are not candidates"
+        );
+        return;
+    }
+
+    let fx = Fx::new("custom-candidate-container");
+    fs::create_dir_all(fx.root.join("scratch/custom/stale")).unwrap();
+    fx.file("scratch/custom/stale/old");
+    fs::write(
+        fx.root.join("candidate-config.json"),
+        r#"{"scratch_expired_candidate_containers":["custom"]}"#,
+    )
+    .unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "configured_candidate_container_is_judged_per_child",
+        ])
+        .env(CHILD, "1")
+        .env("DISKM_REGISTRY_TEST_ROOT", &fx.root)
+        .env(
+            "DISK_MAGICIAN_CONFIG",
+            fx.root.join("candidate-config.json"),
+        )
+        .env("HOME", &fx.root)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn mtime_of(path: &Path) -> i64 {
