@@ -279,7 +279,7 @@ pub struct Run {
     pub hooks: Hooks,
     pub system_tmp: bool,
     pub owner_uid: Option<u32>,
-    home_cache_candidates: Option<Vec<crate::home_godot_cache::Candidate>>,
+    pub home_cache_candidates: Option<Vec<crate::home_godot_cache::Candidate>>,
 }
 
 impl Run {
@@ -891,7 +891,8 @@ fn staged_ok(run: &Run, item: &Path, intent: &Intent) -> io::Result<Verdict> {
     // a file created and closed while lsof ran must not be judged from stale
     // pre-probe evidence.
     if let Err(reason) = run.validate_home(&original, item) {
-        return Ok(Fail(short(reason)));
+        let detail = reason.split_once(':').map_or(reason, |(_, s)| s);
+        return Ok(Fail(detail.into()));
     }
     let after = match staged_observation(run, item, &original, intent, Some(seen.digest))? {
         Ok(seen) => seen,

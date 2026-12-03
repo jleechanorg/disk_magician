@@ -388,11 +388,10 @@ fn staged_godot_cache_is_restored_after_interrupted_apply() {
     let (root, device) = diskm_shadow::home_godot_cache::root(&fx.home).unwrap();
     let mut run = diskm_shadow::scratch_expired::Run::new(&root, device, i64::MAX);
     run.clean = true;
-    run.home_godot_cache = true;
-    run.home_cache_candidates = vec![diskm_shadow::home_godot_cache::Candidate {
+    run.home_cache_candidates = Some(vec![diskm_shadow::home_godot_cache::Candidate {
         path: cache.clone(),
         source_head: head,
-    }];
+    }]);
     run.deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     run.log = fx.state.join("deletions.log");
     run.holds = fx.state.join("evidence-holds.json");
