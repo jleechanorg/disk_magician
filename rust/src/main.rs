@@ -33,6 +33,7 @@ const USAGE: &str = "diskm — Disk Magician migration candidate; inventory outp
   diskm state-commit --repo DIR [--state-dir DIR] [--publish] [--max-commits N]
   diskm evidence-holds refresh [--state-dir DIR] [--query Q]
   diskm scratch-sweep [--root scratch|system-tmp] [--expired] [--clean] [--min-hours N] [--deadline-ms N] [--max-candidates N] [--path PATH ...]
+  diskm home-godot-cache [--clean] [--min-hours N] [--deadline-ms N]
   diskm scratch-manifest (--before-epoch SECONDS | --older-than Nh) (--path PATH | --paths-from FILE) [--root scratch|system-tmp]
   diskm scratch-qualify (--before-epoch SECONDS | --older-than Nh) (--path PATH | --paths-from FILE) [--root scratch|system-tmp] [--jobs N] [--deadline-ms N] [--max-entries N]
   diskm scratch-target-apply --manifest FILE --manifest-sha256 SHA --resume-state FILE --target-used-bytes N [--path REL ... | --all | --ack-restored REL | --restore-staged REL]
@@ -78,6 +79,7 @@ enum Operation {
         host_temp: bool,
     },
     ScratchSweep(scratch_sweep::Options),
+    HomeGodotCache(scratch_sweep::Options),
     StatePublish(state_publish::Options),
     StateCommit(state_commit::Options),
     EvidenceHoldsRefresh {
@@ -148,6 +150,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> 
         "evidence-holds" => return parse_evidence_holds(args),
         "scratch-manifest" => return parse_scratch_nomination(args, false),
         "scratch-sweep" => return parse_scratch_sweep(args),
+        "home-godot-cache" => return parse_home_godot_cache(args),
         "scratch-qualify" => return parse_scratch_nomination(args, true),
         "scratch-target-apply" => return parse_scratch_target_apply(args),
         "status" | "scan" | "history" | "preview" => {}
@@ -183,7 +186,9 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> 
                     Some("ledger") => "ledger",
                     Some("all") => "all",
                     _ => {
-                        return Err("--scope must be scratch, tmp, worktrees, ledger, or all".into())
+                        return Err(
+                            "--scope must be scratch, tmp, worktrees, ledger, or all".into()
+                        );
                     }
                 };
             }
@@ -322,6 +327,28 @@ fn parse_scratch_sweep(mut args: impl Iterator<Item = OsString>) -> Result<Opera
     Ok(Operation::ScratchSweep(options))
 }
 
+fn parse_home_godot_cache(args: impl Iterator<Item = OsString>) -> Result<Operation, String> {
+    let mut args = args;
+    let mut options = scratch_sweep::Options {
+        expired: true,
+        home_godot_cache: true,
+        deadline: time_windows::EXPIRED_SWEEP_DEADLINE,
+        ..Default::default()
+    };
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--help" | "-h") => return Ok(Operation::Help),
+            Some("--clean") => options.clean = true,
+            Some("--min-hours") => options.min_hours = positive(&mut args, "--min-hours")?,
+            Some("--deadline-ms") => {
+                options.deadline = Duration::from_millis(positive(&mut args, "--deadline-ms")?)
+            }
+            _ => return Err(format!("unexpected home-godot-cache argument {arg:?}")),
+        }
+    }
+    Ok(Operation::HomeGodotCache(options))
+}
+
 fn parse_state_publish(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> {
     let mut repo = None;
     let mut remote = None;
@@ -457,7 +484,7 @@ fn parse_snapshot(mut args: impl Iterator<Item = OsString>) -> Result<Operation,
             _ => {
                 return Err(
                     "snapshot accepts --path PATH, --output FILE and --state-dir DIR".into(),
-                )
+                );
             }
         }
     }
@@ -756,7 +783,7 @@ fn run(operation: Operation) -> io::Result<u8> {
                 return Ok(code);
             }
         }
-        Operation::ScratchSweep(options) => {
+        Operation::HomeGodotCache(options) | Operation::ScratchSweep(options) => {
             let (report, complete) = match scratch_sweep::run(&options) {
                 Err(error) if options.expired && error.kind() == io::ErrorKind::InvalidInput => {
                     eprintln!("diskm: {error}");

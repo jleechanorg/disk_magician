@@ -23,6 +23,7 @@ pub mod evidence_holds;
 pub mod expired_report;
 pub mod frontier;
 pub mod history;
+pub mod home_godot_cache;
 pub mod job_receipt;
 pub mod preview;
 pub mod preview_scopes;

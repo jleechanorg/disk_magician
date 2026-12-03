@@ -278,6 +278,8 @@ pub struct Run {
     pub hooks: Hooks,
     pub system_tmp: bool,
     pub owner_uid: Option<u32>,
+    pub home_godot_cache: bool,
+    pub home_cache_candidates: Vec<crate::home_godot_cache::Candidate>,
 }
 
 impl Run {
@@ -294,7 +296,34 @@ impl Run {
             hooks: Hooks::default(),
             system_tmp: false,
             owner_uid: None,
+            home_godot_cache: false,
+            home_cache_candidates: Vec::new(),
         }
+    }
+
+    fn validate_home(&self, original: &Path, observed: &Path) -> Result<(), &'static str> {
+        if !self.home_godot_cache {
+            return Ok(());
+        }
+        let relative = original
+            .strip_prefix(&self.root)
+            .map_err(|_| "kept:outside-wyrm-root")?;
+        if !home_original_valid(self, relative) {
+            return Err("kept:home-cache-parent-identity");
+        }
+        let candidate = self
+            .home_cache_candidates
+            .iter()
+            .find(|c| c.path == original)
+            .ok_or("kept:unreviewed-home-cache")?;
+        crate::home_godot_cache::validate(
+            candidate,
+            &self.root,
+            self.device,
+            observed,
+            self.deadline,
+        )
+        .map(|_| ())
     }
 }
 
@@ -360,6 +389,16 @@ fn tmp_keep(path: &Path, owner: u32, dev: u64) -> io::Result<bool> {
 /// `runs/<date>/<repo>/<run>` descends to run level. Registered containers
 /// descend to their configured child candidates.
 fn candidates(run: &Run) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    if run.home_godot_cache {
+        return Ok((
+            run.home_cache_candidates
+                .iter()
+                .filter(|c| crate::home_godot_cache::present(c, &run.root))
+                .map(|c| c.path.clone())
+                .collect(),
+            Vec::new(),
+        ));
+    }
     let mut acc = Vec::new();
     let mut incomplete_containers = Vec::new();
     let home = std::env::var_os("HOME")
@@ -598,6 +637,12 @@ fn judge(
     path: PathBuf,
     obs: Observation,
 ) -> io::Result<()> {
+    if run.home_godot_cache {
+        if let Err(reason) = run.validate_home(&path, &path) {
+            plan.kept.push((path, reason.into()));
+            return Ok(());
+        }
+    }
     if existing(&path)?.is_none() {
         plan.kept.push((path, "deferred:vanished".into()));
         return Ok(());
@@ -632,6 +677,7 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
         if run.paths.iter().any(|path| {
             !found.contains(path)
                 || (!run.system_tmp
+                    && !run.home_godot_cache
                     && (!path.is_dir()
                         || crate::preview::check_path(&run.root, path, run.device).is_some()))
         }) {
@@ -836,6 +882,11 @@ fn staged_ok(run: &Run, item: &Path, intent: &Intent) -> io::Result<Verdict> {
     use Verdict::Fail;
     let short = |r: &str| r.split_once(':').map_or(r, |(_, s)| s).to_owned();
     let original = run.root.join(&intent.original);
+    if run.home_godot_cache {
+        if let Err(reason) = run.validate_home(&original, item) {
+            return Ok(Fail(short(reason)));
+        }
+    }
     let info = fs::symlink_metadata(item)?;
     let seen = observe(item, run.device, run.deadline, run.cutoff);
     let staged = i64::from(intent.state == "staged"); // a staged file's ctime is its rename
@@ -932,6 +983,11 @@ fn finish(run: &Run, s: &Path, ip: &Path, i: &mut Intent, r: &mut Report) -> io:
 /// Put the staged item back; if its name is taken keep stage and intent.
 fn restore(run: &Run, s: &Path, ip: &Path, i: &Intent, c: &str, r: &mut Report) -> io::Result<()> {
     let original = run.root.join(&i.original);
+    if !home_original_valid(run, &i.original) {
+        r.deferred
+            .push((original, "deferred:unreviewed-home-cache-stage".into()));
+        return Ok(());
+    }
     crashed(run, "restore")?;
     if i.state == "deleting" {
         // What a refused deletion already removed still needs its audit row.
@@ -953,6 +1009,26 @@ fn restore(run: &Run, s: &Path, ip: &Path, i: &Intent, c: &str, r: &mut Report) 
     Ok(())
 }
 
+fn home_original_valid(run: &Run, relative: &Path) -> bool {
+    if !run.home_godot_cache {
+        return true;
+    }
+    let original = run.root.join(relative);
+    let Some(candidate) = run
+        .home_cache_candidates
+        .iter()
+        .find(|c| c.path == original)
+    else {
+        return false;
+    };
+    let Some(parent) = candidate.path.parent() else {
+        return false;
+    };
+    fs::symlink_metadata(parent)
+        .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid(run) && meta.dev() == run.device)
+        && fs::canonicalize(parent).ok().as_deref() == Some(parent)
+}
+
 /// A unit renamed into its stage, awaiting the staged-tree check.
 struct Staged {
     stage: PathBuf,
@@ -966,6 +1042,12 @@ fn stage_unit(
     path: &Path,
     report: &mut Report,
 ) -> io::Result<Option<Staged>> {
+    if run.home_godot_cache {
+        if let Err(reason) = run.validate_home(path, path) {
+            report.deferred.push((path.to_path_buf(), reason.into()));
+            return Ok(None);
+        }
+    }
     if existing(path)?.is_none() {
         report
             .deferred
@@ -1058,7 +1140,11 @@ fn stage_unit(
 
 fn safe_stages(run: &Run, create: bool) -> io::Result<Option<PathBuf>> {
     let s = run.system_tmp.then(|| format!("{STAGES}-{}", uid(run)));
-    let dir = run.root.join(s.as_deref().unwrap_or(STAGES));
+    let dir = run.root.join(if run.home_godot_cache {
+        ".diskm-home-godot-expired"
+    } else {
+        s.as_deref().unwrap_or(STAGES)
+    });
     if create {
         let _ = fs::DirBuilder::new().mode(0o700).create(&dir);
     }
@@ -1112,6 +1198,13 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
             return Err(io::Error::other("unsafe original path"));
         }
         let present = existing(&item)?.is_some();
+        if run.home_godot_cache && !home_original_valid(run, &intent.original) {
+            report.deferred.push((
+                run.root.join(&intent.original),
+                "deferred:unreviewed-home-cache-stage".into(),
+            ));
+            continue;
+        }
         let cause = if present && intent.state == "deleting" {
             match staged_ok(run, &item, &intent)? {
                 Verdict::Pass(_) => None,
@@ -1152,7 +1245,7 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
             *report.kept.entry(reason.clone()).or_default() += 1;
         }
     }
-    if run.paths.is_empty() {
+    if run.paths.is_empty() || run.home_godot_cache {
         recover(run, &mut report)?;
     }
     if !run.clean {
@@ -1176,7 +1269,9 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
                 restore(run, s, p, &u.intent, "deadline", &mut report)?;
             }
             Verdict::Pass(repos) => {
-                best_effort_push(&repos, &u.intent.original, run.deadline);
+                if !run.home_godot_cache {
+                    best_effort_push(&repos, &u.intent.original, run.deadline);
+                }
                 finish(run, s, p, &mut u.intent, &mut report)?;
             }
             Verdict::Fail(c) => restore(run, s, p, &u.intent, &c, &mut report)?,
@@ -1203,9 +1298,18 @@ pub fn run(
     *precondition =
         json!({"root":root,"min_hours":options.min_hours,"expired":true,"paths":options.paths});
     let cutoff = crate::preview::current_cutoff(options.min_hours)? * 1_000_000_000;
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
     let run = Run {
         clean: options.clean,
         system_tmp: options.system_tmp,
+        home_godot_cache: options.home_godot_cache,
+        home_cache_candidates: if options.home_godot_cache {
+            crate::home_godot_cache::candidates(&home, root)?
+        } else {
+            Vec::new()
+        },
         paths: options.paths.clone(),
         deadline,
         log: crate::scratch_target::deletion_log_path()?,
@@ -1213,9 +1317,16 @@ pub fn run(
         ..Run::new(root, device, cutoff)
     };
     let u = crate::scratch_target::measure_usage;
-    let before = options.clean.then(|| u(root, device)).transpose()?;
+    let measure = || {
+        if options.home_godot_cache {
+            crate::status::read_capacity(root).map(|c| c.used_bytes)
+        } else {
+            u(root, device)
+        }
+    };
+    let before = options.clean.then(measure).transpose()?;
     let report = sweep(&run)?;
-    let after = options.clean.then(|| u(root, device)).transpose()?;
+    let after = options.clean.then(measure).transpose()?;
     let freed = before
         .zip(after)
         .map(|(b, a)| i128::from(b) - i128::from(a));

@@ -88,7 +88,7 @@ pub fn status(root: &Path, legacy_state_dir: Option<&Path>) -> io::Result<Status
     })
 }
 
-fn read_capacity(root: &Path) -> io::Result<CapacityReport> {
+pub(crate) fn read_capacity(root: &Path) -> io::Result<CapacityReport> {
     let output = Command::new("df")
         .env("LC_ALL", "C")
         .env("LANG", "C")

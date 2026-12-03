@@ -350,8 +350,8 @@ fn staged_godot_cache_is_restored_after_interrupted_apply() {
         diskm_shadow::scratch_expired::apply(&run, &diskm_shadow::scratch_expired::Plan::default())
             .unwrap();
     assert!(cache.exists());
-    assert!(report
-        .deferred
-        .iter()
-        .any(|(path, _)| path == &cache), "cache wasn't reported as restored");
+    assert!(
+        report.deferred.iter().any(|(path, _)| path == &cache),
+        "cache wasn't reported as restored"
+    );
 }
