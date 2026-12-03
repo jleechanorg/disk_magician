@@ -1089,16 +1089,6 @@ fn stage_unit(
     path: &Path,
     report: &mut Report,
 ) -> io::Result<Option<Staged>> {
-    if let Err(reason) = run.validate_home(path, path) {
-        report.deferred.push((path.to_path_buf(), reason.into()));
-        return Ok(None);
-    }
-    if existing(path)?.is_none() {
-        report
-            .deferred
-            .push((path.to_path_buf(), "deferred:vanished".into()));
-        return Ok(None);
-    }
     let seen = observe(path, run.device, run.deadline, run.cutoff);
     let holds = read_holds(&run.holds)?;
     let stale = seen.complete && plan.metadata.get(path) == Some(&seen.digest);
@@ -1118,6 +1108,10 @@ fn stage_unit(
         },
     } {
         report.deferred.push((path.to_path_buf(), why));
+        return Ok(None);
+    }
+    if let Err(reason) = run.validate_home(path, path) {
+        report.deferred.push((path.to_path_buf(), reason.into()));
         return Ok(None);
     }
     let Some(info) = existing(path)? else {
@@ -1155,8 +1149,11 @@ fn stage_unit(
     };
     write_intent(&intent_path, &intent)?;
     let item = stage.join("item");
-    let ok =
-        info.is_dir() || fs::symlink_metadata(path).is_ok_and(|m| sig(path, &m) == seen.digest);
+    let unheld = run.home_cache_candidates.is_none()
+        || protection(run, &read_holds(&run.holds)?, path, true)?.is_none();
+    let ok = unheld
+        && (info.is_dir()
+            || fs::symlink_metadata(path).is_ok_and(|m| sig(path, &m) == seen.digest));
     let moved = ok.then(|| fs::rename(path, &item));
     if let Err(error) = moved.unwrap_or(Err(io::ErrorKind::Other.into())) {
         let _ = fs::remove_file(&intent_path).and(fs::remove_dir(&stage));
