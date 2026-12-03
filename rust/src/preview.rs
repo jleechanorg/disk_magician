@@ -233,6 +233,22 @@ pub(crate) fn managed_file_verdict(
     device: u64,
     cutoff: i64,
 ) -> &'static str {
+    managed_file_verdict_until(
+        root,
+        path,
+        device,
+        cutoff,
+        Instant::now() + crate::time_windows::OPEN_FILE_PROBE_TIMEOUT,
+    )
+}
+
+pub(crate) fn managed_file_verdict_until(
+    root: &Path,
+    path: &Path,
+    device: u64,
+    cutoff: i64,
+    deadline: Instant,
+) -> &'static str {
     let Ok(relative) = path.strip_prefix(root) else {
         return "kept:outside-scratch";
     };
@@ -253,7 +269,10 @@ pub(crate) fn managed_file_verdict(
         Ok(false) => return "kept:unsafe-staging-root",
         Err(_) => return "deferred:staging-root",
     }
-    match scratch_file_transaction::open_file_processes(path) {
+    if Instant::now() >= deadline {
+        return "deferred:open-file-check-deadline";
+    }
+    match scratch_file_transaction::open_file_processes_until(path, deadline) {
         Ok(pids) if pids.is_empty() => {}
         Ok(_) => return "deferred:open-file",
         Err(_) => return "deferred:open-file-check-unavailable",
