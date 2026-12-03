@@ -134,19 +134,23 @@ if [ "$platform" = Linux ]; then
 else
   agent_dir="$home/Library/LaunchAgents"
   mkdir -p "$agent_dir"
-  for job in snapshot scratch-pressure scratch-expired tmp-scratch evidence-holds state-commit; do
+  for job in snapshot scratch-pressure scratch-expired tmp-scratch evidence-holds state-commit home-godot-cache; do
     if [ "$job" = state-commit ] && [ "${DISK_MAGICIAN_DEPLOY_STATE_COMMIT:-0}" != 1 ]; then
       continue
     fi
     label="com.jleechanorg.disk-magician-$job"
     template="$repo/launchd/$label.plist.template"
     [ -f "$template" ] || continue
+    first_cache_install=false
+    if [ "$job" = home-godot-cache ] && [ ! -e "$agent_dir/$label.plist" ]; then first_cache_install=true; fi
     snapshot "$agent_dir/$label.plist"
     touched_jobs+=("$label")
     if launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; then loaded_jobs+=("$label"); fi
     python3 "$repo/scripts/render_template.py" "$template" "$agent_dir/$label.plist" --diskm "$libexec/diskm"
     if [[ " ${loaded_jobs[*]-} " == *" $label "* ]]; then
       launchctl bootout "gui/$(id -u)/$label"
+      launchctl bootstrap "gui/$(id -u)" "$agent_dir/$label.plist"
+    elif [ "$first_cache_install" = true ]; then
       launchctl bootstrap "gui/$(id -u)" "$agent_dir/$label.plist"
     fi
   done
