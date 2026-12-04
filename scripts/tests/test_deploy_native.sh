@@ -100,7 +100,8 @@ grep -Fq "Environment=\"DISK_MAGICIAN_STATE_DIR=$HOME/.disk_magician_state\"" "$
 grep -Fq 'session-prune --clean' "$HOME/.config/systemd/user/diskm-session-prune.service"
 grep -q 'OnBootSec=60s' "$HOME/.config/systemd/user/diskm-session-prune.timer"
 grep -q 'OnUnitActiveSec=60s' "$HOME/.config/systemd/user/diskm-session-prune.timer"
-! grep -q -- 'enable --now' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log"
+grep -Fq -- '--user enable --now diskm-session-prune.timer' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log"
+! grep -qE -- 'enable --now diskm-(scratch|temp)' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log"
 
 mkdir -p "$HOME/.config/disk-magician"
 printf '{}\n' > "$HOME/.config/disk-magician/linux-scratch.json"
@@ -109,6 +110,7 @@ grep -Fq "Environment=DISK_MAGICIAN_CONFIG=$HOME/.config/disk-magician/linux-scr
 grep -Fq "Environment=DISK_MAGICIAN_STATE_DIR=$fake/custom-state" "$HOME/.config/systemd/user/diskm-scratch-expired.service"
 grep -q '"source_sha"' "$fake/custom-state/deployed.json"
 scripts/deploy_native.sh
+test "$(grep -Fc -- '--user enable --now diskm-session-prune.timer' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log")" -eq 1
 
 old_diskm=$(readlink "$HOME/.local/bin/diskm")
 old_metadata=$(cat "$HOME/.disk_magician_state/deployed.json")

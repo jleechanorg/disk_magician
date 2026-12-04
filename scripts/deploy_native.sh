@@ -47,6 +47,9 @@ rollback() {
     fi
   done
   if [ "$platform" = Linux ]; then
+    if [ "${first_session_timer:-false}" = true ]; then
+      systemctl --user disable --now diskm-session-prune.timer >/dev/null 2>&1 || true
+    fi
     systemctl --user daemon-reload || true
     for job in ${loaded_jobs[@]+"${loaded_jobs[@]}"}; do
       systemctl --user start "$job" >/dev/null 2>&1 || true
@@ -115,6 +118,8 @@ if [ "$platform" = Linux ]; then
   else
     linux_config="$home/.config/disk-magician/config.json"
   fi
+  first_session_timer=false
+  if [ ! -e "$unit_dir/diskm-session-prune.timer" ]; then first_session_timer=true; fi
   for unit in diskm-scratch-expired.service diskm-scratch-expired.timer diskm-scratch-reclaim.service diskm-scratch-reclaim.timer diskm-temp-clean.service diskm-temp-clean.timer diskm-session-prune.service diskm-session-prune.timer; do
     template="$repo/systemd/$unit.in"
     [ -f "$template" ] || continue
@@ -129,7 +134,11 @@ if [ "$platform" = Linux ]; then
   done
   systemctl --user daemon-reload
   for timer in diskm-scratch-expired.timer diskm-scratch-reclaim.timer diskm-temp-clean.timer diskm-session-prune.timer; do
-    if [[ " ${loaded_jobs[*]-} " == *" $timer "* ]]; then systemctl --user try-restart "$timer"; fi
+    if [[ " ${loaded_jobs[*]-} " == *" $timer "* ]]; then
+      systemctl --user try-restart "$timer"
+    elif [ "$timer" = diskm-session-prune.timer ] && [ "$first_session_timer" = true ]; then
+      systemctl --user enable --now "$timer"
+    fi
   done
 else
   agent_dir="$home/Library/LaunchAgents"

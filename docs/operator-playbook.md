@@ -122,7 +122,9 @@ underestimated cumulative-reservoir growth):
     unhealthy fleet as the primary finding. Installed is not running.
     - The native jobs are snapshot, scratch-pressure (Linux: scratch-reclaim),
       scratch-expired (Linux: `diskm-scratch-expired.{service,timer}`),
-      tmp-scratch (Linux: temp-clean), state-commit and evidence-holds. Other
+      tmp-scratch (Linux: temp-clean), state-commit, evidence-holds,
+      home-godot-cache (macOS), and session-prune (Linux:
+      `diskm-session-prune.{service,timer}`). Other
       templates in `launchd/` belong to retired jobs and call commands native
       `diskm` does not have; do not install them.
     - macOS: each `launchd/com.jleechanorg.disk-magician-<job>.plist.template`

@@ -79,6 +79,12 @@ fn rejects_min_days_below_90d_floor() {
         &["session-prune", "--state-dir", "relative/state"],
     );
     assert_eq!(rel_state.status.code(), Some(2));
+    let overflow = diskm(
+        &home,
+        &log,
+        &["session-prune", "--deadline-ms", "18446744073709551615"],
+    );
+    assert!(matches!(overflow.status.code(), Some(0 | 2)));
     let _ = fs::remove_dir_all(&home);
 }
 
@@ -306,7 +312,49 @@ fn holds_open_file_and_fails_on_unwritable_audit_or_state_and_marks_unreadable_p
     assert_eq!(state_fail.status.code(), Some(1));
     assert!(victim.exists(), "must not delete when state-dir is invalid");
 
-    // 4. Unreadable subdirectory marks run partial with exit 75
+    // 4. Unwritable existing --state-dir fails before deleting anything
+    let ro_state = home.join("ro-state");
+    fs::create_dir_all(&ro_state).unwrap();
+    fs::set_permissions(&ro_state, fs::Permissions::from_mode(0o500)).unwrap();
+    let ro_fail = diskm(
+        &home,
+        &log,
+        &[
+            "session-prune",
+            "--clean",
+            "--state-dir",
+            ro_state.to_str().unwrap(),
+        ],
+    );
+    fs::set_permissions(&ro_state, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(ro_fail.status.code(), Some(1));
+    assert!(
+        victim.exists(),
+        "must not delete when state-dir is read-only"
+    );
+
+    // 5. Readable-only (0555) directory causes unlinkat EACCES -> exit 75 + unreadable >= 1
+    let ro_dir = home.join(".pi/agent/sessions/ro-child");
+    let ro_file = ro_dir.join("aged.jsonl");
+    write_aged(&ro_file, b"stuck", 100);
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let unlink_fail = diskm(
+        &home,
+        &log,
+        &[
+            "session-prune",
+            "--clean",
+            "--state-dir",
+            state.to_str().unwrap(),
+        ],
+    );
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(unlink_fail.status.code(), Some(75), "{:?}", unlink_fail);
+    let unlink_rep: Value = serde_json::from_slice(&unlink_fail.stdout).unwrap();
+    assert!(unlink_rep["totals"]["unreadable"].as_u64().unwrap() >= 1);
+    assert!(ro_file.exists());
+
+    // 6. Unreadable subdirectory marks run partial with exit 75
     let blocked = home.join(".pi/agent/sessions/blocked");
     fs::create_dir_all(&blocked).unwrap();
     fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
