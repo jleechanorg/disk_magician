@@ -39,7 +39,7 @@ const USAGE: &str = "diskm — Disk Magician migration candidate; inventory outp
   diskm scratch-target-apply --manifest FILE --manifest-sha256 SHA --resume-state FILE --target-used-bytes N [--path REL ... | --all | --ack-restored REL | --restore-staged REL]
   diskm preview [--scope scratch|tmp|worktrees|ledger|all] [--state-dir DIR] [--min-hours N] [--max-candidates N] [--deadline-ms N] [--resume-state FILE] [--recheck PATH ...] [--dry-run]
   diskm worktree-slim [--root DIR ...] [--config FILE] [--exclude DIR ...] [--clean] [--state-dir DIR]
-  diskm worktree-archive [--root DIR ...] [--min-days N] [--push-only] [--clean] [--archive-suffix STR] [--state-dir DIR]
+  diskm worktree-archive [--root DIR ...] [--min-days N | --min-hours N] [--push-only] [--clean] [--archive-suffix STR] [--state-dir DIR]
   diskm session-prune [--clean] [--min-days N] [--deadline-ms N] [--state-dir DIR]
 
 Preview --deadline-ms bounds Scratch discovery at any age. With --resume-state,
