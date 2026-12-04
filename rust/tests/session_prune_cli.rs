@@ -73,6 +73,12 @@ fn rejects_min_days_below_90d_floor() {
         assert_eq!(out.status.code(), Some(2), "expected exit 2 for {bad}");
         assert!(old.exists(), "file must remain untouched on rejected {bad}");
     }
+    let rel_state = diskm(
+        &home,
+        &log,
+        &["session-prune", "--state-dir", "relative/state"],
+    );
+    assert_eq!(rel_state.status.code(), Some(2));
     let _ = fs::remove_dir_all(&home);
 }
 
@@ -102,7 +108,9 @@ fn preview_and_clean_only_remove_unprotected_files_older_than_90d() {
     let memory_file = home.join(".claude/projects/proj-a/memory/feedback.md");
     let memory_md = home.join(".claude/projects/proj-a/MEMORY.md");
     let sqlite_file = home.join(".claude/projects/proj-a/cache.sqlite");
+    let sqlite3_file = home.join(".claude/projects/proj-a/index.sqlite3");
     let db_file = home.join(".hermes/sessions/index.db-wal");
+    let db_journal = home.join(".hermes/sessions/index.db-journal");
     let settings_file = home.join(".claude/projects/proj-a/settings.json");
     let codex_state_db = home.join(".codex/state_5.sqlite");
     let codex_log = home.join(".codex/log/codex.log");
@@ -112,7 +120,9 @@ fn preview_and_clean_only_remove_unprotected_files_older_than_90d() {
         &memory_file,
         &memory_md,
         &sqlite_file,
+        &sqlite3_file,
         &db_file,
+        &db_journal,
         &settings_file,
         &codex_state_db,
         &codex_log,
@@ -171,7 +181,9 @@ fn preview_and_clean_only_remove_unprotected_files_older_than_90d() {
         &memory_file,
         &memory_md,
         &sqlite_file,
+        &sqlite3_file,
         &db_file,
+        &db_journal,
         &settings_file,
         &codex_state_db,
         &codex_log,

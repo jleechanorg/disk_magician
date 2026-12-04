@@ -22,15 +22,6 @@ const STORES: &[&str] = &[
     ".pi/agent/sessions",
 ];
 
-const PROTECTED_EXTS: &[&str] = &[
-    ".sqlite",
-    ".sqlite-wal",
-    ".sqlite-shm",
-    ".db",
-    ".db-wal",
-    ".db-shm",
-];
-
 #[derive(Default, Serialize)]
 struct Counts {
     eligible_files: u64,
@@ -89,7 +80,9 @@ fn is_protected_file(name: &str) -> bool {
         return true;
     }
     let lower = name.to_ascii_lowercase();
-    PROTECTED_EXTS.iter().any(|ext| lower.ends_with(ext))
+    lower
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.starts_with("sqlite") || ext.starts_with("db"))
         || matches!(
             lower.as_str(),
             "settings.json" | "settings.local.json" | ".gitignore"
@@ -130,6 +123,7 @@ fn run(args: &[OsString]) -> io::Result<Value> {
         }
     }
     let started = SystemTime::now();
+    let state = job_receipt::state_dir(state_dir.as_deref())?;
     let cutoff = started
         .checked_sub(Duration::from_secs(u64::from(min_days) * 86_400))
         .ok_or_else(|| io::Error::other("cutoff underflow"))?;
@@ -196,22 +190,20 @@ fn run(args: &[OsString]) -> io::Result<Value> {
         "stores": stores,
         "totals": totals,
     });
-    if let Ok(state) = job_receipt::state_dir(state_dir.as_deref()) {
-        let comp = if timed_out {
-            Completion::Partial("deadline")
-        } else {
-            Completion::Success
-        };
-        let _ = job_receipt::publish_terminal(
-            &state,
-            "session-prune",
-            started,
-            comp,
-            json!({"mode": report["mode"], "min_days": min_days}),
-            report["totals"].clone(),
-            json!({"stores": STORES.len()}),
-        );
-    }
+    let comp = if timed_out {
+        Completion::Partial("deadline")
+    } else {
+        Completion::Success
+    };
+    let _ = job_receipt::publish_terminal(
+        &state,
+        "session-prune",
+        started,
+        comp,
+        json!({"mode": report["mode"], "min_days": min_days}),
+        report["totals"].clone(),
+        json!({"stores": STORES.len()}),
+    );
     Ok(report)
 }
 
