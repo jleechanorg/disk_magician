@@ -94,13 +94,21 @@ fn preview_and_clean_only_remove_unprotected_files_older_than_90d() {
     let log = home.join("deletions.log");
     let state = home.join("state");
 
-    // Eligible (>90d regular files)
+    // Eligible (>90d regular files across all 6 stores)
     let codex_old = home.join(".codex/sessions/2026/01/rollout-old.jsonl");
+    let codex_arch_old = home.join(".codex/sessions_archive/2026/01/arch-old.jsonl");
     let claude_old = home.join(".claude/projects/proj-a/subagents/old.jsonl");
     let brain_old = home.join(".gemini/antigravity-cli/brain/conv-1/steps/old.txt");
     let hermes_old = home.join(".hermes/sessions/old.jsonl");
     let pi_old = home.join(".pi/agent/sessions/old.jsonl");
-    for p in [&codex_old, &claude_old, &brain_old, &hermes_old, &pi_old] {
+    for p in [
+        &codex_old,
+        &codex_arch_old,
+        &claude_old,
+        &brain_old,
+        &hermes_old,
+        &pi_old,
+    ] {
         write_aged(p, &[b'x'; 8192], 95);
     }
 
@@ -154,12 +162,12 @@ fn preview_and_clean_only_remove_unprotected_files_older_than_90d() {
     let prev: Value = serde_json::from_slice(&prev_out.stdout).unwrap();
     assert_eq!(prev["mode"], "preview");
     assert_eq!(prev["min_days"], 90);
-    assert_eq!(prev["totals"]["eligible_files"], 5);
+    assert_eq!(prev["totals"]["eligible_files"], 6);
     assert_eq!(prev["totals"]["removed_files"], 0);
     assert!(codex_old.exists());
     assert!(!log.exists());
 
-    // Clean removes only the 5 eligible >90d files and prunes now-empty child dirs
+    // Clean removes only the 6 eligible >90d files and prunes now-empty child dirs
     let clean_out = diskm(
         &home,
         &log,
@@ -173,11 +181,18 @@ fn preview_and_clean_only_remove_unprotected_files_older_than_90d() {
     assert!(clean_out.status.success(), "{:?}", clean_out);
     let clean: Value = serde_json::from_slice(&clean_out.stdout).unwrap();
     assert_eq!(clean["mode"], "clean");
-    assert_eq!(clean["totals"]["removed_files"], 5);
+    assert_eq!(clean["totals"]["removed_files"], 6);
     assert!(clean["totals"]["freed_bytes"].as_u64().unwrap() > 0);
     assert!(clean["totals"]["protected_skipped"].as_u64().unwrap() >= 8);
 
-    for p in [&codex_old, &claude_old, &brain_old, &hermes_old, &pi_old] {
+    for p in [
+        &codex_old,
+        &codex_arch_old,
+        &claude_old,
+        &brain_old,
+        &hermes_old,
+        &pi_old,
+    ] {
         assert!(!p.exists(), "expected {} to be deleted", p.display());
     }
     assert!(!home.join(".claude/projects/proj-a/subagents").exists());
@@ -286,8 +301,17 @@ fn holds_open_file_and_fails_on_unwritable_audit_or_state_and_marks_unreadable_p
     assert!(out.status.success(), "{:?}", out);
     let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(rep["totals"]["removed_files"], 1);
-    assert!(open_old.exists(), "open >90d file must be held");
+    assert!(
+        open_old.exists(),
+        "open >90d file must be held and restored"
+    );
     assert!(!closed_old.exists(), "closed >90d sibling must be removed");
+    let leftovers: Vec<_> = fs::read_dir(home.join(".codex/sessions"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".diskm-prune."))
+        .collect();
+    assert!(leftovers.is_empty(), "no staged leftovers after restore");
     drop(_held);
 
     // 2. Unwritable deletion log (directory path) fails before deleting anything

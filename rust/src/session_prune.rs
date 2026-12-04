@@ -79,9 +79,10 @@ fn bad(m: &str) -> io::Error {
 
 fn protected(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
-    name == "MEMORY.md"
+    low == "memory.md"
         || low.contains(".sqlite")
         || low.contains(".db")
+        || low.starts_with(".diskm-prune.")
         || matches!(
             low.as_str(),
             "settings.json" | "settings.local.json" | ".gitignore"
@@ -245,6 +246,10 @@ fn run(args: &[OsString]) -> io::Result<Value> {
                     }
                     if !ctx.timed_out {
                         for d in dirs {
+                            if Instant::now() >= ctx.deadline {
+                                ctx.timed_out = true;
+                                break;
+                            }
                             if let Err(e) = rmdir_verified(&root_fd, &d, &ctx) {
                                 if !matches!(
                                     e.kind(),
@@ -373,39 +378,104 @@ fn stat_matches(
         && mtime < ctx.cutoff)
 }
 
-fn unlink_verified(
-    root_fd: &File,
-    rel: &Path,
-    expected_ino: u64,
-    ctx: &mut Ctx,
-) -> io::Result<bool> {
-    let (parent_opt, leaf) = open_verified_parent(root_fd, rel, ctx)?;
-    let pfd = parent_opt
+struct Staged {
+    parent: Option<File>,
+    leaf: CString,
+    stage: CString,
+    orig_path: PathBuf,
+    stage_path: PathBuf,
+    bytes: u64,
+}
+
+fn restore_staged(s: &Staged, root_fd: &File, c: &mut Counts) {
+    let pfd = s
+        .parent
         .as_ref()
         .map_or(root_fd.as_raw_fd(), AsRawFd::as_raw_fd);
-    if !stat_matches(pfd, &leaf, expected_ino, ctx)? {
-        return Ok(false);
+    if let Err(err) = rename_exclusive(pfd, &s.stage, pfd, &s.leaf) {
+        eprintln!(
+            "diskm session-prune: restore failed ({err}); stranded {} (original {})",
+            s.stage_path.display(),
+            s.orig_path.display()
+        );
+        c.unreadable += 1;
     }
-    ctx.nonce += 1;
-    let stage = CString::new(format!(".diskm-prune.{}.{}", std::process::id(), ctx.nonce))
-        .map_err(|_| bad("stage name"))?;
-    match rename_exclusive(pfd, &leaf, pfd, &stage) {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
-    }
-    if !stat_matches(pfd, &stage, expected_ino, ctx)? {
-        let _ = rename_exclusive(pfd, &stage, pfd, &leaf);
-        return Ok(false);
-    }
-    if unsafe { libc::unlinkat(pfd, stage.as_ptr(), 0) } != 0 {
-        let err = io::Error::last_os_error();
-        if err.kind() != ErrorKind::NotFound {
-            let _ = rename_exclusive(pfd, &stage, pfd, &leaf);
-            return Err(err);
+}
+
+fn stage_verified(
+    root_fd: &File,
+    root: &Path,
+    rel: &Path,
+    bytes: u64,
+    expected_ino: u64,
+    ctx: &mut Ctx,
+    c: &mut Counts,
+) -> Option<Staged> {
+    let (parent, leaf) = match open_verified_parent(root_fd, rel, ctx) {
+        Ok(v) => v,
+        Err(e) if e.kind() == ErrorKind::NotFound => return None,
+        Err(_) => {
+            c.unreadable += 1;
+            return None;
+        }
+    };
+    let pfd = parent
+        .as_ref()
+        .map_or(root_fd.as_raw_fd(), AsRawFd::as_raw_fd);
+    match stat_matches(pfd, &leaf, expected_ino, ctx) {
+        Ok(true) => {}
+        Ok(false) => {
+            c.protected_skipped += 1;
+            return None;
+        }
+        Err(_) => {
+            c.unreadable += 1;
+            return None;
         }
     }
-    Ok(true)
+    ctx.nonce += 1;
+    let stage_str = format!(".diskm-prune.{}.{}", std::process::id(), ctx.nonce);
+    let Ok(stage) = CString::new(stage_str.as_str()) else {
+        c.unreadable += 1;
+        return None;
+    };
+    match rename_exclusive(pfd, &leaf, pfd, &stage) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return None,
+        Err(_) => {
+            c.unreadable += 1;
+            return None;
+        }
+    }
+    let orig_path = root.join(rel);
+    let stage_path = orig_path
+        .parent()
+        .map_or_else(|| root.join(&stage_str), |p| p.join(&stage_str));
+    let staged = Staged {
+        parent,
+        leaf,
+        stage,
+        orig_path,
+        stage_path,
+        bytes,
+    };
+    let sfd = staged
+        .parent
+        .as_ref()
+        .map_or(root_fd.as_raw_fd(), AsRawFd::as_raw_fd);
+    match stat_matches(sfd, &staged.stage, expected_ino, ctx) {
+        Ok(true) => Some(staged),
+        Ok(false) => {
+            restore_staged(&staged, root_fd, c);
+            c.protected_skipped += 1;
+            None
+        }
+        Err(_) => {
+            restore_staged(&staged, root_fd, c);
+            c.unreadable += 1;
+            None
+        }
+    }
 }
 
 fn rmdir_verified(root_fd: &File, rel: &Path, ctx: &Ctx) -> io::Result<()> {
@@ -445,34 +515,71 @@ fn remove_closed(
     c: &mut Counts,
 ) {
     for chunk in cands.chunks(64) {
-        let fulls: Vec<PathBuf> = chunk.iter().map(|(rel, _, _)| root.join(rel)).collect();
-        let refs: Vec<&Path> = fulls.iter().map(PathBuf::as_path).collect();
+        if Instant::now() >= ctx.deadline {
+            ctx.timed_out = true;
+            return;
+        }
+        let mut staged = Vec::new();
+        for (rel, bytes, ino) in chunk {
+            if Instant::now() >= ctx.deadline {
+                ctx.timed_out = true;
+                break;
+            }
+            if let Some(item) = stage_verified(root_fd, root, rel, *bytes, *ino, ctx, c) {
+                staged.push(item);
+            }
+        }
+        if staged.is_empty() {
+            if ctx.timed_out {
+                return;
+            }
+            continue;
+        }
+        let refs: Vec<&Path> = staged
+            .iter()
+            .flat_map(|s| [s.stage_path.as_path(), s.orig_path.as_path()])
+            .collect();
         let Some(any_open) = probe_open(&refs, ctx, c) else {
+            for s in &staged {
+                restore_staged(s, root_fd, c);
+            }
             if ctx.timed_out {
                 return;
             }
             continue;
         };
-        for ((rel, bytes, ino), full) in chunk.iter().zip(fulls.iter()) {
+        for s in &staged {
             if any_open {
-                match probe_open(&[full.as_path()], ctx, c) {
+                match probe_open(&[s.stage_path.as_path(), s.orig_path.as_path()], ctx, c) {
                     Some(false) => {}
                     Some(true) => {
+                        restore_staged(s, root_fd, c);
                         c.protected_skipped += 1;
                         continue;
                     }
-                    None if ctx.timed_out => return,
-                    None => continue,
+                    None => {
+                        restore_staged(s, root_fd, c);
+                        continue;
+                    }
                 }
             }
-            match unlink_verified(root_fd, rel, *ino, ctx) {
-                Ok(true) => {
-                    c.removed_files += 1;
-                    c.freed_bytes += *bytes;
+            let pfd = s
+                .parent
+                .as_ref()
+                .map_or(root_fd.as_raw_fd(), AsRawFd::as_raw_fd);
+            if unsafe { libc::unlinkat(pfd, s.stage.as_ptr(), 0) } == 0 {
+                c.removed_files += 1;
+                c.freed_bytes += s.bytes;
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() != ErrorKind::NotFound {
+                    restore_staged(s, root_fd, c);
+                    c.unreadable += 1;
                 }
-                Ok(false) => c.protected_skipped += 1,
-                Err(_) => c.unreadable += 1,
             }
+        }
+        if ctx.timed_out {
+            return;
         }
     }
 }
@@ -557,7 +664,7 @@ fn walk(
             continue;
         }
         if meta.is_dir() {
-            if name_str == "memory" {
+            if name_str.eq_ignore_ascii_case("memory") {
                 c.protected_skipped += 1;
             } else {
                 walk(root_fd, root, &child_rel, ctx, c, cands, dirs);
