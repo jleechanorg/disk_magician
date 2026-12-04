@@ -4,7 +4,7 @@ use crate::job_receipt::{self, Completion};
 use crate::scratch_file_transaction::run_capture;
 use crate::scratch_lease::{legacy_lease, live_cwd_in, LegacyLease};
 use crate::scratch_target::{deletion_log_path, flush_audit};
-use crate::time_windows::{GIT_REMOTE_PROBE_TIMEOUT, WORKTREE_FLOOR_DAYS};
+use crate::time_windows::{CONTENT_FLOOR_HOURS, GIT_REMOTE_PROBE_TIMEOUT, WORKTREE_FLOOR_DAYS};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -42,7 +42,7 @@ fn bad(m: &str) -> io::Error {
 fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
     let deadline = Instant::now() + crate::time_windows::EXPIRED_SWEEP_DEADLINE;
     let (mut roots, mut excl, mut clean, mut push) = (Vec::new(), Vec::new(), false, false);
-    let (mut cfg, mut state_dir, mut sfx, mut days) = (None, None, None, WORKTREE_FLOOR_DAYS);
+    let (mut cfg, mut state_dir, mut sfx, mut floor) = (None, None, None, None::<(bool, u32)>);
     let mut it = args.iter();
     let val = |it: &mut std::slice::Iter<'_, OsString>, f: &str| -> io::Result<String> {
         it.next()
@@ -60,12 +60,18 @@ fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
             "--config" if cmd == "worktree-slim" => cfg = Some(PathBuf::from(val(&mut it, s)?)),
             "--exclude" if cmd == "worktree-slim" => excl.push(norm_rel(&val(&mut it, s)?)?),
             "--push-only" if cmd == "worktree-archive" => push = true,
-            "--min-days" if cmd == "worktree-archive" => {
-                days = val(&mut it, s)?
-                    .parse()
+            "--min-days" | "--min-hours" if cmd == "worktree-archive" => {
+                let hours = s == "--min-hours";
+                if floor.is_some_and(|(previous_hours, _)| previous_hours != hours) {
+                    return Err(bad("--min-days conflicts with --min-hours"));
+                }
+                let min = if hours { CONTENT_FLOOR_HOURS } else { 1 };
+                let age = val(&mut it, s)?
+                    .parse::<u32>()
                     .ok()
-                    .filter(|n| *n > 0)
-                    .ok_or_else(|| bad("bad --min-days"))?
+                    .filter(|n| *n >= min)
+                    .ok_or_else(|| bad("bad worktree age floor"))?;
+                floor = Some((hours, age));
             }
             "--archive-suffix" if cmd == "worktree-archive" => {
                 let v = val(&mut it, s)?;
@@ -102,7 +108,9 @@ fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
         json!({"clean": clean, "count": rows.len(), "worktrees": rows})
     } else {
         let app = std::env::var_os("WORKTREE_APPROVED").as_deref() == Some(OsStr::new("1"));
-        let cut = SystemTime::now() - Duration::from_secs(u64::from(days) * 86_400);
+        let (hours, age) = floor.unwrap_or((false, WORKTREE_FLOOR_DAYS));
+        let seconds = u64::from(age) * if hours { 3_600 } else { 86_400 };
+        let cut = SystemTime::now() - Duration::from_secs(seconds);
         let holds = job_receipt::read_json_if_exists::<BTreeMap<PathBuf, String>>(
             &state.join("evidence-holds.json"),
             16 << 20,
@@ -116,7 +124,7 @@ fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
             })
             .collect();
         let m = ["dry_run", "push_only", "clean"][mode];
-        json!({"mode": m, "min_days": days, "worktrees": rows})
+        json!({"mode": m, (if hours { "min_hours" } else { "min_days" }): age, "worktrees": rows})
     };
     let timed_out = Instant::now() >= deadline;
     report["timed_out"] = json!(timed_out);
@@ -170,17 +178,14 @@ fn discover(roots: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
         }
         Ok(())
     }
-    let defs = if roots.is_empty() {
-        vec![PathBuf::from(
-            std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME unavailable"))?,
-        )
-        .join(".worktrees")]
-    } else {
-        roots.to_vec()
-    };
     let mut out = Vec::new();
-    for r in &defs {
-        walk(r, &mut out)?;
+    if roots.is_empty() {
+        let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME unavailable"))?;
+        walk(&PathBuf::from(home).join(".worktrees"), &mut out)?;
+    } else {
+        for root in roots {
+            walk(root, &mut out)?;
+        }
     }
     out.sort();
     out.dedup();
@@ -188,13 +193,12 @@ fn discover(roots: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
 }
 
 fn git_out(d: &Path, a: &[&str], deadline: Instant) -> Option<String> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
+    let timeout = GIT_REMOTE_PROBE_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
+    if timeout.is_zero() {
         return None;
     }
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(d).args(a);
-    let (st, out, _) = run_capture(&mut cmd, None, GIT_REMOTE_PROBE_TIMEOUT.min(remaining)).ok()?;
+    let (st, out, _) = run_capture(cmd.arg("-C").arg(d).args(a), None, timeout).ok()?;
     st.success()
         .then(|| String::from_utf8_lossy(&out).into_owned())
 }

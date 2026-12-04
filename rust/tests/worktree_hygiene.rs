@@ -73,7 +73,11 @@ fn add_worktree(repo: &Path, wt: &Path, branch: &str) {
 }
 
 fn age_files(dir: &Path, days: u64) {
-    let cutoff = SystemTime::now() - Duration::from_secs(days * 86_400);
+    age_files_ago(dir, Duration::from_secs(days * 86_400));
+}
+
+fn age_files_ago(dir: &Path, age: Duration) {
+    let cutoff = SystemTime::now() - age;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
         for entry in fs::read_dir(&cur).unwrap() {
@@ -95,6 +99,116 @@ fn age_files(dir: &Path, days: u64) {
             }
         }
     }
+}
+
+#[test]
+fn archive_supports_the_twelve_hour_content_floor() {
+    let root = temp_root("archive-hours");
+    let wt_root = root.0.join("worktrees");
+    let state = root.0.join("state");
+    let deletion_log = root.0.join("deletions.log");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (origin, repo) = init_origin_and_repo(&root.0, "archive-hours");
+    let wt_old = wt_root.join("archive-hours/wt-old");
+    add_worktree(&repo, &wt_old, "b-old");
+    age_files_ago(&wt_old, Duration::from_secs(13 * 3600));
+    let old_sha = git(&wt_old, &["rev-parse", "HEAD"]).trim().to_owned();
+    let wt_recent = wt_root.join("archive-hours/wt-recent");
+    add_worktree(&repo, &wt_recent, "b-recent");
+    age_files_ago(&wt_recent, Duration::from_secs(11 * 3600));
+
+    let dry = run_diskm(
+        &[
+            "worktree-archive",
+            "--root",
+            wt_root.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--min-hours",
+            "12",
+        ],
+        &[("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap())],
+        None,
+    );
+    assert_eq!(dry["min_hours"], 12);
+    assert!(dry.get("min_days").is_none());
+    assert_eq!(find_wt(&dry, &wt_old)["status"], "candidate");
+    assert_eq!(find_wt(&dry, &wt_recent)["reason"], "too_recent");
+
+    let days = run_diskm(
+        &[
+            "worktree-archive",
+            "--root",
+            wt_root.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--min-days",
+            "1",
+        ],
+        &[("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap())],
+        None,
+    );
+    assert_eq!(days["min_days"], 1);
+    assert!(days.get("min_hours").is_none());
+    assert_eq!(find_wt(&days, &wt_old)["reason"], "too_recent");
+
+    let bin = Command::new(DISKM)
+        .args([
+            "worktree-archive",
+            "--min-hours",
+            "11",
+            "--root",
+            wt_root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bin.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bin.stderr).contains("age floor"));
+
+    let conflicting = Command::new(DISKM)
+        .args([
+            "worktree-archive",
+            "--min-days",
+            "1",
+            "--min-hours",
+            "12",
+            "--root",
+            wt_root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(conflicting.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&conflicting.stderr).contains("conflicts"));
+
+    let clean = run_diskm(
+        &[
+            "worktree-archive",
+            "--root",
+            wt_root.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--min-hours",
+            "12",
+            "--clean",
+        ],
+        &[
+            ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
+            ("DISK_MAGICIAN_DELETION_LOG", deletion_log.to_str().unwrap()),
+            ("WORKTREE_APPROVED", "1"),
+        ],
+        None,
+    );
+    assert_eq!(find_wt(&clean, &wt_old)["status"], "archived");
+    assert_eq!(find_wt(&clean, &wt_recent)["reason"], "too_recent");
+    assert!(!wt_old.exists());
+    assert!(wt_recent.exists());
+    assert!(git(&origin, &["ls-remote", ".", "refs/heads/archive/wt-old"]).contains(&old_sha));
+    let deletion = fs::read_to_string(deletion_log).unwrap();
+    assert!(deletion.contains("diskm\tworktree_remove\t0\t"));
+    assert!(deletion.contains(wt_old.to_str().unwrap()));
+    assert!(deletion.contains("refs/heads/archive/wt-old"));
 }
 
 fn run_diskm(args: &[&str], envs: &[(&str, &str)], cwd: Option<&Path>) -> Value {
