@@ -70,6 +70,11 @@ pub const GIT_REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const WORKTREE_FLOOR_DAYS: u32 = 7;
 pub const WORKTREE_HYGIENE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
+/// Standing retention floor for agent session-store pruning, in days
+/// (operator decision 2026-12-03: only files strictly older than this floor are eligible).
+pub const SESSION_STORE_FLOOR_DAYS: u32 = 90;
+pub const SESSION_PRUNE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Every window above, by placeholder name.
 pub fn listing() -> Vec<(&'static str, Duration)> {
     vec![
@@ -111,5 +116,10 @@ pub fn listing() -> Vec<(&'static str, Duration)> {
             Duration::from_secs(u64::from(WORKTREE_FLOOR_DAYS) * 86_400),
         ),
         ("WORKTREE_HYGIENE_INTERVAL", WORKTREE_HYGIENE_INTERVAL),
+        (
+            "SESSION_STORE_FLOOR",
+            Duration::from_secs(u64::from(SESSION_STORE_FLOOR_DAYS) * 86_400),
+        ),
+        ("SESSION_PRUNE_INTERVAL", SESSION_PRUNE_INTERVAL),
     ]
 }

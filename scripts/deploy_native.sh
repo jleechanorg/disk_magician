@@ -37,6 +37,9 @@ snapshot() {
 }
 rollback() {
   local backup target
+  if [ "$platform" = Linux ] && [ "${first_session_timer:-false}" = true ]; then
+    systemctl --user disable --now diskm-session-prune.timer >/dev/null 2>&1 || true
+  fi
   for backup in ${backups[@]+"${backups[@]}"}; do
     if [[ "$backup" == *.absent ]]; then
       target=${backup%.rollback.$$.absent}
@@ -115,7 +118,9 @@ if [ "$platform" = Linux ]; then
   else
     linux_config="$home/.config/disk-magician/config.json"
   fi
-  for unit in diskm-scratch-expired.service diskm-scratch-expired.timer diskm-scratch-reclaim.service diskm-scratch-reclaim.timer diskm-temp-clean.service diskm-temp-clean.timer; do
+  first_session_timer=false
+  if [ ! -e "$unit_dir/diskm-session-prune.timer" ]; then first_session_timer=true; fi
+  for unit in diskm-scratch-expired.service diskm-scratch-expired.timer diskm-scratch-reclaim.service diskm-scratch-reclaim.timer diskm-temp-clean.service diskm-temp-clean.timer diskm-session-prune.service diskm-session-prune.timer; do
     template="$repo/systemd/$unit.in"
     [ -f "$template" ] || continue
     snapshot "$unit_dir/$unit"
@@ -128,21 +133,25 @@ if [ "$platform" = Linux ]; then
       --set DELETION_LOG="$home/.local/state/disk-magician/deletions.log"
   done
   systemctl --user daemon-reload
-  for timer in diskm-scratch-expired.timer diskm-scratch-reclaim.timer diskm-temp-clean.timer; do
-    if [[ " ${loaded_jobs[*]-} " == *" $timer "* ]]; then systemctl --user try-restart "$timer"; fi
+  for timer in diskm-scratch-expired.timer diskm-scratch-reclaim.timer diskm-temp-clean.timer diskm-session-prune.timer; do
+    if [[ " ${loaded_jobs[*]-} " == *" $timer "* ]]; then
+      systemctl --user try-restart "$timer"
+    elif [ "$timer" = diskm-session-prune.timer ] && [ "$first_session_timer" = true ]; then
+      systemctl --user enable --now "$timer"
+    fi
   done
 else
   agent_dir="$home/Library/LaunchAgents"
   mkdir -p "$agent_dir"
-  for job in snapshot scratch-pressure scratch-expired tmp-scratch evidence-holds state-commit home-godot-cache; do
+  for job in snapshot scratch-pressure scratch-expired tmp-scratch evidence-holds state-commit home-godot-cache session-prune; do
     if [ "$job" = state-commit ] && [ "${DISK_MAGICIAN_DEPLOY_STATE_COMMIT:-0}" != 1 ]; then
       continue
     fi
     label="com.jleechanorg.disk-magician-$job"
     template="$repo/launchd/$label.plist.template"
     [ -f "$template" ] || continue
-    first_cache_install=false
-    if [ "$job" = home-godot-cache ] && [ ! -e "$agent_dir/$label.plist" ]; then first_cache_install=true; fi
+    first_auto_install=false
+    if { [ "$job" = home-godot-cache ] || [ "$job" = session-prune ]; } && [ ! -e "$agent_dir/$label.plist" ]; then first_auto_install=true; fi
     snapshot "$agent_dir/$label.plist"
     touched_jobs+=("$label")
     if launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; then loaded_jobs+=("$label"); fi
@@ -150,7 +159,7 @@ else
     if [[ " ${loaded_jobs[*]-} " == *" $label "* ]]; then
       launchctl bootout "gui/$(id -u)/$label"
       launchctl bootstrap "gui/$(id -u)" "$agent_dir/$label.plist"
-    elif [ "$first_cache_install" = true ]; then
+    elif [ "$first_auto_install" = true ]; then
       launchctl bootstrap "gui/$(id -u)" "$agent_dir/$label.plist"
     fi
   done
