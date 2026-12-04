@@ -1,6 +1,6 @@
 use serde_json::Value;
-use std::fs;
-use std::os::unix::fs::symlink;
+use std::fs::{self, File};
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -104,13 +104,15 @@ fn preview_and_clean_only_remove_unprotected_files_older_than_90d() {
     write_aged(&codex_89d, b"keep-89d", 89);
     write_aged(&claude_30d, b"keep-30d", 30);
 
-    // Must be preserved even when >90d (memory, sqlite/db, settings, out-of-scope roots, symlinks)
+    // Must be preserved even when >90d (memory, sqlite/db + backups, settings, out-of-scope roots, symlinks)
     let memory_file = home.join(".claude/projects/proj-a/memory/feedback.md");
     let memory_md = home.join(".claude/projects/proj-a/MEMORY.md");
     let sqlite_file = home.join(".claude/projects/proj-a/cache.sqlite");
     let sqlite3_file = home.join(".claude/projects/proj-a/index.sqlite3");
+    let sqlite_backup = home.join(".claude/projects/proj-a/state.sqlite.backup");
     let db_file = home.join(".hermes/sessions/index.db-wal");
     let db_journal = home.join(".hermes/sessions/index.db-journal");
+    let db_bak = home.join(".hermes/sessions/state.db.bak");
     let settings_file = home.join(".claude/projects/proj-a/settings.json");
     let codex_state_db = home.join(".codex/state_5.sqlite");
     let codex_log = home.join(".codex/log/codex.log");
@@ -121,8 +123,10 @@ fn preview_and_clean_only_remove_unprotected_files_older_than_90d() {
         &memory_md,
         &sqlite_file,
         &sqlite3_file,
+        &sqlite_backup,
         &db_file,
         &db_journal,
+        &db_bak,
         &settings_file,
         &codex_state_db,
         &codex_log,
@@ -165,16 +169,14 @@ fn preview_and_clean_only_remove_unprotected_files_older_than_90d() {
     assert_eq!(clean["mode"], "clean");
     assert_eq!(clean["totals"]["removed_files"], 5);
     assert!(clean["totals"]["freed_bytes"].as_u64().unwrap() > 0);
-    assert!(clean["totals"]["protected_skipped"].as_u64().unwrap() >= 6);
+    assert!(clean["totals"]["protected_skipped"].as_u64().unwrap() >= 8);
 
     for p in [&codex_old, &claude_old, &brain_old, &hermes_old, &pi_old] {
         assert!(!p.exists(), "expected {} to be deleted", p.display());
     }
-    // Empty child dir pruned, store root preserved
     assert!(!home.join(".claude/projects/proj-a/subagents").exists());
     assert!(home.join(".hermes/sessions").is_dir());
 
-    // Everything protected or <90d remains intact
     for p in [
         &codex_89d,
         &claude_30d,
@@ -182,8 +184,10 @@ fn preview_and_clean_only_remove_unprotected_files_older_than_90d() {
         &memory_md,
         &sqlite_file,
         &sqlite3_file,
+        &sqlite_backup,
         &db_file,
         &db_journal,
+        &db_bak,
         &settings_file,
         &codex_state_db,
         &codex_log,
@@ -194,7 +198,6 @@ fn preview_and_clean_only_remove_unprotected_files_older_than_90d() {
     }
     assert!(fs::symlink_metadata(&symlink_inside).is_ok());
 
-    // Deletion log and native receipt recorded
     let log_text = fs::read_to_string(&log).unwrap();
     assert!(log_text.contains("diskm-session-prune\tsession_prune\t"));
     let receipts = fs::read_dir(state.join("receipts/session-prune"))
@@ -214,7 +217,6 @@ fn allows_stricter_min_days_and_skips_symlinked_store_root() {
     write_aged(&d100, b"100d", 100);
     write_aged(&d130, b"130d", 130);
 
-    // Symlinked store root must never be traversed
     let outside = home.join("outside_codex_sessions");
     let outside_old = outside.join("old.jsonl");
     write_aged(&outside_old, b"outside", 150);
@@ -233,6 +235,90 @@ fn allows_stricter_min_days_and_skips_symlinked_store_root() {
     assert!(d100.exists(), "100d file must stay under --min-days 120");
     assert!(!d130.exists(), "130d file must be removed");
     assert!(outside_old.exists(), "symlinked store root must be skipped");
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn holds_open_file_and_fails_on_unwritable_audit_or_state_and_marks_unreadable_partial() {
+    let home = make_temp_home("safety");
+    let log = home.join("deletions.log");
+    let state = home.join("state");
+
+    // 1. Open >90d file must be preserved while closed sibling is removed
+    let open_old = home.join(".codex/sessions/open-old.jsonl");
+    let closed_old = home.join(".codex/sessions/closed-old.jsonl");
+    write_aged(&open_old, &[b'a'; 4096], 100);
+    write_aged(&closed_old, &[b'b'; 4096], 100);
+    let _held = File::open(&open_old).unwrap();
+
+    let out = diskm(
+        &home,
+        &log,
+        &[
+            "session-prune",
+            "--clean",
+            "--state-dir",
+            state.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success(), "{:?}", out);
+    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rep["totals"]["removed_files"], 1);
+    assert!(open_old.exists(), "open >90d file must be held");
+    assert!(!closed_old.exists(), "closed >90d sibling must be removed");
+    drop(_held);
+
+    // 2. Unwritable deletion log (directory path) fails before deleting anything
+    let bad_log = home.join("log-is-a-dir");
+    fs::create_dir_all(&bad_log).unwrap();
+    let victim = home.join(".hermes/sessions/old.jsonl");
+    write_aged(&victim, b"old", 100);
+    let log_fail = diskm(
+        &home,
+        &bad_log,
+        &[
+            "session-prune",
+            "--clean",
+            "--state-dir",
+            state.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(log_fail.status.code(), Some(1));
+    assert!(
+        victim.exists(),
+        "must not delete when audit log is unwritable"
+    );
+
+    // 3. Regular file as --state-dir fails cleanly before deleting anything
+    let bad_state = home.join("state-file");
+    fs::write(&bad_state, b"not-a-dir").unwrap();
+    let state_fail = diskm(
+        &home,
+        &log,
+        &[
+            "session-prune",
+            "--clean",
+            "--state-dir",
+            bad_state.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(state_fail.status.code(), Some(1));
+    assert!(victim.exists(), "must not delete when state-dir is invalid");
+
+    // 4. Unreadable subdirectory marks run partial with exit 75
+    let blocked = home.join(".pi/agent/sessions/blocked");
+    fs::create_dir_all(&blocked).unwrap();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+    let partial = diskm(
+        &home,
+        &log,
+        &["session-prune", "--state-dir", state.to_str().unwrap()],
+    );
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(partial.status.code(), Some(75), "{:?}", partial);
+    let partial_rep: Value = serde_json::from_slice(&partial.stdout).unwrap();
+    assert!(partial_rep["totals"]["unreadable"].as_u64().unwrap() >= 1);
 
     let _ = fs::remove_dir_all(&home);
 }

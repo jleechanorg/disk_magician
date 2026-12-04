@@ -2,9 +2,8 @@
 Description=Daily retention cleanup of aged agent session stores
 
 [Timer]
-OnBootSec=@SESSION_PRUNE_INTERVAL_SECONDS@s
+OnBootSec=@SERVICE_SHUTDOWN_GRACE_SECONDS@s
 OnUnitActiveSec=@SESSION_PRUNE_INTERVAL_SECONDS@s
-Persistent=true
 
 [Install]
 WantedBy=timers.target

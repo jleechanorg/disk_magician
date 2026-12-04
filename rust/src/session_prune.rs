@@ -1,6 +1,7 @@
 //! Standing >90d retention pruning for agent session stores.
 
 use crate::job_receipt::{self, Completion};
+use crate::scratch_file_transaction::open_paths_any_until;
 use crate::scratch_target::{deletion_log_path, flush_audit};
 use crate::time_windows::{EXPIRED_SWEEP_DEADLINE, SESSION_STORE_FLOOR_DAYS};
 use serde::Serialize;
@@ -40,12 +41,12 @@ struct StoreReport {
     counts: Counts,
 }
 
-struct WalkCtx {
+struct Ctx {
     home_dev: u64,
     uid: u32,
     cutoff: SystemTime,
-    clean: bool,
     deadline: Instant,
+    timed_out: bool,
 }
 
 pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
@@ -53,16 +54,14 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
         return None;
     }
     Some(match run(&args[1..]) {
-        Ok(report) => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&report).unwrap_or_default()
-            );
-            ExitCode::from(if report["timed_out"] == true { 75 } else { 0 })
+        Ok(rep) => {
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+            let partial = rep["timed_out"] == true || rep["totals"]["unreadable"] != 0;
+            ExitCode::from(if partial { 75 } else { 0 })
         }
-        Err(error) => {
-            eprintln!("diskm session-prune: {error}");
-            ExitCode::from(if error.kind() == ErrorKind::InvalidInput {
+        Err(e) => {
+            eprintln!("diskm session-prune: {e}");
+            ExitCode::from(if e.kind() == ErrorKind::InvalidInput {
                 2
             } else {
                 1
@@ -71,59 +70,63 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
     })
 }
 
-fn bad(msg: &str) -> io::Error {
-    io::Error::new(ErrorKind::InvalidInput, msg)
+fn bad(m: &str) -> io::Error {
+    io::Error::new(ErrorKind::InvalidInput, m)
 }
 
-fn is_protected_file(name: &str) -> bool {
-    if name == "MEMORY.md" {
-        return true;
-    }
-    let lower = name.to_ascii_lowercase();
-    lower
-        .rsplit_once('.')
-        .is_some_and(|(_, ext)| ext.starts_with("sqlite") || ext.starts_with("db"))
+fn protected(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    name == "MEMORY.md"
+        || low.contains(".sqlite")
+        || low.contains(".db")
         || matches!(
-            lower.as_str(),
+            low.as_str(),
             "settings.json" | "settings.local.json" | ".gitignore"
         )
 }
 
+fn parse_pos<T: std::str::FromStr + PartialOrd>(
+    it: &mut std::slice::Iter<'_, OsString>,
+    flag: &str,
+    floor: T,
+) -> io::Result<T> {
+    it.next()
+        .and_then(|v| v.to_str())
+        .and_then(|v| v.parse::<T>().ok())
+        .filter(|n| *n >= floor)
+        .ok_or_else(|| bad(flag))
+}
+
 fn run(args: &[OsString]) -> io::Result<Value> {
     let (mut clean, mut min_days) = (false, SESSION_STORE_FLOOR_DAYS);
-    let (mut deadline_dur, mut state_dir) = (EXPIRED_SWEEP_DEADLINE, None::<PathBuf>);
+    let (mut budget, mut state_dir) = (EXPIRED_SWEEP_DEADLINE, None::<PathBuf>);
     let mut it = args.iter();
-    let val = |it: &mut std::slice::Iter<'_, OsString>, flag: &str| -> io::Result<String> {
-        it.next()
-            .and_then(|v| v.to_str())
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| bad(flag))
-    };
     while let Some(arg) = it.next() {
         match arg.to_str().ok_or_else(|| bad("non-UTF-8 arg"))? {
             "--clean" => clean = true,
-            "--min-days" => {
-                min_days = val(&mut it, "--min-days")?
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|d| *d >= SESSION_STORE_FLOOR_DAYS)
-                    .ok_or_else(|| bad("--min-days must be >= SESSION_STORE_FLOOR_DAYS"))?;
-            }
+            "--min-days" => min_days = parse_pos(&mut it, "--min-days", SESSION_STORE_FLOOR_DAYS)?,
             "--deadline-ms" => {
-                let ms = val(&mut it, "--deadline-ms")?
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|n| *n > 0)
-                    .ok_or_else(|| bad("bad --deadline-ms"))?;
-                deadline_dur = Duration::from_millis(ms);
+                budget = Duration::from_millis(parse_pos(&mut it, "--deadline-ms", 1)?)
             }
-            "--state-dir" => state_dir = Some(PathBuf::from(val(&mut it, "--state-dir")?)),
+            "--state-dir" => {
+                let s = it.next().and_then(|v| v.to_str()).filter(|v| !v.is_empty());
+                state_dir = Some(PathBuf::from(s.ok_or_else(|| bad("--state-dir"))?));
+            }
             other => return Err(bad(other)),
         }
     }
     let started = SystemTime::now();
     let state = job_receipt::state_dir(state_dir.as_deref())?;
+    if fs::symlink_metadata(&state).is_ok_and(|m| !m.is_dir()) {
+        return Err(io::Error::other("state directory is not a directory"));
+    }
+    let del_log = clean
+        .then(|| -> io::Result<PathBuf> {
+            let log = deletion_log_path()?;
+            flush_audit(&mut Some((log.clone(), String::new())), false)?;
+            Ok(log)
+        })
+        .transpose()?;
     let cutoff = started
         .checked_sub(Duration::from_secs(u64::from(min_days) * 86_400))
         .ok_or_else(|| io::Error::other("cutoff underflow"))?;
@@ -131,42 +134,59 @@ fn run(args: &[OsString]) -> io::Result<Value> {
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?
         .as_secs();
-    let home = fs::canonicalize(PathBuf::from(
-        std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME unavailable"))?,
-    ))?;
-    let ctx = WalkCtx {
+    let home_os = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME unavailable"))?;
+    let home = fs::canonicalize(PathBuf::from(home_os))?;
+    let mut ctx = Ctx {
         home_dev: fs::symlink_metadata(&home)?.dev(),
         uid: unsafe { libc::geteuid() },
         cutoff,
-        clean,
-        deadline: Instant::now() + deadline_dur,
+        deadline: Instant::now() + budget,
+        timed_out: false,
     };
 
-    let (mut totals, mut stores, mut timed_out) = (Counts::default(), Vec::new(), false);
+    let (mut totals, mut stores) = (Counts::default(), Vec::new());
     for rel in STORES {
         let root = home.join(rel);
-        let mut c = Counts::default();
-        let exists = fs::symlink_metadata(&root).ok().is_some_and(|m| {
-            !m.file_type().is_symlink()
-                && m.is_dir()
-                && m.dev() == ctx.home_dev
-                && m.uid() == ctx.uid
-                && fs::canonicalize(&root).ok().as_deref() == Some(root.as_path())
-        });
-        if exists {
-            walk(&root, &root, &ctx, &mut c, &mut timed_out);
-        }
-        if clean && c.removed_files > 0 {
-            if let (Ok(log), Ok(ts)) = (
-                deletion_log_path(),
-                job_receipt::timestamp(SystemTime::now()),
-            ) {
-                let safe = root.to_string_lossy().replace(['\t', '\r', '\n'], " ");
-                let row = format!(
-                    "{ts}\tdiskm-session-prune\tsession_prune\t{}\t{safe}\tmin_days={min_days} files={}\n",
-                    c.freed_bytes, c.removed_files
-                );
-                let _ = flush_audit(&mut Some((log, row)), false);
+        let (mut c, mut cands, mut dirs) = (Counts::default(), Vec::new(), Vec::new());
+        let exists = match fs::symlink_metadata(&root) {
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(_) => {
+                c.unreadable += 1;
+                false
+            }
+            Ok(m)
+                if !m.file_type().is_symlink()
+                    && m.is_dir()
+                    && m.dev() == ctx.home_dev
+                    && m.uid() == ctx.uid
+                    && fs::canonicalize(&root).ok().as_deref() == Some(root.as_path()) =>
+            {
+                walk(&root, &root, &mut ctx, &mut c, &mut cands, &mut dirs);
+                if clean && !cands.is_empty() {
+                    remove_closed(&cands, &mut ctx, &mut c);
+                    if !ctx.timed_out {
+                        dirs.into_iter().for_each(|d| {
+                            let _ = fs::remove_dir(d);
+                        });
+                    }
+                }
+                true
+            }
+            Ok(_) => {
+                c.protected_skipped += 1;
+                false
+            }
+        };
+        if let Some(log) = del_log.as_ref().filter(|_| c.removed_files > 0) {
+            let ts = job_receipt::timestamp(SystemTime::now())?;
+            let safe = root.to_string_lossy().replace(['\t', '\r', '\n'], " ");
+            let row = format!(
+                "{ts}\tdiskm-session-prune\tsession_prune\t{}\t{safe}\tmin_days={min_days} files={}\n",
+                c.freed_bytes, c.removed_files
+            );
+            if let Err(err) = flush_audit(&mut Some((log.clone(), row.clone())), false) {
+                eprintln!("diskm session-prune: audit log failed ({err}); pending row: {row}");
+                return Err(err);
             }
         }
         totals.eligible_files += c.eligible_files;
@@ -181,91 +201,140 @@ fn run(args: &[OsString]) -> io::Result<Value> {
             counts: c,
         });
     }
+    let mode = if clean { "clean" } else { "preview" };
     let report = json!({
         "command": "session-prune",
-        "mode": if clean { "clean" } else { "preview" },
+        "mode": mode,
         "min_days": min_days,
         "cutoff_epoch": cutoff_epoch,
-        "timed_out": timed_out,
+        "timed_out": ctx.timed_out,
         "stores": stores,
         "totals": totals,
     });
-    let comp = if timed_out {
-        Completion::Partial("deadline")
-    } else {
-        Completion::Success
+    let comp = match (ctx.timed_out, totals.unreadable > 0) {
+        (true, _) => Completion::Partial("deadline"),
+        (false, true) => Completion::Partial("unreadable"),
+        (false, false) => Completion::Success,
     };
-    let _ = job_receipt::publish_terminal(
+    job_receipt::publish_terminal(
         &state,
         "session-prune",
         started,
         comp,
-        json!({"mode": report["mode"], "min_days": min_days}),
+        json!({"mode": mode, "min_days": min_days}),
         report["totals"].clone(),
         json!({"stores": STORES.len()}),
-    );
+    )?;
     Ok(report)
 }
 
-fn walk(dir: &Path, root: &Path, ctx: &WalkCtx, counts: &mut Counts, timed_out: &mut bool) {
+fn probe_open(paths: &[&Path], ctx: &mut Ctx, c: &mut Counts) -> Option<bool> {
     if Instant::now() >= ctx.deadline {
-        *timed_out = true;
+        ctx.timed_out = true;
+        return None;
+    }
+    match open_paths_any_until(paths, ctx.deadline) {
+        Ok(v) => Some(v),
+        Err(e) if e.kind() == ErrorKind::TimedOut => {
+            ctx.timed_out = true;
+            None
+        }
+        Err(_) => {
+            c.unreadable += paths.len() as u64;
+            None
+        }
+    }
+}
+
+fn remove_closed(cands: &[(PathBuf, u64)], ctx: &mut Ctx, c: &mut Counts) {
+    for chunk in cands.chunks(64) {
+        let refs: Vec<&Path> = chunk.iter().map(|(p, _)| p.as_path()).collect();
+        let Some(any_open) = probe_open(&refs, ctx, c) else {
+            if ctx.timed_out {
+                return;
+            }
+            continue;
+        };
+        for (path, bytes) in chunk {
+            if any_open {
+                match probe_open(&[path.as_path()], ctx, c) {
+                    Some(false) => {}
+                    Some(true) => {
+                        c.protected_skipped += 1;
+                        continue;
+                    }
+                    None if ctx.timed_out => return,
+                    None => continue,
+                }
+            }
+            if fs::remove_file(path).is_ok() {
+                c.removed_files += 1;
+                c.freed_bytes += *bytes;
+            }
+        }
+    }
+}
+
+fn walk(
+    dir: &Path,
+    root: &Path,
+    ctx: &mut Ctx,
+    c: &mut Counts,
+    cands: &mut Vec<(PathBuf, u64)>,
+    dirs: &mut Vec<PathBuf>,
+) {
+    if Instant::now() >= ctx.deadline {
+        ctx.timed_out = true;
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
-        counts.unreadable += 1;
+        c.unreadable += 1;
         return;
     };
     for entry in entries {
         if Instant::now() >= ctx.deadline {
-            *timed_out = true;
+            ctx.timed_out = true;
             return;
         }
         let Ok(entry) = entry else {
-            counts.unreadable += 1;
+            c.unreadable += 1;
             continue;
         };
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
-            counts.unreadable += 1;
+            c.unreadable += 1;
             continue;
         };
         if meta.file_type().is_symlink() || meta.dev() != ctx.home_dev || meta.uid() != ctx.uid {
-            counts.protected_skipped += 1;
+            c.protected_skipped += 1;
             continue;
         }
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if meta.is_dir() {
             if name_str == "memory" {
-                counts.protected_skipped += 1;
+                c.protected_skipped += 1;
             } else {
-                walk(&path, root, ctx, counts, timed_out);
+                walk(&path, root, ctx, c, cands, dirs);
             }
-            continue;
-        }
-        if !meta.is_file() {
-            continue;
-        }
-        if is_protected_file(&name_str) {
-            counts.protected_skipped += 1;
-            continue;
-        }
-        let Ok(modified) = meta.modified() else {
-            counts.unreadable += 1;
-            continue;
-        };
-        if modified < ctx.cutoff {
-            let bytes = meta.blocks().saturating_mul(512);
-            counts.eligible_files += 1;
-            counts.eligible_bytes += bytes;
-            if ctx.clean && fs::remove_file(&path).is_ok() {
-                counts.removed_files += 1;
-                counts.freed_bytes += bytes;
+        } else if meta.is_file() {
+            if protected(&name_str) {
+                c.protected_skipped += 1;
+                continue;
+            }
+            let Ok(modified) = meta.modified() else {
+                c.unreadable += 1;
+                continue;
+            };
+            if modified < ctx.cutoff {
+                let bytes = meta.blocks().saturating_mul(512);
+                c.eligible_files += 1;
+                c.eligible_bytes += bytes;
+                cands.push((path, bytes));
             }
         }
     }
-    if ctx.clean && dir != root && !*timed_out {
-        let _ = fs::remove_dir(dir);
+    if dir != root {
+        dirs.push(dir.to_path_buf());
     }
 }
