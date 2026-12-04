@@ -129,13 +129,50 @@ fn archive_supports_the_twelve_hour_content_floor() {
             "--min-hours",
             "12",
         ],
-        &[("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap())],
+        &[
+            ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
+            ("DISK_MAGICIAN_CONTENT_FLOOR_HOURS", "24"),
+        ],
         None,
     );
     assert_eq!(dry["min_hours"], 12);
     assert!(dry.get("min_days").is_none());
     assert_eq!(find_wt(&dry, &wt_old)["status"], "candidate");
     assert_eq!(find_wt(&dry, &wt_recent)["reason"], "too_recent");
+
+    let central_default = run_diskm(
+        &[
+            "worktree-archive",
+            "--root",
+            wt_root.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+        ],
+        &[
+            ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
+            ("DISK_MAGICIAN_CONTENT_FLOOR_HOURS", "1"),
+        ],
+        None,
+    );
+    assert_eq!(central_default["min_hours"], 12);
+    assert_eq!(find_wt(&central_default, &wt_old)["status"], "candidate");
+
+    let longer_default = run_diskm(
+        &[
+            "worktree-archive",
+            "--root",
+            wt_root.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+        ],
+        &[
+            ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
+            ("DISK_MAGICIAN_CONTENT_FLOOR_HOURS", "24"),
+        ],
+        None,
+    );
+    assert_eq!(longer_default["min_hours"], 24);
+    assert_eq!(find_wt(&longer_default, &wt_old)["reason"], "too_recent");
 
     let days = run_diskm(
         &[
@@ -180,7 +217,7 @@ fn archive_supports_the_twelve_hour_content_floor() {
         .output()
         .unwrap();
     assert_eq!(conflicting.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&conflicting.stderr).contains("conflicts"));
+    assert!(String::from_utf8_lossy(&conflicting.stderr).contains("mixed age units"));
 
     let clean = run_diskm(
         &[
@@ -215,6 +252,7 @@ fn run_diskm(args: &[&str], envs: &[(&str, &str)], cwd: Option<&Path>) -> Value 
     let mut cmd = Command::new(DISKM);
     cmd.args(args);
     cmd.env_remove("WORKTREE_APPROVED");
+    cmd.env_remove("DISK_MAGICIAN_CONTENT_FLOOR_HOURS");
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -558,6 +596,8 @@ fn archive_refuses_without_approval_and_on_holds() {
         &[("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap())],
         Some(&wt_cwd),
     );
+    assert_eq!(dry["min_hours"], 12);
+    assert!(dry.get("min_days").is_none());
     assert_eq!(find_wt(&dry, &wt_recent)["reason"], "too_recent");
     assert_eq!(find_wt(&dry, &wt_dirty)["reason"], "dirty");
     assert_eq!(find_wt(&dry, &wt_locked)["reason"], "locked");

@@ -45,6 +45,9 @@ const ACTIVE_TEMPLATES: &[&str] = &[
     "launchd/com.jleechanorg.disk-magician-worktree-hygiene.plist.template",
     "systemd/disk-magician-worktree-hygiene.service.in",
     "systemd/disk-magician-worktree-hygiene.timer.in",
+    "launchd/com.jleechanorg.disk-magician-session-prune.plist.template",
+    "systemd/diskm-session-prune.service.in",
+    "systemd/diskm-session-prune.timer.in",
 ];
 
 #[test]
@@ -88,6 +91,8 @@ fn expired_sweep_windows_are_listed() {
     assert_eq!(secs("SERVICE_SHUTDOWN_GRACE"), 300);
     assert_eq!(secs("EXPIRED_SWEEP_SERVICE_TIMEOUT"), 3900);
     assert_eq!(secs("SCRATCH_RECLAIM_TIMEOUT"), 2100);
+    assert_eq!(secs("SESSION_STORE_FLOOR"), 90 * 86_400);
+    assert_eq!(secs("SESSION_PRUNE_INTERVAL"), 86_400);
 }
 
 #[test]
@@ -150,8 +155,31 @@ fn worktree_hygiene_windows_are_exposed_by_cli() {
         .unwrap();
     assert!(output.status.success(), "diskm time-windows failed");
     let windows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(windows["WORKTREE_FLOOR_SECONDS"], 604_800);
+    assert_eq!(windows["WORKTREE_FLOOR_SECONDS"], 43_200);
     assert_eq!(windows["WORKTREE_HYGIENE_INTERVAL_SECONDS"], 21_600);
+}
+
+#[test]
+fn installed_worktree_schedulers_inherit_the_central_floor() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    for template in [
+        "launchd/com.jleechanorg.disk-magician-worktree-hygiene.plist.template",
+        "systemd/disk-magician-worktree-hygiene.service.in",
+    ] {
+        let command = std::fs::read_to_string(root.join(template)).unwrap();
+        assert!(
+            command.contains("worktree-archive"),
+            "{template} must run archive"
+        );
+        assert!(
+            !command.contains("worktree-archive --min-days"),
+            "{template} overrides central floor"
+        );
+        assert!(
+            !command.contains("worktree-archive --min-hours"),
+            "{template} overrides central floor"
+        );
+    }
 }
 
 #[test]

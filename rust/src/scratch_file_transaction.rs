@@ -455,7 +455,7 @@ fn validate_basename(value: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
-fn rename_exclusive(
+pub(crate) fn rename_exclusive(
     from: libc::c_int,
     old: &std::ffi::CStr,
     to: libc::c_int,

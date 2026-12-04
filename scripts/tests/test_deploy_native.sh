@@ -61,6 +61,9 @@ if [ "${FAIL_ACTIVATION:-0}" = 1 ] && [ "$1" = --user ] && [ "$2" = try-restart 
   rm -f "$DISKM_DEPLOY_TEST_ROOT/timer-active"
   exit 1
 fi
+if [ "${FAIL_FIRST_ENABLE:-0}" = 1 ] && [ "$1" = --user ] && [ "$2" = enable ]; then
+  exit 1
+fi
 if [ "$1" = --user ] && [ "$2" = start ]; then : > "$DISKM_DEPLOY_TEST_ROOT/timer-active"; fi
 SH
 cat > "$fake/bin/uname" <<'SH'
@@ -71,7 +74,7 @@ cat > "$fake/bin/launchctl" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
 case "$1" in
-  print) [[ "$2" != */com.jleechanorg.disk-magician-home-godot-cache ]] && [ "${FAKE_LAUNCHD_LOADED:-0}" = 1 ] ;;
+  print) [[ "$2" != */com.jleechanorg.disk-magician-home-godot-cache ]] && [[ "$2" != */com.jleechanorg.disk-magician-session-prune ]] && [ "${FAKE_LAUNCHD_LOADED:-0}" = 1 ] ;;
   bootstrap)
     if [ "${FAIL_ACTIVATION:-0}" = 1 ] && [ ! -e "$DISKM_DEPLOY_TEST_ROOT/launchctl-failed-once" ]; then
       : > "$DISKM_DEPLOY_TEST_ROOT/launchctl-failed-once"
@@ -96,7 +99,12 @@ grep -q '"extra": "retained"' "$HOME/.disk_magician_state/deployed.json"
 grep -q 'OnUnitActiveSec=60s' "$HOME/.config/systemd/user/diskm-scratch-expired.timer"
 grep -Fq "Environment=DISK_MAGICIAN_CONFIG=$HOME/.config/disk-magician/config.json" "$HOME/.config/systemd/user/diskm-scratch-expired.service"
 grep -Fq "Environment=DISK_MAGICIAN_STATE_DIR=$HOME/.disk_magician_state" "$HOME/.config/systemd/user/diskm-scratch-expired.service"
-! grep -q -- 'enable --now' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log"
+grep -Fq "Environment=\"DISK_MAGICIAN_STATE_DIR=$HOME/.disk_magician_state\"" "$HOME/.config/systemd/user/diskm-session-prune.service"
+grep -Fq 'session-prune --clean' "$HOME/.config/systemd/user/diskm-session-prune.service"
+grep -q 'OnBootSec=60s' "$HOME/.config/systemd/user/diskm-session-prune.timer"
+grep -q 'OnUnitActiveSec=60s' "$HOME/.config/systemd/user/diskm-session-prune.timer"
+grep -Fq -- '--user enable --now diskm-session-prune.timer' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log"
+! grep -qE -- 'enable --now diskm-(scratch|temp)' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log"
 
 mkdir -p "$HOME/.config/disk-magician"
 printf '{}\n' > "$HOME/.config/disk-magician/linux-scratch.json"
@@ -105,6 +113,7 @@ grep -Fq "Environment=DISK_MAGICIAN_CONFIG=$HOME/.config/disk-magician/linux-scr
 grep -Fq "Environment=DISK_MAGICIAN_STATE_DIR=$fake/custom-state" "$HOME/.config/systemd/user/diskm-scratch-expired.service"
 grep -q '"source_sha"' "$fake/custom-state/deployed.json"
 scripts/deploy_native.sh
+test "$(grep -Fc -- '--user enable --now diskm-session-prune.timer' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log")" -eq 1
 
 old_diskm=$(readlink "$HOME/.local/bin/diskm")
 old_metadata=$(cat "$HOME/.disk_magician_state/deployed.json")
@@ -129,6 +138,19 @@ test "$(cat "$HOME/.disk_magician_state/deployed.json")" = "$old_metadata"
 test "$(cat "$HOME/.config/systemd/user/diskm-scratch-expired.timer")" = "$old_timer"
 test -f "$DISKM_DEPLOY_TEST_ROOT/timer-active"
 
+rm -f "$HOME/.config/systemd/user/diskm-session-prune.timer" "$DISKM_DEPLOY_TEST_ROOT/timer-active"
+export FAIL_ACTIVATION=0
+export FAIL_FIRST_ENABLE=1
+if scripts/deploy_native.sh; then
+  printf '%s\n' 'first-install timer enable failure unexpectedly succeeded' >&2
+  exit 1
+fi
+unset FAIL_FIRST_ENABLE
+test ! -e "$HOME/.config/systemd/user/diskm-session-prune.timer"
+grep -Fq -- '--user disable --now diskm-session-prune.timer' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log"
+test "$(readlink "$HOME/.local/bin/diskm")" = "$old_diskm"
+test "$(cat "$HOME/.disk_magician_state/deployed.json")" = "$old_metadata"
+
 export FAIL_ACTIVATION=0
 export FAKE_PLATFORM=Darwin
 export FAKE_LAUNCHD_LOADED=1
@@ -142,6 +164,9 @@ grep -q 'bootstrap gui/' "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
 cache_plist="$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-home-godot-cache.plist"
 grep -Fq "bootstrap gui/$(id -u) $cache_plist" "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
 grep -Fq '<string>home-godot-cache</string>' "$cache_plist"
+session_plist="$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-session-prune.plist"
+grep -Fq "bootstrap gui/$(id -u) $session_plist" "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
+grep -Fq '<string>session-prune</string>' "$session_plist"
 old_plist=$(cat "$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-snapshot.plist")
 old_diskm=$(readlink "$HOME/.local/bin/diskm")
 old_metadata=$(cat "$HOME/.disk_magician_state/deployed.json")

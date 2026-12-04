@@ -4,7 +4,7 @@ use crate::job_receipt::{self, Completion};
 use crate::scratch_file_transaction::run_capture;
 use crate::scratch_lease::{legacy_lease, live_cwd_in, LegacyLease};
 use crate::scratch_target::{deletion_log_path, flush_audit};
-use crate::time_windows::{CONTENT_FLOOR_HOURS, GIT_REMOTE_PROBE_TIMEOUT, WORKTREE_FLOOR_DAYS};
+use crate::time_windows::{self, CONTENT_FLOOR_HOURS};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -40,7 +40,7 @@ fn bad(m: &str) -> io::Error {
 }
 
 fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
-    let deadline = Instant::now() + crate::time_windows::EXPIRED_SWEEP_DEADLINE;
+    let deadline = Instant::now() + time_windows::EXPIRED_SWEEP_DEADLINE;
     let (mut roots, mut excl, mut clean, mut push) = (Vec::new(), Vec::new(), false, false);
     let (mut cfg, mut state_dir, mut sfx, mut floor) = (None, None, None, None::<(bool, u32)>);
     let mut it = args.iter();
@@ -62,8 +62,8 @@ fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
             "--push-only" if cmd == "worktree-archive" => push = true,
             "--min-days" | "--min-hours" if cmd == "worktree-archive" => {
                 let hours = s == "--min-hours";
-                if floor.is_some_and(|(previous_hours, _)| previous_hours != hours) {
-                    return Err(bad("--min-days conflicts with --min-hours"));
+                if floor.is_some_and(|(previous, _)| previous != hours) {
+                    return Err(bad("mixed age units"));
                 }
                 let min = if hours { CONTENT_FLOOR_HOURS } else { 1 };
                 let age = val(&mut it, s)?
@@ -108,7 +108,10 @@ fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
         json!({"clean": clean, "count": rows.len(), "worktrees": rows})
     } else {
         let app = std::env::var_os("WORKTREE_APPROVED").as_deref() == Some(OsStr::new("1"));
-        let (hours, age) = floor.unwrap_or((false, WORKTREE_FLOOR_DAYS));
+        let (hours, age) = floor.unwrap_or((
+            true,
+            time_windows::resolved_content_floor_hours().max(time_windows::CONTENT_FLOOR_HOURS),
+        ));
         let seconds = u64::from(age) * if hours { 3_600 } else { 86_400 };
         let cut = SystemTime::now() - Duration::from_secs(seconds);
         let holds = job_receipt::read_json_if_exists::<BTreeMap<PathBuf, String>>(
@@ -193,7 +196,8 @@ fn discover(roots: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
 }
 
 fn git_out(d: &Path, a: &[&str], deadline: Instant) -> Option<String> {
-    let timeout = GIT_REMOTE_PROBE_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
+    let timeout = time_windows::GIT_REMOTE_PROBE_TIMEOUT
+        .min(deadline.saturating_duration_since(Instant::now()));
     if timeout.is_zero() {
         return None;
     }

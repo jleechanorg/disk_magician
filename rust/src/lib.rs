@@ -38,6 +38,7 @@ pub mod scratch_manifest;
 mod scratch_recovery;
 pub mod scratch_sweep;
 pub mod scratch_target;
+pub mod session_prune;
 pub mod snapshot;
 pub mod state_commit;
 pub mod state_publish;
