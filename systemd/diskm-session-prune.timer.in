@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily retention cleanup of aged agent session stores
+
+[Timer]
+OnBootSec=@SESSION_PRUNE_INTERVAL_SECONDS@s
+OnUnitActiveSec=@SESSION_PRUNE_INTERVAL_SECONDS@s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
