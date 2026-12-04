@@ -1,10 +1,10 @@
 //! Standing >90d retention pruning for agent session stores.
 
-use crate::job_receipt::{self, Completion};
+use crate::job_receipt::{self, create_once, Completion};
 use crate::scratch_file_transaction::{open_paths_any_until, rename_exclusive};
 use crate::scratch_target::{deletion_log_path, flush_audit};
 use crate::time_windows::{EXPIRED_SWEEP_DEADLINE, SESSION_STORE_FLOOR_DAYS};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -30,6 +30,7 @@ struct Counts {
     eligible_files: u64,
     eligible_bytes: u64,
     removed_files: u64,
+    removed_dirs: u64,
     freed_bytes: u64,
     protected_skipped: u64,
     unreadable: u64,
@@ -50,6 +51,16 @@ struct Ctx {
     deadline: Instant,
     timed_out: bool,
     nonce: u64,
+    intent_dir: PathBuf,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StageIntent {
+    pid: u32,
+    store_rel: String,
+    orig_rel: PathBuf,
+    stage_rel: PathBuf,
+    ino: u64,
 }
 
 pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
@@ -101,13 +112,10 @@ fn parse_pos<T: std::str::FromStr + PartialOrd>(
         .ok_or_else(|| bad(flag))
 }
 
-fn precheck_receipt_dir(state: &Path) -> io::Result<()> {
-    let dir = state.join("receipts").join("session-prune");
-    DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-    if !fs::symlink_metadata(&dir)?.is_dir() {
-        return Err(io::Error::other(
-            "receipt directory is not a real directory",
-        ));
+fn precheck_dir(dir: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    if !fs::symlink_metadata(dir)?.is_dir() {
+        return Err(io::Error::other("state directory is not a real directory"));
     }
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -121,6 +129,128 @@ fn precheck_receipt_dir(state: &Path) -> io::Result<()> {
         .open(&probe)?;
     let _ = fs::remove_file(&probe);
     Ok(())
+}
+
+fn pid_dead(pid: u32) -> bool {
+    let Ok(p) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    p > 0
+        && unsafe { libc::kill(p, 0) } != 0
+        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+fn recover_interrupted_stages(home_fd: &File, ctx: &Ctx) -> u64 {
+    let Ok(entries) = fs::read_dir(&ctx.intent_dir) else {
+        return 1;
+    };
+    let mut unreadable = 0u64;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            unreadable += 1;
+            continue;
+        };
+        let path = entry.path();
+        if path.extension().and_then(OsStr::to_str) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read(&path) else {
+            unreadable += 1;
+            continue;
+        };
+        let Ok(intent) = serde_json::from_slice::<StageIntent>(&raw) else {
+            unreadable += 1;
+            continue;
+        };
+        if !STORES.contains(&intent.store_rel.as_str())
+            || intent.stage_rel.parent() != intent.orig_rel.parent()
+            || !intent
+                .stage_rel
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|n| n.starts_with(".diskm-prune."))
+        {
+            unreadable += 1;
+            continue;
+        }
+        if !pid_dead(intent.pid) {
+            continue;
+        }
+        let store_fd =
+            match open_dir_rel(home_fd, Path::new(&intent.store_rel), ctx.home_dev, ctx.uid) {
+                Ok(f) => f,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    if fs::remove_file(&path).is_err() {
+                        unreadable += 1;
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    unreadable += 1;
+                    continue;
+                }
+            };
+        let (parent_opt, stage_c) = match open_verified_parent(&store_fd, &intent.stage_rel, ctx) {
+            Ok(v) => v,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if fs::remove_file(&path).is_err() {
+                    unreadable += 1;
+                }
+                continue;
+            }
+            Err(_) => {
+                unreadable += 1;
+                continue;
+            }
+        };
+        let Some(orig_c) = intent
+            .orig_rel
+            .file_name()
+            .and_then(|n| CString::new(n.as_bytes()).ok())
+        else {
+            unreadable += 1;
+            continue;
+        };
+        let pfd = parent_opt
+            .as_ref()
+            .map_or(store_fd.as_raw_fd(), AsRawFd::as_raw_fd);
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(pfd, stage_c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0
+        {
+            if io::Error::last_os_error().kind() == ErrorKind::NotFound {
+                if fs::remove_file(&path).is_err() {
+                    unreadable += 1;
+                }
+            } else {
+                unreadable += 1;
+            }
+            continue;
+        }
+        let same = (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && st.st_nlink == 1
+            && i128::from(st.st_dev) == i128::from(ctx.home_dev)
+            && st.st_uid == ctx.uid
+            && st.st_ino == intent.ino;
+        if !same {
+            unreadable += 1;
+            continue;
+        }
+        match rename_exclusive(pfd, &stage_c, pfd, &orig_c) {
+            Ok(()) => {
+                if fs::remove_file(&path).is_err() {
+                    unreadable += 1;
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "diskm session-prune: recovery restore failed ({err}); keeping intent {}",
+                    path.display()
+                );
+                unreadable += 1;
+            }
+        }
+    }
+    unreadable
 }
 
 fn check_dir_fd(f: &File, dev: u64, uid: u32) -> io::Result<()> {
@@ -182,7 +312,11 @@ fn run(args: &[OsString]) -> io::Result<Value> {
         .ok_or_else(|| bad("--deadline-ms overflow"))?;
     let started = SystemTime::now();
     let state = job_receipt::state_dir(state_dir.as_deref())?;
-    precheck_receipt_dir(&state)?;
+    precheck_dir(&state.join("receipts").join("session-prune"))?;
+    let intent_dir = state.join("session-prune-intent");
+    if clean {
+        precheck_dir(&intent_dir)?;
+    }
     let del_log = clean
         .then(|| -> io::Result<PathBuf> {
             let log = deletion_log_path()?;
@@ -211,9 +345,13 @@ fn run(args: &[OsString]) -> io::Result<Value> {
         deadline,
         timed_out: false,
         nonce: 0,
+        intent_dir,
     };
 
     let (mut totals, mut stores) = (Counts::default(), Vec::new());
+    if clean {
+        totals.unreadable += recover_interrupted_stages(&home_fd, &ctx);
+    }
     for rel in STORES {
         let root = home.join(rel);
         let (mut c, mut cands, mut dirs) = (Counts::default(), Vec::new(), Vec::new());
@@ -242,7 +380,7 @@ fn run(args: &[OsString]) -> io::Result<Value> {
                 );
                 if clean {
                     if !cands.is_empty() {
-                        remove_closed(&root_fd, &root, &cands, &mut ctx, &mut c);
+                        remove_closed(&root_fd, rel, &root, &cands, &mut ctx, &mut c);
                     }
                     if !ctx.timed_out {
                         for d in dirs {
@@ -282,15 +420,16 @@ fn run(args: &[OsString]) -> io::Result<Value> {
                                 c.protected_skipped += 1;
                                 continue;
                             }
-                            if let Err(e) = rmdir_verified(&root_fd, &d, &ctx) {
-                                if !matches!(
-                                    e.kind(),
-                                    ErrorKind::NotFound
-                                        | ErrorKind::DirectoryNotEmpty
-                                        | ErrorKind::AlreadyExists
-                                ) {
-                                    c.unreadable += 1;
-                                }
+                            match rmdir_verified(&root_fd, &d, &ctx) {
+                                Ok(()) => c.removed_dirs += 1,
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        ErrorKind::NotFound
+                                            | ErrorKind::DirectoryNotEmpty
+                                            | ErrorKind::AlreadyExists
+                                    ) => {}
+                                Err(_) => c.unreadable += 1,
                             }
                         }
                     }
@@ -298,12 +437,15 @@ fn run(args: &[OsString]) -> io::Result<Value> {
                 true
             }
         };
-        if let Some(log) = del_log.as_ref().filter(|_| c.removed_files > 0) {
+        if let Some(log) = del_log
+            .as_ref()
+            .filter(|_| c.removed_files > 0 || c.removed_dirs > 0)
+        {
             let ts = job_receipt::timestamp(SystemTime::now())?;
             let safe = root.to_string_lossy().replace(['\t', '\r', '\n'], " ");
             let row = format!(
-                "{ts}\tdiskm-session-prune\tsession_prune\t{}\t{safe}\tmin_days={min_days} files={}\n",
-                c.freed_bytes, c.removed_files
+                "{ts}\tdiskm-session-prune\tsession_prune\t{}\t{safe}\tmin_days={min_days} files={} dirs={}\n",
+                c.freed_bytes, c.removed_files, c.removed_dirs
             );
             if let Err(err) = flush_audit(&mut Some((log.clone(), row.clone())), false) {
                 eprintln!("diskm session-prune: audit log failed ({err}); pending row: {row}");
@@ -313,6 +455,7 @@ fn run(args: &[OsString]) -> io::Result<Value> {
         totals.eligible_files += c.eligible_files;
         totals.eligible_bytes += c.eligible_bytes;
         totals.removed_files += c.removed_files;
+        totals.removed_dirs += c.removed_dirs;
         totals.freed_bytes += c.freed_bytes;
         totals.protected_skipped += c.protected_skipped;
         totals.unreadable += c.unreadable;
@@ -417,6 +560,7 @@ struct Staged {
     stage: CString,
     orig_path: PathBuf,
     stage_path: PathBuf,
+    intent_path: PathBuf,
     bytes: u64,
     ino: u64,
 }
@@ -426,18 +570,26 @@ fn restore_staged(s: &Staged, root_fd: &File, c: &mut Counts) {
         .parent
         .as_ref()
         .map_or(root_fd.as_raw_fd(), AsRawFd::as_raw_fd);
-    if let Err(err) = rename_exclusive(pfd, &s.stage, pfd, &s.leaf) {
-        eprintln!(
-            "diskm session-prune: restore failed ({err}); stranded {} (original {})",
-            s.stage_path.display(),
-            s.orig_path.display()
-        );
-        c.unreadable += 1;
+    match rename_exclusive(pfd, &s.stage, pfd, &s.leaf) {
+        Ok(()) => {
+            let _ = fs::remove_file(&s.intent_path);
+        }
+        Err(err) => {
+            eprintln!(
+                "diskm session-prune: restore failed ({err}); stranded {} (original {}, intent {})",
+                s.stage_path.display(),
+                s.orig_path.display(),
+                s.intent_path.display()
+            );
+            c.unreadable += 1;
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stage_verified(
     root_fd: &File,
+    store_rel: &str,
     root: &Path,
     rel: &Path,
     bytes: u64,
@@ -468,16 +620,38 @@ fn stage_verified(
         }
     }
     ctx.nonce += 1;
-    let stage_str = format!(".diskm-prune.{}.{}", std::process::id(), ctx.nonce);
+    let pid = std::process::id();
+    let stage_str = format!(".diskm-prune.{pid}.{}", ctx.nonce);
     let Ok(stage) = CString::new(stage_str.as_str()) else {
         c.unreadable += 1;
         return None;
     };
+    let stage_rel = rel
+        .parent()
+        .map_or_else(|| PathBuf::from(&stage_str), |p| p.join(&stage_str));
+    let intent_path = ctx.intent_dir.join(format!("{pid}-{}.json", ctx.nonce));
+    let intent = StageIntent {
+        pid,
+        store_rel: store_rel.to_string(),
+        orig_rel: rel.to_path_buf(),
+        stage_rel,
+        ino: expected_ino,
+    };
+    let Ok(intent_bytes) = serde_json::to_vec(&intent) else {
+        c.unreadable += 1;
+        return None;
+    };
+    if create_once(&intent_path, &intent_bytes).is_err() {
+        c.unreadable += 1;
+        return None;
+    }
     match rename_exclusive(pfd, &leaf, pfd, &stage) {
         Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => return None,
-        Err(_) => {
-            c.unreadable += 1;
+        Err(e) => {
+            let _ = fs::remove_file(&intent_path);
+            if e.kind() != ErrorKind::NotFound {
+                c.unreadable += 1;
+            }
             return None;
         }
     }
@@ -491,6 +665,7 @@ fn stage_verified(
         stage,
         orig_path,
         stage_path,
+        intent_path,
         bytes,
         ino: expected_ino,
     };
@@ -544,6 +719,7 @@ fn probe_open(paths: &[&Path], ctx: &mut Ctx, c: &mut Counts) -> Option<bool> {
 
 fn remove_closed(
     root_fd: &File,
+    store_rel: &str,
     root: &Path,
     cands: &[(PathBuf, u64, u64)],
     ctx: &mut Ctx,
@@ -560,7 +736,8 @@ fn remove_closed(
                 ctx.timed_out = true;
                 break;
             }
-            if let Some(item) = stage_verified(root_fd, root, rel, *bytes, *ino, ctx, c) {
+            if let Some(item) = stage_verified(root_fd, store_rel, root, rel, *bytes, *ino, ctx, c)
+            {
                 staged.push(item);
             }
         }
@@ -613,11 +790,14 @@ fn remove_closed(
                 continue;
             }
             if unsafe { libc::unlinkat(pfd, s.stage.as_ptr(), 0) } == 0 {
+                let _ = fs::remove_file(&s.intent_path);
                 c.removed_files += 1;
                 c.freed_bytes += s.bytes;
             } else {
                 let err = io::Error::last_os_error();
-                if err.kind() != ErrorKind::NotFound {
+                if err.kind() == ErrorKind::NotFound {
+                    let _ = fs::remove_file(&s.intent_path);
+                } else {
                     restore_staged(s, root_fd, c);
                     c.unreadable += 1;
                 }
@@ -715,7 +895,7 @@ fn walk(
                 walk(root_fd, root, &child_rel, ctx, c, cands, dirs);
             }
         } else if meta.is_file() {
-            if protected(&name_str) {
+            if protected(&name_str) || meta.nlink() != 1 {
                 c.protected_skipped += 1;
                 continue;
             }

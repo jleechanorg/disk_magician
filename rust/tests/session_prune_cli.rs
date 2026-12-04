@@ -1,6 +1,6 @@
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::fs::{self, File};
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -420,6 +420,117 @@ fn holds_open_file_and_fails_on_unwritable_audit_or_state_and_marks_unreadable_p
     assert_eq!(partial.status.code(), Some(75), "{:?}", partial);
     let partial_rep: Value = serde_json::from_slice(&partial.stdout).unwrap();
     assert!(partial_rep["totals"]["unreadable"].as_u64().unwrap() >= 1);
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn recovers_interrupted_stage_logs_empty_dirs_and_skips_hardlinks_in_preview() {
+    let home = make_temp_home("recovery");
+    let log = home.join("deletions.log");
+    let state = home.join("state");
+
+    // Obtain a guaranteed-dead PID by spawning and reaping a trivial process.
+    let mut exited = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+    let dead_pid = exited.id();
+    let _ = exited.wait();
+
+    // 1. Plant an interrupted stage + StageIntent JSON for a fresh file -> must restore to orig_rel.
+    let staged_fresh = home.join(".codex/sessions/sub/.diskm-prune.999.1");
+    write_aged(&staged_fresh, b"keep-restored", 5);
+    let fresh_ino = fs::symlink_metadata(&staged_fresh).unwrap().ino();
+
+    // 2. Plant an interrupted stage + StageIntent JSON for an >90d file -> restores then prunes.
+    let staged_old = home.join(".codex/sessions/sub/.diskm-prune.999.2");
+    write_aged(&staged_old, &[b'o'; 4096], 120);
+    let old_ino = fs::symlink_metadata(&staged_old).unwrap().ino();
+
+    let intent_dir = state.join("session-prune-intent");
+    fs::create_dir_all(&intent_dir).unwrap();
+    let intent_fresh = intent_dir.join(format!("{dead_pid}-1.json"));
+    let intent_old = intent_dir.join(format!("{dead_pid}-2.json"));
+    fs::write(
+        &intent_fresh,
+        serde_json::to_vec(&json!({
+            "pid": dead_pid,
+            "store_rel": ".codex/sessions",
+            "orig_rel": "sub/restored-fresh.jsonl",
+            "stage_rel": "sub/.diskm-prune.999.1",
+            "ino": fresh_ino,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &intent_old,
+        serde_json::to_vec(&json!({
+            "pid": dead_pid,
+            "store_rel": ".codex/sessions",
+            "orig_rel": "sub/restored-old.jsonl",
+            "stage_rel": "sub/.diskm-prune.999.2",
+            "ino": old_ino,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 3. Hardlinked >90d file must NOT appear eligible in preview and must be preserved on --clean.
+    let hl_a = home.join(".hermes/sessions/hardlinked-a.jsonl");
+    let hl_b = home.join(".hermes/sessions/hardlinked-b.jsonl");
+    write_aged(&hl_a, &[b'h'; 4096], 120);
+    fs::hard_link(&hl_a, &hl_b).unwrap();
+
+    // 4. Store with ONLY empty directories (removed_files == 0) must still log a canonical deletion row.
+    let empty_dir = home.join(".claude/projects/empty-audit-only/nested");
+    fs::create_dir_all(&empty_dir).unwrap();
+
+    // Preview first: hardlinks must be excluded from eligible_files and counted as protected_skipped.
+    let prev = diskm(
+        &home,
+        &log,
+        &["session-prune", "--state-dir", state.to_str().unwrap()],
+    );
+    assert!(prev.status.success(), "{:?}", prev);
+    let prev_rep: Value = serde_json::from_slice(&prev.stdout).unwrap();
+    assert_eq!(prev_rep["totals"]["eligible_files"], 0);
+    assert!(prev_rep["totals"]["protected_skipped"].as_u64().unwrap() >= 2);
+
+    // Clean pass: recovers both interrupted stages, keeps fresh, prunes old, prunes empty dirs, logs both stores.
+    let out = diskm(
+        &home,
+        &log,
+        &[
+            "session-prune",
+            "--clean",
+            "--state-dir",
+            state.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success(), "{:?}", out);
+    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rep["totals"]["removed_files"], 1);
+    assert_eq!(rep["totals"]["removed_dirs"], 2);
+    assert_eq!(
+        fs::read(home.join(".codex/sessions/sub/restored-fresh.jsonl")).unwrap(),
+        b"keep-restored"
+    );
+    assert!(!staged_fresh.exists());
+    assert!(!staged_old.exists());
+    assert!(!home.join(".codex/sessions/sub/restored-old.jsonl").exists());
+    assert!(!intent_fresh.exists());
+    assert!(!intent_old.exists());
+    assert!(hl_a.exists() && hl_b.exists(), "hardlinks must remain");
+    assert!(!empty_dir.exists(), "empty nested dir must be removed");
+
+    let log_text = fs::read_to_string(&log).unwrap();
+    assert!(
+        log_text.contains(".claude/projects\tmin_days=90 files=0 dirs=2"),
+        "empty-dir-only prune must emit canonical audit row: {log_text}"
+    );
+    assert!(
+        log_text.contains(".codex/sessions\tmin_days=90 files=1 dirs=0"),
+        "recovered-and-pruned file must emit canonical audit row: {log_text}"
+    );
 
     let _ = fs::remove_dir_all(&home);
 }
