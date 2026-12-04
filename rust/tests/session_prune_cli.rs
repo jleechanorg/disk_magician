@@ -229,6 +229,16 @@ fn allows_stricter_min_days_and_skips_symlinked_store_root() {
     fs::create_dir_all(home.join(".codex")).unwrap();
     symlink(&outside, home.join(".codex/sessions")).unwrap();
 
+    // Symlinked ancestor (.hermes -> outside) must also never be traversed
+    let outside_anc = home.join("outside_hermes");
+    let outside_anc_old = outside_anc.join("sessions/old.jsonl");
+    write_aged(&outside_anc_old, b"outside-anc", 150);
+    symlink(&outside_anc, home.join(".hermes")).unwrap();
+
+    // Empty child dir inside a store with no eligible files is still pruned
+    let empty_only = home.join(".claude/projects/empty-proj/sub");
+    fs::create_dir_all(&empty_only).unwrap();
+
     let out = diskm(
         &home,
         &log,
@@ -241,6 +251,11 @@ fn allows_stricter_min_days_and_skips_symlinked_store_root() {
     assert!(d100.exists(), "100d file must stay under --min-days 120");
     assert!(!d130.exists(), "130d file must be removed");
     assert!(outside_old.exists(), "symlinked store root must be skipped");
+    assert!(
+        outside_anc_old.exists(),
+        "symlinked store ancestor must be skipped"
+    );
+    assert!(!empty_only.exists(), "empty child dir must be pruned");
 
     let _ = fs::remove_dir_all(&home);
 }

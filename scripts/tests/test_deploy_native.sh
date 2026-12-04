@@ -61,6 +61,9 @@ if [ "${FAIL_ACTIVATION:-0}" = 1 ] && [ "$1" = --user ] && [ "$2" = try-restart 
   rm -f "$DISKM_DEPLOY_TEST_ROOT/timer-active"
   exit 1
 fi
+if [ "${FAIL_FIRST_ENABLE:-0}" = 1 ] && [ "$1" = --user ] && [ "$2" = enable ]; then
+  exit 1
+fi
 if [ "$1" = --user ] && [ "$2" = start ]; then : > "$DISKM_DEPLOY_TEST_ROOT/timer-active"; fi
 SH
 cat > "$fake/bin/uname" <<'SH'
@@ -134,6 +137,19 @@ test "$(readlink "$HOME/.local/bin/diskm")" = "$old_diskm"
 test "$(cat "$HOME/.disk_magician_state/deployed.json")" = "$old_metadata"
 test "$(cat "$HOME/.config/systemd/user/diskm-scratch-expired.timer")" = "$old_timer"
 test -f "$DISKM_DEPLOY_TEST_ROOT/timer-active"
+
+rm -f "$HOME/.config/systemd/user/diskm-session-prune.timer" "$DISKM_DEPLOY_TEST_ROOT/timer-active"
+export FAIL_ACTIVATION=0
+export FAIL_FIRST_ENABLE=1
+if scripts/deploy_native.sh; then
+  printf '%s\n' 'first-install timer enable failure unexpectedly succeeded' >&2
+  exit 1
+fi
+unset FAIL_FIRST_ENABLE
+test ! -e "$HOME/.config/systemd/user/diskm-session-prune.timer"
+grep -Fq -- '--user disable --now diskm-session-prune.timer' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log"
+test "$(readlink "$HOME/.local/bin/diskm")" = "$old_diskm"
+test "$(cat "$HOME/.disk_magician_state/deployed.json")" = "$old_metadata"
 
 export FAIL_ACTIVATION=0
 export FAKE_PLATFORM=Darwin
