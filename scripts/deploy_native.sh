@@ -37,6 +37,9 @@ snapshot() {
 }
 rollback() {
   local backup target
+  if [ "$platform" = Linux ] && [ "${first_session_timer:-false}" = true ]; then
+    systemctl --user disable --now diskm-session-prune.timer >/dev/null 2>&1 || true
+  fi
   for backup in ${backups[@]+"${backups[@]}"}; do
     if [[ "$backup" == *.absent ]]; then
       target=${backup%.rollback.$$.absent}
@@ -47,9 +50,6 @@ rollback() {
     fi
   done
   if [ "$platform" = Linux ]; then
-    if [ "${first_session_timer:-false}" = true ]; then
-      systemctl --user disable --now diskm-session-prune.timer >/dev/null 2>&1 || true
-    fi
     systemctl --user daemon-reload || true
     for job in ${loaded_jobs[@]+"${loaded_jobs[@]}"}; do
       systemctl --user start "$job" >/dev/null 2>&1 || true

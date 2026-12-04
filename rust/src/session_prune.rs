@@ -6,6 +6,7 @@ use crate::scratch_target::{deletion_log_path, flush_audit};
 use crate::time_windows::{EXPIRED_SWEEP_DEADLINE, SESSION_STORE_FLOOR_DAYS};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind};
@@ -51,6 +52,8 @@ struct Ctx {
     deadline: Instant,
     timed_out: bool,
     nonce: u64,
+    started_ns: u128,
+    min_days: u32,
     intent_dir: PathBuf,
 }
 
@@ -61,6 +64,8 @@ struct StageIntent {
     orig_rel: PathBuf,
     stage_rel: PathBuf,
     ino: u64,
+    bytes: u64,
+    min_days: u32,
 }
 
 pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
@@ -140,12 +145,53 @@ fn pid_dead(pid: u32) -> bool {
         && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
-fn recover_interrupted_stages(home_fd: &File, ctx: &Ctx) -> u64 {
+fn emit_audit(log: &Path, target: &Path, freed_bytes: u64, note: &str) -> io::Result<()> {
+    let ts = job_receipt::timestamp(SystemTime::now())?;
+    let safe = target.to_string_lossy().replace(['\t', '\r', '\n'], " ");
+    let kib = freed_bytes.div_ceil(1024);
+    let row = format!("{ts}\tdiskm-session-prune\tsession_prune\t{kib}\t{safe}\t{note}\n");
+    if let Err(err) = flush_audit(&mut Some((log.to_path_buf(), row.clone())), false) {
+        eprintln!("diskm session-prune: audit log failed ({err}); pending row: {row}");
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn finish_missing_stage_intent(
+    intent: &StageIntent,
+    intent_path: &Path,
+    home: &Path,
+    del_log: Option<&Path>,
+    orig_intact: bool,
+) -> io::Result<u64> {
+    if !orig_intact {
+        if let Some(log) = del_log {
+            let target = home.join(&intent.store_rel).join(&intent.orig_rel);
+            let note = format!(
+                "min_days={} files=1 dirs=0 bytes={} recovered_audit=1",
+                intent.min_days, intent.bytes
+            );
+            emit_audit(log, &target, intent.bytes, &note)?;
+        }
+    }
+    Ok(u64::from(fs::remove_file(intent_path).is_err()))
+}
+
+fn recover_interrupted_stages(
+    home_fd: &File,
+    home: &Path,
+    del_log: Option<&Path>,
+    ctx: &mut Ctx,
+) -> io::Result<u64> {
     let Ok(entries) = fs::read_dir(&ctx.intent_dir) else {
-        return 1;
+        return Ok(1);
     };
     let mut unreadable = 0u64;
     for entry in entries {
+        if Instant::now() >= ctx.deadline {
+            ctx.timed_out = true;
+            break;
+        }
         let Ok(entry) = entry else {
             unreadable += 1;
             continue;
@@ -180,9 +226,8 @@ fn recover_interrupted_stages(home_fd: &File, ctx: &Ctx) -> u64 {
             match open_dir_rel(home_fd, Path::new(&intent.store_rel), ctx.home_dev, ctx.uid) {
                 Ok(f) => f,
                 Err(e) if e.kind() == ErrorKind::NotFound => {
-                    if fs::remove_file(&path).is_err() {
-                        unreadable += 1;
-                    }
+                    unreadable +=
+                        finish_missing_stage_intent(&intent, &path, home, del_log, false)?;
                     continue;
                 }
                 Err(_) => {
@@ -193,9 +238,7 @@ fn recover_interrupted_stages(home_fd: &File, ctx: &Ctx) -> u64 {
         let (parent_opt, stage_c) = match open_verified_parent(&store_fd, &intent.stage_rel, ctx) {
             Ok(v) => v,
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                if fs::remove_file(&path).is_err() {
-                    unreadable += 1;
-                }
+                unreadable += finish_missing_stage_intent(&intent, &path, home, del_log, false)?;
                 continue;
             }
             Err(_) => {
@@ -214,26 +257,21 @@ fn recover_interrupted_stages(home_fd: &File, ctx: &Ctx) -> u64 {
         let pfd = parent_opt
             .as_ref()
             .map_or(store_fd.as_raw_fd(), AsRawFd::as_raw_fd);
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstatat(pfd, stage_c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0
-        {
-            if io::Error::last_os_error().kind() == ErrorKind::NotFound {
-                if fs::remove_file(&path).is_err() {
-                    unreadable += 1;
-                }
-            } else {
-                unreadable += 1;
+        match fstat_matches_reg(pfd, &stage_c, intent.ino, false, ctx) {
+            Ok(None) => {
+                let orig_intact = matches!(
+                    fstat_matches_reg(pfd, &orig_c, intent.ino, false, ctx),
+                    Ok(Some(true))
+                );
+                unreadable +=
+                    finish_missing_stage_intent(&intent, &path, home, del_log, orig_intact)?;
+                continue;
             }
-            continue;
-        }
-        let same = (st.st_mode & libc::S_IFMT) == libc::S_IFREG
-            && st.st_nlink == 1
-            && i128::from(st.st_dev) == i128::from(ctx.home_dev)
-            && st.st_uid == ctx.uid
-            && st.st_ino == intent.ino;
-        if !same {
-            unreadable += 1;
-            continue;
+            Ok(Some(true)) => {}
+            Ok(Some(false)) | Err(_) => {
+                unreadable += 1;
+                continue;
+            }
         }
         match rename_exclusive(pfd, &stage_c, pfd, &orig_c) {
             Ok(()) => {
@@ -250,7 +288,7 @@ fn recover_interrupted_stages(home_fd: &File, ctx: &Ctx) -> u64 {
             }
         }
     }
-    unreadable
+    Ok(unreadable)
 }
 
 fn check_dir_fd(f: &File, dev: u64, uid: u32) -> io::Result<()> {
@@ -338,6 +376,10 @@ fn run(args: &[OsString]) -> io::Result<Value> {
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&home)?;
     let home_dev = home_fd.metadata()?.dev();
+    let started_ns = started
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_nanos();
     let mut ctx = Ctx {
         home_dev,
         uid: unsafe { libc::geteuid() },
@@ -345,12 +387,15 @@ fn run(args: &[OsString]) -> io::Result<Value> {
         deadline,
         timed_out: false,
         nonce: 0,
+        started_ns,
+        min_days,
         intent_dir,
     };
 
     let (mut totals, mut stores) = (Counts::default(), Vec::new());
     if clean {
-        totals.unreadable += recover_interrupted_stages(&home_fd, &ctx);
+        totals.unreadable +=
+            recover_interrupted_stages(&home_fd, &home, del_log.as_deref(), &mut ctx)?;
     }
     for rel in STORES {
         let root = home.join(rel);
@@ -379,9 +424,19 @@ fn run(args: &[OsString]) -> io::Result<Value> {
                     &mut dirs,
                 );
                 if clean {
-                    if !cands.is_empty() {
-                        remove_closed(&root_fd, rel, &root, &cands, &mut ctx, &mut c);
-                    }
+                    let mut pruned_parents = if !cands.is_empty() {
+                        remove_closed(
+                            &root_fd,
+                            rel,
+                            &root,
+                            &cands,
+                            del_log.as_deref(),
+                            &mut ctx,
+                            &mut c,
+                        )?
+                    } else {
+                        HashSet::new()
+                    };
                     if !ctx.timed_out {
                         for d in dirs {
                             if Instant::now() >= ctx.deadline {
@@ -400,6 +455,10 @@ fn run(args: &[OsString]) -> io::Result<Value> {
                             else {
                                 continue;
                             };
+                            let dir_aged = anchored.modified().ok().is_some_and(|m| m < ctx.cutoff);
+                            if !pruned_parents.contains(&d) && !dir_aged {
+                                continue;
+                            }
                             match probe_open(&[full_dir.as_path()], &mut ctx, &mut c) {
                                 Some(false) => {}
                                 Some(true) => {
@@ -420,8 +479,21 @@ fn run(args: &[OsString]) -> io::Result<Value> {
                                 c.protected_skipped += 1;
                                 continue;
                             }
-                            match rmdir_verified(&root_fd, &d, &ctx) {
-                                Ok(()) => c.removed_dirs += 1,
+                            match rmdir_verified(&root_fd, &d, anchored.ino(), &ctx) {
+                                Ok(()) => {
+                                    c.removed_dirs += 1;
+                                    if let Some(p) =
+                                        d.parent().filter(|p| !p.as_os_str().is_empty())
+                                    {
+                                        pruned_parents.insert(p.to_path_buf());
+                                    }
+                                }
+                                Err(e)
+                                    if e.kind() == ErrorKind::PermissionDenied
+                                        && e.raw_os_error().is_none() =>
+                                {
+                                    c.protected_skipped += 1;
+                                }
                                 Err(e)
                                     if matches!(
                                         e.kind(),
@@ -433,25 +505,17 @@ fn run(args: &[OsString]) -> io::Result<Value> {
                             }
                         }
                     }
+                    if let Some(log) = del_log.as_deref().filter(|_| c.removed_dirs > 0) {
+                        let note = format!(
+                            "min_days={min_days} files=0 dirs={} bytes=0",
+                            c.removed_dirs
+                        );
+                        emit_audit(log, &root, 0, &note)?;
+                    }
                 }
                 true
             }
         };
-        if let Some(log) = del_log
-            .as_ref()
-            .filter(|_| c.removed_files > 0 || c.removed_dirs > 0)
-        {
-            let ts = job_receipt::timestamp(SystemTime::now())?;
-            let safe = root.to_string_lossy().replace(['\t', '\r', '\n'], " ");
-            let row = format!(
-                "{ts}\tdiskm-session-prune\tsession_prune\t{}\t{safe}\tmin_days={min_days} files={} dirs={}\n",
-                c.freed_bytes, c.removed_files, c.removed_dirs
-            );
-            if let Err(err) = flush_audit(&mut Some((log.clone(), row.clone())), false) {
-                eprintln!("diskm session-prune: audit log failed ({err}); pending row: {row}");
-                return Err(err);
-            }
-        }
         totals.eligible_files += c.eligible_files;
         totals.eligible_bytes += c.eligible_bytes;
         totals.removed_files += c.removed_files;
@@ -521,43 +585,56 @@ fn open_verified_parent(
     ))
 }
 
+fn fstat_matches_reg(
+    parent_fd: libc::c_int,
+    name: &CString,
+    expected_ino: u64,
+    check_cutoff: bool,
+    ctx: &Ctx,
+) -> io::Result<Option<bool>> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(parent_fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        let err = io::Error::last_os_error();
+        return if err.kind() == ErrorKind::NotFound {
+            Ok(None)
+        } else {
+            Err(err)
+        };
+    }
+    let is_reg = (st.st_mode & libc::S_IFMT) == libc::S_IFREG;
+    let id_ok = is_reg
+        && st.st_nlink == 1
+        && i128::from(st.st_dev) == i128::from(ctx.home_dev)
+        && st.st_uid == ctx.uid
+        && st.st_ino == expected_ino;
+    if !id_ok || !check_cutoff {
+        return Ok(Some(id_ok));
+    }
+    if st.st_mtime < 0 {
+        return Ok(Some(false));
+    }
+    let mtime = UNIX_EPOCH
+        + Duration::new(
+            st.st_mtime as u64,
+            u32::try_from(st.st_mtime_nsec).unwrap_or(0),
+        );
+    Ok(Some(mtime < ctx.cutoff))
+}
+
 fn stat_matches(
     parent_fd: libc::c_int,
     name: &CString,
     expected_ino: u64,
     ctx: &Ctx,
 ) -> io::Result<bool> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstatat(parent_fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
-        let err = io::Error::last_os_error();
-        return if err.kind() == ErrorKind::NotFound {
-            Ok(false)
-        } else {
-            Err(err)
-        };
-    }
-    let is_reg = (st.st_mode & libc::S_IFMT) == libc::S_IFREG;
-    let mtime = if st.st_mtime >= 0 {
-        UNIX_EPOCH
-            + Duration::new(
-                st.st_mtime as u64,
-                u32::try_from(st.st_mtime_nsec).unwrap_or(0),
-            )
-    } else {
-        return Ok(false);
-    };
-    Ok(is_reg
-        && st.st_nlink == 1
-        && i128::from(st.st_dev) == i128::from(ctx.home_dev)
-        && st.st_uid == ctx.uid
-        && st.st_ino == expected_ino
-        && mtime < ctx.cutoff)
+    Ok(fstat_matches_reg(parent_fd, name, expected_ino, true, ctx)?.unwrap_or(false))
 }
 
 struct Staged {
     parent: Option<File>,
     leaf: CString,
     stage: CString,
+    orig_rel: PathBuf,
     orig_path: PathBuf,
     stage_path: PathBuf,
     intent_path: PathBuf,
@@ -629,13 +706,17 @@ fn stage_verified(
     let stage_rel = rel
         .parent()
         .map_or_else(|| PathBuf::from(&stage_str), |p| p.join(&stage_str));
-    let intent_path = ctx.intent_dir.join(format!("{pid}-{}.json", ctx.nonce));
+    let intent_path = ctx
+        .intent_dir
+        .join(format!("{pid}-{}-{}.json", ctx.started_ns, ctx.nonce));
     let intent = StageIntent {
         pid,
         store_rel: store_rel.to_string(),
         orig_rel: rel.to_path_buf(),
         stage_rel,
         ino: expected_ino,
+        bytes,
+        min_days: ctx.min_days,
     };
     let Ok(intent_bytes) = serde_json::to_vec(&intent) else {
         c.unreadable += 1;
@@ -663,6 +744,7 @@ fn stage_verified(
         parent,
         leaf,
         stage,
+        orig_rel: rel.to_path_buf(),
         orig_path,
         stage_path,
         intent_path,
@@ -688,11 +770,25 @@ fn stage_verified(
     }
 }
 
-fn rmdir_verified(root_fd: &File, rel: &Path, ctx: &Ctx) -> io::Result<()> {
+fn rmdir_verified(root_fd: &File, rel: &Path, expected_ino: u64, ctx: &Ctx) -> io::Result<()> {
     let (parent_opt, leaf) = open_verified_parent(root_fd, rel, ctx)?;
     let pfd = parent_opt
         .as_ref()
         .map_or(root_fd.as_raw_fd(), AsRawFd::as_raw_fd);
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(pfd, leaf.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let same_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+        && i128::from(st.st_dev) == i128::from(ctx.home_dev)
+        && st.st_uid == ctx.uid
+        && st.st_ino == expected_ino;
+    if !same_dir {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "dir inode mismatch",
+        ));
+    }
     if unsafe { libc::unlinkat(pfd, leaf.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -722,13 +818,15 @@ fn remove_closed(
     store_rel: &str,
     root: &Path,
     cands: &[(PathBuf, u64, u64)],
+    del_log: Option<&Path>,
     ctx: &mut Ctx,
     c: &mut Counts,
-) {
+) -> io::Result<HashSet<PathBuf>> {
+    let mut pruned_parents = HashSet::new();
     for chunk in cands.chunks(64) {
         if Instant::now() >= ctx.deadline {
             ctx.timed_out = true;
-            return;
+            return Ok(pruned_parents);
         }
         let mut staged = Vec::new();
         for (rel, bytes, ino) in chunk {
@@ -743,7 +841,7 @@ fn remove_closed(
         }
         if staged.is_empty() {
             if ctx.timed_out {
-                return;
+                return Ok(pruned_parents);
             }
             continue;
         }
@@ -756,10 +854,12 @@ fn remove_closed(
                 restore_staged(s, root_fd, c);
             }
             if ctx.timed_out {
-                return;
+                return Ok(pruned_parents);
             }
             continue;
         };
+        let mut chunk_intents = Vec::new();
+        let mut chunk_bytes = 0u64;
         for s in &staged {
             if any_open {
                 match probe_open(&[s.stage_path.as_path(), s.orig_path.as_path()], ctx, c) {
@@ -790,9 +890,15 @@ fn remove_closed(
                 continue;
             }
             if unsafe { libc::unlinkat(pfd, s.stage.as_ptr(), 0) } == 0 {
-                let _ = fs::remove_file(&s.intent_path);
                 c.removed_files += 1;
                 c.freed_bytes += s.bytes;
+                chunk_bytes += s.bytes;
+                chunk_intents.push(s.intent_path.clone());
+                for anc in s.orig_rel.ancestors().skip(1) {
+                    if !anc.as_os_str().is_empty() {
+                        pruned_parents.insert(anc.to_path_buf());
+                    }
+                }
             } else {
                 let err = io::Error::last_os_error();
                 if err.kind() == ErrorKind::NotFound {
@@ -803,10 +909,24 @@ fn remove_closed(
                 }
             }
         }
+        if !chunk_intents.is_empty() {
+            if let Some(log) = del_log {
+                let note = format!(
+                    "min_days={} files={} dirs=0 bytes={chunk_bytes}",
+                    ctx.min_days,
+                    chunk_intents.len()
+                );
+                emit_audit(log, root, chunk_bytes, &note)?;
+            }
+            for intent in chunk_intents {
+                let _ = fs::remove_file(intent);
+            }
+        }
         if ctx.timed_out {
-            return;
+            return Ok(pruned_parents);
         }
     }
+    Ok(pruned_parents)
 }
 
 fn walk(

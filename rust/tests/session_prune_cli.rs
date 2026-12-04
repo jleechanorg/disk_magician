@@ -250,12 +250,17 @@ fn allows_stricter_min_days_and_skips_symlinked_store_root() {
     write_aged(&outside_anc_old, b"outside-anc", 150);
     symlink(&outside_anc, home.join(".hermes")).unwrap();
 
-    // Empty child dir inside a store with no eligible files is pruned,
-    // while an empty directory serving as a live process cwd is preserved.
+    // Aged empty child dir inside a store with no eligible files is pruned,
+    // while a fresh <90d empty dir and a live process cwd are preserved.
     let empty_only = home.join(".claude/projects/empty-proj/sub");
+    let fresh_empty = home.join(".claude/projects/fresh-empty");
     let live_cwd_dir = home.join(".claude/projects/live-cwd-dir");
     fs::create_dir_all(&empty_only).unwrap();
+    fs::create_dir_all(&fresh_empty).unwrap();
     fs::create_dir_all(&live_cwd_dir).unwrap();
+    set_mtime_days_ago(&empty_only, 130);
+    set_mtime_days_ago(empty_only.parent().unwrap(), 130);
+    set_mtime_days_ago(&live_cwd_dir, 130);
     let mut sleeper = Command::new("sleep")
         .arg("30")
         .current_dir(&live_cwd_dir)
@@ -280,7 +285,11 @@ fn allows_stricter_min_days_and_skips_symlinked_store_root() {
         outside_anc_old.exists(),
         "symlinked store ancestor must be skipped"
     );
-    assert!(!empty_only.exists(), "empty child dir must be pruned");
+    assert!(!empty_only.exists(), "aged empty child dir must be pruned");
+    assert!(
+        fresh_empty.exists(),
+        "fresh <min-days empty dir must be preserved"
+    );
     assert!(
         live_cwd_dir.exists(),
         "live working directory must be preserved"
@@ -445,10 +454,18 @@ fn recovers_interrupted_stage_logs_empty_dirs_and_skips_hardlinks_in_preview() {
     write_aged(&staged_old, &[b'o'; 4096], 120);
     let old_ino = fs::symlink_metadata(&staged_old).unwrap().ino();
 
+    // 3. Plant an interrupted post-unlink intent (stage & orig both absent) -> must emit recovered audit row.
+    // 4. Plant an interrupted pre-rename intent (stage absent, orig intact with same ino) -> no false audit row.
+    let intact_orig = home.join(".codex/sessions/sub/pre-rename-intact.jsonl");
+    write_aged(&intact_orig, b"still-here", 5);
+    let intact_ino = fs::symlink_metadata(&intact_orig).unwrap().ino();
+
     let intent_dir = state.join("session-prune-intent");
     fs::create_dir_all(&intent_dir).unwrap();
     let intent_fresh = intent_dir.join(format!("{dead_pid}-1.json"));
     let intent_old = intent_dir.join(format!("{dead_pid}-2.json"));
+    let intent_unlinked = intent_dir.join(format!("{dead_pid}-3.json"));
+    let intent_prerename = intent_dir.join(format!("{dead_pid}-4.json"));
     fs::write(
         &intent_fresh,
         serde_json::to_vec(&json!({
@@ -457,6 +474,8 @@ fn recovers_interrupted_stage_logs_empty_dirs_and_skips_hardlinks_in_preview() {
             "orig_rel": "sub/restored-fresh.jsonl",
             "stage_rel": "sub/.diskm-prune.999.1",
             "ino": fresh_ino,
+            "bytes": 4096,
+            "min_days": 90,
         }))
         .unwrap(),
     )
@@ -469,20 +488,52 @@ fn recovers_interrupted_stage_logs_empty_dirs_and_skips_hardlinks_in_preview() {
             "orig_rel": "sub/restored-old.jsonl",
             "stage_rel": "sub/.diskm-prune.999.2",
             "ino": old_ino,
+            "bytes": 4096,
+            "min_days": 90,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &intent_unlinked,
+        serde_json::to_vec(&json!({
+            "pid": dead_pid,
+            "store_rel": ".codex/sessions",
+            "orig_rel": "sub/unlinked-before-crash.jsonl",
+            "stage_rel": "sub/.diskm-prune.999.3",
+            "ino": 123456,
+            "bytes": 4096,
+            "min_days": 90,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &intent_prerename,
+        serde_json::to_vec(&json!({
+            "pid": dead_pid,
+            "store_rel": ".codex/sessions",
+            "orig_rel": "sub/pre-rename-intact.jsonl",
+            "stage_rel": "sub/.diskm-prune.999.4",
+            "ino": intact_ino,
+            "bytes": 4096,
+            "min_days": 90,
         }))
         .unwrap(),
     )
     .unwrap();
 
-    // 3. Hardlinked >90d file must NOT appear eligible in preview and must be preserved on --clean.
+    // 5. Hardlinked >90d file must NOT appear eligible in preview and must be preserved on --clean.
     let hl_a = home.join(".hermes/sessions/hardlinked-a.jsonl");
     let hl_b = home.join(".hermes/sessions/hardlinked-b.jsonl");
     write_aged(&hl_a, &[b'h'; 4096], 120);
     fs::hard_link(&hl_a, &hl_b).unwrap();
 
-    // 4. Store with ONLY empty directories (removed_files == 0) must still log a canonical deletion row.
+    // 6. Store with ONLY aged empty directories (removed_files == 0) must still log a canonical deletion row.
     let empty_dir = home.join(".claude/projects/empty-audit-only/nested");
     fs::create_dir_all(&empty_dir).unwrap();
+    set_mtime_days_ago(&empty_dir, 120);
+    set_mtime_days_ago(empty_dir.parent().unwrap(), 120);
 
     // Preview first: hardlinks must be excluded from eligible_files and counted as protected_skipped.
     let prev = diskm(
@@ -495,7 +546,7 @@ fn recovers_interrupted_stage_logs_empty_dirs_and_skips_hardlinks_in_preview() {
     assert_eq!(prev_rep["totals"]["eligible_files"], 0);
     assert!(prev_rep["totals"]["protected_skipped"].as_u64().unwrap() >= 2);
 
-    // Clean pass: recovers both interrupted stages, keeps fresh, prunes old, prunes empty dirs, logs both stores.
+    // Clean pass: recovers interrupted stages + post-unlink audit, keeps fresh/intact, prunes old & aged empty dirs.
     let out = diskm(
         &home,
         &log,
@@ -514,22 +565,36 @@ fn recovers_interrupted_stage_logs_empty_dirs_and_skips_hardlinks_in_preview() {
         fs::read(home.join(".codex/sessions/sub/restored-fresh.jsonl")).unwrap(),
         b"keep-restored"
     );
+    assert!(intact_orig.exists(), "pre-rename intact file must remain");
     assert!(!staged_fresh.exists());
     assert!(!staged_old.exists());
     assert!(!home.join(".codex/sessions/sub/restored-old.jsonl").exists());
     assert!(!intent_fresh.exists());
     assert!(!intent_old.exists());
+    assert!(!intent_unlinked.exists());
+    assert!(!intent_prerename.exists());
     assert!(hl_a.exists() && hl_b.exists(), "hardlinks must remain");
-    assert!(!empty_dir.exists(), "empty nested dir must be removed");
+    assert!(!empty_dir.exists(), "aged empty nested dir must be removed");
 
     let log_text = fs::read_to_string(&log).unwrap();
     assert!(
-        log_text.contains(".claude/projects\tmin_days=90 files=0 dirs=2"),
+        log_text.contains("\t0\t")
+            && log_text.contains(".claude/projects\tmin_days=90 files=0 dirs=2 bytes=0"),
         "empty-dir-only prune must emit canonical audit row: {log_text}"
     );
     assert!(
-        log_text.contains(".codex/sessions\tmin_days=90 files=1 dirs=0"),
-        "recovered-and-pruned file must emit canonical audit row: {log_text}"
+        log_text.contains("\t4\t")
+            && log_text.contains(".codex/sessions\tmin_days=90 files=1 dirs=0 bytes=4096"),
+        "recovered-and-pruned file must emit KiB canonical audit row: {log_text}"
+    );
+    assert!(
+        log_text.contains("\t4\t")
+            && log_text.contains("unlinked-before-crash.jsonl\tmin_days=90 files=1 dirs=0 bytes=4096 recovered_audit=1"),
+        "interrupted post-unlink intent must emit recovered audit row: {log_text}"
+    );
+    assert!(
+        !log_text.contains("pre-rename-intact.jsonl"),
+        "pre-rename intent with intact orig must not emit false audit row: {log_text}"
     );
 
     let _ = fs::remove_dir_all(&home);
