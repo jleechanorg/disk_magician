@@ -250,15 +250,25 @@ fn allows_stricter_min_days_and_skips_symlinked_store_root() {
     write_aged(&outside_anc_old, b"outside-anc", 150);
     symlink(&outside_anc, home.join(".hermes")).unwrap();
 
-    // Empty child dir inside a store with no eligible files is still pruned
+    // Empty child dir inside a store with no eligible files is pruned,
+    // while an empty directory serving as a live process cwd is preserved.
     let empty_only = home.join(".claude/projects/empty-proj/sub");
+    let live_cwd_dir = home.join(".claude/projects/live-cwd-dir");
     fs::create_dir_all(&empty_only).unwrap();
+    fs::create_dir_all(&live_cwd_dir).unwrap();
+    let mut sleeper = Command::new("sleep")
+        .arg("30")
+        .current_dir(&live_cwd_dir)
+        .spawn()
+        .expect("spawn cwd holder");
 
     let out = diskm(
         &home,
         &log,
         &["session-prune", "--clean", "--min-days", "120"],
     );
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
     assert!(out.status.success(), "{:?}", out);
     let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(rep["min_days"], 120);
@@ -271,6 +281,10 @@ fn allows_stricter_min_days_and_skips_symlinked_store_root() {
         "symlinked store ancestor must be skipped"
     );
     assert!(!empty_only.exists(), "empty child dir must be pruned");
+    assert!(
+        live_cwd_dir.exists(),
+        "live working directory must be preserved"
+    );
 
     let _ = fs::remove_dir_all(&home);
 }

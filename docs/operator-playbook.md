@@ -290,9 +290,13 @@ approval, merge gates, `WORKTREE_APPROVED` for young worktrees.
 
 ## Never-delete list (hard)
 
-`~/.codex/sessions*`, `~/.codex/state*.sqlite`, `~/.codex/log`,
-`~/.claude/projects`. Route ALL deletions through this repo's scripts so
-their mtime/safety filters apply — no hand-`rm` of session/worktree state.
+`~/.codex/state*.sqlite`, `~/.codex/log`, `~/.gemini/antigravity-cli/conversations`,
+Claude auto-memory (`*/memory/*` and `MEMORY.md`), `*.sqlite*`/`*.db*`, and any
+session-store file within `SESSION_STORE_FLOOR_DAYS`. Regular session files strictly
+older than `SESSION_STORE_FLOOR_DAYS` inside the six explicit roots are handled only
+by the standing `diskm session-prune --clean` rule (operator decision 2026-12-03).
+Route ALL deletions through this repo's scripts/native commands so their mtime and
+safety filters apply — no hand-`rm` of session/worktree state.
 
 ## Mutable state-root symlinks (hard)
 

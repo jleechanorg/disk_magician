@@ -250,6 +250,38 @@ fn run(args: &[OsString]) -> io::Result<Value> {
                                 ctx.timed_out = true;
                                 break;
                             }
+                            let full_dir = root.join(&d);
+                            let is_empty = fs::read_dir(&full_dir)
+                                .ok()
+                                .is_some_and(|mut it| it.next().is_none());
+                            if !is_empty {
+                                continue;
+                            }
+                            let Ok(anchored) = open_dir_rel(&root_fd, &d, ctx.home_dev, ctx.uid)
+                                .and_then(|f| f.metadata())
+                            else {
+                                continue;
+                            };
+                            match probe_open(&[full_dir.as_path()], &mut ctx, &mut c) {
+                                Some(false) => {}
+                                Some(true) => {
+                                    c.protected_skipped += 1;
+                                    continue;
+                                }
+                                None if ctx.timed_out => break,
+                                None => continue,
+                            }
+                            let still_same =
+                                fs::symlink_metadata(&full_dir).ok().is_some_and(|m| {
+                                    !m.file_type().is_symlink()
+                                        && m.is_dir()
+                                        && m.dev() == ctx.home_dev
+                                        && m.ino() == anchored.ino()
+                                });
+                            if !still_same {
+                                c.protected_skipped += 1;
+                                continue;
+                            }
                             if let Err(e) = rmdir_verified(&root_fd, &d, &ctx) {
                                 if !matches!(
                                     e.kind(),
@@ -372,6 +404,7 @@ fn stat_matches(
         return Ok(false);
     };
     Ok(is_reg
+        && st.st_nlink == 1
         && i128::from(st.st_dev) == i128::from(ctx.home_dev)
         && st.st_uid == ctx.uid
         && st.st_ino == expected_ino
@@ -385,6 +418,7 @@ struct Staged {
     orig_path: PathBuf,
     stage_path: PathBuf,
     bytes: u64,
+    ino: u64,
 }
 
 fn restore_staged(s: &Staged, root_fd: &File, c: &mut Counts) {
@@ -458,6 +492,7 @@ fn stage_verified(
         orig_path,
         stage_path,
         bytes,
+        ino: expected_ino,
     };
     let sfd = staged
         .parent
@@ -567,6 +602,16 @@ fn remove_closed(
                 .parent
                 .as_ref()
                 .map_or(root_fd.as_raw_fd(), AsRawFd::as_raw_fd);
+            let path_bound = fs::symlink_metadata(&s.stage_path).ok().is_some_and(|m| {
+                !m.file_type().is_symlink() && m.dev() == ctx.home_dev && m.ino() == s.ino
+            });
+            let still_eligible =
+                path_bound && matches!(stat_matches(pfd, &s.stage, s.ino, ctx), Ok(true));
+            if !still_eligible {
+                restore_staged(s, root_fd, c);
+                c.protected_skipped += 1;
+                continue;
+            }
             if unsafe { libc::unlinkat(pfd, s.stage.as_ptr(), 0) } == 0 {
                 c.removed_files += 1;
                 c.freed_bytes += s.bytes;
