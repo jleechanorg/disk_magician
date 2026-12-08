@@ -43,6 +43,8 @@ function measure(revision) {
     if (data.includes(0)) continue;
     let lines = data.length && data[data.length - 1] !== 10 ? 1 : 0;
     for (const byte of data) if (byte === 10) lines++;
+    // Rust comment-only lines (including doc comments) are documentation, not production code.
+    if (source.rust) lines -= data.toString().split("\n").filter(line => line.trimStart().startsWith("//")).length;
     counts[source.rust ? "rust" : "legacy"] += lines;
   }
   return counts;

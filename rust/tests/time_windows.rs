@@ -155,7 +155,7 @@ fn worktree_hygiene_windows_are_exposed_by_cli() {
         .unwrap();
     assert!(output.status.success(), "diskm time-windows failed");
     let windows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(windows["WORKTREE_FLOOR_SECONDS"], 43_200);
+    assert_eq!(windows["WORKTREE_FLOOR_SECONDS"], 86_400);
     assert_eq!(windows["WORKTREE_HYGIENE_INTERVAL_SECONDS"], 21_600);
 }
 
@@ -178,6 +178,25 @@ fn installed_worktree_schedulers_inherit_the_central_floor() {
         assert!(
             !command.contains("worktree-archive --min-hours"),
             "{template} overrides central floor"
+        );
+    }
+}
+
+#[test]
+fn installed_worktree_schedulers_archive_with_standing_approval() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    for template in [
+        "launchd/com.jleechanorg.disk-magician-worktree-hygiene.plist.template",
+        "systemd/disk-magician-worktree-hygiene.service.in",
+    ] {
+        let text = std::fs::read_to_string(root.join(template)).unwrap();
+        assert!(
+            text.contains("worktree-archive --clean"),
+            "{template} must archive"
+        );
+        assert!(
+            text.contains("WORKTREE_APPROVED"),
+            "{template} needs standing approval"
         );
     }
 }

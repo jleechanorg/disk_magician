@@ -3550,3 +3550,26 @@ fn deadline_on_slow_unit_still_evicts_clean_siblings_largest_first() {
     let removed: Vec<PathBuf> = report.removed.into_iter().map(|(p, _)| p).collect();
     assert_eq!(removed, vec![fx.root.join("large"), fx.root.join("small")]);
 }
+
+#[test]
+fn only_eperm_on_temporary_items_is_an_expected_denial() {
+    use diskm_shadow::scratch_expired::expected_denial;
+    let eperm = std::io::Error::from_raw_os_error(1);
+    let eacces = std::io::Error::from_raw_os_error(13);
+    assert!(expected_denial(
+        Path::new("/var/folders/x/T/TemporaryItems"),
+        &eperm
+    ));
+    assert!(expected_denial(
+        Path::new("/var/folders/x/T/heard/TemporaryItems"),
+        &eperm
+    ));
+    assert!(!expected_denial(
+        Path::new("/var/folders/x/T/TemporaryItems"),
+        &eacces
+    ));
+    assert!(!expected_denial(
+        Path::new("/var/folders/x/T/other"),
+        &eperm
+    ));
+}

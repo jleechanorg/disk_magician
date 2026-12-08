@@ -110,7 +110,8 @@ fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
         let app = std::env::var_os("WORKTREE_APPROVED").as_deref() == Some(OsStr::new("1"));
         let (hours, age) = floor.unwrap_or((
             true,
-            time_windows::resolved_content_floor_hours().max(time_windows::CONTENT_FLOOR_HOURS),
+            time_windows::resolved_content_floor_hours()
+                .max(time_windows::WORKTREE_ARCHIVE_FLOOR_HOURS),
         ));
         let seconds = u64::from(age) * if hours { 3_600 } else { 86_400 };
         let cut = SystemTime::now() - Duration::from_secs(seconds);
