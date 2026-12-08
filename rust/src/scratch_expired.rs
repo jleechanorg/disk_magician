@@ -72,13 +72,22 @@ pub fn observe(unit: &Path, device: u64, deadline: Instant, cutoff: i64) -> Obse
     found
 }
 
+/// macOS refuses reads of its own `TemporaryItems` folders with EPERM; those
+/// are never ours to enumerate or remove, so they are not an observation gap.
+pub fn expected_denial(path: &Path, error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EPERM)
+        && path.file_name().is_some_and(|n| n == "TemporaryItems")
+}
+
 fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
     if Instant::now() >= deadline {
         found.gaps.push(format!("{}: deadline", dir.display()));
         return;
     }
     let Ok(entries) = fs::read_dir(dir).inspect_err(|e| {
-        found.gaps.push(format!("{}: {e}", dir.display()));
+        if !expected_denial(dir, e) {
+            found.gaps.push(format!("{}: {e}", dir.display()));
+        }
     }) else {
         return;
     };

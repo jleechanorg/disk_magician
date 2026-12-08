@@ -154,8 +154,8 @@ fn archive_supports_the_twelve_hour_content_floor() {
         ],
         None,
     );
-    assert_eq!(central_default["min_hours"], 12);
-    assert_eq!(find_wt(&central_default, &wt_old)["status"], "candidate");
+    assert_eq!(central_default["min_hours"], 24);
+    assert_eq!(find_wt(&central_default, &wt_old)["reason"], "too_recent");
 
     let longer_default = run_diskm(
         &[
@@ -596,7 +596,7 @@ fn archive_refuses_without_approval_and_on_holds() {
         &[("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap())],
         Some(&wt_cwd),
     );
-    assert_eq!(dry["min_hours"], 12);
+    assert_eq!(dry["min_hours"], 24);
     assert!(dry.get("min_days").is_none());
     assert_eq!(find_wt(&dry, &wt_recent)["reason"], "too_recent");
     assert_eq!(find_wt(&dry, &wt_dirty)["reason"], "dirty");

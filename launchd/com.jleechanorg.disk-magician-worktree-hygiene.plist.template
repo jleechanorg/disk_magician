@@ -8,7 +8,7 @@
   <array>
     <string>/bin/sh</string>
     <string>-c</string>
-    <string>"@HOME@/.local/bin/diskm" worktree-slim --clean &amp;&amp; "@HOME@/.local/bin/diskm" worktree-archive</string>
+    <string>"@HOME@/.local/bin/diskm" worktree-slim --clean &amp;&amp; "@HOME@/.local/bin/diskm" worktree-archive --clean</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -16,6 +16,8 @@
     <string>@HOME@</string>
     <key>DISK_MAGICIAN_TRIGGER</key>
     <string>timer</string>
+    <key>WORKTREE_APPROVED</key>
+    <string>1</string>
   </dict>
   <key>StartInterval</key>
   <integer>@WORKTREE_HYGIENE_INTERVAL_SECONDS@</integer>
