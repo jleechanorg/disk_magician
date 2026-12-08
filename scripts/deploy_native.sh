@@ -120,7 +120,7 @@ if [ "$platform" = Linux ]; then
   fi
   first_session_timer=false
   if [ ! -e "$unit_dir/diskm-session-prune.timer" ]; then first_session_timer=true; fi
-  for unit in diskm-scratch-expired.service diskm-scratch-expired.timer diskm-scratch-reclaim.service diskm-scratch-reclaim.timer diskm-temp-clean.service diskm-temp-clean.timer diskm-session-prune.service diskm-session-prune.timer; do
+  for unit in diskm-scratch-expired.service diskm-scratch-expired.timer diskm-scratch-reclaim.service diskm-scratch-reclaim.timer diskm-temp-clean.service diskm-temp-clean.timer diskm-session-prune.service diskm-session-prune.timer disk-magician-worktree-hygiene.service disk-magician-worktree-hygiene.timer; do
     template="$repo/systemd/$unit.in"
     [ -f "$template" ] || continue
     snapshot "$unit_dir/$unit"
@@ -133,7 +133,7 @@ if [ "$platform" = Linux ]; then
       --set DELETION_LOG="$home/.local/state/disk-magician/deletions.log"
   done
   systemctl --user daemon-reload
-  for timer in diskm-scratch-expired.timer diskm-scratch-reclaim.timer diskm-temp-clean.timer diskm-session-prune.timer; do
+  for timer in diskm-scratch-expired.timer diskm-scratch-reclaim.timer diskm-temp-clean.timer diskm-session-prune.timer disk-magician-worktree-hygiene.timer; do
     if [[ " ${loaded_jobs[*]-} " == *" $timer "* ]]; then
       systemctl --user try-restart "$timer"
     elif [ "$timer" = diskm-session-prune.timer ] && [ "$first_session_timer" = true ]; then
@@ -143,7 +143,7 @@ if [ "$platform" = Linux ]; then
 else
   agent_dir="$home/Library/LaunchAgents"
   mkdir -p "$agent_dir"
-  for job in snapshot scratch-pressure scratch-expired tmp-scratch evidence-holds state-commit home-godot-cache session-prune; do
+  for job in snapshot scratch-pressure scratch-expired tmp-scratch evidence-holds state-commit home-godot-cache session-prune worktree-hygiene; do
     if [ "$job" = state-commit ] && [ "${DISK_MAGICIAN_DEPLOY_STATE_COMMIT:-0}" != 1 ]; then
       continue
     fi
