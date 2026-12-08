@@ -103,6 +103,8 @@ grep -Fq "Environment=\"DISK_MAGICIAN_STATE_DIR=$HOME/.disk_magician_state\"" "$
 grep -Fq 'session-prune --clean' "$HOME/.config/systemd/user/diskm-session-prune.service"
 grep -q 'OnBootSec=60s' "$HOME/.config/systemd/user/diskm-session-prune.timer"
 grep -q 'OnUnitActiveSec=60s' "$HOME/.config/systemd/user/diskm-session-prune.timer"
+grep -Fq 'worktree-archive --clean' "$HOME/.config/systemd/user/disk-magician-worktree-hygiene.service"
+grep -Fq 'Environment=WORKTREE_APPROVED=1' "$HOME/.config/systemd/user/disk-magician-worktree-hygiene.service"
 grep -Fq -- '--user enable --now diskm-session-prune.timer' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log"
 ! grep -qE -- 'enable --now diskm-(scratch|temp)' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log"
 
@@ -167,6 +169,8 @@ grep -Fq '<string>home-godot-cache</string>' "$cache_plist"
 session_plist="$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-session-prune.plist"
 grep -Fq "bootstrap gui/$(id -u) $session_plist" "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
 grep -Fq '<string>session-prune</string>' "$session_plist"
+hygiene_plist="$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-worktree-hygiene.plist"
+grep -Fq 'worktree-archive --clean' "$hygiene_plist"
 old_plist=$(cat "$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-snapshot.plist")
 old_diskm=$(readlink "$HOME/.local/bin/diskm")
 old_metadata=$(cat "$HOME/.disk_magician_state/deployed.json")
