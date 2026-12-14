@@ -355,3 +355,61 @@ fn reboot_dev_shift_protects_live_owner_and_inode_mismatch_still_rejects() {
     );
     assert!(!report.complete());
 }
+
+#[test]
+fn paired_runs_have_independent_leases_and_completion() {
+    let mut f = fixture("pair");
+    let owner = std::process::id();
+    let output = diskm(
+        &f,
+        &[
+            "scratch-new",
+            repo().to_str().unwrap(),
+            "paired",
+            "--with-evidence",
+            "--owner-pid",
+            &owner.to_string(),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let paths: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let build = PathBuf::from(paths["build"].as_str().unwrap());
+    let evidence = PathBuf::from(paths["evidence"].as_str().unwrap());
+    assert_ne!(build, evidence);
+    assert_eq!(build.parent(), evidence.parent());
+    for (path, kind) in [(&build, "build"), (&evidence, "evidence")] {
+        let record = lease(&f, path);
+        assert_eq!(record["lease"]["kind"], kind);
+        assert_eq!(record["lease"]["owner"]["pid"], owner);
+        assert_eq!(record["owner_process_state"], "live");
+        f.runs.push(path.clone());
+    }
+    assert!(finish(&f, &build, "completed").status.success());
+    assert!(lease(&f, &evidence)["finish"].is_null());
+    assert!(finish(&f, &evidence, "abandoned").status.success());
+    assert_eq!(lease(&f, &build)["finish"]["outcome"], "completed");
+    assert_eq!(lease(&f, &evidence)["finish"]["outcome"], "abandoned");
+}
+
+#[test]
+fn pair_rejects_conflicting_kind_before_allocating() {
+    let f = fixture("pair-invalid");
+    let output = diskm(
+        &f,
+        &[
+            "scratch-new",
+            repo().to_str().unwrap(),
+            "paired",
+            "--with-evidence",
+            "--kind",
+            "scratch",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(!f.state.join("scratch-runs").exists());
+}

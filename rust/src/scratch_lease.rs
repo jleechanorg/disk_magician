@@ -96,6 +96,9 @@ pub struct VerifiedBundle {
 pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
     let command = args.first()?.to_str()?;
     let result = match command {
+        "scratch-new" if args.get(3).is_some_and(|arg| arg == "--with-evidence") => {
+            create_build_and_evidence(&args[1..])
+        }
         "scratch-new" => create_bundle(&args[1..], false),
         "scratch-temp-file" => create_bundle(&args[1..], true),
         "scratch-finish" => finish_bundle(&args[1..]),
@@ -432,7 +435,7 @@ fn create_bundle(args: &[OsString], system_tmp: bool) -> io::Result<String> {
     if args.len() < 2 || (system_tmp && args.len() != 2) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: diskm scratch-new <repo> <purpose> [--kind scratch|build|evidence] [--owner-pid PID]",
+            "usage: diskm scratch-new <repo> <purpose> [--kind scratch|build|evidence | --with-evidence] [--owner-pid PID]",
         ));
     }
     let repository = PathBuf::from(&args[0]).canonicalize()?;
@@ -489,7 +492,7 @@ fn create_bundle(args: &[OsString], system_tmp: bool) -> io::Result<String> {
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "usage: diskm scratch-new <repo> <purpose> [--kind scratch|build|evidence] [--owner-pid PID]",
+                "usage: diskm scratch-new <repo> <purpose> [--kind scratch|build|evidence | --with-evidence] [--owner-pid PID]",
             ))
         }
     };
@@ -581,6 +584,23 @@ fn create_bundle(args: &[OsString], system_tmp: bool) -> io::Result<String> {
         &serde_json::to_vec(&lease).map_err(io::Error::other)?,
     )?;
     Ok(path.to_string_lossy().into_owned())
+}
+
+fn create_build_and_evidence(args: &[OsString]) -> io::Result<String> {
+    let mut options = args.to_vec();
+    options[2] = "build".into();
+    let build = create_bundle(&options, false)?;
+    options[2] = "evidence".into();
+    let evidence = create_bundle(&options, false).map_err(|error| {
+        let rollback = finish_bundle(&[build.clone().into(), "abandoned".into()]);
+        io::Error::new(
+            error.kind(),
+            format!(
+                "evidence allocation failed ({error}). Build {build} abandonment: {rollback:?}"
+            ),
+        )
+    })?;
+    Ok(serde_json::json!({"build": build, "evidence": evidence}).to_string())
 }
 
 fn finish_bundle(args: &[OsString]) -> io::Result<String> {
