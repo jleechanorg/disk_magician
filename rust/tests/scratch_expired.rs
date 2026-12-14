@@ -326,6 +326,54 @@ fn runs_descend_to_run_level_and_leases_protect() {
 }
 
 #[test]
+fn split_lifetimes_preserve_held_evidence() {
+    let fx = Fx::new("split-lifetimes");
+    // The delivery artifacts share a run with an unrelated stale sibling.
+    // A held item protects that entire run, while the separate build expires.
+    let master = fx.file("runs/20261213/repo/mixed/delivery/master.mp4");
+    let notes = fx.file("runs/20261213/repo/mixed/notes.txt");
+    fx.file("runs/20261213/repo/build/output.bin");
+    let evidence = fx.file("runs/20261213/repo/evidence/report.json");
+    let status = fx.file("runs/20261213/repo/status/result.json");
+    let cutoff = age();
+    fs::write(&status, b"completed").unwrap();
+
+    let mut run = clean_run(&fx, cutoff);
+    let holds = serde_json::json!({
+        master.to_str().unwrap(): "pr:https://example.test/delivery",
+        evidence.to_str().unwrap(): "pr:https://example.test/evidence",
+    });
+    fs::write(&run.holds, holds.to_string()).unwrap();
+
+    let planned = plan(&run).unwrap();
+    let build = fx.root.join("runs/20261213/repo/build");
+    assert_eq!(planned.removals, vec![build.clone()]);
+    assert_eq!(
+        kept(&planned, &fx.root.join("runs/20261213/repo/mixed")),
+        Some("kept:protected-descendant:pr-evidence")
+    );
+    assert_eq!(
+        kept(&planned, &fx.root.join("runs/20261213/repo/evidence")),
+        Some("kept:protected-descendant:pr-evidence")
+    );
+    assert_eq!(
+        kept(&planned, &fx.root.join("runs/20261213/repo/status")),
+        Some("kept:fresh")
+    );
+
+    let report = apply(&run, &planned).unwrap();
+    assert_eq!(report.removed.len(), 1);
+    assert_eq!(report.removed[0].0, build);
+    assert!(!build.exists());
+    for retained in [master, notes, evidence] {
+        assert_eq!(fs::read(retained).unwrap(), b"x");
+    }
+    assert_eq!(fs::read(status).unwrap(), b"completed");
+    assert_eq!(rows(&fx).len(), 1);
+    let _ = fs::remove_file(&run.holds);
+}
+
+#[test]
 fn lease_protection_by_kind_and_owner_state() {
     use BundleKind::{Build, Evidence, Scratch};
     use OwnerProcessState::{Exited, IdentityChanged, Live, Unavailable};

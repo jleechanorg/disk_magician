@@ -16,18 +16,29 @@ All temporary, disposable build, test scratch, and evidence paths resolve dynami
    - `CLAUDE_CODE_TMPDIR`: Pre-set to `${DISKM_SCRATCH}/tmp` so Claude Code task scratchpads (`claude-*`) use the Scratch volume automatically by default.
 
 1. **Repo-Scoped Build, Test & Evidence Directories (Managed Lease + Admission)**
+   Allocate one run per lifetime. A fresh status file or a held receipt can keep an entire run, including stale frames and checkouts. Give rebuildable intermediates and delivery evidence separate runs. Keep scheduled executables, configuration and persistent state in stable locations outside Scratch.
+
+   In a producer script that needs both runs, allocate both before writing output.
+
    ```bash
-   # Allocate a managed build or evidence directory (auto-falls back to /tmp/<repo>/<kind>/... only if no Scratch volume is configured)
-   OUT_DIR="$(diskm scratch-new <repo-path> <purpose> --kind build)"
-   EVIDENCE_DIR="$(diskm scratch-new <repo-path> <purpose> --kind evidence)"
-   # ...produce output in "$OUT_DIR"...
-   diskm scratch-finish "$OUT_DIR" completed   # or: abandoned
+   OUT_DIR="$(diskm scratch-new "$PWD" render --kind build)" || exit 1
+   if ! EVIDENCE_DIR="$(diskm scratch-new "$PWD" delivery --kind evidence)"; then
+     echo "Evidence allocation failed. Unused build run is $OUT_DIR" >&2
+     diskm scratch-finish "$OUT_DIR" abandoned || echo "Could not finish $OUT_DIR" >&2
+     exit 1
+   fi
+   # Write intermediates to "$OUT_DIR" and selected proof to "$EVIDENCE_DIR".
+   # After the last build writer exits and all required outputs are copied:
+   diskm scratch-finish "$OUT_DIR" completed || exit 1
+   # After publishing required evidence or verifying its hold:
+   diskm scratch-finish "$EVIDENCE_DIR" completed || exit 1
    ```
-   - Any process of the same user may run `scratch-finish`; it does not have to be the allocating shell.
-   - A build run that is never finished becomes removable once its recorded owner has exited and its files have been untouched for the default content floor (`CONTENT_FLOOR_HOURS` in diskm's `rust/src/time_windows.rs`). Open files, live working directories, repositories and PR-evidence holds still protect it. Evidence runs are never removed this way.
+
+   - Any process of the same user can finish a run. Finish each independently when its writers are done. Use `abandoned` for unused runs.
+   - The expired sweep judges each run whole. Even unfinished evidence can expire after the content floor if the owner has exited and no hold applies. Preserve required material in durable storage with appropriate access controls or verify an active evidence hold before releasing ownership. Never publish private delivery records to a public destination.
+   - For an existing mixed run, preserve the whole candidate while it has a hold or recent activity. Confirm a scheduled job runs independently of Scratch before retiring its original dependencies.
    - Pass `--owner-pid <PID>` (a process of the same user) to bind the run to a long-lived producer; the run is then kept while that process lives.
-   - Put run output here, not under `scratch-dir`. Scratch folders outside a leased run are removed by the scheduled expired sweep (`diskm scratch-sweep --expired --clean`) once their newest content is past the content floor and no hold applies, whatever the Scratch fill level. Keep durable output in Git, a leased evidence run, or the evidence gist route.
-   - `diskm scratch-new --kind build|evidence` places new leased runs at `<Scratch>/runs/YYYYMMDD/<repo>/<purpose>-<UTC timestamp>-<allocator pid>-<nonce>/`. The lease records its kind and producer owner. Detached Git worktrees created with `--detach` stay under `~/.worktrees/<repo>/`. The ordinary cleanup floor is `CONTENT_FLOOR_HOURS` in `rust/src/time_windows.rs`. See the [operator playbook](../../../docs/operator-playbook.md#disposable-content-uses-the-default-content-floor) for cleanup policy and scoped overrides.
+   - `diskm scratch-new --kind build|evidence` places new leased runs at `<Scratch>/runs/YYYYMMDD/<repo>/<purpose>-<owner pid>-<creation time in nanoseconds>/`. The lease records its kind and producer owner. Detached Git worktrees created with `--detach` stay under `~/.worktrees/<repo>/`. The ordinary cleanup floor is `CONTENT_FLOOR_HOURS` in `rust/src/time_windows.rs`. See the [operator playbook](../../../docs/operator-playbook.md#disposable-content-uses-the-default-content-floor) for cleanup policy and scoped overrides.
 
 2. **Ad-Hoc Helper Files, PR Bodies, Frame Dumps, Server Logs & Ephemeral Scripts**
    ```bash
