@@ -2707,6 +2707,39 @@ fn legacy_home_scratch_is_swept_beside_tmp() {
 }
 
 #[test]
+fn home_scratch_is_a_temp_root_on_every_platform() {
+    let (base, _) = user_tmp_fixture("home-scratch-any-os");
+    let stale = base.join("scratch/old-lane");
+    fs::create_dir_all(&stale).unwrap();
+    fs::File::open(&stale)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(3 * 3600))
+        .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_diskm"))
+        .args(["scratch-sweep", "--expired", "--root", "system-tmp"])
+        .args(["--min-hours", "1", "--path"])
+        .arg(&stale)
+        .env("HOME", &base)
+        .env("DISK_MAGICIAN_STATE_DIR", &base)
+        .env(
+            "DISK_MAGICIAN_DARWIN_USER_TEMP_DIR_OVERRIDE",
+            base.join("user-tmp"),
+        )
+        .env_remove("DISK_MAGICIAN_HOME_SCRATCH_OVERRIDE")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(body.to_string().contains("old-lane"), "{body}");
+    fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
 fn per_user_temp_root_is_indexed_under_its_own_key() {
     let (base, _) = user_tmp_fixture("per-user-index");
     let index = |root: &str| {
