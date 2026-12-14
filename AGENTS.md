@@ -95,7 +95,9 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   and each one's direct children are independently judged whole: a
   fresh candidate, or one containing a protected descendant, is kept whole and
   its stale children are never removed. This is the protection for active
-  workspaces.
+  workspaces. On macOS the legacy `~/scratch` directory on the Data volume
+  (not a symlink) is a temporary root of the same hourly sweep, its direct
+  children judged whole under these rules (operator decision 2026-12-13).
   - **Dirty-work scope, exactly:** uncommitted working-tree edits and unpushed
     or unreferenced Git state (after best-effort push) inside a stale Scratch
     candidate that is otherwise unheld are disposable. Leased runs are governed

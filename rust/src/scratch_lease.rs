@@ -155,6 +155,7 @@ pub(crate) fn temp_path() -> io::Result<PathBuf> {
 pub fn temp_roots() -> io::Result<Vec<PathBuf>> {
     let mut roots = vec![temp_path()?];
     roots.extend(crate::preview_scopes::user_temp_root()?);
+    roots.extend(crate::preview_scopes::home_scratch_root());
     Ok(roots)
 }
 

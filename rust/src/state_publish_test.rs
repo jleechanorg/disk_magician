@@ -143,6 +143,24 @@ fn holds_when_the_first_pending_commit_is_oversized() {
 }
 
 #[test]
+fn publishes_snapshot_identifier_fields_past_the_secret_scan() {
+    let f = fixture("slug-keys");
+    add(
+        &f.work,
+        "snapshot.json",
+        b"{\n  \"watch_key\": \"actions_runners\",\n  \"key\": \"spotlight_v100\"\n}\n",
+    );
+    let plan = observe(&f.work, "origin", "main", 20, 1024, secret_scan).unwrap();
+    let scanner = Command::new("gitleaks")
+        .arg("version")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if scanner {
+        assert!(matches!(&plan, Plan::Publish { .. }), "{plan:?}");
+    }
+}
+
+#[test]
 fn holds_on_a_secret_scan_finding() {
     let f = fixture("secret");
     let before = remote_tip(&f.work);
