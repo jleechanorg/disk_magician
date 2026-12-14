@@ -21,7 +21,7 @@ const USAGE: &str = "diskm — Disk Magician migration candidate; inventory outp
   diskm reclaim-ledger --read-existing [--state-dir DIR]
   diskm history --state-dir DIR [--days 7|30] [--capacity] [--json]
   diskm scratch-dir [SUBPATH]
-  diskm scratch-new REPO PURPOSE [--kind build|evidence|scratch]
+  diskm scratch-new REPO PURPOSE [--kind build|evidence|scratch | --with-evidence] [--owner-pid PID]
   diskm scratch-temp-file REPO PURPOSE
   diskm scratch-lease PATH
   diskm scratch-finish PATH [completed|abandoned]

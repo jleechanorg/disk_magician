@@ -21,12 +21,9 @@ All temporary, disposable build, test scratch, and evidence paths resolve dynami
    In a producer script that needs both runs, allocate both before writing output.
 
    ```bash
-   OUT_DIR="$(diskm scratch-new "$PWD" render --kind build)" || exit 1
-   if ! EVIDENCE_DIR="$(diskm scratch-new "$PWD" delivery --kind evidence)"; then
-     echo "Evidence allocation failed. Unused build run is $OUT_DIR" >&2
-     diskm scratch-finish "$OUT_DIR" abandoned || echo "Could not finish $OUT_DIR" >&2
-     exit 1
-   fi
+   pair="$(diskm scratch-new "$PWD" render --with-evidence --owner-pid "$$")" || exit 1
+   OUT_DIR="$(jq -er .build <<<"$pair")" || exit 1
+   EVIDENCE_DIR="$(jq -er .evidence <<<"$pair")" || exit 1
    # Write intermediates to "$OUT_DIR" and selected proof to "$EVIDENCE_DIR".
    # After the last build writer exits and all required outputs are copied:
    diskm scratch-finish "$OUT_DIR" completed || exit 1
@@ -34,6 +31,7 @@ All temporary, disposable build, test scratch, and evidence paths resolve dynami
    diskm scratch-finish "$EVIDENCE_DIR" completed || exit 1
    ```
 
+   - `--with-evidence` returns two paths as JSON. If evidence allocation fails, the command reports the unused build path and tries to finish it as abandoned. Check stderr for any failure to finish. For a single run use `--kind build` or `--kind evidence` and read the plain path.
    - Any process of the same user can finish a run. Finish each independently when its writers are done. Use `abandoned` for unused runs.
    - The expired sweep judges each run whole. Even unfinished evidence can expire after the content floor if the owner has exited and no hold applies. Preserve required material in durable storage with appropriate access controls or verify an active evidence hold before releasing ownership. Never publish private delivery records to a public destination.
    - For an existing mixed run, preserve the whole candidate while it has a hold or recent activity. Confirm a scheduled job runs independently of Scratch before retiring its original dependencies.
