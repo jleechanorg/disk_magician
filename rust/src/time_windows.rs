@@ -5,8 +5,8 @@
 use std::time::Duration;
 
 /// Content-inactivity floor for disposable cleanup, in hours
-/// (operator decision 2026-11-22). `--min-hours` overrides it per invocation.
-pub const CONTENT_FLOOR_HOURS: u32 = 12;
+/// (operator decision 2026-12-13). `--min-hours` overrides it per invocation.
+pub const CONTENT_FLOOR_HOURS: u32 = 24;
 
 /// The floor for one run: `DISK_MAGICIAN_CONTENT_FLOOR_HOURS` when it parses to a
 /// sane hour count, otherwise `CONTENT_FLOOR_HOURS`. `--min-hours` still wins
@@ -69,6 +69,8 @@ pub const EXPIRED_SWEEP_SERVICE_TIMEOUT: Duration =
 pub const GIT_REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Default `worktree-archive` floor (operator decision 2026-12-08).
 pub const WORKTREE_ARCHIVE_FLOOR_HOURS: u32 = 24;
+/// Minimum accepted explicit `worktree-archive --min-hours` override.
+pub const WORKTREE_ARCHIVE_MIN_HOURS: u32 = 12;
 pub const WORKTREE_HYGIENE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Standing retention floor for agent session-store pruning, in days
