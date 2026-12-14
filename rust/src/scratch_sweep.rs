@@ -635,8 +635,13 @@ pub fn prune_queue(root: &Path, device: u64, paths: &mut Vec<PathBuf>, holds: &m
     let mut verdicts = HashMap::new();
     paths.retain(|path| {
         let dir = path.parent().unwrap_or(root);
-        let verdict = *(verdicts.entry(dir.to_path_buf()))
-            .or_insert_with(|| preview::check_verdict_path(root, dir, device));
+        let verdict = *verdicts.entry(dir.to_path_buf()).or_insert_with(|| {
+            preview::check_verdict_path(root, dir, device).or_else(|| {
+                fs::symlink_metadata(dir)
+                    .is_ok_and(|meta| meta.permissions().readonly())
+                    .then_some("kept:read-only-parent")
+            })
+        });
         let held = verdict.filter(|reason| !reason.starts_with("deferred:"));
         held.map(|r| *holds.entry(r).or_default() += 1).is_none()
     });

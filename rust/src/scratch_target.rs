@@ -539,6 +539,7 @@ pub(crate) fn apply_with_deadline(
                         "removed"
                     }
                     Ok(Outcome::AlreadyAbsent) => "already-absent",
+                    Ok(Outcome::PermissionDenied) => "kept:permission-denied",
                     Ok(Outcome::Changed | Outcome::RestoredMismatch) => {
                         "kept:file-identity-changed"
                     }

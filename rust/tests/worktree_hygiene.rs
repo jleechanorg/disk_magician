@@ -102,6 +102,43 @@ fn age_files_ago(dir: &Path, age: Duration) {
 }
 
 #[test]
+fn archive_scans_both_roots_without_following_a_root_link() {
+    let root = temp_root("multiple-roots");
+    let state = root.0.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let (_, repo) = init_origin_and_repo(&root.0, "dual");
+    for name in ["managed", "scratch", "outside"] {
+        add_worktree(&repo, &root.0.join(name), name);
+    }
+    std::os::unix::fs::symlink(root.0.join("outside"), root.0.join("alias")).unwrap();
+    let report = run_diskm(
+        &[
+            "worktree-archive",
+            "--root",
+            "managed",
+            "--root",
+            "scratch",
+            "--root",
+            "alias",
+            "--root",
+            "absent",
+            "--state-dir",
+            state.to_str().unwrap(),
+        ],
+        &[],
+        Some(&root.0),
+    );
+    let names: Vec<_> = report["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["managed", "scratch"]);
+}
+
+#[test]
 fn archive_supports_the_twelve_hour_content_floor() {
     let root = temp_root("archive-hours");
     let wt_root = root.0.join("worktrees");

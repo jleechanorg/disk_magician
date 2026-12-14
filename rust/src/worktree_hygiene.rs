@@ -188,7 +188,12 @@ fn discover(roots: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
         walk(&PathBuf::from(home).join(".worktrees"), &mut out)?;
     } else {
         for root in roots {
-            walk(root, &mut out)?;
+            match fs::symlink_metadata(root) {
+                Ok(meta) if meta.is_dir() => walk(root, &mut out)?,
+                Ok(_) => continue,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            }
         }
     }
     out.sort();

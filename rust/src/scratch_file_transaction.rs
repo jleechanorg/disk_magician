@@ -13,6 +13,10 @@ use std::path::{Component, Path};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+#[path = "../tests/unit/pressure_permission.rs"]
+mod pressure_permission;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct FileIdentity {
     pub device: u64,
@@ -68,6 +72,7 @@ pub enum Outcome {
         parent_synced: bool,
     },
     AlreadyAbsent,
+    PermissionDenied,
     Changed,
     RestoredMismatch,
     DeferredOpen {
@@ -162,10 +167,10 @@ fn remove_from_parent(
     bind_stage((metadata.dev(), metadata.ino()))?;
     if let Err(error) = rename_exclusive(parent_fd, original, private_fd, c"item") {
         remove_stage_dir(anchor, &stage)?;
-        return if error.kind() == io::ErrorKind::NotFound {
-            Ok(Outcome::AlreadyAbsent)
-        } else {
-            Err(error)
+        return match error.kind() {
+            io::ErrorKind::NotFound => Ok(Outcome::AlreadyAbsent),
+            io::ErrorKind::PermissionDenied => Ok(Outcome::PermissionDenied),
+            _ => Err(error),
         };
     }
     parent.sync_all()?;
