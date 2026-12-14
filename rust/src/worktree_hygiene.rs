@@ -188,6 +188,7 @@ fn discover(roots: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
         walk(&PathBuf::from(home).join(".worktrees"), &mut out)?;
     } else {
         for root in roots {
+            let root = root.components().as_path();
             match fs::symlink_metadata(root) {
                 Ok(meta) if meta.is_dir() => walk(root, &mut out)?,
                 Ok(_) => continue,
