@@ -168,8 +168,6 @@ pub type Scanner = fn(&Path, &[String]) -> io::Result<Result<(), &'static str>>;
 /// attribute or text conversion can narrow what is scanned. Exit 0 is clean and
 /// 1 is a finding; anything else, including a missing binary, holds.
 fn secret_scan(repo: &Path, blobs: &[String]) -> io::Result<Result<(), &'static str>> {
-    let config = repo.join(git(repo, &["rev-parse", "--git-path", "diskm-gitleaks.toml"])?.trim());
-    std::fs::write(&config, SCAN_CONFIG)?;
     for blob in blobs {
         let content = Command::new("git")
             .env(NO_REPLACE, "1")
@@ -183,15 +181,8 @@ fn secret_scan(repo: &Path, blobs: &[String]) -> io::Result<Result<(), &'static 
             return Err(io::Error::other("git cat-file blob failed"));
         }
         let Ok(mut child) = Command::new("gitleaks")
-            .args([
-                "stdin",
-                "--no-banner",
-                "--redact",
-                "--exit-code",
-                "1",
-                "--config",
-            ])
-            .arg(&config)
+            .args(["stdin", "--no-banner", "--redact", "--exit-code", "1"])
+            .env("GITLEAKS_CONFIG_TOML", SCAN_CONFIG)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
