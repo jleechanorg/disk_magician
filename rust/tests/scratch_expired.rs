@@ -3072,6 +3072,7 @@ fn configured_candidate_container_is_judged_per_child() {
         let cutoff = age();
         fs::create_dir_all(scratch.join("custom/fresh")).unwrap();
         fs::write(scratch.join("custom/fresh/recent"), b"fresh").unwrap();
+        fs::write(scratch.join("custom/builds/active/new"), b"active").unwrap();
         let mut run = Run::new(
             &scratch,
             fs::symlink_metadata(&scratch).unwrap().dev(),
@@ -3084,6 +3085,13 @@ fn configured_candidate_container_is_judged_per_child() {
         let stale = scratch.join("custom/stale");
         let planned = plan(&run).unwrap();
         assert!(planned.removals.contains(&stale));
+        let old_build = scratch.join("custom/builds/old");
+        assert!(planned.removals.contains(&old_build));
+        assert_eq!(
+            kept(&planned, &scratch.join("custom/builds/active")),
+            Some("kept:fresh")
+        );
+        assert!(!planned.removals.contains(&scratch.join("custom/builds")));
         assert_eq!(
             kept(&planned, &scratch.join("custom/fresh")),
             Some("kept:fresh")
@@ -3091,6 +3099,13 @@ fn configured_candidate_container_is_judged_per_child() {
 
         run.paths = vec![stale.clone()];
         assert_eq!(plan(&run).unwrap().removals, vec![stale]);
+        run.paths = vec![old_build.clone()];
+        run.hooks.open = Box::new(|_, _| Ok(false));
+        run.log = root.join("deletions.log");
+        sweep(&run).unwrap();
+        assert!(!old_build.exists());
+        assert!(scratch.join("custom/builds/active/old").exists());
+        assert!(scratch.join("custom/builds/active/new").exists());
         run.paths = vec![scratch.join("custom")];
         assert!(
             plan(&run).is_err(),
@@ -3102,9 +3117,11 @@ fn configured_candidate_container_is_judged_per_child() {
     let fx = Fx::new("custom-candidate-container");
     fs::create_dir_all(fx.root.join("scratch/custom/stale")).unwrap();
     fx.file("scratch/custom/stale/old");
+    fx.file("scratch/custom/builds/old/output");
+    fx.file("scratch/custom/builds/active/old");
     fs::write(
         fx.root.join("candidate-config.json"),
-        r#"{"scratch_expired_candidate_containers":["custom"]}"#,
+        r#"{"scratch_expired_candidate_containers":["custom/builds/", "custom"]}"#,
     )
     .unwrap();
     let output = Command::new(std::env::current_exe().unwrap())

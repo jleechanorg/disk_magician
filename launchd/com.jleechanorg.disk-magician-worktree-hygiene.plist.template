@@ -8,7 +8,7 @@
   <array>
     <string>/bin/sh</string>
     <string>-c</string>
-    <string>"@HOME@/.local/bin/diskm" worktree-slim --clean &amp;&amp; "@HOME@/.local/bin/diskm" worktree-archive --clean</string>
+    <string>"$HOME/.local/bin/diskm" worktree-slim --clean &amp;&amp; "$HOME/.local/bin/diskm" worktree-archive --clean --root "$HOME/.worktrees" --root "$HOME/scratch"</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>

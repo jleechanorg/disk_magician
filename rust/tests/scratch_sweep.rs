@@ -238,12 +238,23 @@ fn stale_queue_head_cannot_starve_qualification() {
     let held = repo.join("held");
     fs::write(&held, b"x").unwrap();
     let gone = fixture.root.join("runs/20261101/repo/removed/file");
-    let mut queue = vec![gone, held, fixture.paths[0].clone()];
+    let readonly = run.join("read-only");
+    fs::create_dir(&readonly).unwrap();
+    let blocked = readonly.join("blocked");
+    fs::write(&blocked, b"x").unwrap();
+    fs::set_permissions(&readonly, fs::Permissions::from_mode(0o555)).unwrap();
+    let mut queue = vec![gone, held, blocked.clone(), fixture.paths[0].clone()];
     let device = fs::metadata(&fixture.root).unwrap().dev();
     let mut holds = BTreeMap::new();
     scratch_sweep::prune_queue(&fixture.root, device, &mut queue, &mut holds);
+    fs::set_permissions(&readonly, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(blocked.exists());
     assert_eq!(verdicts(&fixture, &queue, true), ["remove"]);
-    let expected = [("kept:repository-use-worktree-route", 1), ("missing", 1)];
+    let expected = [
+        ("kept:repository-use-worktree-route", 1),
+        ("missing", 1),
+        ("kept:read-only-parent", 1),
+    ];
     assert_eq!(holds, BTreeMap::from(expected));
 }
 

@@ -438,7 +438,7 @@ fn candidates(run: &Run) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let containers = if run.system_tmp {
         Vec::new()
     } else {
-        candidate_containers(&home)?
+        candidate_containers(&home, &run.root)?
     };
     for path in sorted_children(&run.root)? {
         let name = path.file_name().unwrap_or_default();
@@ -459,18 +459,8 @@ fn candidates(run: &Run) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
         };
         if name == "runs" && meta.is_dir() {
             descend_runs(&path, 3, &mut acc)?;
-        } else if registered_container(
-            &containers,
-            path.strip_prefix(&run.root).map_err(io::Error::other)?,
-        ) && meta.is_dir()
-        {
-            descend_registered(
-                &run.root,
-                &path,
-                &containers,
-                &mut acc,
-                &mut incomplete_containers,
-            )?;
+        } else if meta.is_dir() && containers.contains(&path) {
+            descend_registered(&path, &containers, &mut acc, &mut incomplete_containers)?;
         } else {
             acc.push(path);
         }
@@ -478,18 +468,11 @@ fn candidates(run: &Run) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     Ok((acc, incomplete_containers))
 }
 
-fn registered_container(containers: &[String], relative: &Path) -> bool {
-    let Some(path) = relative.to_str() else {
-        return false;
-    };
-    containers.iter().any(|container| container == path)
-}
-
-fn candidate_containers(home: &Path) -> io::Result<Vec<String>> {
+fn candidate_containers(home: &Path, root: &Path) -> io::Result<Vec<PathBuf>> {
     let config = crate::volume_config::configuration(home)?;
-    let mut containers: Vec<String> = DEFAULT_CANDIDATE_CONTAINERS
+    let mut containers: Vec<PathBuf> = DEFAULT_CANDIDATE_CONTAINERS
         .iter()
-        .map(|path| (*path).to_owned())
+        .map(|path| root.join(path))
         .collect();
     let Some(entries_value) = config.get("scratch_expired_candidate_containers") else {
         return Ok(containers);
@@ -497,7 +480,6 @@ fn candidate_containers(home: &Path) -> io::Result<Vec<String>> {
     let entries = entries_value
         .as_array()
         .ok_or_else(|| io::Error::other("scratch_expired_candidate_containers must be an array"))?;
-    let mut additions = Vec::new();
     for entry in entries {
         let path = entry.as_str().ok_or_else(|| {
             io::Error::other("Scratch candidate container entries must be non-empty paths")
@@ -511,33 +493,14 @@ fn candidate_containers(home: &Path) -> io::Result<Vec<String>> {
         {
             return Err(io::Error::other("unsafe Scratch candidate container path"));
         }
-        relative.to_str().ok_or_else(|| {
-            io::Error::other("Scratch candidate container path is not valid UTF-8")
-        })?;
-        let normalized = relative.to_str().ok_or_else(|| {
-            io::Error::other("Scratch candidate container path is not valid UTF-8")
-        })?;
-        if !containers.iter().any(|registered| registered == normalized)
-            && !additions.iter().any(|registered| registered == normalized)
-        {
-            additions.push(normalized.to_owned());
-        }
+        containers.push(root.join(relative));
     }
-    containers.extend(additions.iter().cloned());
-    for path in additions {
-        let relative = Path::new(&path);
-        if let Some(parent) = relative
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            let parent = parent.to_str().ok_or_else(|| {
-                io::Error::other("Scratch candidate container path is not valid UTF-8")
-            })?;
-            if !containers.iter().any(|registered| registered == parent) {
-                return Err(io::Error::other(format!(
-                    "Scratch candidate container parent must be registered first: {parent}"
-                )));
-            }
+    for parent in containers.iter().filter_map(|path| path.parent()) {
+        if parent != root && !containers.iter().any(|path| path == parent) {
+            return Err(io::Error::other(format!(
+                "Scratch candidate container parent must be registered first: {}",
+                parent.display()
+            )));
         }
     }
     Ok(containers)
@@ -546,9 +509,8 @@ fn candidate_containers(home: &Path) -> io::Result<Vec<String>> {
 /// Descend registered containers without adding them as candidates. Nested
 /// registered containers start their own depth, such as evidence/worldai2d.
 fn descend_registered(
-    root: &Path,
     dir: &Path,
-    containers: &[String],
+    containers: &[PathBuf],
     acc: &mut Vec<PathBuf>,
     incomplete: &mut Vec<PathBuf>,
 ) -> io::Result<()> {
@@ -571,9 +533,8 @@ fn descend_registered(
         let Some(meta) = existing(&path)? else {
             continue;
         };
-        let relative = path.strip_prefix(root).map_err(io::Error::other)?;
-        if registered_container(containers, relative) && meta.is_dir() {
-            descend_registered(root, &path, containers, acc, incomplete)?;
+        if meta.is_dir() && containers.contains(&path) {
+            descend_registered(&path, containers, acc, incomplete)?;
         } else {
             acc.push(path);
         }
