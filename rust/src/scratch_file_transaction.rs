@@ -43,17 +43,6 @@ impl FileIdentity {
         }
     }
 
-    fn matches(self, current: Self) -> bool {
-        self.device == current.device
-            && self.inode == current.inode
-            && self.size == current.size
-            && self.modified_seconds == current.modified_seconds
-            && self.modified_nanoseconds == current.modified_nanoseconds
-            && self.changed_seconds == current.changed_seconds
-            && self.changed_nanoseconds == current.changed_nanoseconds
-            && self.link_count == current.link_count
-    }
-
     pub(crate) fn matches_after_rename(self, current: Self) -> bool {
         self.device == current.device
             && self.inode == current.inode
@@ -148,7 +137,7 @@ fn remove_from_parent(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Outcome::AlreadyAbsent),
         Err(error) => return Err(error),
     };
-    if !expected.matches(FileIdentity::read(&source.metadata()?)) {
+    if expected != FileIdentity::read(&source.metadata()?) {
         return Ok(Outcome::Changed);
     }
     let stage = CString::new(stage_name.as_bytes())?;
@@ -494,18 +483,7 @@ pub(crate) fn open_file_processes_until(path: &Path, deadline: Instant) -> io::R
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "probe timeout"));
-        }
-        let Some(stdout) = run_lsof(
-            default_lsof(),
-            &["-nP", "-t", "--"],
-            &[path],
-            true,
-            remaining,
-        )?
-        else {
+        let Some(stdout) = scoped_lsof(&[path], deadline)? else {
             return Ok(Vec::new());
         };
         let pids: Vec<u32> = stdout
@@ -758,6 +736,15 @@ pub fn open_paths_any_with_limit(
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn scoped_lsof(paths: &[&Path], deadline: Instant) -> io::Result<Option<String>> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "probe timeout"));
+    }
+    run_lsof(default_lsof(), &["-nP", "-t", "--"], paths, true, remaining)
+}
+
 /// Run a command to completion within `limit`, draining stdout and stderr
 /// concurrently so a large listing cannot fill a pipe and stall the child.
 /// The whole collection is bounded by `limit`: a descendant that keeps a pipe
@@ -855,8 +842,7 @@ fn run_lsof(
     timeout: Duration,
 ) -> io::Result<Option<String>> {
     let mut cmd = Command::new(lsof);
-    cmd.args(args)
-        .args(targets.iter().take(usize::from(scoped)));
+    cmd.args(args).args(if scoped { targets } else { &[] });
     let (status, stdout, stderr) = run_capture(&mut cmd, None, timeout)?;
     let stdout = String::from_utf8_lossy(&stdout).into_owned();
     if status.success() && !stdout.is_empty() && lsof_stderr_ok(&stderr, targets) {
