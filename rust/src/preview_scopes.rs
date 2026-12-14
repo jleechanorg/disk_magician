@@ -129,16 +129,17 @@ pub(crate) fn user_temp_root() -> io::Result<Option<PathBuf>> {
     Ok(existing_canonical(Path::new(root.trim())))
 }
 
-/// macOS keeps the legacy `~/scratch` on the Data volume, outside the registered
-/// Scratch volume, so it is swept like the other temporary roots (operator
-/// decision 2026-12-13). A symlink, such as one to the volume, is not a root.
+/// The legacy `~/scratch` lies outside the registered Scratch volume (on macOS
+/// the case-insensitive Data volume makes it `~/Scratch` too), so it is swept
+/// like the other temporary roots (operator decisions 2026-12-13 and
+/// 2026-12-14). A symlink, such as one to the volume, is not a root.
 pub(crate) fn home_scratch_root() -> Option<PathBuf> {
     if let Some(root) = std::env::var_os("DISK_MAGICIAN_HOME_SCRATCH_OVERRIDE") {
         return existing_canonical(&PathBuf::from(root));
     }
     let path = PathBuf::from(std::env::var_os("HOME")?).join("scratch");
     let real_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
-    (cfg!(target_os = "macos") && real_dir).then(|| existing_canonical(&path))?
+    real_dir.then(|| existing_canonical(&path))?
 }
 
 fn existing_canonical(path: &Path) -> Option<PathBuf> {
