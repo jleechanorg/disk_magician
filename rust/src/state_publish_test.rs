@@ -1,5 +1,6 @@
 use super::*;
 use std::fs;
+use std::io::Write as _;
 
 /// Stands in for gitleaks where a test covers size, prefix or lease logic.
 fn clean(_: &Path, _: &[String]) -> io::Result<Result<(), &'static str>> {
@@ -148,7 +149,7 @@ fn publishes_snapshot_identifier_fields_past_the_secret_scan() {
     add(
         &f.work,
         "snapshot.json",
-        b"{\n  \"watch_key\": \"actions_runners\",\n  \"key\": \"spotlight_v100\"\n}\n",
+        b"{\n  \"watch_key\": \"actions_runners\",\n  \"key\": \"private_tmp_footer_main_v1_txt\"\n}\n",
     );
     let plan = observe(&f.work, "origin", "main", 20, 1024, secret_scan).unwrap();
     let scanner = Command::new("gitleaks")
@@ -157,6 +158,18 @@ fn publishes_snapshot_identifier_fields_past_the_secret_scan() {
         .is_ok_and(|output| output.status.success());
     if scanner {
         assert!(matches!(&plan, Plan::Publish { .. }), "{plan:?}");
+        // Control: gitleaks flags this value without the allowlist, so the
+        // pass above proves the allowlist is applied.
+        let mut bare = Command::new("gitleaks")
+            .args(["stdin", "--no-banner", "--redact", "--exit-code", "1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let line = b"{\"key\": \"private_tmp_footer_main_v1_txt\"}\n";
+        bare.stdin.take().unwrap().write_all(line).unwrap();
+        assert_eq!(bare.wait().unwrap().code(), Some(1));
     }
 }
 
