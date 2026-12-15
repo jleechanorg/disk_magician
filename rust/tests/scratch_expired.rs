@@ -44,6 +44,7 @@ impl Fx {
 impl Drop for Fx {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
+        let _ = fs::remove_file(fake_lsof_path(&self.root));
     }
 }
 
@@ -1326,11 +1327,16 @@ fn run_capture_does_not_wait_for_a_descendant_holding_the_pipe() {
 
 // ---- the open-file probe against a fake lsof ----
 
-fn fake_lsof(fx: &Fx, script: &str) -> PathBuf {
-    let path = fx.root.parent().unwrap().join(format!(
+/// The script sits beside the fixture root, so `Fx::drop` removes it by name.
+fn fake_lsof_path(root: &Path) -> PathBuf {
+    root.parent().unwrap().join(format!(
         "{}-fake-lsof",
-        fx.root.file_name().unwrap().to_str().unwrap()
-    ));
+        root.file_name().unwrap().to_str().unwrap()
+    ))
+}
+
+fn fake_lsof(fx: &Fx, script: &str) -> PathBuf {
+    let path = fake_lsof_path(&fx.root);
     fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     // A fork in another test thread can briefly hold the script's write
@@ -1342,6 +1348,19 @@ fn fake_lsof(fx: &Fx, script: &str) -> PathBuf {
         std::thread::sleep(Duration::from_millis(20));
     }
     path
+}
+
+#[test]
+fn fake_lsof_script_does_not_outlive_its_fixture() {
+    let script = {
+        let fx = Fx::new("fake-lsof-leak");
+        fake_lsof(&fx, "exit 0")
+    };
+    assert!(
+        !script.exists(),
+        "{} leaked into the temp dir",
+        script.display()
+    );
 }
 
 #[test]
