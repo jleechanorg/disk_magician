@@ -13,41 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod scratch_index_cli;
 
-const USAGE: &str = "diskm — Disk Magician migration candidate; inventory output is JSON
-
-  diskm status [PATH] [--state-dir DIR] [--json]
-  diskm scan PATH [--deadline-ms N] [--max-entries N] [--json]
-  diskm frontier [--root PATH] [--min-mb N] [--deadline-ms N] [--output FILE | --state-dir DIR] [--json]
-  diskm reclaim-ledger --read-existing [--state-dir DIR]
-  diskm history --state-dir DIR [--days 7|30] [--capacity] [--json]
-  diskm scratch-dir [SUBPATH]
-  diskm scratch-new REPO PURPOSE [--kind build|evidence|scratch]
-  diskm scratch-temp-file REPO PURPOSE
-  diskm scratch-lease PATH
-  diskm scratch-finish PATH [completed|abandoned]
-  diskm scratch-index refresh [--root scratch|system-tmp|user-tmp]
-  diskm scratch-search --older-than Nh [--root scratch|system-tmp|user-tmp] [--limit N|--all]
-  diskm time-windows
-  diskm snapshot [--path PATH] [--output FILE] [--state-dir DIR]
-  diskm state-publish --repo DIR [--remote NAME] [--branch NAME] [--max-commits N] [--state-dir DIR]
-  diskm state-commit --repo DIR [--state-dir DIR] [--publish] [--max-commits N]
-  diskm evidence-holds refresh [--state-dir DIR] [--query Q]
-  diskm scratch-sweep [--root scratch|system-tmp] [--expired] [--clean] [--min-hours N] [--deadline-ms N] [--max-candidates N] [--path PATH ...]
-  diskm home-godot-cache [--clean] [--min-hours N] [--deadline-ms N]
-  diskm scratch-manifest (--before-epoch SECONDS | --older-than Nh) (--path PATH | --paths-from FILE) [--root scratch|system-tmp]
-  diskm scratch-qualify (--before-epoch SECONDS | --older-than Nh) (--path PATH | --paths-from FILE) [--root scratch|system-tmp] [--jobs N] [--deadline-ms N] [--max-entries N]
-  diskm scratch-target-apply --manifest FILE --manifest-sha256 SHA --resume-state FILE --target-used-bytes N [--path REL ... | --all | --ack-restored REL | --restore-staged REL]
-  diskm preview [--scope scratch|tmp|worktrees|ledger|all] [--state-dir DIR] [--min-hours N] [--max-candidates N] [--deadline-ms N] [--resume-state FILE] [--recheck PATH ...] [--dry-run]
-  diskm worktree-slim [--root DIR ...] [--config FILE] [--exclude DIR ...] [--clean] [--state-dir DIR]
-  diskm worktree-archive [--root DIR ...] [--min-days N | --min-hours N] [--push-only] [--clean] [--archive-suffix STR] [--state-dir DIR]
-  diskm session-prune [--clean] [--min-days N] [--deadline-ms N] [--state-dir DIR]
-
-Preview --deadline-ms bounds Scratch discovery at any age. With --resume-state,
-preview can resume incomplete discovery. Verdict checks run after discovery.
-
-Status defaults to the current directory. Scan defaults to 100,000 visited
-paths; `diskm time-windows` prints every default time window. An incomplete scan emits a report and exits 75.
-Preview defaults to the Scratch scope. Use --scope all for all supported locations.";
+const USAGE: &str = include_str!("../usage.txt");
 
 const TEMPORARY_FAILURE: u8 = 75;
 const USAGE_ERROR: u8 = 2;
@@ -691,7 +657,7 @@ fn run(operation: Operation) -> io::Result<u8> {
             print_json(&windows)?;
         }
         Operation::Help => {
-            writeln!(io::stdout().lock(), "{USAGE}")?;
+            write!(io::stdout().lock(), "{USAGE}")?;
         }
         Operation::Status { root, state_dir } => {
             print_json(&status::status(&root, state_dir.as_deref())?)?;
@@ -882,22 +848,15 @@ fn native_volume(args: &[OsString]) -> Option<ExitCode> {
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
-    if let Some(status) = scratch_index_cli::dispatch(&args) {
-        return status;
-    }
-    if let Some(status) = diskm_shadow::scratch_lease::dispatch(&args) {
-        return status;
-    }
-    if let Some(status) = diskm_shadow::worktree_hygiene::dispatch(&args) {
-        return status;
-    }
-    if let Some(status) = diskm_shadow::session_prune::dispatch(&args) {
-        return status;
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "scratch-artifact-validate")
+    if let Some(status) = scratch_index_cli::dispatch(&args)
+        .or_else(|| diskm_shadow::scratch_lease::dispatch(&args))
+        .or_else(|| diskm_shadow::worktree_hygiene::dispatch(&args))
+        .or_else(|| diskm_shadow::session_prune::dispatch(&args))
     {
+        return status;
+    }
+    let command = args.first().and_then(|arg| arg.to_str());
+    if command == Some("scratch-artifact-validate") {
         return match args.as_slice() {
             [_, batch] => artifact_batch::validate(
                 std::path::Path::new(batch),
@@ -912,10 +871,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "scratch-artifact-discover")
-    {
+    if command == Some("scratch-artifact-discover") {
         return match args.as_slice() {
             [_, blocked] => match artifact_discovery::discover_batch(
                 io::stdin().lock(),
@@ -947,10 +903,7 @@ fn main() -> ExitCode {
         return status;
     }
 
-    if matches!(
-        args.first().and_then(|arg| arg.to_str()),
-        Some("scratch-dir" | "scratch_dir")
-    ) {
+    if matches!(command, Some("scratch-dir" | "scratch_dir")) {
         return match scratch_dir::resolve(args.get(1).map(OsString::as_os_str), io::stdout().lock())
         {
             Ok(()) => ExitCode::SUCCESS,
@@ -976,7 +929,7 @@ fn main() -> ExitCode {
     let operation = match parse(args.into_iter()) {
         Ok(operation) => operation,
         Err(message) => {
-            eprintln!("diskm: {message}\n{USAGE}");
+            eprint!("diskm: {message}\n{USAGE}");
             return ExitCode::from(USAGE_ERROR);
         }
     };

@@ -1,6 +1,6 @@
 # Disk Magician operator playbook
 
-Start with the [repository instructions](../AGENTS.md). Use this playbook for the operating procedure and historical context.
+Start with the [repository instructions](../AGENTS.md). Use this playbook for the operating procedure and historical context. See [Find a Scratch creator](#find-a-scratch-creator) for attribution.
 
 **Measurement invariant (hard):** For a complete size, age, or reclaimability claim, recurse every real directory at or above 100 MiB until the measured directories are strictly under 100 MiB or each remaining leaf is a file. Exactly 100 MiB descends. If descent cannot finish, report incomplete coverage. Details: the measurement rule below.
 
@@ -85,6 +85,36 @@ transcripts, credentials and mutable state stay in their existing homes. Durable
 human-readable reports stay in `~/roadmap`; publish evidence that must survive
 reclaim through the established evidence path. Do not remap global `TMPDIR`,
 replace `/tmp`, move existing user data or treat Scratch as durable storage.
+
+### Find a Scratch creator
+
+Use `diskm scratch-lease PATH` to look up the original allocation after a
+terminal closes. For example, in a repository on a host with registered Scratch,
+run these commands from a long-lived shell.
+
+```bash
+run=$(DISKM_CREATOR=build-worker diskm scratch-new "$PWD" compile --kind build --owner-pid "$$")
+diskm scratch-lease "$run"
+shared=$(DISKM_CREATOR=review-worker diskm scratch-dir "review-$$/notes")
+diskm scratch-lease "$shared"
+```
+
+The first lookup shows `lease.creator`. The owner PID still governs lease
+liveness. The second shows `creator` and `lease: null`. Check that field before
+assuming a successful lookup means the directory has a lease. Reopening a
+shared directory keeps the original creator. Direct `mkdir` bypasses this
+recording. Older leases can lack a creator.
+
+Use a short descriptive `DISKM_CREATOR` label. The default comes from the
+calling process. The working directory and available session hints help locate
+the conversation. `DISKM_SESSION_ID`, `CODEX_THREAD_ID`, `CODEX_SESSION_ID`,
+`CLAUDE_CODE_SESSION_ID`, `CMUX_WORKSPACE_ID` and `CMUX_SURFACE_ID` can be
+inherited from another process. Keep secrets out of these fields. Treat them
+as leads and verify current use independently before cleanup.
+
+Shared attribution needs writable private state and a filesystem that reports
+directory birth time. A missing record leaves the creator unknown. It does
+not change whether the folder can be used or reclaimed.
 
 ## Lightweight PR Workflow (/prw) — Internal Tool Contract
 
