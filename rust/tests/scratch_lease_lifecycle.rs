@@ -1,6 +1,8 @@
 use diskm_shadow::scratch_expired::{sweep, Hooks, Run};
 use diskm_shadow::scratch_target::check_completed_build;
+use sha2::{Digest, Sha256};
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -213,6 +215,67 @@ fn unfinished_evidence_run_is_kept() {
 }
 
 #[test]
+fn lease_records_allocator_creator_hints_separately_from_owner() {
+    let mut f = fixture("creator");
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(r#"exec_out=$("$0" scratch-new "$@") || exit $?; printf '%s' "$exec_out""#)
+        .arg(DISKM)
+        .arg(repo())
+        .arg("creator")
+        .arg("--kind")
+        .arg("build")
+        .arg("--owner-pid")
+        .arg(std::process::id().to_string())
+        .envs(env(&f))
+        .env("DISKM_CREATOR", "creator-test")
+        .env("DISKM_SESSION_ID", "session-inner")
+        .env("CODEX_THREAD_ID", "thread-outer")
+        .env("CLAUDE_CODE_SESSION_ID", "claude-session")
+        .env("CMUX_WORKSPACE_ID", "workspace-7")
+        .env("CMUX_SURFACE_ID", "surface-9")
+        .env("UNLISTED_CREATOR_TEST", "must-not-be-captured")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "scratch-new failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let run = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+    f.runs.push(run.clone());
+
+    let inspected = lease(&f, &run);
+    assert_eq!(inspected["lease"]["owner"]["pid"], std::process::id());
+    assert_eq!(inspected["lease"]["creator"]["label"], "creator-test");
+    assert_eq!(
+        inspected["lease"]["creator"]["hints"]["DISKM_SESSION_ID"],
+        "session-inner"
+    );
+    assert_eq!(
+        inspected["lease"]["creator"]["hints"]["CODEX_THREAD_ID"],
+        "thread-outer"
+    );
+    assert_eq!(
+        inspected["lease"]["creator"]["hints"]["CLAUDE_CODE_SESSION_ID"],
+        "claude-session"
+    );
+    assert_eq!(
+        inspected["lease"]["creator"]["hints"]["CMUX_WORKSPACE_ID"],
+        "workspace-7"
+    );
+    assert_eq!(
+        inspected["lease"]["creator"]["hints"]["CMUX_SURFACE_ID"],
+        "surface-9"
+    );
+    assert_eq!(
+        inspected["lease"]["creator"]["cwd"],
+        std::env::current_dir().unwrap().to_string_lossy().as_ref()
+    );
+    assert!(!inspected.to_string().contains("must-not-be-captured"));
+}
+
+#[test]
 fn completed_build_still_qualifies() {
     let mut f = fixture("completed");
     let run = allocate(&mut f, "build", &[]);
@@ -259,6 +322,19 @@ fn mutate_lease_record(f: &Fixture, field: &str, delta: u64) {
     let old = json[field].as_u64().unwrap();
     json[field] = serde_json::json!(old + delta);
     fs::write(&record, serde_json::to_vec(&json).unwrap()).unwrap();
+}
+
+#[test]
+fn old_lease_without_creator_still_finishes() {
+    let mut f = fixture("legacy-creator");
+    let path = allocate(&mut f, "build", &[]);
+    let digest = Sha256::digest(path.as_os_str().as_bytes());
+    let file = f.state.join(format!("scratch-runs/{digest:x}.json"));
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    value.as_object_mut().unwrap().remove("creator").unwrap();
+    fs::write(file, serde_json::to_vec(&value).unwrap()).unwrap();
+    assert!(lease(&f, &path)["lease"].get("creator").is_none());
+    assert!(finish(&f, &path, "completed").status.success());
 }
 
 fn future_cutoff_ns() -> i64 {

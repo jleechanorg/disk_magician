@@ -1,0 +1,38 @@
+diskm — Disk Magician migration candidate; inventory output is JSON
+
+  diskm status [PATH] [--state-dir DIR] [--json]
+  diskm scan PATH [--deadline-ms N] [--max-entries N] [--json]
+  diskm frontier [--root PATH] [--min-mb N] [--deadline-ms N] [--output FILE | --state-dir DIR] [--json]
+  diskm reclaim-ledger --read-existing [--state-dir DIR]
+  diskm history --state-dir DIR [--days 7|30] [--capacity] [--json]
+  diskm scratch-dir [SUBPATH]
+  diskm scratch-new REPO PURPOSE [--kind build|evidence|scratch]
+  diskm scratch-temp-file REPO PURPOSE
+  diskm scratch-lease PATH
+  diskm scratch-finish PATH [completed|abandoned]
+  diskm scratch-index refresh [--root scratch|system-tmp|user-tmp]
+  diskm scratch-search --older-than Nh [--root scratch|system-tmp|user-tmp] [--limit N|--all]
+  diskm time-windows
+  diskm snapshot [--path PATH] [--output FILE] [--state-dir DIR]
+  diskm state-publish --repo DIR [--remote NAME] [--branch NAME] [--max-commits N] [--state-dir DIR]
+  diskm state-commit --repo DIR [--state-dir DIR] [--publish] [--max-commits N]
+  diskm evidence-holds refresh [--state-dir DIR] [--query Q]
+  diskm scratch-sweep [--root scratch|system-tmp] [--expired] [--clean] [--min-hours N] [--deadline-ms N] [--max-candidates N] [--path PATH ...]
+  diskm home-godot-cache [--clean] [--min-hours N] [--deadline-ms N]
+  diskm scratch-manifest (--before-epoch SECONDS | --older-than Nh) (--path PATH | --paths-from FILE) [--root scratch|system-tmp]
+  diskm scratch-qualify (--before-epoch SECONDS | --older-than Nh) (--path PATH | --paths-from FILE) [--root scratch|system-tmp] [--jobs N] [--deadline-ms N] [--max-entries N]
+  diskm scratch-target-apply --manifest FILE --manifest-sha256 SHA --resume-state FILE --target-used-bytes N [--path REL ... | --all | --ack-restored REL | --restore-staged REL]
+  diskm preview [--scope scratch|tmp|worktrees|ledger|all] [--state-dir DIR] [--min-hours N] [--max-candidates N] [--deadline-ms N] [--resume-state FILE] [--recheck PATH ...] [--dry-run]
+  diskm worktree-slim [--root DIR ...] [--config FILE] [--exclude DIR ...] [--clean] [--state-dir DIR]
+  diskm worktree-archive [--root DIR ...] [--min-days N | --min-hours N] [--push-only] [--clean] [--archive-suffix STR] [--state-dir DIR]
+  diskm session-prune [--clean] [--min-days N] [--deadline-ms N] [--state-dir DIR]
+
+Use scratch-lease PATH to inspect the creator of a new run or shared directory.
+Shared directories report a null lease. Creator hints do not protect a path.
+
+Preview --deadline-ms bounds Scratch discovery at any age. With --resume-state,
+preview can resume incomplete discovery. Verdict checks run after discovery.
+
+Status defaults to the current directory. Scan defaults to 100,000 visited
+paths; `diskm time-windows` prints every default time window. An incomplete scan emits a report and exits 75.
+Preview defaults to the Scratch scope. Use --scope all for all supported locations.
