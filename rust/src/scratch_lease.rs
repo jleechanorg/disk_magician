@@ -163,13 +163,7 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
 }
 
 fn now_ns() -> io::Result<i64> {
-    i64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_nanos(),
-    )
-    .map_err(io::Error::other)
+    to_ns(SystemTime::now()).ok_or_else(|| io::Error::other("invalid system time"))
 }
 
 fn to_ns(time: SystemTime) -> Option<i64> {
@@ -249,8 +243,8 @@ pub(crate) fn record_shared_creator(
     create_once(&path, &serde_json::to_vec(creator)?)
 }
 
-fn shared_creator(path: &Path, missing: io::Error) -> io::Result<String> {
-    let Some(root) = crate::verified_scratch_volume(None, false)? else {
+fn shared_creator(path: &Path, root: Option<PathBuf>, missing: io::Error) -> io::Result<String> {
+    let Some(root) = root else {
         return Err(missing);
     };
     let absolute = path.canonicalize()?;
@@ -266,7 +260,10 @@ fn shared_creator(path: &Path, missing: io::Error) -> io::Result<String> {
     }
     let record = creator_record_path(&absolute, &metadata)?;
     let creator: Creator = serde_json::from_slice(&fs::read(record)?)?;
-    Ok(serde_json::json!({"lease": null, "creator": creator}).to_string())
+    Ok(
+        serde_json::json!({"lease": null, "creator": creator, "attribution": "unverified"})
+            .to_string(),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -689,7 +686,7 @@ fn inspect_bundle(args: &[OsString]) -> io::Result<String> {
     let verified = match lookup_bundle(path) {
         Ok(verified) => verified,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return shared_creator(path, error);
+            return shared_creator(path, crate::verified_scratch_volume(None, false)?, error);
         }
         Err(error) => return Err(error),
     };
@@ -832,3 +829,7 @@ pub(crate) fn legacy_lease(
     }
     Ok(None)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/scratch_creator.rs"]
+mod creator_tests;

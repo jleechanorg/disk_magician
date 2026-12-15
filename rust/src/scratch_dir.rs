@@ -15,13 +15,6 @@ pub(crate) struct CreatedDirectory {
     pub metadata: fs::Metadata,
 }
 
-fn scratch_root() -> io::Result<(PathBuf, bool)> {
-    Ok(match crate::verified_scratch_volume(None, false)? {
-        Some(root) => (root, true),
-        None => ("/tmp".into(), false),
-    })
-}
-
 // Resolve existing inward symlinks without allowing a nonexistent suffix to
 // bypass the containment check. Directory creation below uses anchored dirfds.
 fn physical_target(path: &Path) -> io::Result<PathBuf> {
@@ -56,7 +49,7 @@ fn open_child(fd: RawFd, name: &CString) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(child) })
 }
 
-fn create_contained(root: &Path, target: &Path) -> io::Result<Vec<CreatedDirectory>> {
+pub(crate) fn create_contained(root: &Path, target: &Path) -> io::Result<Vec<CreatedDirectory>> {
     let root = fs::canonicalize(root)?;
     let target = physical_target(target)?;
     let relative = target
@@ -124,14 +117,16 @@ pub fn resolve(subpath: Option<&OsStr>, mut out: impl Write) -> io::Result<()> {
             Ok(Path::new(OsStr::from_bytes(stripped)))
         })
         .transpose()?;
-    let (root, registered) = scratch_root()?;
+    let volume = crate::verified_scratch_volume(None, false)?;
+    let registered = volume.is_some();
+    let root = volume.unwrap_or_else(|| "/tmp".into());
     let result = if let Some(subpath) = subpath {
         if subpath.is_absolute() {
             return Err(io::Error::other("subpath escapes Scratch root"));
         }
         let target = root.join(subpath);
         let created = create_contained(&root, &target)?;
-        if registered {
+        if registered && !created.is_empty() {
             let provenance = crate::scratch_lease::current_creator();
             for directory in created {
                 let _ = crate::scratch_lease::record_shared_creator(directory, &provenance);

@@ -100,7 +100,9 @@ diskm scratch-lease "$shared"
 ```
 
 The first lookup shows `lease.creator`. The owner PID still governs lease
-liveness. The second shows `creator` and `lease: null`. Check that field before
+liveness. The second shows `creator`, `attribution: unverified` and `lease: null`.
+A swap between creating and opening a directory can associate the caller
+with a replacement. Check that field before
 assuming a successful lookup means the directory has a lease. Reopening a
 shared directory keeps the original creator. Direct `mkdir` bypasses this
 recording. Older leases can lack a creator.
