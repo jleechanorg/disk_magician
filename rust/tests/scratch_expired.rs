@@ -1356,7 +1356,11 @@ fn fake_lsof_script_does_not_outlive_its_fixture() {
         let fx = Fx::new("fake-lsof-leak");
         fake_lsof(&fx, "exit 0")
     };
-    assert!(!script.exists(), "{} leaked into the temp dir", script.display());
+    assert!(
+        !script.exists(),
+        "{} leaked into the temp dir",
+        script.display()
+    );
 }
 
 #[test]
