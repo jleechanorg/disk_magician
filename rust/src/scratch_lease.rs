@@ -4,6 +4,7 @@
 use crate::job_receipt::create_once;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io;
@@ -39,6 +40,39 @@ pub struct ProcessOwner {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Creator {
+    pub label: String,
+    pub cwd: Option<PathBuf>,
+    pub hints: BTreeMap<String, String>,
+}
+
+fn creator(command: Option<&str>) -> Creator {
+    let label = std::env::var("DISKM_CREATOR")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            command.and_then(|value| Path::new(value).file_name()?.to_str().map(str::to_owned))
+        })
+        .unwrap_or_else(|| "unknown".into());
+    let hints = [
+        "DISKM_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "CODEX_SESSION_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "CMUX_WORKSPACE_ID",
+        "CMUX_SURFACE_ID",
+    ]
+    .into_iter()
+    .filter_map(|key| std::env::var(key).ok().map(|value| (key.into(), value)))
+    .collect();
+    Creator {
+        label,
+        cwd: std::env::current_dir().ok(),
+        hints,
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BundleLease {
     pub schema_version: u8,
     pub bundle_id: String,
@@ -53,6 +87,8 @@ pub struct BundleLease {
     pub filesystem_created_epoch_nanos: Option<i64>,
     pub filesystem_modified_epoch_nanos: Option<i64>,
     pub filesystem_times_observed_epoch_nanos: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator: Option<Creator>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -511,6 +547,8 @@ fn create_bundle(args: &[OsString], system_tmp: bool) -> io::Result<String> {
         scratch_root()?
     };
     let root_metadata = fs::metadata(&root)?;
+    let caller = caller_owner().ok();
+    let creator = creator(caller.as_ref().map(|owner| owner.command.as_str()));
     let owner = match owner_pid {
         Some(pid) => {
             let (uid, host_boot_id, started, command) = owner_details(pid)?;
@@ -528,7 +566,7 @@ fn create_bundle(args: &[OsString], system_tmp: bool) -> io::Result<String> {
                 command,
             }
         }
-        None => caller_owner()?,
+        None => caller.ok_or_else(|| io::Error::other("producer process is unavailable"))?,
     };
     let created = now_ns()?;
     let date = crate::job_receipt::timestamp(SystemTime::now())?[..10].replace('-', "");
@@ -573,6 +611,7 @@ fn create_bundle(args: &[OsString], system_tmp: bool) -> io::Result<String> {
         filesystem_created_epoch_nanos: metadata.created().ok().and_then(to_ns),
         filesystem_modified_epoch_nanos: metadata.modified().ok().and_then(to_ns),
         filesystem_times_observed_epoch_nanos: now_ns()?,
+        creator: Some(creator),
     };
     let digest = Sha256::digest(path.as_os_str().as_bytes());
     let record = records.join(format!("{digest:x}.json"));

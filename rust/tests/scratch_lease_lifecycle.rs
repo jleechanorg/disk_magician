@@ -213,6 +213,65 @@ fn unfinished_evidence_run_is_kept() {
 }
 
 #[test]
+fn lease_records_allocator_creator_hints_separately_from_owner() {
+    let mut f = fixture("creator");
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(r#"exec_out=$("$0" scratch-new "$@") || exit $?; printf '%s' "$exec_out""#)
+        .arg(DISKM)
+        .arg(repo())
+        .arg("creator")
+        .arg("--kind")
+        .arg("build")
+        .arg("--owner-pid")
+        .arg(std::process::id().to_string())
+        .envs(env(&f))
+        .env("DISKM_CREATOR", "creator-test")
+        .env("DISKM_SESSION_ID", "session-inner")
+        .env("CODEX_THREAD_ID", "thread-outer")
+        .env("CLAUDE_CODE_SESSION_ID", "claude-session")
+        .env("CMUX_WORKSPACE_ID", "workspace-7")
+        .env("CMUX_SURFACE_ID", "surface-9")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "scratch-new failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let run = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+    f.runs.push(run.clone());
+
+    let inspected = lease(&f, &run);
+    assert_eq!(inspected["lease"]["owner"]["pid"], std::process::id());
+    assert_eq!(inspected["lease"]["creator"]["label"], "creator-test");
+    assert_eq!(
+        inspected["lease"]["creator"]["hints"]["DISKM_SESSION_ID"],
+        "session-inner"
+    );
+    assert_eq!(
+        inspected["lease"]["creator"]["hints"]["CODEX_THREAD_ID"],
+        "thread-outer"
+    );
+    assert_eq!(
+        inspected["lease"]["creator"]["hints"]["CLAUDE_CODE_SESSION_ID"],
+        "claude-session"
+    );
+    assert_eq!(
+        inspected["lease"]["creator"]["hints"]["CMUX_WORKSPACE_ID"],
+        "workspace-7"
+    );
+    assert_eq!(
+        inspected["lease"]["creator"]["hints"]["CMUX_SURFACE_ID"],
+        "surface-9"
+    );
+    assert_eq!(
+        inspected["lease"]["creator"]["cwd"],
+        std::env::current_dir().unwrap().to_string_lossy().as_ref()
+    );
+}
+
+#[test]
 fn completed_build_still_qualifies() {
     let mut f = fixture("completed");
     let run = allocate(&mut f, "build", &[]);
