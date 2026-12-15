@@ -19,8 +19,6 @@ fn unique(label: &str) -> String {
 
 struct Fixture {
     state: PathBuf,
-    home: PathBuf,
-    config: PathBuf,
     root: PathBuf,
     created: Vec<PathBuf>,
 }
@@ -36,43 +34,29 @@ impl Fixture {
         fs::create_dir_all(state.join("repo/config")).unwrap();
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(state.join("repo/config/config.json"), "{}").unwrap();
-        let root_output = Command::new(DISKM).arg("scratch-dir").output().unwrap();
-        assert!(
-            root_output.status.success(),
-            "scratch-dir root lookup failed: {}",
-            String::from_utf8_lossy(&root_output.stderr)
-        );
-        let root = PathBuf::from(String::from_utf8(root_output.stdout).unwrap().trim());
-        let registered = root != PathBuf::from("/tmp");
-        let (home, config) = if registered {
-            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-            let config = std::env::var_os("DISK_MAGICIAN_CONFIG")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".config/disk-magician/config.json"));
-            let state_dir = std::env::var_os("DISK_MAGICIAN_STATE_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".disk_magician_state"));
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let registry = std::env::var_os("DISK_MAGICIAN_STATE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".disk_magician_state"))
+            .join("volumes/registry.json");
+        if registry.is_file() {
             fs::create_dir_all(state.join("volumes")).unwrap();
-            fs::copy(
-                state_dir.join("volumes/registry.json"),
-                state.join("volumes/registry.json"),
-            )
-            .unwrap();
-            (home, config)
-        } else {
-            let home = state.join("home");
-            fs::create_dir_all(&home).unwrap();
-            let config = state.join("config.json");
-            fs::write(&config, "{}").unwrap();
-            (home, config)
-        };
-        Self {
-            state,
-            home,
-            config,
-            root,
-            created: Vec::new(),
+            fs::copy(registry, state.join("volumes/registry.json")).unwrap();
         }
+        let mut fixture = Self {
+            state,
+            root: PathBuf::new(),
+            created: Vec::new(),
+        };
+        // Discovery must use the same private config and registry as allocation.
+        let output = fixture.command(&["scratch-dir"]);
+        assert!(
+            output.status.success(),
+            "scratch-dir root lookup failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fixture.root = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+        fixture
     }
 
     fn command(&self, args: &[&str]) -> Output {
@@ -84,8 +68,6 @@ impl Fixture {
             .args(args)
             .env("DISK_MAGICIAN_STATE_DIR", &self.state)
             .env("DISK_MAGICIAN_STATE_REPO", self.state.join("repo"))
-            .env("HOME", &self.home)
-            .env("DISK_MAGICIAN_CONFIG", &self.config)
             .env("DISKM_CREATOR", label)
             .env("DISKM_SESSION_ID", session)
             .output()
