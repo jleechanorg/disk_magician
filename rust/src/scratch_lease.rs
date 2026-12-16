@@ -742,11 +742,8 @@ pub(crate) fn lease_at(
 ) -> io::Result<Option<LegacyLease>> {
     let metadata = fs::symlink_metadata(actual)?;
     let expired = || moved.is_some_and(|(_, end)| std::time::Instant::now() >= end);
-    let within_budget = || {
-        (!expired())
-            .then_some(())
-            .ok_or_else(|| io::Error::other("lease scan deadline"))
-    };
+    let timeout = || io::Error::other("lease scan deadline");
+    let within_budget = || (!expired()).then_some(()).ok_or_else(timeout);
     if let Some((dirs, _)) = moved {
         for entry in fs::read_dir(records(RECORDS_DIR)?)? {
             within_budget()?;
@@ -805,15 +802,19 @@ pub(crate) fn lease_at(
         }
         let dev = record["checkout_dev"].as_u64();
         let ino = record["checkout_ino"].as_u64();
-        if strict && (dev.is_none() || ino.is_none()) {
+        if let Some((dirs, _)) = moved {
+            // Pre-identity records can only be excluded if the original is still observable.
+            let inode = match ino {
+                Some(i) => i,
+                None => fs::symlink_metadata(recorded)?.ino(),
+            };
+            if !dirs.contains(&inode) {
+                continue;
+            }
+        } else if strict && (dev.is_none() || ino.is_none()) {
             return Err(io::Error::other(
                 "legacy lease record has no usable identity",
             ));
-        }
-        if let Some((dirs, _)) = moved {
-            if !ino.is_some_and(|i| dirs.contains(&i)) {
-                continue;
-            }
         } else if ino != Some(metadata.ino()) || dev.is_some_and(|dev| dev != metadata.dev()) {
             continue;
         }
