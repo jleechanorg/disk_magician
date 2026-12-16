@@ -426,11 +426,8 @@ fn trash_dirs(run: &Run) -> [PathBuf; 3] {
     .map(|p| run.root.join(p))
 }
 fn in_trash(run: &Run, path: &Path) -> bool {
-    !run.system_tmp
-        && run.home_cache_candidates.is_none()
-        && path
-            .parent()
-            .is_some_and(|d| trash_dirs(run).iter().any(|dir| dir == d))
+    let matches = |p: &Path| trash_dirs(run).iter().any(|d| d == p);
+    !run.system_tmp && run.home_cache_candidates.is_none() && path.parent().is_some_and(matches)
 }
 fn trash_owner(run: &Run, path: &Path) -> Option<u32> {
     in_trash(run, path).then(|| uid(run))
@@ -543,7 +540,7 @@ fn protected_data(name: &str) -> bool {
 }
 
 // An origin is data, never a filesystem target. Ambiguous origins stay in Trash.
-fn disposable_origin(run: &Run, parent: &Path, entry: &str) -> Option<bool> {
+fn disposable_origin(run: &Run, parent: &Path, entry: &str, content: i64) -> Option<bool> {
     use crate::session_prune::STORES;
     let parts = STORES.iter().flat_map(|s| s.split('/'));
     let names = parts.chain(["log", "conversations"]);
@@ -554,13 +551,16 @@ fn disposable_origin(run: &Run, parent: &Path, entry: &str) -> Option<bool> {
     if sensitive(entry) {
         return Some(false);
     }
+    // Without a restore path, even plain text can be recent session data.
+    let hours = crate::time_windows::SESSION_STORE_FLOOR_DAYS * 24;
+    let old = content < nanos(crate::preview::current_cutoff(hours).ok()?, 0);
     if !parent.ends_with("files") {
-        return Some(true);
+        return Some(parent.ends_with("info") || old);
     }
     let info = parent.with_file_name("info");
     let path = info.join(format!("{entry}.trashinfo"));
     match crate::preview::check_path(&run.root, &path, run.device) {
-        Some("missing") => return Some(true),
+        Some("missing") => return Some(old),
         None if fs::symlink_metadata(&path).ok()?.uid() == uid(run) => {}
         _ => return None,
     }
@@ -580,7 +580,8 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
     if in_trash(run, original) {
         let parent = original.parent()?;
         let entry = original.file_name()?.to_str()?;
-        if seen.protected_data || disposable_origin(run, parent, entry) != Some(true) {
+        let safe = disposable_origin(run, parent, entry, seen.tally.content);
+        if seen.protected_data || safe != Some(true) {
             return Some("protected-data");
         }
         if !seen.trash_dirs.is_empty() {

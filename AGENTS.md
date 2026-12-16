@@ -90,6 +90,7 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   For Trash only, keep the container and other users' items. Apply the content
   floor to the item's change time too and never push discarded repositories.
   Keep Linux restore metadata while the payload is present or staged.
+  With no restore path, hold regular content within SESSION_STORE_FLOOR_DAYS.
   Shared containers include `tmp/`, `worldarchitect.ai/`, `mirrors/`, and
   `worldarchitect.ai/unknown/` (operator decisions 2026-11-26 and 2026-11-30),
   plus `evidence/` and nested `evidence/worldai2d/` (operator request

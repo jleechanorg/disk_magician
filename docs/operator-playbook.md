@@ -139,6 +139,11 @@ never pushed. Both the item's status change time and newest file content must
 precede the cutoff. Moving old content to Trash therefore starts a new grace
 period. Open files, live working directories and evidence holds still apply.
 
+When the original path is lost, a plain text file can be a session record.
+For macOS Trash and Linux payloads without a restore record, the newest
+regular file must also predate `SESSION_STORE_FLOOR_DAYS`. Empty directories
+and links still use the ordinary floor. Ambiguous Linux records stay held.
+
 On Linux the sweep retains `.Trash-<uid>/info/*.trashinfo` while a matching
 payload exists. A later pass can reclaim old orphan metadata. If another
 transaction is still staged the cleaner defers metadata removal, so restoring

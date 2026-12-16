@@ -224,6 +224,14 @@ fn trash_paths(fx: &Fx, layout: TrashLayout) -> (PathBuf, PathBuf, PathBuf) {
     }
 }
 
+fn past_session_floor(path: impl AsRef<Path>) {
+    let days = u64::from(diskm_shadow::time_windows::SESSION_STORE_FLOOR_DAYS) + 1;
+    fs::File::open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(days * 86400))
+        .unwrap();
+}
+
 #[test]
 fn hourly_sweep_handles_both_per_user_trash_layouts() {
     for (name, layout) in [
@@ -236,8 +244,10 @@ fn hourly_sweep_handles_both_per_user_trash_layouts() {
         let old_file = files.join("old.txt");
         let old_dir = files.join("old-directory");
         fs::write(&old_file, b"expired").unwrap();
+        past_session_floor(&old_file);
         fs::create_dir_all(&old_dir).unwrap();
         fs::write(old_dir.join("payload"), b"expired").unwrap();
+        past_session_floor(old_dir.join("payload"));
         let cutoff = age();
 
         let report = sweep(&clean_run(&fx, cutoff)).unwrap();
@@ -260,7 +270,9 @@ fn hourly_sweep_keeps_fresh_hidden_and_foreign_trash_entries() {
         let (container, files, _) = trash_paths(&fx, layout);
         fs::create_dir_all(&files).unwrap();
         fs::write(files.join("old.txt"), b"expired").unwrap();
+        past_session_floor(files.join("old.txt"));
         let hidden_old = fx.file(&files.join(".hidden-old").to_string_lossy());
+        past_session_floor(&hidden_old);
         let cutoff = age();
         let fresh = fx.file(
             &files
@@ -312,6 +324,7 @@ fn trash_info_sidecar_tracks_its_payload() {
     fs::write(&orphan, b"original-path=/orphan").unwrap();
     let cutoff = age();
     fs::write(files.join("live.txt"), b"retained").unwrap();
+    past_session_floor(files.join("live.txt"));
     fs::write(info.join("live.txt.trashinfo"), b"original-path=/live").unwrap();
 
     let report = sweep(&clean_run(&fx, cutoff)).unwrap();
@@ -347,10 +360,12 @@ fn trash_keeps_database_and_memory_payloads_in_both_layouts() {
         for relative in protected {
             let path = files.join(relative);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, b"protected").unwrap();
+            fs::write(&path, b"protected").unwrap();
+            past_session_floor(path);
         }
         let ordinary = files.join("ordinary-expired.txt");
         fs::write(&ordinary, b"eligible").unwrap();
+        past_session_floor(&ordinary);
         let report = sweep(&clean_run(&fx, age())).unwrap();
 
         for relative in protected {
@@ -383,10 +398,12 @@ fn trash_protects_all_session_stores_logs_and_conversation_data() {
         for relative in protected {
             let path = files.join(relative);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, b"protected session data").unwrap();
+            fs::write(&path, b"protected session data").unwrap();
+            past_session_floor(path);
         }
         let ordinary = files.join("ordinary-expired-control");
         fs::write(&ordinary, b"eligible").unwrap();
+        past_session_floor(&ordinary);
         let report = sweep(&clean_run(&fx, age())).unwrap();
 
         for relative in protected {
@@ -457,6 +474,7 @@ fn unsearchable_trash_is_partial() {
     let unrelated = fx.root.join("ordinary-expired-unit");
     fs::create_dir_all(&unrelated).unwrap();
     fs::write(unrelated.join("payload"), b"eligible").unwrap();
+    past_session_floor(unrelated.join("payload"));
     let cutoff = age();
     fs::set_permissions(&files, fs::Permissions::from_mode(0o400)).unwrap();
 
@@ -513,6 +531,7 @@ fn trash_open_or_held_payload_stays() {
     let payload = files.join("busy.txt");
     fs::create_dir_all(&files).unwrap();
     fs::write(&payload, b"retained").unwrap();
+    past_session_floor(&payload);
     let cutoff = age();
     let mut run = run_for(&fx, cutoff);
     run.hooks.open = Box::new(|paths, _timeout| Ok(paths.iter().any(|p| p.ends_with("busy.txt"))));
@@ -545,8 +564,10 @@ fn foreign_owned_trash_descendant_holds_its_item_but_not_siblings() {
         fs::create_dir_all(&item).unwrap();
         let foreign = item.join("foreign-child");
         fs::write(&foreign, b"another UID owns this descendant").unwrap();
+        past_session_floor(&foreign);
         let sibling = files.join("expired-sibling");
         fs::write(&sibling, b"owned by this UID").unwrap();
+        past_session_floor(&sibling);
 
         use std::os::unix::ffi::OsStrExt;
         let foreign_c = std::ffi::CString::new(foreign.as_os_str().as_bytes()).unwrap();
@@ -615,8 +636,10 @@ fn trash_directory_moved_away_and_back_after_intent_is_retained() {
     let target = files.join("moved-directory");
     fs::create_dir_all(&target).unwrap();
     fs::write(target.join("payload"), b"keep after move race").unwrap();
+    past_session_floor(target.join("payload"));
     let sibling = files.join("inactive-sibling");
     fs::write(&sibling, b"eligible control").unwrap();
+    past_session_floor(&sibling);
     let cutoff = age();
     let away = fx.root.join(".hidden-moved-away");
     let once = std::cell::Cell::new(false);
@@ -647,8 +670,10 @@ fn trash_directory_leases_hold_planned_staged_and_recovered_units() {
         let target = files.join("leased-directory");
         fs::create_dir_all(&target).unwrap();
         fs::write(target.join("payload"), b"leased").unwrap();
+        past_session_floor(target.join("payload"));
         let sibling = files.join("inactive-sibling");
         fs::write(&sibling, b"eligible").unwrap();
+        past_session_floor(&sibling);
         let cutoff = age();
         let mut run = clean_run(&fx, cutoff);
         run.hooks.lease = Box::new(move |_, original, _| {
@@ -665,8 +690,10 @@ fn trash_directory_leases_hold_planned_staged_and_recovered_units() {
         let target = files.join("leased-directory");
         fs::create_dir_all(&target).unwrap();
         fs::write(target.join("payload"), b"leased").unwrap();
+        past_session_floor(target.join("payload"));
         let sibling = files.join("inactive-sibling");
         fs::write(&sibling, b"eligible").unwrap();
+        past_session_floor(&sibling);
         let cutoff = age();
         let mut run = clean_run(&fx, cutoff);
         run.hooks.lease = Box::new(move |_, original, actual| {
@@ -684,6 +711,7 @@ fn trash_directory_leases_hold_planned_staged_and_recovered_units() {
             libc::geteuid()
         });
         let (_item, nonce) = stage(&fx, dead_pid(), "deleting", &original, true);
+        past_session_floor(_item.join("f"));
         let intent_path = fx
             .root
             .join(".diskm-expired")
@@ -694,6 +722,7 @@ fn trash_directory_leases_hold_planned_staged_and_recovered_units() {
         fs::write(&intent_path, serde_json::to_vec(&intent).unwrap()).unwrap();
         let sibling = files.join("inactive-sibling");
         fs::write(&sibling, b"eligible").unwrap();
+        past_session_floor(&sibling);
         let cutoff = age();
         let mut run = clean_run(&fx, cutoff);
         run.hooks.lease = Box::new(move |_, original, _| {
@@ -714,6 +743,7 @@ fn moving_old_file_into_trash_resets_its_content_age() {
     let (_, files, _) = trash_paths(&fx, TrashLayout::Linux);
     fs::create_dir_all(&files).unwrap();
     let old = fx.file("outside/old.txt");
+    past_session_floor(&old);
     let cutoff = age();
     let payload = files.join("old.txt");
     fs::rename(&old, &payload).unwrap();
@@ -4247,6 +4277,7 @@ fn trash_keeps_direct_store_directories_and_restore_records() {
         }
         let ordinary = files.join("ordinary");
         fs::write(&ordinary, b"remove").unwrap();
+        past_session_floor(&ordinary);
         let run = clean_run(&fx, age());
         sweep(&run).unwrap();
         assert!(!ordinary.exists());
@@ -4284,6 +4315,7 @@ fn trash_losing_search_permission_after_plan_does_not_block_siblings() {
     fs::create_dir_all(&files).unwrap();
     let protected = files.join("lost-access");
     fs::write(&protected, vec![1u8; 32768]).unwrap();
+    past_session_floor(&protected);
     let other = fx.file("ordinary/payload");
     let run = clean_run(&fx, age());
     let planned = plan(&run).unwrap();
@@ -4306,6 +4338,7 @@ fn trash_losing_search_permission_during_judgment_is_partial() {
     fs::create_dir_all(files.join("a-first")).unwrap();
     let second = files.join("b-second");
     fs::write(&second, b"retained").unwrap();
+    past_session_floor(&second);
     let other = fx.file("ordinary/payload");
     let mut run = clean_run(&fx, age());
     let parent = files.clone();
@@ -4414,21 +4447,32 @@ fn trash_memory_collision_without_metadata_is_retained() {
     fs::write(&transcript, b"protected").unwrap();
     let control = files.join("old-build.txt");
     fs::write(&control, b"eligible").unwrap();
+    past_session_floor(&control);
     sweep(&clean_run(&fx, age())).unwrap();
     assert!(note.is_file() && transcript.is_file() && !control.exists());
 }
 
 #[test]
 fn trash_without_metadata_preserves_nested_transcripts_through_recovery() {
+    check_unknown_origin("project-alpha", "transcript.jsonl");
+}
+
+#[test]
+fn trash_unknown_origin_preserves_recent_non_jsonl_through_recovery() {
+    check_unknown_origin("branch", "notes.txt");
+}
+
+fn check_unknown_origin(folder: &str, leaf: &str) {
     for layout in [TrashLayout::Linux, TrashLayout::Mac] {
         let fx = Fx::new("trash-no-restore-path");
         let (_, files, _) = trash_paths(&fx, layout);
-        let project = files.join("project-alpha");
+        let project = files.join(folder);
         fs::create_dir_all(&project).unwrap();
-        let session = project.join("transcript.jsonl");
+        let session = project.join(leaf);
         fs::write(&session, b"keep").unwrap();
         let other = files.join("build.log");
         fs::write(&other, b"expire").unwrap();
+        past_session_floor(&other);
         let run = clean_run(&fx, age());
         sweep(&run).unwrap();
         assert!(session.exists() && !other.exists());
@@ -4439,7 +4483,8 @@ fn trash_without_metadata_preserves_nested_transcripts_through_recovery() {
         let m = fs::metadata(&files).unwrap();
         intent.parent_identity = Some((m.dev(), m.ino()));
         fs::write(&receipt, serde_json::to_vec(&intent).unwrap()).unwrap();
-        fs::rename(&session, item.join("transcript.jsonl")).unwrap();
+        past_session_floor(item.join("f"));
+        fs::rename(&session, item.join(leaf)).unwrap();
         fs::remove_dir(&project).unwrap();
         apply(&run, &Default::default()).unwrap();
         assert_eq!(fs::read(&session).unwrap(), b"keep");
