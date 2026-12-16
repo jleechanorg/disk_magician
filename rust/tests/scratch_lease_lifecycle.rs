@@ -433,6 +433,49 @@ fn reboot_dev_shift_protects_live_owner_and_inode_mismatch_still_rejects() {
 }
 
 #[test]
+fn trash_nested_live_and_unknown_legacy_leases_survive_device_shift() {
+    let mut f = fixture("trash-nested-device-shift");
+    let pid = std::process::id().to_string();
+    let live = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    mutate_lease_record(&f, "device", 1);
+    let root = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    let files = root.join(format!(".Trash-{}/files", unsafe { libc::geteuid() }));
+    let native = files.join("native");
+    let old = files.join("legacy");
+    let sibling = files.join("ordinary");
+    for path in [&native, &old, &sibling] {
+        fs::create_dir_all(path).unwrap();
+    }
+    fs::rename(live, native.join("live")).unwrap();
+    let legacy = root.join(".legacy-source");
+    fs::create_dir(&legacy).unwrap();
+    let meta = fs::symlink_metadata(&legacy).unwrap();
+    let registry = f.state.join("worktree_leases");
+    fs::create_dir_all(&registry).unwrap();
+    fs::write(
+        registry.join("unknown.json"),
+        serde_json::json!({
+            "path":legacy, "checkout_dev":meta.dev(), "checkout_ino":meta.ino(),
+            "owners":[{}], "kind":"build"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::rename(legacy, old.join("unknown")).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let mut run = Run::new(&root, meta.dev(), future_cutoff_ns());
+    run.hooks.open = Box::new(|_, _| Ok(false));
+    run.clean = true;
+    run.holds = f.state.join("holds.json");
+    run.log = f.state.join("removed.log");
+    let report = in_fixture_env(&f, || sweep(&run).unwrap());
+    assert!(native.join("live").is_dir());
+    assert!(old.join("unknown").is_dir());
+    assert!(!sibling.exists(), "{:?}", report.kept);
+    assert_eq!(report.removed.len(), 1);
+}
+
+#[test]
 fn trash_moved_native_lease_is_checked_by_identity() {
     let mut f = fixture("trash-lease");
     let pid = std::process::id().to_string();

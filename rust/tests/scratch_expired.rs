@@ -325,6 +325,43 @@ fn trash_info_sidecar_tracks_its_payload() {
 }
 
 #[test]
+fn trash_keeps_database_and_memory_payloads_in_both_layouts() {
+    for (name, layout) in [
+        ("trash-protected-linux", TrashLayout::Linux),
+        ("trash-protected-mac", TrashLayout::Mac),
+    ] {
+        let fx = Fx::new(name);
+        let (_, files, _) = trash_paths(&fx, layout);
+        fs::create_dir_all(&files).unwrap();
+        let protected = [
+            "state.db",
+            "state.db-wal",
+            "cache.sqlite",
+            "cache.sqlite-shm",
+            "MEMORY.md",
+            "nested/store.db-journal",
+            "nested/store.sqlite3",
+            "nested/MEMORY.md",
+            "nested/memory/notes.json",
+        ];
+        for relative in protected {
+            let path = files.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"protected").unwrap();
+        }
+        let ordinary = files.join("ordinary-expired.txt");
+        fs::write(&ordinary, b"eligible").unwrap();
+        let report = sweep(&clean_run(&fx, age())).unwrap();
+
+        for relative in protected {
+            assert!(files.join(relative).exists(), "{name}: {relative}");
+        }
+        assert!(!ordinary.exists(), "{name}: ordinary sibling");
+        assert!(report.removed.iter().any(|(path, _)| path == &ordinary));
+    }
+}
+
+#[test]
 fn trash_link_is_removed_without_touching_the_target() {
     let fx = Fx::new("trash-link");
     let (_, files, _) = trash_paths(&fx, TrashLayout::Mac);
