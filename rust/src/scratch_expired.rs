@@ -323,10 +323,11 @@ impl Run {
 }
 
 fn home_restore_parent_matches(run: &Run, original: &Path, identity: Option<(u64, u64)>) -> bool {
-    if run.home_cache_candidates.is_none() {
+    let trash = in_trash(run, original);
+    if run.home_cache_candidates.is_none() && !trash {
         return true;
     }
-    if crate::home_godot_cache::wyrm_root(original, &run.root).is_none() {
+    if !trash && crate::home_godot_cache::wyrm_root(original, &run.root).is_none() {
         return false;
     }
     let Some(parent) = original.parent() else {
@@ -378,14 +379,10 @@ fn read_holds(path: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 fn sorted_children(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut c = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        match entry {
-            Ok(entry) => c.push(entry.path()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        }
-    }
+    let mut c = fs::read_dir(dir)?
+        .filter(|e| !matches!(e,Err(err) if err.kind()==io::ErrorKind::NotFound))
+        .map(|e| e.map(|entry| entry.path()))
+        .collect::<io::Result<Vec<_>>>()?;
     c.sort();
     Ok(c)
 }
@@ -415,57 +412,94 @@ fn tmp_keep(path: &Path, owner: u32, dev: u64) -> io::Result<bool> {
     Ok(!skip && existing(path)?.is_some_and(keep))
 }
 
-/// Candidates under the Scratch root: hidden entries, stages of this job, and
-/// unreadable macOS APFS volume metadata directories at the root are skipped.
-/// `runs/<date>/<repo>/<run>` descends to run level. Registered containers
-/// descend to their configured child candidates.
+/// Hidden top-level entries are skipped except the operator's own Scratch
+/// Trash (operator request 2026-12-16). Never enumerate the shared parent.
+fn trash_dirs(run: &Run) -> [PathBuf; 3] {
+    let owner = uid(run);
+    [
+        format!(".Trashes/{owner}"),
+        format!(".Trash-{owner}/files"),
+        format!(".Trash-{owner}/info"),
+    ]
+    .map(|p| run.root.join(p))
+}
+fn in_trash(run: &Run, path: &Path) -> bool {
+    !run.system_tmp
+        && run.home_cache_candidates.is_none()
+        && path
+            .parent()
+            .is_some_and(|d| trash_dirs(run).iter().any(|dir| dir == d))
+}
+fn trash_items(run: &Run, found: &mut Vec<PathBuf>, gaps: &mut Vec<PathBuf>) {
+    for dir in trash_dirs(run) {
+        let parent = dir.parent().unwrap();
+        let owned =
+            |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && m.uid() == uid(run));
+        match crate::preview::check_path(&run.root, &dir, run.device) {
+            Some("deferred:metadata") => gaps.push(dir),
+            None if owned(&dir) && (parent.ends_with(".Trashes") || owned(parent)) => {
+                match sorted_children(&dir) {
+                    Ok(items) => found.extend(items),
+                    Err(_) => gaps.push(dir),
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn candidates(run: &Run) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let mut found = Vec::new();
+    let mut gaps = Vec::new();
     if let Some(entries) = &run.home_cache_candidates {
-        return Ok((
+        found.extend(
             entries
                 .iter()
                 .filter(|c| crate::home_godot_cache::present(c, &run.root))
-                .map(|c| c.path.clone())
-                .collect(),
-            Vec::new(),
-        ));
-    }
-    let mut acc = Vec::new();
-    let mut incomplete_containers = Vec::new();
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    let containers = if run.system_tmp {
-        Vec::new()
-    } else {
-        candidate_containers(&home, &run.root)?
-    };
-    for path in sorted_children(&run.root)? {
-        let name = path.file_name().unwrap_or_default();
-        if run.system_tmp {
-            if tmp_keep(&path, uid(run), run.device)? {
-                acc.push(path);
+                .map(|c| c.path.clone()),
+        );
+    } else if run.system_tmp {
+        for p in sorted_children(&run.root)? {
+            if tmp_keep(&p, uid(run), run.device)? {
+                found.push(p)
             }
-            continue;
         }
-        if name == STAGES
-            || name.as_encoded_bytes().starts_with(b".")
-            || crate::scan::is_unreadable_macos_volume_metadata(&path, name)
-        {
-            continue;
+    } else {
+        let home = std::env::var_os("HOME").unwrap_or_default();
+        let containers = candidate_containers(Path::new(&home), &run.root)?;
+        let mut pending = vec![(run.root.clone(), 0u8)];
+        while let Some((dir, depth)) = pending.pop() {
+            let children = match sorted_children(&dir) {
+                Err(e) if dir != run.root && e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) if dir != run.root && e.kind() == io::ErrorKind::PermissionDenied => {
+                    if depth > 0 {
+                        found.push(dir)
+                    } else {
+                        gaps.push(dir)
+                    }
+                    continue;
+                }
+                result => result?,
+            };
+            for path in children {
+                let name = path.file_name().unwrap_or_default();
+                if name.as_encoded_bytes().starts_with(b".") {
+                    continue;
+                }
+                let Some(m) = existing(&path)? else { continue };
+                if m.is_dir() && dir == run.root && name == "runs" {
+                    pending.push((path, 3));
+                } else if m.is_dir() && (depth > 1 || (depth == 0 && containers.contains(&path))) {
+                    pending.push((path, depth.saturating_sub(1)));
+                } else {
+                    found.push(path)
+                }
+            }
         }
-        let Some(meta) = existing(&path)? else {
-            continue;
-        };
-        if name == "runs" && meta.is_dir() {
-            descend_runs(&path, 3, &mut acc)?;
-        } else if meta.is_dir() && containers.contains(&path) {
-            descend_registered(&path, &containers, &mut acc, &mut incomplete_containers)?;
-        } else {
-            acc.push(path);
-        }
+        trash_items(run, &mut found, &mut gaps);
+        found.sort();
     }
-    Ok((acc, incomplete_containers))
+    Ok((found, gaps))
 }
 
 fn candidate_containers(home: &Path, root: &Path) -> io::Result<Vec<PathBuf>> {
@@ -474,26 +508,19 @@ fn candidate_containers(home: &Path, root: &Path) -> io::Result<Vec<PathBuf>> {
         .iter()
         .map(|path| root.join(path))
         .collect();
-    let Some(entries_value) = config.get("scratch_expired_candidate_containers") else {
+    let Some(entries) = config.get("scratch_expired_candidate_containers") else {
         return Ok(containers);
     };
-    let entries = entries_value
-        .as_array()
-        .ok_or_else(|| io::Error::other("scratch_expired_candidate_containers must be an array"))?;
-    for entry in entries {
-        let path = entry.as_str().ok_or_else(|| {
-            io::Error::other("Scratch candidate container entries must be non-empty paths")
-        })?;
-        let relative = Path::new(path);
-        if path.is_empty()
-            || relative.is_absolute()
-            || relative
+    let extra: Vec<PathBuf> = serde_json::from_value(entries.clone()).map_err(io::Error::other)?;
+    for path in extra {
+        if path.as_os_str().is_empty()
+            || path
                 .components()
-                .any(|component| !matches!(component, std::path::Component::Normal(_)))
+                .any(|c| !matches!(c, Component::Normal(_)))
         {
             return Err(io::Error::other("unsafe Scratch candidate container path"));
         }
-        containers.push(root.join(relative));
+        containers.push(root.join(path));
     }
     for parent in containers.iter().filter_map(|path| path.parent()) {
         if parent != root && !containers.iter().any(|path| path == parent) {
@@ -506,82 +533,50 @@ fn candidate_containers(home: &Path, root: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(containers)
 }
 
-/// Descend registered containers without adding them as candidates. Nested
-/// registered containers start their own depth, such as evidence/worldai2d.
-fn descend_registered(
-    dir: &Path,
-    containers: &[PathBuf],
-    acc: &mut Vec<PathBuf>,
-    incomplete: &mut Vec<PathBuf>,
-) -> io::Result<()> {
-    let children = match sorted_children(dir) {
-        Ok(children) => children,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            incomplete.push(dir.to_path_buf());
-            return Ok(());
-        }
-        Err(error) => return Err(error),
-    };
-    for path in children {
-        if path
-            .file_name()
-            .is_some_and(|n| n.as_encoded_bytes().starts_with(b"."))
-        {
-            continue;
-        }
-        let Some(meta) = existing(&path)? else {
-            continue;
-        };
-        if meta.is_dir() && containers.contains(&path) {
-            descend_registered(&path, containers, acc, incomplete)?;
-        } else {
-            acc.push(path);
-        }
-    }
-    Ok(())
-}
-
-fn descend_runs(dir: &Path, remaining: u32, acc: &mut Vec<PathBuf>) -> io::Result<()> {
-    let children = match sorted_children(dir) {
-        Ok(children) => children,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            acc.push(dir.to_path_buf());
-            return Ok(());
-        }
-        Err(error) => return Err(error),
-    };
-    for path in children {
-        if path
-            .file_name()
-            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
-        {
-            continue;
-        }
-        let Some(metadata) = existing(&path)? else {
-            continue;
-        };
-        if remaining > 1 && metadata.is_dir() {
-            descend_runs(&path, remaining - 1, acc)?;
-        } else {
-            acc.push(path);
-        }
-    }
-    Ok(())
-}
-
 fn repo_root(git_dir: &Path) -> &Path {
-    match git_dir.file_name() {
-        Some(name) if name == ".git" => git_dir.parent().unwrap_or(git_dir),
-        _ => git_dir,
+    if git_dir.ends_with(".git") {
+        git_dir.parent().unwrap_or(git_dir)
+    } else {
+        git_dir
     }
 }
 
-/// The lease verdict for a run directory (`runs/<date>/<repo>/<run>`) recorded
-/// at `original` and currently at `actual`; other paths have no lease.
+/// Recheck leases and Trash entry identity at discovery and after staging.
 fn lease_of(run: &Run, original: &Path, actual: &Path) -> Option<&'static str> {
     let rel = original.strip_prefix(&run.root).ok()?;
+    if in_trash(run, original) {
+        let parent = original.parent()?;
+        if crate::preview::check_path(&run.root, parent, run.device).is_some()
+            || !fs::symlink_metadata(actual).is_ok_and(|m| {
+                m.uid() == uid(run)
+                    && (m.is_file()
+                        || (!parent.ends_with("info") && (m.is_dir() || m.is_symlink())))
+                    && m.dev() == run.device
+                    && (original != actual || nanos(m.ctime(), m.ctime_nsec()) < run.cutoff)
+            })
+        {
+            return Some("trash-changed");
+        }
+        if parent.ends_with("info") {
+            let payload = parent.with_file_name("files").join(original.file_stem()?);
+            // Another sweep can still restore a staged payload.
+            let alone = || {
+                sorted_children(&run.root.join(STAGES)).is_ok_and(|entries| {
+                    entries.iter().all(|p| {
+                        p.extension().is_none_or(|e| e != "intent")
+                            || p.file_stem() == actual.parent().and_then(Path::file_name)
+                    })
+                })
+            };
+            if original.extension().is_none_or(|e| e != "trashinfo")
+                || !matches!(existing(&payload), Ok(None))
+                || (original != actual && !alone())
+            {
+                return Some("trash-metadata");
+            }
+        }
+        return None;
+    }
     let is_run = rel.components().count() == 4 && rel.starts_with("runs");
     let is_tmp = run.system_tmp
         && rel
@@ -604,19 +599,13 @@ fn protection(
     path: &Path,
     full: bool,
 ) -> io::Result<Option<(String, bool)>> {
-    let mut below = None;
-    for held in holds {
-        if path.starts_with(held) {
-            return Ok(Some(("pr-evidence".into(), true)));
-        }
-        if full && held.starts_with(path) {
-            below = Some(("pr-evidence".to_owned(), false));
-        }
+    if holds.iter().any(|held| path.starts_with(held)) {
+        return Ok(Some(("pr-evidence".into(), true)));
     }
     if let Some(reason) = lease_of(run, path, path) {
         return Ok(Some((reason.into(), true)));
     }
-    Ok(below)
+    Ok((full && holds.iter().any(|h| h.starts_with(path))).then(|| ("pr-evidence".into(), false)))
 }
 
 /// Judge one candidate whole: removed when stale, complete and free of
@@ -670,7 +659,7 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
             !found.contains(path)
                 || (!run.system_tmp
                     && run.home_cache_candidates.is_none()
-                    && (!path.is_dir()
+                    && ((!path.is_dir() && !in_trash(run, path))
                         || crate::preview::check_path(&run.root, path, run.device).is_some()))
         }) {
             return Err(io::Error::new(
@@ -940,6 +929,11 @@ fn staged_observation(
     expected_digest: Option<u64>,
 ) -> io::Result<Result<Observation, String>> {
     let info = fs::symlink_metadata(item)?;
+    if in_trash(run, original)
+        && !home_restore_parent_matches(run, original, intent.parent_identity)
+    {
+        return Ok(Err("trash-parent".into()));
+    }
     if (info.dev(), info.ino()) != (intent.device, intent.inode) {
         return Ok(Err("identity".into()));
     }
@@ -1136,7 +1130,7 @@ fn stage_unit(
         original,
         device: info.dev(),
         inode: info.ino(),
-        parent_identity: if run.home_cache_candidates.is_some() {
+        parent_identity: if run.home_cache_candidates.is_some() || in_trash(run, path) {
             let parent = path
                 .parent()
                 .ok_or_else(|| io::Error::other("missing cache parent"))?;
@@ -1151,7 +1145,7 @@ fn stage_unit(
     };
     write_intent(&intent_path, &intent)?;
     let item = stage.join("item");
-    let unheld = run.home_cache_candidates.is_none()
+    let unheld = (run.home_cache_candidates.is_none() && !in_trash(run, path))
         || protection(run, &read_holds(&run.holds)?, path, true)?.is_none();
     let ok = unheld
         && (info.is_dir()
@@ -1323,7 +1317,9 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
                 restore(run, s, p, &u.intent, "deadline", &mut report)?;
             }
             Verdict::Pass(repos) => {
-                if run.home_cache_candidates.is_none() {
+                if run.home_cache_candidates.is_none()
+                    && !in_trash(run, &run.root.join(&u.intent.original))
+                {
                     best_effort_push(&repos, &u.intent.original, run.deadline);
                 }
                 finish(run, s, p, &mut u.intent, &mut report)?;
