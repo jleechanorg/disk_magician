@@ -128,6 +128,14 @@ Because `disk_magician` is an internal host-maintenance tool, it opts into a **l
   3. **Evidence Gate** — Publish a complete evidence section for the exact claim. Validate it with `node .github/scripts/validate_evidence.js`, supplying the real PR head in `PR_HEAD_SHA` for a production claim.
   4. **Code Standards (`/cs`)**: Run the 4-lane `/cs` check (`Ponytail`, `ZFC`, `ZFC leveling`, `Root-cause-first`) only when a PR adds `>150` production lines.
 
+## One disposable folder under the home directory
+
+Use `diskm home-clean --path "$HOME/finished-run"` to preview an operator-selected directory outside registered Scratch. Check the exact `would_remove` path, ownership, and whether the producer has finished. With deletion authority, repeat the same command with `--clean`. The shared content floor applies unless overridden with `--min-hours N`. This command has no schedule and never discovers siblings.
+
+The path must be absolute, non-hidden, owned by the caller, and on the home device. Keep repositories, links, hidden directories, foreign files, protected names, fresh content, leased targets, evidence holds, and open files. This command cannot determine whether ordinary files are valuable. Select only known disposable output. For managed runs use the Scratch cleaner instead.
+
+Inspect the deletion log and `receipts/home_clean/` after applying. Capacity deltas include unrelated writes on the home filesystem. If interrupted during a rename, inspect the intent and item in `$HOME/.diskm-home-clean-expired` before retrying. A later call does not recover or delete another staged item.
+
 ## Mac home Godot import caches
 
 For legacy Wyrm QA outputs on the Data volume, the optional `home_godot_cache_candidates` array in the active Disk Magician config enrolls exact import directories. Each entry has a `path` ending in the project's `.godot/imported` under `~/scratch/wyrm-*` and a `source_head` containing the full reviewed Git commit. An absent array enrolls no caches. Keep nested `.godot/.godot/imported`, checkout roots, historical replay evidence, recordings, and loose media outside the registry.
