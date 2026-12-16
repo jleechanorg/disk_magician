@@ -50,6 +50,11 @@ case "$1" in --help) echo diskm ;; time-windows) cat "$DISKM_DEPLOY_TEST_ROOT/wi
 BIN
 chmod +x "$CARGO_TARGET_DIR/release/diskm"
 SH
+cat > "$fake/bin/git" <<'SH'
+#!/usr/bin/env bash
+if [ "$1" = -C ] && [ "${3:-}" = diff-index ]; then exit 0; fi
+exec /usr/bin/git "$@"
+SH
 cat > "$fake/bin/systemctl" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$DISKM_DEPLOY_TEST_ROOT/systemctl.log"
@@ -82,6 +87,35 @@ case "$1" in
     fi
     ;;
   *) ;;
+esac
+SH
+cat > "$fake/bin/codesign" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${FAIL_CODESIGN:-0}" = 1 ]; then exit 1; fi
+case "$1" in
+  --force)
+    shift
+    while [ "$1" != --sign ]; do shift; done
+    identity=$2
+    shift 2
+    while [ "$1" != --identifier ]; do shift; done
+    identifier=$2
+    file=${@: -1}
+    requirement="${FAKE_CODESIGN_REQUIREMENT:-identifier \"$identifier\" and certificate leaf[subject.CN] = \"$identity\"}"
+    printf '\n# FAKE-CODESIGN:%s\n' "$requirement" >> "$file"
+    ;;
+  --verify)
+    file=${@: -1}
+    grep -Fq '# FAKE-CODESIGN:' "$file"
+    ;;
+  -d)
+    file=${@: -1}
+    requirement=$(sed -n 's/^# FAKE-CODESIGN://p' "$file" | tail -1)
+    [ -n "$requirement" ]
+    printf 'designated => %s\n' "$requirement" >&2
+    ;;
+  *) exit 2 ;;
 esac
 SH
 chmod +x "$fake/bin/"*
@@ -162,6 +196,51 @@ ln -s /old/diskm "$HOME/.local/bin/diskm"
 ln -s /old/magician "$HOME/.local/bin/disk-magician"
 printf '%s\n' '{"source_sha":"old","extra":"retained"}' > "$HOME/.disk_magician_state/deployed.json"
 scripts/deploy_native.sh
+stable_diskm="$HOME/.local/bin/diskm"
+test -f "$stable_diskm" && test ! -L "$stable_diskm"
+test -L "$HOME/.local/bin/disk-magician"
+test "$(readlink "$HOME/.local/bin/disk-magician")" = "$stable_diskm"
+grep -Fq '# FAKE-CODESIGN:identifier "com.jleechanorg.disk-magician" and certificate leaf[subject.CN] = "Apple Development"' "$stable_diskm"
+first_mac_hash=$(shasum -a 256 "$stable_diskm" | awk '{print $1}')
+first_mac_requirement=$(sed -n 's/^# FAKE-CODESIGN://p' "$stable_diskm" | tail -1)
+release_copy="$HOME/.local/libexec/diskm-native/$(git -C "$repo" rev-parse HEAD)/diskm-$first_mac_hash"
+test -x "$release_copy"
+snapshot_plist="$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-snapshot.plist"
+grep -Fq "<string>$stable_diskm</string>" "$snapshot_plist"
+for plist in "$HOME"/Library/LaunchAgents/com.jleechanorg.disk-magician-*.plist; do
+  if ! grep -Fq "<string>$stable_diskm</string>" "$plist"; then
+    grep -Fq '"$HOME/.local/bin/diskm"' "$plist"
+  fi
+done
+scripts/deploy_native.sh
+test "$(shasum -a 256 "$stable_diskm" | awk '{print $1}')" = "$first_mac_hash"
+test "$(sed -n 's/^# FAKE-CODESIGN://p' "$stable_diskm" | tail -1)" = "$first_mac_requirement"
+test "$(cat "$HOME/.disk_magician_state/deployed.json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["previous_binary_path"])')" = "$release_copy"
+old_diskm_hash=$(shasum -a 256 "$stable_diskm" | awk '{print $1}')
+old_metadata=$(cat "$HOME/.disk_magician_state/deployed.json")
+export FAKE_CODESIGN_REQUIREMENT='identifier "different"'
+if scripts/deploy_native.sh; then
+  printf '%s\n' 'changed Mac designated requirement unexpectedly succeeded' >&2
+  exit 1
+fi
+unset FAKE_CODESIGN_REQUIREMENT
+test "$(shasum -a 256 "$stable_diskm" | awk '{print $1}')" = "$old_diskm_hash"
+test "$(cat "$HOME/.disk_magician_state/deployed.json")" = "$old_metadata"
+export FAIL_CODESIGN=1
+if scripts/deploy_native.sh; then
+  printf '%s\n' 'signing failure unexpectedly succeeded' >&2
+  exit 1
+fi
+unset FAIL_CODESIGN
+test "$(shasum -a 256 "$stable_diskm" | awk '{print $1}')" = "$old_diskm_hash"
+test "$(cat "$HOME/.disk_magician_state/deployed.json")" = "$old_metadata"
+export DISKM_CODESIGN_IDENTITY=-
+if scripts/deploy_native.sh; then
+  printf '%s\n' 'ad-hoc Mac signing identity unexpectedly succeeded' >&2
+  exit 1
+fi
+unset DISKM_CODESIGN_IDENTITY
+test "$(shasum -a 256 "$HOME/.local/libexec/diskm-native/$(git -C "$repo" rev-parse HEAD)/diskm-$first_mac_hash" | awk '{print $1}')" = "$first_mac_hash"
 grep -q 'bootstrap gui/' "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
 cache_plist="$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-home-godot-cache.plist"
 grep -Fq "bootstrap gui/$(id -u) $cache_plist" "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
@@ -172,14 +251,14 @@ grep -Fq '<string>session-prune</string>' "$session_plist"
 hygiene_plist="$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-worktree-hygiene.plist"
 grep -Fq 'worktree-archive --clean --root "$HOME/.worktrees" --root "$HOME/scratch"' "$hygiene_plist"
 old_plist=$(cat "$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-snapshot.plist")
-old_diskm=$(readlink "$HOME/.local/bin/diskm")
+old_diskm_hash=$(shasum -a 256 "$HOME/.local/bin/diskm" | awk '{print $1}')
 old_metadata=$(cat "$HOME/.disk_magician_state/deployed.json")
 export FAIL_ACTIVATION=1
 if scripts/deploy_native.sh; then
   printf '%s\n' 'launchd activation failure unexpectedly succeeded' >&2
   exit 1
 fi
-test "$(readlink "$HOME/.local/bin/diskm")" = "$old_diskm"
+test "$(shasum -a 256 "$HOME/.local/bin/diskm" | awk '{print $1}')" = "$old_diskm_hash"
 test "$(cat "$HOME/.disk_magician_state/deployed.json")" = "$old_metadata"
 test "$(cat "$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-snapshot.plist")" = "$old_plist"
 printf '%s\n' 'deployment success, repeat, and failed-activation rollback passed'

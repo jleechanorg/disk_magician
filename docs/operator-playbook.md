@@ -118,6 +118,26 @@ Shared attribution needs writable private state and a filesystem that reports
 directory birth time. A missing record leaves the creator unknown. It does
 not change whether the folder can be used or reclaimed.
 
+## Mac scheduled access
+
+The launch agents use the signed executable at `~/.local/bin/diskm`.
+`disk-magician` links to that same file. The versioned copies under
+`~/.local/libexec/diskm-native` are for rollback. Granting access to a
+versioned copy can leave a subsequent deployment without permission.
+
+If the scheduled job reports a gap for the current user’s Scratch Trash,
+check the launch agent’s program path and the macOS privacy log. For an
+access denial, the operator can add `~/.local/bin/diskm` in System Settings
+→ Privacy & Security → Full Disk Access. This is a broad permission. A
+successful terminal scan alone does not verify access from launchd.
+
+Use the same signing identity for updates. `scripts/deploy_native.sh`
+uses Apple Development by default. Set `DISKM_CODESIGN_IDENTITY` to select
+a specific installed identity when needed. Verify the new signature with
+`codesign --verify --strict ~/.local/bin/diskm` and inspect the designated
+requirement with `codesign -dr - ~/.local/bin/diskm`. Compare it with the
+previous build and verify the next scheduled receipt after any change.
+
 ## Lightweight PR Workflow (/prw) — Internal Tool Contract
 
 Because `disk_magician` is an internal host-maintenance tool, it opts into a **lightweight `/prw` contract** (per `~/.claude/skills/pr-workflow-manager/SKILL.md` § "One operational contract"):
