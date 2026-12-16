@@ -504,3 +504,45 @@ fn trash_moved_native_lease_is_checked_by_identity() {
     assert!(live.exists() && !dead.exists(), "{:?}", report.kept);
     assert_eq!(report.removed[0].0, dead);
 }
+
+#[test]
+fn trash_missing_legacy_identity_cannot_be_disproved_by_a_reused_name() {
+    let mut f = fixture("trash-identity-unknown");
+    let pid = std::process::id();
+    let root = allocate(&mut f, "build", &["--owner-pid", &pid.to_string()]);
+    let files = root.join(format!(".Trash-{}/files", unsafe { libc::geteuid() }));
+    let nested = files.join("older-parent");
+    fs::create_dir_all(&nested).unwrap();
+    let original = root.join(".previous");
+    fs::create_dir(&original).unwrap();
+    fs::rename(&original, nested.join("leased")).unwrap();
+    fs::create_dir(&original).unwrap();
+    let registry = f.state.join("worktree_leases");
+    fs::create_dir_all(&registry).unwrap();
+    let mut run = Run::new(
+        &root,
+        fs::metadata(&root).unwrap().dev(),
+        future_cutoff_ns(),
+    );
+    run.clean = true;
+    run.hooks.open = Box::new(|_, _| Ok(false));
+    run.holds = f.state.join("holds.json");
+    run.log = f.state.join("removed.log");
+    for mistyped in [false, true] {
+        let mut record = serde_json::json!({"path":original,"owners":[{"pid":pid}],"kind":"build"});
+        if mistyped {
+            record["checkout_ino"] = serde_json::json!("invalid");
+        }
+        fs::write(registry.join("unknown.json"), record.to_string()).unwrap();
+        let report = in_fixture_env(&f, || sweep(&run).unwrap());
+        assert!(nested.join("leased").exists());
+        assert!(
+            report
+                .kept
+                .keys()
+                .any(|k| k.contains("live-or-unknown-owner")),
+            "{:?}",
+            report.kept
+        );
+    }
+}

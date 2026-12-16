@@ -362,6 +362,121 @@ fn trash_keeps_database_and_memory_payloads_in_both_layouts() {
 }
 
 #[test]
+fn trash_protects_all_session_stores_logs_and_conversation_data() {
+    for (name, layout) in [
+        ("trash-session-linux", TrashLayout::Linux),
+        ("trash-session-mac", TrashLayout::Mac),
+    ] {
+        let fx = Fx::new(name);
+        let (_, files, _) = trash_paths(&fx, layout);
+        fs::create_dir_all(&files).unwrap();
+        let protected = [
+            "codex-sessions/.codex/sessions/state.jsonl",
+            "codex-archive/.codex/sessions_archive/state.jsonl",
+            "claude-projects/.claude/projects/project.jsonl",
+            "gemini-brain/.gemini/antigravity-cli/brain/session.jsonl",
+            "hermes-sessions/.hermes/sessions/session.jsonl",
+            "pi-sessions/.pi/agent/sessions/session.jsonl",
+            "codex-log/.codex/log/session.log",
+            "gemini-conversations/.gemini/antigravity-cli/conversations/session.jsonl",
+        ];
+        for relative in protected {
+            let path = files.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"protected session data").unwrap();
+        }
+        let ordinary = files.join("ordinary-expired-control");
+        fs::write(&ordinary, b"eligible").unwrap();
+        let report = sweep(&clean_run(&fx, age())).unwrap();
+
+        for relative in protected {
+            assert!(files.join(relative).exists(), "{name}: {relative}");
+        }
+        assert!(!ordinary.exists(), "{name}: ordinary item");
+        assert!(report.removed.iter().any(|(path, _)| path == &ordinary));
+    }
+}
+
+#[test]
+fn staged_trash_session_store_is_restored() {
+    for (name, layout) in [
+        ("trash-session-recovery-linux", TrashLayout::Linux),
+        ("trash-session-recovery-mac", TrashLayout::Mac),
+    ] {
+        let fx = Fx::new(name);
+        let (_, files, _) = trash_paths(&fx, layout);
+        fs::create_dir_all(&files).unwrap();
+        let relative = match layout {
+            TrashLayout::Linux => format!(".Trash-{}/files/.codex", unsafe { libc::geteuid() }),
+            TrashLayout::Mac => format!(".Trashes/{}/.codex", unsafe { libc::geteuid() }),
+        };
+        let (item, nonce) = stage(&fx, dead_pid(), "deleting", &relative, true);
+        fs::remove_file(item.join("f")).unwrap();
+        fs::create_dir_all(item.join("sessions")).unwrap();
+        fs::write(
+            item.join("sessions/state.jsonl"),
+            b"protected staged session",
+        )
+        .unwrap();
+        let intent_path = fx
+            .root
+            .join(".diskm-expired")
+            .join(format!("{nonce}.intent"));
+        let mut intent: Intent = serde_json::from_slice(&fs::read(&intent_path).unwrap()).unwrap();
+        let parent = fs::symlink_metadata(&files).unwrap();
+        intent.parent_identity = Some((parent.dev(), parent.ino()));
+
+        fs::write(&intent_path, serde_json::to_vec(&intent).unwrap()).unwrap();
+
+        let report = sweep(&clean_run(&fx, now_ns())).unwrap();
+
+        assert!(
+            fx.root
+                .join(&relative)
+                .join("sessions/state.jsonl")
+                .exists(),
+            "{name}"
+        );
+        assert!(!report
+            .removed
+            .iter()
+            .any(|(path, _)| path == &fx.root.join(&relative)));
+    }
+}
+
+#[test]
+fn unsearchable_trash_is_partial() {
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipping unreadable Trash permission fixture when running as root");
+        return;
+    }
+    let fx = Fx::new("trash-unsearchable");
+    let (container, files, _) = trash_paths(&fx, TrashLayout::Linux);
+    fs::create_dir_all(&files).unwrap();
+    fs::write(files.join("unreadable-payload"), b"unsearchable").unwrap();
+    let unrelated = fx.root.join("ordinary-expired-unit");
+    fs::create_dir_all(&unrelated).unwrap();
+    fs::write(unrelated.join("payload"), b"eligible").unwrap();
+    let cutoff = age();
+    fs::set_permissions(&files, fs::Permissions::from_mode(0o400)).unwrap();
+
+    let result = sweep(&clean_run(&fx, cutoff));
+
+    fs::set_permissions(&files, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&container, fs::Permissions::from_mode(0o700)).unwrap();
+    let report = result.unwrap();
+    assert!(
+        !report.complete(),
+        "unsearchable Trash data makes the report partial"
+    );
+    assert!(
+        !unrelated.exists(),
+        "unrelated Scratch unit is still reclaimed"
+    );
+    assert!(report.removed.iter().any(|(path, _)| path == &unrelated));
+}
+
+#[test]
 fn trash_link_is_removed_without_touching_the_target() {
     let fx = Fx::new("trash-link");
     let (_, files, _) = trash_paths(&fx, TrashLayout::Mac);
