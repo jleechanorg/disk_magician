@@ -49,9 +49,12 @@ fn parent(home: &Path, repo: &str) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-// Bash can fork a second bash for $(diskm …). Protect the continuing shell too.
+// A shell can fork a subshell for $(diskm …). Protect the continuing shell too.
 fn shell_parent(owner: &scratch_lease::ProcessOwner) -> Option<scratch_lease::ProcessOwner> {
-    if Path::new(&owner.command).file_name()? != "bash" {
+    if !matches!(
+        Path::new(&owner.command).file_name()?.to_str()?,
+        "bash" | "zsh" | "sh" | "dash" | "ksh" | "fish"
+    ) {
         return None;
     }
     let out = Command::new("ps")

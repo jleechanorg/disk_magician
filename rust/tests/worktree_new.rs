@@ -262,11 +262,21 @@ fn refuses_low_space_before_making_branch_or_checkout() {
 
 #[test]
 fn bash_command_substitution_keeps_the_calling_shell_as_an_owner() {
+    check_shell("/bin/bash");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn zsh_command_substitution_keeps_the_calling_shell_as_an_owner() {
+    check_shell("/bin/zsh");
+}
+
+fn check_shell(shell: &str) {
     let fx = Fixture::new();
     let repo = fx.repo();
-    let result = Command::new("/bin/bash")
+    let result = Command::new(shell)
         .arg("-c")
-        .arg(r#"p=$("$1" worktree-new "$2" bash-test) && test -d "$p" && echo "$$""#)
+        .arg(r#"p=$("$1" worktree-new "$2" shell-test && :) && test -d "$p" && echo "$$""#)
         .arg("test")
         .arg(DISKM)
         .arg(repo)
@@ -336,4 +346,28 @@ fn rejects_a_branch_already_checked_out_and_keeps_the_original() {
     assert!(!result.status.success() && result.stdout.is_empty());
     assert_eq!(fs::read(first.join("mine")).unwrap(), b"preserve");
     assert!(!first.parent().unwrap().join("second").exists());
+}
+
+#[test]
+fn archive_honors_a_live_owner_even_after_an_older_lease_for_the_same_identity() {
+    let fx = Fixture::new();
+    let repo = fx.repo();
+    let path = success(fx.run(&["worktree-new", repo.to_str().unwrap(), "protected"]));
+    let dir = fx.0.join("state/worktree_leases");
+    let original = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let live = fs::read(&original).unwrap();
+    let mut dead: Value = serde_json::from_slice(&live).unwrap();
+    let mut child = Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    dead["owners"] = serde_json::json!([{"pid":pid}]);
+    dead["owner"] = serde_json::json!({"pid":pid});
+    fs::write(dir.join("older.json"), &live).unwrap();
+    // Give the first directory entry the dead owner regardless of filesystem ordering.
+    let first = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    fs::write(first, serde_json::to_vec(&dead).unwrap()).unwrap();
+    let report = fx.run(&["worktree-archive", "--root", path.to_str().unwrap()]);
+    assert!(report.status.success(), "{report:?}");
+    let rows: Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(rows["worktrees"][0]["reason"], "held", "{rows}");
 }
