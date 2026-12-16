@@ -67,6 +67,9 @@ pub const EXPIRED_SWEEP_SERVICE_TIMEOUT: Duration =
 
 /// Timeout for one `git ls-remote` probe during expired-sweep Git protection.
 pub const GIT_REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Shared by all pane queries for one sweep report (operator request, Dec 15).
+pub const RECORDER_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Default `worktree-archive` floor (operator decision 2026-12-08).
 pub const WORKTREE_ARCHIVE_FLOOR_HOURS: u32 = 24;
 pub const WORKTREE_HYGIENE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -110,6 +113,7 @@ pub fn listing() -> Vec<(&'static str, Duration)> {
             EXPIRED_SWEEP_SERVICE_TIMEOUT,
         ),
         ("GIT_REMOTE_PROBE_TIMEOUT", GIT_REMOTE_PROBE_TIMEOUT),
+        ("RECORDER_PROBE_TIMEOUT", RECORDER_PROBE_TIMEOUT),
         ("WORKTREE_FLOOR", hours(WORKTREE_ARCHIVE_FLOOR_HOURS)),
         ("WORKTREE_HYGIENE_INTERVAL", WORKTREE_HYGIENE_INTERVAL),
         (

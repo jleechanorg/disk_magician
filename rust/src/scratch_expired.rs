@@ -799,10 +799,43 @@ impl Report {
             .map(|(p, w)| json!([t(p), w]))
             .collect();
         let int: Vec<_> = self.interrupted.iter().map(|r| json!(r)).collect();
+        // Count every observed unit once, including apply-time holds beyond LIST_CAP.
+        let mut units = self.units.clone();
+        let deferred: BTreeMap<_, _> = self
+            .deferred
+            .iter()
+            .map(|(p, r)| (p.to_string_lossy(), r))
+            .collect();
+        let mut blocked = BTreeMap::<String, u64>::new();
+        for unit in &mut units {
+            if let Some(reason) = deferred.get(unit["path"].as_str().unwrap_or_default()) {
+                unit["disposition"] = json!(reason);
+                unit["eligible_bytes"] = json!(0);
+            }
+            let reason = unit["disposition"].as_str().unwrap_or_default();
+            if reason.starts_with("kept:") || reason.starts_with("deferred:") {
+                *blocked.entry(reason.to_owned()).or_default() +=
+                    unit["bytes"].as_u64().unwrap_or(0);
+            }
+        }
+        let gib: BTreeMap<_, _> = blocked
+            .iter()
+            .map(|(k, &v)| (k, v as f64 / 1_073_741_824.0))
+            .collect();
+        let totals = crate::expired_report::totals(&units);
+        #[cfg(target_os = "linux")]
+        let recorders = crate::recorder::orphaned(&units)
+            .into_iter()
+            .map(|(cast, pid)| json!({"cast":cast,"pid":pid}))
+            .collect();
+        #[cfg(not(target_os = "linux"))]
+        let recorders = Vec::new();
         json!({"removed": cap("removed", rem), "would_remove": cap("would_remove", wr),
             "deferred": cap("deferred", def), "interrupted": cap("interrupted", int),
-            "units": cap("units", self.units.clone()), "kept": self.kept, "timed_out": self.timed_out,
-            "totals": crate::expired_report::totals(&self.units), "truncated": truncated,
+            "units": cap("units", units), "kept": self.kept, "timed_out": self.timed_out,
+            "blocked_bytes_by_reason": blocked, "blocked_gib_by_reason": gib,
+            "suspected_orphan_recorders": cap("suspected_orphan_recorders", recorders),
+            "totals": totals, "truncated": truncated,
             "unreadable_sources": self.unreadable_sources})
     }
 
