@@ -184,42 +184,22 @@ fn git_cap(dir: &Path, args: &[&str], deadline: Instant) -> Option<(bool, String
 /// Best-effort push of any unpushed commits inside `repos` before removing the
 /// staged unit. Never aborts deletion on failure or missing/offline remotes.
 fn best_effort_push(repos: &[PathBuf], original: &Path, deadline: Instant) {
-    let raw = original
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("unit");
-    let clean: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let clean = clean.replace("..", "-");
+    let leaf = original.file_name().unwrap_or_default();
+    let name = leaf.to_str().unwrap_or("unit");
+    let invalid = |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '_' | '-');
+    let clean = name.replace(invalid, "-").replace("..", "-");
     let clean = clean.trim_matches(['.', '-']);
     let unit = if clean.is_empty() { "unit" } else { clean };
     for dir in repos {
-        let Some((true, count)) = git_cap(
-            dir,
-            &["rev-list", "--count", "HEAD", "--not", "--remotes"],
-            deadline,
-        ) else {
-            continue;
-        };
-        if count == "0" {
+        let pending = ["rev-list", "--count", "HEAD", "--not", "--remotes"];
+        if !matches!(git_cap(dir,&pending,deadline),Some((true,n)) if n!="0") {
             continue;
         }
         let Some((true, remotes)) = git_cap(dir, &["remote"], deadline) else {
             continue;
         };
-        let Some(remote) = remotes
-            .lines()
-            .find(|r| *r == "origin")
-            .or_else(|| remotes.lines().find(|r| !r.is_empty()))
-        else {
+        let origin = remotes.lines().find(|r| *r == "origin");
+        let Some(remote) = origin.or_else(|| remotes.lines().find(|r| !r.is_empty())) else {
             continue;
         };
         let pushed = match git_cap(dir, &["symbolic-ref", "--short", "HEAD"], deadline) {
@@ -255,15 +235,18 @@ pub fn lease_protects(_kind: &BundleKind, owner: &OwnerProcessState) -> Option<&
 /// The lease verdict for the run recorded at `run` whose directory is now at
 /// `actual` (the same path unless it is staged).
 fn run_lease(root: &Path, run: &Path, actual: &Path) -> Option<&'static str> {
-    match scratch_lease::lookup_bundle_at(run, root, (run != actual).then_some(actual)) {
-        Ok(found) => lease_protects(&found.lease.kind, &found.owner_process_state),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            match scratch_lease::legacy_lease(run, (run != actual).then_some(actual), true) {
-                Ok(None | Some(LegacyLease::Build { owner_live: false })) => None,
-                Ok(Some(_)) => Some("kept:live-or-unknown-owner"),
-                Err(_) => Some("deferred:lease-unavailable"),
-            }
+    // Only runs and direct system temporary files have a stable original name.
+    let named = run.starts_with(root.join("runs")) || run.parent() == Some(root);
+    if named {
+        match scratch_lease::lookup_bundle_at(run, root, (run != actual).then_some(actual)) {
+            Ok(f) => return lease_protects(&f.lease.kind, &f.owner_process_state),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Some("deferred:lease-unavailable"),
         }
+    }
+    match scratch_lease::lease_at(named.then_some(run), actual, true) {
+        Ok(None | Some(LegacyLease::Build { owner_live: false })) => None,
+        Ok(Some(_)) => Some("kept:live-or-unknown-owner"),
         Err(_) => Some("deferred:lease-unavailable"),
     }
 }
@@ -590,9 +573,9 @@ fn lease_of(run: &Run, original: &Path, actual: &Path) -> Option<&'static str> {
                 return Some("trash-metadata");
             }
         }
-        return None;
     }
-    let is_run = rel.components().count() == 4 && rel.starts_with("runs");
+    let is_run =
+        in_trash(run, original) || (rel.components().count() == 4 && rel.starts_with("runs"));
     let is_tmp = run.system_tmp
         && rel
             .to_str()
@@ -1155,9 +1138,15 @@ fn stage_unit(
     // Check for concurrent payload restores before publishing our own intent.
     write_intent(&intent_path, &intent)?;
     let item = stage.join("item");
-    let ok = unheld
-        && (info.is_dir()
-            || fs::symlink_metadata(path).is_ok_and(|m| sig(path, &m) == seen.digest));
+    if info.is_dir() && in_trash(run, path) {
+        crashed(run, "before-trash-rename")?;
+    }
+    let expected = if info.is_dir() {
+        sig(path, &info)
+    } else {
+        seen.digest
+    };
+    let ok = unheld && fs::symlink_metadata(path).is_ok_and(|m| sig(path, &m) == expected);
     let moved = ok.then(|| fs::rename(path, &item));
     if let Err(error) = moved.unwrap_or(Err(io::ErrorKind::Other.into())) {
         let _ = fs::remove_file(&intent_path).and(fs::remove_dir(&stage));
