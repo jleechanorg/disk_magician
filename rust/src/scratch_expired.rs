@@ -566,9 +566,7 @@ fn disposable_origin(run: &Run, parent: &Path, entry: &str) -> Option<bool> {
     }
     let bytes = crate::job_receipt::read_bounded(&path, 65536).ok()?;
     let mut lines = std::str::from_utf8(&bytes).ok()?.lines();
-    if lines.next()? != "[Trash Info]" {
-        return None;
-    }
+    lines.next().filter(|s| *s == "[Trash Info]")?;
     let mut paths = lines.filter_map(|s| s.strip_prefix("Path="));
     let origin = paths.next()?;
     let valid =
@@ -1124,9 +1122,8 @@ fn stage_unit(
     let guarded = run.home_cache_candidates.is_some() || owner.is_some();
     let identity = guarded.then(|| parent_identity(run, path)).flatten();
     if guarded && identity.is_none() {
-        report
-            .deferred
-            .push((path.into(), "deferred:incomplete".into()));
+        let why = "deferred:incomplete".into();
+        report.deferred.push((path.into(), why));
         return Ok(None);
     }
     fs::create_dir(&stage)?;
@@ -1367,12 +1364,10 @@ pub fn run(
     let delta = |(b, a)| i128::from(b) - i128::from(a);
     let freed = before.zip(after).map(delta);
     let ok = report.complete();
-    let status = if ok {
-        "expired_sweep"
-    } else if report.timed_out {
-        "deadline"
-    } else {
-        "partial"
+    let status = match (ok, report.timed_out) {
+        (true, _) => "expired_sweep",
+        (_, true) => "deadline",
+        _ => "partial",
     };
     let body = json!({"status": status, "clean": options.clean, "used_before_bytes": before,
         "used_after_bytes": after, "freed_bytes": freed, "report": report.summary_until(deadline)});
