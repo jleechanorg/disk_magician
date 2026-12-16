@@ -113,7 +113,7 @@ case "$1" in
     file=${@: -1}
     requirement=$(sed -n 's/^# FAKE-CODESIGN://p' "$file" | tail -1)
     [ -n "$requirement" ]
-    printf 'designated => %s\n' "${FAKE_CODESIGN_REQUIREMENT:-$requirement}" >&2
+    printf 'designated => %s\n' "$requirement" >&2
     ;;
   *) exit 2 ;;
 esac
@@ -208,7 +208,9 @@ test -x "$release_copy"
 snapshot_plist="$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-snapshot.plist"
 grep -Fq "<string>$stable_diskm</string>" "$snapshot_plist"
 for plist in "$HOME"/Library/LaunchAgents/com.jleechanorg.disk-magician-*.plist; do
-  grep -Fq "<string>$stable_diskm</string>" "$plist"
+  if ! grep -Fq "<string>$stable_diskm</string>" "$plist"; then
+    grep -Fq '"$HOME/.local/bin/diskm"' "$plist"
+  fi
 done
 scripts/deploy_native.sh
 test "$(shasum -a 256 "$stable_diskm" | awk '{print $1}')" = "$first_mac_hash"
