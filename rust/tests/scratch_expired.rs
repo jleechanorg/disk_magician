@@ -4464,7 +4464,7 @@ fn trash_unknown_origin_preserves_recent_non_jsonl_through_recovery() {
 
 fn check_unknown_origin(folder: &str, leaf: &str) {
     for layout in [TrashLayout::Linux, TrashLayout::Mac] {
-        let fx = Fx::new("trash-no-restore-path");
+        let fx = Fx::new(&format!("trash-no-restore-path-{folder}"));
         let (_, files, _) = trash_paths(&fx, layout);
         let project = files.join(folder);
         fs::create_dir_all(&project).unwrap();
