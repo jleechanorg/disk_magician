@@ -150,6 +150,26 @@ Because `disk_magician` is an internal host-maintenance tool, it opts into a **l
 
 ## Reading hourly expiry holds
 
+The same hourly sweep includes the current user's Trash on the registered
+Scratch volume. It checks each item directly under `.Trashes/<uid>` and
+`.Trash-<uid>/files`, including hidden payloads. It leaves personal Trash on
+other volumes, the Trash containers and other users' files alone. A link is
+removed as a link, without traversing its target. Trashed repositories are
+never pushed. Both the item's status change time and newest file content must
+precede the cutoff. Moving old content to Trash therefore starts a new grace
+period. Open files, live working directories and evidence holds still apply.
+
+When the original path is lost, a plain text file can be a session record.
+For macOS Trash and Linux payloads without a restore record, the newest
+regular file must also predate `SESSION_STORE_FLOOR_DAYS`. Empty directories
+and links still use the ordinary floor. Ambiguous Linux records stay held.
+
+On Linux the sweep retains `.Trash-<uid>/info/*.trashinfo` while a matching
+payload exists. A later pass can reclaim old orphan metadata. If another
+transaction is still staged the cleaner defers metadata removal, so restoring
+an interrupted payload retains its original location. Look for
+`trash-changed` and `trash-metadata` in the expired-sweep report.
+
 In `diskm scratch-sweep --expired` previews and apply receipts, read
 `report.blocked_gib_by_reason` for the observed regular-file allocation in held units
 grouped by final reason. `blocked_bytes_by_reason` gives the underlying bytes.

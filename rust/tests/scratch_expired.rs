@@ -199,6 +199,581 @@ fn kept<'a>(plan: &'a diskm_shadow::scratch_expired::Plan, path: &Path) -> Optio
         .map(|(_, reason)| reason.as_str())
 }
 
+#[derive(Clone, Copy)]
+enum TrashLayout {
+    Linux,
+    Mac,
+}
+
+fn trash_paths(fx: &Fx, layout: TrashLayout) -> (PathBuf, PathBuf, PathBuf) {
+    let uid = unsafe { libc::geteuid() };
+    match layout {
+        TrashLayout::Linux => {
+            let container = fx.root.join(format!(".Trash-{uid}"));
+            (
+                container.clone(),
+                container.join("files"),
+                container.join("info"),
+            )
+        }
+        TrashLayout::Mac => {
+            let container = fx.root.join(".Trashes").join(uid.to_string());
+            let files = container.clone();
+            (container, files, PathBuf::new())
+        }
+    }
+}
+
+fn past_session_floor(path: impl AsRef<Path>) {
+    let days = u64::from(diskm_shadow::time_windows::SESSION_STORE_FLOOR_DAYS) + 1;
+    fs::File::open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(days * 86400))
+        .unwrap();
+}
+
+#[test]
+fn hourly_sweep_handles_both_per_user_trash_layouts() {
+    for (name, layout) in [
+        ("trash-linux-layout", TrashLayout::Linux),
+        ("trash-mac-layout", TrashLayout::Mac),
+    ] {
+        let fx = Fx::new(name);
+        let (container, files, _) = trash_paths(&fx, layout);
+        fs::create_dir_all(&files).unwrap();
+        let old_file = files.join("old.txt");
+        let old_dir = files.join("old-directory");
+        fs::write(&old_file, b"expired").unwrap();
+        past_session_floor(&old_file);
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::write(old_dir.join("payload"), b"expired").unwrap();
+        past_session_floor(old_dir.join("payload"));
+        let cutoff = age();
+
+        let report = sweep(&clean_run(&fx, cutoff)).unwrap();
+        let removed: Vec<_> = report.removed.iter().map(|(path, _)| path).collect();
+
+        assert!(removed.contains(&&old_file), "{name}: {removed:?}");
+        assert!(removed.contains(&&old_dir), "{name}: {removed:?}");
+        assert!(!old_file.exists() && !old_dir.exists());
+        assert!(container.exists(), "the per-user trash container remains");
+    }
+}
+
+#[test]
+fn hourly_sweep_keeps_fresh_hidden_and_foreign_trash_entries() {
+    for (name, layout) in [
+        ("trash-linux-protected", TrashLayout::Linux),
+        ("trash-mac-protected", TrashLayout::Mac),
+    ] {
+        let fx = Fx::new(name);
+        let (container, files, _) = trash_paths(&fx, layout);
+        fs::create_dir_all(&files).unwrap();
+        fs::write(files.join("old.txt"), b"expired").unwrap();
+        past_session_floor(files.join("old.txt"));
+        let hidden_old = fx.file(&files.join(".hidden-old").to_string_lossy());
+        past_session_floor(&hidden_old);
+        let cutoff = age();
+        let fresh = fx.file(
+            &files
+                .strip_prefix(&fx.root)
+                .unwrap()
+                .join("fresh.txt")
+                .to_string_lossy(),
+        );
+        let other_uid = unsafe { libc::geteuid() } ^ 1;
+        let foreign = match layout {
+            TrashLayout::Linux => fx.root.join(format!(".Trash-{other_uid}/files/foreign")),
+            TrashLayout::Mac => fx
+                .root
+                .join(".Trashes")
+                .join(other_uid.to_string())
+                .join("foreign"),
+        };
+        fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+        fs::write(&foreign, b"other user's data").unwrap();
+        let unrelated_hidden = fx.file(".other-hidden/unrelated");
+
+        let report = sweep(&clean_run(&fx, cutoff)).unwrap();
+        let old_file = match layout {
+            TrashLayout::Linux => container.join("files/old.txt"),
+            TrashLayout::Mac => container.join("old.txt"),
+        };
+        assert!(
+            report.removed.iter().any(|(path, _)| path == &old_file),
+            "{name}: {:?}",
+            report.deferred
+        );
+        assert!(
+            !hidden_old.exists(),
+            "{name}: hidden payload in this user's Trash is eligible"
+        );
+        for protected in [&fresh, &foreign, &unrelated_hidden] {
+            assert!(protected.exists(), "{name}: {protected:?}");
+        }
+    }
+}
+
+#[test]
+fn trash_info_sidecar_tracks_its_payload() {
+    let fx = Fx::new("trash-sidecars");
+    let (_, files, info) = trash_paths(&fx, TrashLayout::Linux);
+    fs::create_dir_all(&files).unwrap();
+    fs::create_dir_all(&info).unwrap();
+    let orphan = info.join("orphan.txt.trashinfo");
+    fs::write(&orphan, b"original-path=/orphan").unwrap();
+    let cutoff = age();
+    fs::write(files.join("live.txt"), b"retained").unwrap();
+    past_session_floor(files.join("live.txt"));
+    fs::write(info.join("live.txt.trashinfo"), b"original-path=/live").unwrap();
+
+    let report = sweep(&clean_run(&fx, cutoff)).unwrap();
+
+    assert!(
+        report.removed.iter().any(|(path, _)| path == &orphan),
+        "{:?}",
+        report.deferred
+    );
+    assert!(info.join("live.txt.trashinfo").exists());
+}
+
+#[test]
+fn trash_keeps_database_and_memory_payloads_in_both_layouts() {
+    for (name, layout) in [
+        ("trash-protected-linux", TrashLayout::Linux),
+        ("trash-protected-mac", TrashLayout::Mac),
+    ] {
+        let fx = Fx::new(name);
+        let (_, files, _) = trash_paths(&fx, layout);
+        fs::create_dir_all(&files).unwrap();
+        let protected = [
+            "state.db",
+            "state.db-wal",
+            "cache.sqlite",
+            "cache.sqlite-shm",
+            "MEMORY.md",
+            "nested/store.db-journal",
+            "nested/store.sqlite3",
+            "nested/MEMORY.md",
+            "nested/memory/notes.json",
+        ];
+        for relative in protected {
+            let path = files.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"protected").unwrap();
+            past_session_floor(path);
+        }
+        let ordinary = files.join("ordinary-expired.txt");
+        fs::write(&ordinary, b"eligible").unwrap();
+        past_session_floor(&ordinary);
+        let report = sweep(&clean_run(&fx, age())).unwrap();
+
+        for relative in protected {
+            assert!(files.join(relative).exists(), "{name}: {relative}");
+        }
+        assert!(!ordinary.exists(), "{name}: ordinary sibling");
+        assert!(report.removed.iter().any(|(path, _)| path == &ordinary));
+    }
+}
+
+#[test]
+fn trash_protects_all_session_stores_logs_and_conversation_data() {
+    for (name, layout) in [
+        ("trash-session-linux", TrashLayout::Linux),
+        ("trash-session-mac", TrashLayout::Mac),
+    ] {
+        let fx = Fx::new(name);
+        let (_, files, _) = trash_paths(&fx, layout);
+        fs::create_dir_all(&files).unwrap();
+        let protected = [
+            "codex-sessions/.codex/sessions/state.jsonl",
+            "codex-archive/.codex/sessions_archive/state.jsonl",
+            "claude-projects/.claude/projects/project.jsonl",
+            "gemini-brain/.gemini/antigravity-cli/brain/session.jsonl",
+            "hermes-sessions/.hermes/sessions/session.jsonl",
+            "pi-sessions/.pi/agent/sessions/session.jsonl",
+            "codex-log/.codex/log/session.log",
+            "gemini-conversations/.gemini/antigravity-cli/conversations/session.jsonl",
+        ];
+        for relative in protected {
+            let path = files.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"protected session data").unwrap();
+            past_session_floor(path);
+        }
+        let ordinary = files.join("ordinary-expired-control");
+        fs::write(&ordinary, b"eligible").unwrap();
+        past_session_floor(&ordinary);
+        let report = sweep(&clean_run(&fx, age())).unwrap();
+
+        for relative in protected {
+            assert!(files.join(relative).exists(), "{name}: {relative}");
+        }
+        assert!(!ordinary.exists(), "{name}: ordinary item");
+        assert!(report.removed.iter().any(|(path, _)| path == &ordinary));
+    }
+}
+
+#[test]
+fn staged_trash_session_store_is_restored() {
+    for (name, layout) in [
+        ("trash-session-recovery-linux", TrashLayout::Linux),
+        ("trash-session-recovery-mac", TrashLayout::Mac),
+    ] {
+        let fx = Fx::new(name);
+        let (_, files, _) = trash_paths(&fx, layout);
+        fs::create_dir_all(&files).unwrap();
+        let relative = match layout {
+            TrashLayout::Linux => format!(".Trash-{}/files/.codex", unsafe { libc::geteuid() }),
+            TrashLayout::Mac => format!(".Trashes/{}/.codex", unsafe { libc::geteuid() }),
+        };
+        let (item, nonce) = stage(&fx, dead_pid(), "deleting", &relative, true);
+        fs::remove_file(item.join("f")).unwrap();
+        fs::create_dir_all(item.join("sessions")).unwrap();
+        fs::write(
+            item.join("sessions/state.jsonl"),
+            b"protected staged session",
+        )
+        .unwrap();
+        let intent_path = fx
+            .root
+            .join(".diskm-expired")
+            .join(format!("{nonce}.intent"));
+        let mut intent: Intent = serde_json::from_slice(&fs::read(&intent_path).unwrap()).unwrap();
+        let parent = fs::symlink_metadata(&files).unwrap();
+        intent.parent_identity = Some((parent.dev(), parent.ino()));
+
+        fs::write(&intent_path, serde_json::to_vec(&intent).unwrap()).unwrap();
+
+        let report = sweep(&clean_run(&fx, now_ns())).unwrap();
+
+        assert!(
+            fx.root
+                .join(&relative)
+                .join("sessions/state.jsonl")
+                .exists(),
+            "{name}"
+        );
+        assert!(!report
+            .removed
+            .iter()
+            .any(|(path, _)| path == &fx.root.join(&relative)));
+    }
+}
+
+#[test]
+fn unsearchable_trash_is_partial() {
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipping unreadable Trash permission fixture when running as root");
+        return;
+    }
+    let fx = Fx::new("trash-unsearchable");
+    let (container, files, _) = trash_paths(&fx, TrashLayout::Linux);
+    fs::create_dir_all(&files).unwrap();
+    fs::write(files.join("unreadable-payload"), b"unsearchable").unwrap();
+    let unrelated = fx.root.join("ordinary-expired-unit");
+    fs::create_dir_all(&unrelated).unwrap();
+    fs::write(unrelated.join("payload"), b"eligible").unwrap();
+    past_session_floor(unrelated.join("payload"));
+    let cutoff = age();
+    fs::set_permissions(&files, fs::Permissions::from_mode(0o400)).unwrap();
+
+    let result = sweep(&clean_run(&fx, cutoff));
+
+    fs::set_permissions(&files, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&container, fs::Permissions::from_mode(0o700)).unwrap();
+    let report = result.unwrap();
+    assert!(
+        !report.complete(),
+        "unsearchable Trash data makes the report partial"
+    );
+    assert!(
+        !unrelated.exists(),
+        "unrelated Scratch unit is still reclaimed"
+    );
+    assert!(report.removed.iter().any(|(path, _)| path == &unrelated));
+}
+
+#[test]
+fn trash_link_is_removed_without_touching_the_target() {
+    let fx = Fx::new("trash-link");
+    let (_, files, _) = trash_paths(&fx, TrashLayout::Mac);
+    fs::create_dir_all(&files).unwrap();
+    let marker = fx.file(".outside/precious");
+    let link = files.join("alias");
+    std::os::unix::fs::symlink(marker.parent().unwrap(), &link).unwrap();
+    let report = sweep(&clean_run(&fx, age())).unwrap();
+    assert!(report.removed.iter().any(|(path, _)| path == &link));
+    assert!(!link.is_symlink());
+    assert_eq!(fs::read(marker).unwrap(), b"x");
+}
+
+#[test]
+fn trash_metadata_survives_another_sweeps_pending_stage() {
+    let fx = Fx::new("trash-concurrent");
+    let (_, files, info) = trash_paths(&fx, TrashLayout::Linux);
+    fs::create_dir_all(files).unwrap();
+    fs::create_dir_all(&info).unwrap();
+    let sidecar = info.join("busy.trashinfo");
+    fs::write(&sidecar, b"original location").unwrap();
+    fx.file(&format!(".diskm-expired/{}-1.intent", std::process::id()));
+    let run = clean_run(&fx, age());
+    assert!(!plan(&run).unwrap().removals.contains(&sidecar));
+    let report = sweep(&run).unwrap();
+    assert!(sidecar.exists());
+    assert!(report.removed.is_empty());
+}
+
+#[test]
+fn trash_open_or_held_payload_stays() {
+    let fx = Fx::new("trash-open-held");
+    let (_, files, _) = trash_paths(&fx, TrashLayout::Linux);
+    let payload = files.join("busy.txt");
+    fs::create_dir_all(&files).unwrap();
+    fs::write(&payload, b"retained").unwrap();
+    past_session_floor(&payload);
+    let cutoff = age();
+    let mut run = run_for(&fx, cutoff);
+    run.hooks.open = Box::new(|paths, _timeout| Ok(paths.iter().any(|p| p.ends_with("busy.txt"))));
+    assert!(!plan(&run).unwrap().removals.contains(&payload));
+
+    run.hooks.open = Box::new(|_, _timeout| Ok(false));
+    let holds = serde_json::json!({ payload.to_string_lossy(): "active evidence" });
+    fs::write(&run.holds, holds.to_string()).unwrap();
+    let held = plan(&run).unwrap();
+    assert!(!held.removals.contains(&payload));
+    assert!(kept(&held, &payload).is_some());
+}
+
+#[test]
+fn foreign_owned_trash_descendant_holds_its_item_but_not_siblings() {
+    let uid = unsafe { libc::geteuid() };
+    if uid != 0 {
+        // Run this fixture separately as root in an isolated container.
+        eprintln!("skipping real foreign-owner fixture without chown privilege");
+        return;
+    }
+    let foreign_uid = uid ^ 1;
+    for (name, layout) in [
+        ("trash-linux-foreign-child", TrashLayout::Linux),
+        ("trash-mac-foreign-child", TrashLayout::Mac),
+    ] {
+        let fx = Fx::new(name);
+        let (_, files, _) = trash_paths(&fx, layout);
+        let item = files.join("foreign-item");
+        fs::create_dir_all(&item).unwrap();
+        let foreign = item.join("foreign-child");
+        fs::write(&foreign, b"another UID owns this descendant").unwrap();
+        past_session_floor(&foreign);
+        let sibling = files.join("expired-sibling");
+        fs::write(&sibling, b"owned by this UID").unwrap();
+        past_session_floor(&sibling);
+
+        use std::os::unix::ffi::OsStrExt;
+        let foreign_c = std::ffi::CString::new(foreign.as_os_str().as_bytes()).unwrap();
+        assert_eq!(
+            unsafe { libc::chown(foreign_c.as_ptr(), foreign_uid, libc::getegid()) },
+            0
+        );
+        assert_eq!(fs::metadata(&foreign).unwrap().uid(), foreign_uid);
+        let cutoff = age();
+
+        let report = sweep(&clean_run(&fx, cutoff)).unwrap();
+
+        assert!(
+            report.removed.iter().any(|(path, _)| path == &sibling),
+            "{name}"
+        );
+        assert!(
+            !report.removed.iter().any(|(path, _)| path == &item),
+            "{name}"
+        );
+        assert!(foreign.exists() && item.exists(), "{name}");
+        assert!(!sibling.exists(), "{name}");
+        assert!(report.kept.values().sum::<usize>() > 0, "{name}");
+    }
+}
+
+#[test]
+fn recovery_keeps_a_trash_intent_for_a_different_run_uid() {
+    let fx = Fx::new("trash-cross-uid-recovery");
+    let foreign_uid = unsafe { libc::geteuid() } ^ 1;
+    let original = format!(".Trash-{foreign_uid}/files/foreign-payload");
+    let parent = fx.root.join(format!(".Trash-{foreign_uid}/files"));
+    fs::create_dir_all(&parent).unwrap();
+    let (item, nonce) = stage(&fx, dead_pid(), "deleting", &original, true);
+    let intent_path = fx
+        .root
+        .join(".diskm-expired")
+        .join(format!("{nonce}.intent"));
+    let mut intent: Intent = serde_json::from_slice(&fs::read(&intent_path).unwrap()).unwrap();
+    let meta = fs::symlink_metadata(&parent).unwrap();
+    intent.parent_identity = Some((meta.dev(), meta.ino()));
+    fs::write(&intent_path, serde_json::to_vec(&intent).unwrap()).unwrap();
+    let info = parent.with_file_name("info");
+    fs::create_dir_all(&info).unwrap();
+    let sidecar = info.join("foreign-payload.trashinfo");
+    fs::write(&sidecar, b"original-path=/preserve-foreign-intent").unwrap();
+    let run = clean_run(&fx, age());
+
+    let result = sweep(&run);
+
+    assert!(item.join("f").exists());
+    assert!(intent_path.is_file());
+    assert!(sidecar.is_file());
+    assert!(!fx.root.join(original).exists());
+    assert!(
+        result.is_err(),
+        "foreign Trash transaction must fail closed"
+    );
+}
+
+#[test]
+fn trash_directory_moved_away_and_back_after_intent_is_retained() {
+    let fx = Fx::new("trash-move-race");
+    let (_, files, _) = trash_paths(&fx, TrashLayout::Linux);
+    fs::create_dir_all(&files).unwrap();
+    let target = files.join("moved-directory");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("payload"), b"keep after move race").unwrap();
+    past_session_floor(target.join("payload"));
+    let sibling = files.join("inactive-sibling");
+    fs::write(&sibling, b"eligible control").unwrap();
+    past_session_floor(&sibling);
+    let cutoff = age();
+    let away = fx.root.join(".hidden-moved-away");
+    let once = std::cell::Cell::new(false);
+    let target_hook = target.clone();
+    let away_hook = away.clone();
+    let mut run = clean_run(&fx, cutoff);
+    run.hooks.crash = Box::new(move |point| {
+        if point == "before-trash-rename" && !once.replace(true) {
+            fs::rename(&target_hook, &away_hook).unwrap();
+            fs::rename(&away_hook, &target_hook).unwrap();
+        }
+        false
+    });
+
+    let report = sweep(&run).unwrap();
+
+    assert!(target.join("payload").exists());
+    assert!(!sibling.exists(), "inactive sibling remains eligible");
+    assert!(report.deferred.iter().any(|(path, _)| path == &target));
+}
+
+#[test]
+fn trash_directory_leases_hold_planned_staged_and_recovered_units() {
+    for verdict in ["kept:live-or-unknown-owner", "deferred:lease-unavailable"] {
+        let fx = Fx::new("trash-lease-planned");
+        let (_, files, _) = trash_paths(&fx, TrashLayout::Linux);
+        fs::create_dir_all(&files).unwrap();
+        let target = files.join("leased-directory");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("payload"), b"leased").unwrap();
+        past_session_floor(target.join("payload"));
+        let sibling = files.join("inactive-sibling");
+        fs::write(&sibling, b"eligible").unwrap();
+        past_session_floor(&sibling);
+        let cutoff = age();
+        let mut run = clean_run(&fx, cutoff);
+        run.hooks.lease = Box::new(move |_, original, _| {
+            original.ends_with("leased-directory").then_some(verdict)
+        });
+        let report = sweep(&run).unwrap();
+        assert!(target.join("payload").exists(), "{verdict}: planned");
+        assert!(!sibling.exists(), "{verdict}: planned sibling");
+        assert!(report.kept.values().sum::<usize>() > 0, "{verdict}");
+
+        let fx = Fx::new("trash-lease-staged");
+        let (_, files, _) = trash_paths(&fx, TrashLayout::Linux);
+        fs::create_dir_all(&files).unwrap();
+        let target = files.join("leased-directory");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("payload"), b"leased").unwrap();
+        past_session_floor(target.join("payload"));
+        let sibling = files.join("inactive-sibling");
+        fs::write(&sibling, b"eligible").unwrap();
+        past_session_floor(&sibling);
+        let cutoff = age();
+        let mut run = clean_run(&fx, cutoff);
+        run.hooks.lease = Box::new(move |_, original, actual| {
+            (original.ends_with("leased-directory") && original != actual).then_some(verdict)
+        });
+        let report = sweep(&run).unwrap();
+        assert!(target.join("payload").exists(), "{verdict}: staged");
+        assert!(!sibling.exists(), "{verdict}: staged sibling");
+        assert!(report.removed.iter().any(|(path, _)| path == &sibling));
+
+        let fx = Fx::new("trash-lease-recovery");
+        let (_, files, _) = trash_paths(&fx, TrashLayout::Linux);
+        fs::create_dir_all(&files).unwrap();
+        let original = format!(".Trash-{}/files/leased-directory", unsafe {
+            libc::geteuid()
+        });
+        let (_item, nonce) = stage(&fx, dead_pid(), "deleting", &original, true);
+        past_session_floor(_item.join("f"));
+        let intent_path = fx
+            .root
+            .join(".diskm-expired")
+            .join(format!("{nonce}.intent"));
+        let mut intent: Intent = serde_json::from_slice(&fs::read(&intent_path).unwrap()).unwrap();
+        let parent = fs::symlink_metadata(&files).unwrap();
+        intent.parent_identity = Some((parent.dev(), parent.ino()));
+        fs::write(&intent_path, serde_json::to_vec(&intent).unwrap()).unwrap();
+        let sibling = files.join("inactive-sibling");
+        fs::write(&sibling, b"eligible").unwrap();
+        past_session_floor(&sibling);
+        let cutoff = age();
+        let mut run = clean_run(&fx, cutoff);
+        run.hooks.lease = Box::new(move |_, original, _| {
+            original.ends_with("leased-directory").then_some(verdict)
+        });
+        sweep(&run).unwrap();
+        assert!(
+            fx.root.join(&original).join("f").exists(),
+            "{verdict}: recovery"
+        );
+        assert!(!sibling.exists(), "{verdict}: recovery sibling");
+    }
+}
+
+#[test]
+fn moving_old_file_into_trash_resets_its_content_age() {
+    let fx = Fx::new("trash-move-ctime");
+    let (_, files, _) = trash_paths(&fx, TrashLayout::Linux);
+    fs::create_dir_all(&files).unwrap();
+    let old = fx.file("outside/old.txt");
+    past_session_floor(&old);
+    let cutoff = age();
+    let payload = files.join("old.txt");
+    fs::rename(&old, &payload).unwrap();
+
+    let plan = planned(&fx, cutoff);
+
+    assert!(observe(&payload, fx.device(), far(), cutoff).newest_file > cutoff);
+    assert!(!plan.removals.contains(&payload));
+    assert!(payload.exists());
+}
+
+#[test]
+fn symlinked_trash_container_is_not_followed() {
+    let fx = Fx::new("trash-symlink");
+    let outside = fx.root.join(".hidden-outside");
+    fs::create_dir_all(outside.join("files")).unwrap();
+    fs::write(outside.join("files/old"), b"outside").unwrap();
+    let cutoff = age();
+    let link = fx
+        .root
+        .join(format!(".Trash-{}", unsafe { libc::geteuid() }));
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+    let plan = planned(&fx, cutoff);
+
+    assert!(outside.join("files/old").exists());
+    assert!(!plan.removals.iter().any(|p| p.starts_with(&outside)));
+    assert!(link.is_symlink());
+}
+
 #[test]
 fn stale_folder_is_one_removal() {
     let fx = Fx::new("one-removal");
@@ -3656,4 +4231,262 @@ fn only_eperm_on_temporary_items_is_an_expected_denial() {
         Path::new("/var/folders/x/T/other"),
         &eperm
     ));
+}
+
+#[test]
+fn trash_keeps_direct_store_directories_and_restore_records() {
+    for layout in [TrashLayout::Linux, TrashLayout::Mac] {
+        let fx = Fx::new("trash-direct-store");
+        let (_, files, info) = trash_paths(&fx, layout);
+        fs::create_dir_all(&files).unwrap();
+        let linux = matches!(layout, TrashLayout::Linux);
+        if linux {
+            fs::create_dir_all(&info).unwrap();
+        }
+        let stores = [
+            ".codex/sessions",
+            ".codex/sessions_archive",
+            ".claude/projects",
+            ".gemini/antigravity-cli/brain",
+            ".hermes/sessions",
+            ".pi/agent/sessions",
+            ".codex/log",
+            ".gemini/antigravity-cli/conversations",
+        ];
+        let targets = stores.map(|store| {
+            (
+                store,
+                match store {
+                    ".hermes/sessions" => "sessions.1",
+                    ".pi/agent/sessions" => "sessions.2",
+                    _ => store.rsplit('/').next().unwrap(),
+                },
+            )
+        });
+        for (store, leaf) in targets {
+            let dest = files.join(leaf);
+            fs::create_dir_all(&dest).unwrap();
+            fs::write(dest.join("record.jsonl"), b"session").unwrap();
+            if linux {
+                fs::write(
+                    info.join(format!("{leaf}.trashinfo")),
+                    format!("[Trash Info]\nPath={store}\n"),
+                )
+                .unwrap();
+            }
+        }
+        let ordinary = files.join("ordinary");
+        fs::write(&ordinary, b"remove").unwrap();
+        past_session_floor(&ordinary);
+        let run = clean_run(&fx, age());
+        sweep(&run).unwrap();
+        assert!(!ordinary.exists());
+        for (_, leaf) in targets {
+            assert!(files.join(leaf).join("record.jsonl").exists());
+            if linux {
+                assert!(info.join(format!("{leaf}.trashinfo")).exists());
+            }
+        }
+        let original = files.join("sessions.2");
+        let rel = original.strip_prefix(&fx.root).unwrap().to_str().unwrap();
+        let (item, id) = stage(&fx, dead_pid(), "deleting", rel, true);
+        let intent = fx.root.join(".diskm-expired").join(format!("{id}.intent"));
+        let mut i: Intent = serde_json::from_slice(&fs::read(&intent).unwrap()).unwrap();
+        let m = fs::metadata(&files).unwrap();
+        i.parent_identity = Some((m.dev(), m.ino()));
+        fs::write(&intent, serde_json::to_vec(&i).unwrap()).unwrap();
+        fs::rename(&original, fx.root.join(".previous")).unwrap();
+        fs::write(item.join("record.jsonl"), b"restore").unwrap();
+        apply(&run, &Default::default()).unwrap();
+        assert_eq!(fs::read(original.join("record.jsonl")).unwrap(), b"restore");
+        if linux {
+            assert!(info.join("sessions.2.trashinfo").exists());
+        }
+    }
+}
+
+#[test]
+fn trash_losing_search_permission_after_plan_does_not_block_siblings() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let fx = Fx::new("trash-lost-search");
+    let (_, files, _) = trash_paths(&fx, TrashLayout::Linux);
+    fs::create_dir_all(&files).unwrap();
+    let protected = files.join("lost-access");
+    fs::write(&protected, vec![1u8; 32768]).unwrap();
+    past_session_floor(&protected);
+    let other = fx.file("ordinary/payload");
+    let run = clean_run(&fx, age());
+    let planned = plan(&run).unwrap();
+    assert_eq!(planned.removals.first(), Some(&protected));
+    fs::set_permissions(&files, fs::Permissions::from_mode(0o400)).unwrap();
+    let result = apply(&run, &planned);
+    fs::set_permissions(&files, fs::Permissions::from_mode(0o700)).unwrap();
+    let report = result.unwrap();
+    assert!(!report.complete());
+    assert!(protected.exists() && !other.exists());
+}
+
+#[test]
+fn trash_losing_search_permission_during_judgment_is_partial() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let fx = Fx::new("trash-lost-search-judgment");
+    let (_, files, _) = trash_paths(&fx, TrashLayout::Linux);
+    fs::create_dir_all(files.join("a-first")).unwrap();
+    let second = files.join("b-second");
+    fs::write(&second, b"retained").unwrap();
+    past_session_floor(&second);
+    let other = fx.file("ordinary/payload");
+    let mut run = clean_run(&fx, age());
+    let parent = files.clone();
+    run.hooks.lease = Box::new(move |_, original, _| {
+        if original.ends_with("a-first") {
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o400)).unwrap();
+            return Some("kept:live-or-unknown-owner");
+        }
+        None
+    });
+    let result = sweep(&run);
+    fs::set_permissions(&files, fs::Permissions::from_mode(0o700)).unwrap();
+    let report = result.unwrap();
+    assert!(!report.complete());
+    assert!(second.exists() && !other.exists());
+}
+
+#[test]
+fn trash_restore_origin_protects_individual_session_descendants_and_memory() {
+    let fx = Fx::new("trash-origin");
+    let (_, files, info) = trash_paths(&fx, TrashLayout::Linux);
+    fs::create_dir_all(&files).unwrap();
+    fs::create_dir_all(&info).unwrap();
+    let cases = [
+        (
+            "project-alpha",
+            ".claude/projects/project-alpha",
+            "transcript.jsonl",
+        ),
+        (
+            "memory.1",
+            ".claude/projects/project-alpha/memory",
+            "notes.md",
+        ),
+        (
+            "december",
+            "/home/example/%2Ecodex/sessions/2026/12",
+            "history.txt",
+        ),
+        (
+            "branch",
+            ".gemini/antigravity-cli/brain/branch",
+            "notes.txt",
+        ),
+        (
+            "conversation",
+            "/home/me/.gemini/antigravity-cli/conversations/one",
+            "text",
+        ),
+        ("independent", ".hermes/sessions/some-session", "notes.txt"),
+        ("archived", ".codex/sessions_archive/old", "text"),
+        ("personal", ".pi/agent/sessions/some-project", "text"),
+        ("unrelated-name", "/home/example/repo/memory/sub", "text"),
+    ];
+    let record = |leaf: &str| info.join(format!("{leaf}.trashinfo"));
+    for (leaf, origin, name) in cases {
+        fs::create_dir(files.join(leaf)).unwrap();
+        fs::write(files.join(leaf).join(name), b"keep").unwrap();
+        fs::write(
+            record(leaf),
+            format!("[Trash Info]\nPath={origin}\nDeletionDate=2026-01-01T00:00:00\n"),
+        )
+        .unwrap();
+    }
+    let ordinary = files.join("old-build");
+    fs::write(&ordinary, b"eligible").unwrap();
+    fs::write(
+        record("old-build"),
+        b"[Trash Info]\nPath=runs/tool/build\nDeletionDate=2026-01-01T00:00:00\n",
+    )
+    .unwrap();
+    let run = clean_run(&fx, age());
+    sweep(&run).unwrap();
+    assert!(!ordinary.exists());
+    for (leaf, _, name) in cases {
+        let path = files.join(leaf);
+        assert!(
+            path.join(name).is_file() && record(leaf).is_file(),
+            "{leaf}"
+        );
+        let relative = path.strip_prefix(&fx.root).unwrap().to_str().unwrap();
+        let (item, id) = stage(&fx, dead_pid(), "deleting", relative, true);
+        let receipt = fx.root.join(".diskm-expired").join(format!("{id}.intent"));
+        let mut intent: Intent = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+        let meta = fs::metadata(&files).unwrap();
+        intent.parent_identity = Some((meta.dev(), meta.ino()));
+        fs::write(&receipt, serde_json::to_vec(&intent).unwrap()).unwrap();
+        fs::rename(path.join(name), item.join(name)).unwrap();
+        fs::remove_dir(&path).unwrap();
+        apply(&run, &Default::default()).unwrap();
+        assert!(
+            path.join(name).is_file() && record(leaf).is_file(),
+            "recovery {leaf}"
+        );
+    }
+}
+
+#[test]
+fn trash_memory_collision_without_metadata_is_retained() {
+    let fx = Fx::new("trash-memory-suffix");
+    let (_, files, _) = trash_paths(&fx, TrashLayout::Mac);
+    fs::create_dir_all(files.join("memory.1")).unwrap();
+    let note = files.join("memory.1/notes.md");
+    fs::write(&note, b"protected").unwrap();
+    let transcript = files.join("rollout.jsonl");
+    fs::write(&transcript, b"protected").unwrap();
+    let control = files.join("old-build.txt");
+    fs::write(&control, b"eligible").unwrap();
+    past_session_floor(&control);
+    sweep(&clean_run(&fx, age())).unwrap();
+    assert!(note.is_file() && transcript.is_file() && !control.exists());
+}
+
+#[test]
+fn trash_without_metadata_preserves_nested_transcripts_through_recovery() {
+    check_unknown_origin("project-alpha", "transcript.jsonl");
+}
+
+#[test]
+fn trash_unknown_origin_preserves_recent_non_jsonl_through_recovery() {
+    check_unknown_origin("branch", "notes.txt");
+}
+
+fn check_unknown_origin(folder: &str, leaf: &str) {
+    for layout in [TrashLayout::Linux, TrashLayout::Mac] {
+        let fx = Fx::new(&format!("trash-no-restore-path-{folder}"));
+        let (_, files, _) = trash_paths(&fx, layout);
+        let project = files.join(folder);
+        fs::create_dir_all(&project).unwrap();
+        let session = project.join(leaf);
+        fs::write(&session, b"keep").unwrap();
+        let other = files.join("build.log");
+        fs::write(&other, b"expire").unwrap();
+        past_session_floor(&other);
+        let run = clean_run(&fx, age());
+        sweep(&run).unwrap();
+        assert!(session.exists() && !other.exists());
+        let rel = project.strip_prefix(&fx.root).unwrap().to_str().unwrap();
+        let (item, id) = stage(&fx, dead_pid(), "deleting", rel, true);
+        let receipt = fx.root.join(".diskm-expired").join(format!("{id}.intent"));
+        let mut intent: Intent = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+        let m = fs::metadata(&files).unwrap();
+        intent.parent_identity = Some((m.dev(), m.ino()));
+        fs::write(&receipt, serde_json::to_vec(&intent).unwrap()).unwrap();
+        past_session_floor(item.join("f"));
+        fs::rename(&session, item.join(leaf)).unwrap();
+        fs::remove_dir(&project).unwrap();
+        apply(&run, &Default::default()).unwrap();
+        assert_eq!(fs::read(&session).unwrap(), b"keep");
+    }
 }

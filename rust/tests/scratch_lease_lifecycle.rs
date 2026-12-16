@@ -431,3 +431,118 @@ fn reboot_dev_shift_protects_live_owner_and_inode_mismatch_still_rejects() {
     );
     assert!(!report.complete());
 }
+
+#[test]
+fn trash_nested_live_and_unknown_legacy_leases_survive_device_shift() {
+    let mut f = fixture("trash-nested-device-shift");
+    let pid = std::process::id().to_string();
+    let live = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    mutate_lease_record(&f, "device", 1);
+    let root = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    let files = root.join(format!(".Trash-{}/files", unsafe { libc::geteuid() }));
+    let native = files.join("native");
+    let old = files.join("legacy");
+    let sibling = files.join("ordinary");
+    for path in [&native, &old, &sibling] {
+        fs::create_dir_all(path).unwrap();
+    }
+    fs::rename(live, native.join("live")).unwrap();
+    let legacy = root.join(".legacy-source");
+    fs::create_dir(&legacy).unwrap();
+    let meta = fs::symlink_metadata(&legacy).unwrap();
+    let registry = f.state.join("worktree_leases");
+    fs::create_dir_all(&registry).unwrap();
+    fs::write(
+        registry.join("unknown.json"),
+        serde_json::json!({
+            "path":legacy, "checkout_dev":meta.dev(), "checkout_ino":meta.ino(),
+            "owners":[{}], "kind":"build"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::rename(legacy, old.join("unknown")).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let mut run = Run::new(&root, meta.dev(), future_cutoff_ns());
+    run.hooks.open = Box::new(|_, _| Ok(false));
+    run.clean = true;
+    run.holds = f.state.join("holds.json");
+    run.log = f.state.join("removed.log");
+    let report = in_fixture_env(&f, || sweep(&run).unwrap());
+    assert!(native.join("live").is_dir());
+    assert!(old.join("unknown").is_dir());
+    assert!(!sibling.exists(), "{:?}", report.kept);
+    assert_eq!(report.removed.len(), 1);
+}
+
+#[test]
+fn trash_moved_native_lease_is_checked_by_identity() {
+    let mut f = fixture("trash-lease");
+    let pid = std::process::id().to_string();
+    let root = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    let files = root.join(format!(".Trash-{}/files", unsafe { libc::geteuid() }));
+    fs::create_dir_all(&files).unwrap();
+    let live = files.join("renamed-live");
+    let dead = files.join("renamed-exited");
+    fs::rename(allocate(&mut f, "build", &["--owner-pid", &pid]), &live).unwrap();
+    fs::rename(allocate(&mut f, "build", &[]), &dead).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+    let mut run = Run::new(
+        &root,
+        fs::metadata(&root).unwrap().dev(),
+        now - 1_000_000_000,
+    );
+    run.hooks.open = Box::new(|_, _| Ok(false));
+    run.holds = f.state.join("holds.json");
+    run.log = f.state.join("removed.log");
+    run.clean = true;
+    let report = in_fixture_env(&f, || sweep(&run).unwrap());
+    assert!(live.exists() && !dead.exists(), "{:?}", report.kept);
+    assert_eq!(report.removed[0].0, dead);
+}
+
+#[test]
+fn trash_missing_legacy_identity_cannot_be_disproved_by_a_reused_name() {
+    let mut f = fixture("trash-identity-unknown");
+    let pid = std::process::id();
+    let root = allocate(&mut f, "build", &["--owner-pid", &pid.to_string()]);
+    let files = root.join(format!(".Trash-{}/files", unsafe { libc::geteuid() }));
+    let nested = files.join("older-parent");
+    fs::create_dir_all(&nested).unwrap();
+    let original = root.join(".previous");
+    fs::create_dir(&original).unwrap();
+    fs::rename(&original, nested.join("leased")).unwrap();
+    fs::create_dir(&original).unwrap();
+    let registry = f.state.join("worktree_leases");
+    fs::create_dir_all(&registry).unwrap();
+    let mut run = Run::new(
+        &root,
+        fs::metadata(&root).unwrap().dev(),
+        future_cutoff_ns(),
+    );
+    run.clean = true;
+    run.hooks.open = Box::new(|_, _| Ok(false));
+    run.holds = f.state.join("holds.json");
+    run.log = f.state.join("removed.log");
+    for mistyped in [false, true] {
+        let mut record = serde_json::json!({"path":original,"owners":[{"pid":pid}],"kind":"build"});
+        if mistyped {
+            record["checkout_ino"] = serde_json::json!("invalid");
+        }
+        fs::write(registry.join("unknown.json"), record.to_string()).unwrap();
+        let report = in_fixture_env(&f, || sweep(&run).unwrap());
+        assert!(nested.join("leased").exists());
+        assert!(
+            report
+                .kept
+                .keys()
+                .any(|k| k.contains("live-or-unknown-owner")),
+            "{:?}",
+            report.kept
+        );
+    }
+}

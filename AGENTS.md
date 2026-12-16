@@ -84,9 +84,14 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   `HEAD` receives a best-effort push (existing non-`main`/`master` branch, else
   `refs/heads/diskm-archive/<unit>-<short-sha>`) before removal; push failures
   never block deletion.
-  Candidates are only direct children of the Scratch root, run directories
-  under `runs/<date>/<repo>/<run>`, and direct children of registered shared
-  containers. Defaults include `tmp/`, `worldarchitect.ai/`, `mirrors/`, and
+  Candidates are direct children of the Scratch root, run directories
+  under `runs/<date>/<repo>/<run>`, direct children of registered shared
+  containers and per-user Scratch Trash items (operator request 2026-12-16).
+  For Trash only, keep the container and other users' items. Apply the content
+  floor to the item's change time too and never push discarded repositories.
+  Keep Linux restore metadata while the payload is present or staged.
+  With no restore path, hold regular content within SESSION_STORE_FLOOR_DAYS.
+  Shared containers include `tmp/`, `worldarchitect.ai/`, `mirrors/`, and
   `worldarchitect.ai/unknown/` (operator decisions 2026-11-26 and 2026-11-30),
   plus `evidence/` and nested `evidence/worldai2d/` (operator request
   2026-12-03). The machine config key `scratch_expired_candidate_containers`
