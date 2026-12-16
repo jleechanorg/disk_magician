@@ -338,19 +338,18 @@ fn home_restore_parent_matches(run: &Run, original: &Path, identity: Option<(u64
     if !trash && crate::home_godot_cache::wyrm_root(original, &run.root).is_none() {
         return false;
     }
-    let Some(parent) = original.parent() else {
-        return false;
-    };
-    let Ok(meta) = fs::symlink_metadata(parent) else {
-        return false;
-    };
-    let current = (meta.dev(), meta.ino());
-    let enrolled = || home_candidate(run, original).is_some();
-    meta.is_dir()
-        && meta.uid() == uid(run)
-        && meta.dev() == run.device
-        && fs::canonicalize(parent).ok().as_deref() == Some(parent)
-        && identity.map_or_else(enrolled, |id| id == current)
+    match identity {
+        Some(id) => parent_identity(run, original) == Some(id),
+        None => home_candidate(run, original).is_some(),
+    }
+}
+
+fn parent_identity(run: &Run, original: &Path) -> Option<(u64, u64)> {
+    let parent = original.parent()?;
+    let m = fs::symlink_metadata(parent).ok()?;
+    let canonical = fs::canonicalize(parent).ok()?;
+    (m.is_dir() && m.uid() == uid(run) && m.dev() == run.device && canonical == parent)
+        .then_some((m.dev(), m.ino()))
 }
 
 fn probe_open(run: &Run, paths: &[&Path]) -> io::Result<bool> {
@@ -358,10 +357,8 @@ fn probe_open(run: &Run, paths: &[&Path]) -> io::Result<bool> {
     if remaining.is_zero() {
         return Err(io::Error::new(io::ErrorKind::TimedOut, "sweep deadline"));
     }
-    (run.hooks.open)(
-        paths,
-        crate::time_windows::OPEN_FILE_PROBE_TIMEOUT.min(remaining),
-    )
+    let limit = crate::time_windows::OPEN_FILE_PROBE_TIMEOUT.min(remaining);
+    (run.hooks.open)(paths, limit)
 }
 
 #[derive(Default)]
@@ -536,22 +533,56 @@ fn candidate_containers(home: &Path, root: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(containers)
 }
 
-/// Recheck leases and Trash entry identity at discovery and after staging.
-fn protected_data(name: &str) -> bool {
-    name.eq_ignore_ascii_case("memory") || crate::session_prune::protected_data(name)
+fn collision_base(name: &str) -> &str {
+    name.trim_end_matches(|c: char| c.is_ascii_digit() || ". ()".contains(c))
 }
+
+fn protected_data(name: &str) -> bool {
+    let base = collision_base(name);
+    base.eq_ignore_ascii_case("memory") || crate::session_prune::protected_data(base)
+}
+
+// An origin is data, never a filesystem target. Ambiguous origins stay in Trash.
+fn disposable_origin(run: &Run, parent: &Path, entry: &str) -> Option<bool> {
+    use crate::session_prune::STORES;
+    let parts = STORES.iter().flat_map(|s| s.split('/'));
+    let names = parts.chain(["log", "conversations"]);
+    let sensitive = |s: &str| {
+        let base = collision_base(s);
+        protected_data(s) || names.clone().any(|n| n.eq_ignore_ascii_case(base))
+    };
+    if sensitive(entry) || collision_base(entry).ends_with(".jsonl") {
+        return Some(false);
+    }
+    if !parent.ends_with("files") {
+        return Some(true);
+    }
+    let info = parent.with_file_name("info");
+    let path = info.join(format!("{entry}.trashinfo"));
+    match crate::preview::check_path(&run.root, &path, run.device) {
+        Some("missing") => return Some(true),
+        None if fs::symlink_metadata(&path).ok()?.uid() == uid(run) => {}
+        _ => return None,
+    }
+    let bytes = crate::job_receipt::read_bounded(&path, 65536).ok()?;
+    let mut lines = std::str::from_utf8(&bytes).ok()?.lines();
+    if lines.next()? != "[Trash Info]" {
+        return None;
+    }
+    let mut paths = lines.filter_map(|s| s.strip_prefix("Path="));
+    let origin = paths.next()?;
+    let valid =
+        paths.next().is_none() && !origin.trim().is_empty() && !origin.contains(['%', '\0']);
+    Some(valid && !origin.split('/').any(|s| s == ".." || sensitive(s)))
+}
+
+/// Recheck leases and Trash entry identity at discovery and after staging.
 fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Option<&'static str> {
     let rel = original.strip_prefix(&run.root).ok()?;
     if in_trash(run, original) {
+        let parent = original.parent()?;
         let entry = original.file_name()?.to_str()?;
-        // A discarded store can lose all of its parent components.
-        use crate::session_prune::STORES;
-        let parts = STORES.iter().flat_map(|s| s.split('/'));
-        let mut names = parts.chain(["log", "conversations"]);
-        // Trash collisions append a number to the original leaf.
-        let base = entry.trim_end_matches(|c: char| c.is_ascii_digit() || ". ()".contains(c));
-        let store = names.any(|n| n.eq_ignore_ascii_case(base));
-        if seen.protected_data || protected_data(entry) || store {
+        if seen.protected_data || disposable_origin(run, parent, entry) != Some(true) {
             return Some("protected-data");
         }
         if !seen.trash_dirs.is_empty() {
@@ -561,7 +592,6 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
                 return Some(reason);
             }
         }
-        let parent = original.parent()?;
         let Ok(m) = fs::symlink_metadata(actual) else {
             return Some("deferred:incomplete");
         };
@@ -877,36 +907,28 @@ fn make_writable(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The staged-tree verdict.
-enum Verdict {
-    Pass(Vec<PathBuf>),
-    Fail(String),
-}
+type Verdict = Result<Vec<PathBuf>, String>;
 
 fn staged_ok(run: &Run, item: &Path, intent: &Intent) -> io::Result<Verdict> {
-    use Verdict::Fail;
     let original = run.root.join(&intent.original);
     let seen = match staged_observation(run, item, &original, intent, None)? {
         Ok(seen) => seen,
-        Err(reason) => return Ok(Fail(reason)),
+        Err(reason) => return Ok(Err(reason)),
     };
     match probe_open(run, &[item, &original]) {
         Ok(false) => {}
-        Ok(true) => return Ok(Fail("open-file".into())),
-        Err(error) => return Ok(Fail(format!("probe-error:{error}"))),
+        Ok(true) => return Ok(Err("open-file".into())),
+        Err(error) => return Ok(Err(format!("probe-error:{error}"))),
     }
     // The open-file probe may take most of the run budget. Rewalk afterwards:
     // a file created and closed while lsof ran must not be judged from stale
     // pre-probe evidence.
     if let Err(reason) = run.validate_home(&original, item) {
         let detail = reason.split_once(':').map_or(reason, |(_, s)| s);
-        return Ok(Fail(detail.into()));
+        return Ok(Err(detail.into()));
     }
-    let after = match staged_observation(run, item, &original, intent, Some(seen.digest))? {
-        Ok(seen) => seen,
-        Err(reason) => return Ok(Fail(reason)),
-    };
-    Ok(Verdict::Pass(after.repos))
+    let after = staged_observation(run, item, &original, intent, Some(seen.digest))?;
+    Ok(after.map(|seen| seen.repos))
 }
 
 fn staged_observation(
@@ -928,10 +950,8 @@ fn staged_observation(
     let owner = trash_owner(run, original);
     let seen = inspect(item, run.device, run.deadline, run.cutoff, owner);
     if !seen.complete {
-        return Ok(Err(format!(
-            "incomplete:{}",
-            seen.gaps.first().map_or("", String::as_str)
-        )));
+        let gap = seen.gaps.first().map_or("", String::as_str);
+        return Ok(Err(format!("incomplete:{gap}")));
     }
     let staged = i64::from(intent.state == "staged"); // a staged file's ctime is its rename
     if expected_digest.is_some_and(|digest| digest != seen.digest) {
@@ -984,10 +1004,8 @@ fn finish(run: &Run, s: &Path, ip: &Path, i: &mut Intent, r: &mut Report) -> io:
                 .replace('\r', "\\r")
                 .replace('\n', "\\n");
             let nonce = s.file_name().unwrap_or_default().to_string_lossy();
-            i.row = format!(
-                "{timestamp}\tdiskm-expired\tremove\t{}\t{path}\t{nonce}\n",
-                i.bytes.div_ceil(1024)
-            );
+            let kb = i.bytes.div_ceil(1024);
+            i.row = format!("{timestamp}\tdiskm-expired\tremove\t{kb}\t{path}\t{nonce}\n");
             i.state = "deleting".into();
             write_intent(ip, i)?;
         }
@@ -1049,18 +1067,11 @@ fn home_candidate<'a>(
     run: &'a Run,
     original: &Path,
 ) -> Option<&'a crate::home_godot_cache::Candidate> {
-    let candidate = run
-        .home_cache_candidates
+    parent_identity(run, original)?;
+    run.home_cache_candidates
         .as_ref()?
         .iter()
-        .find(|c| c.path == original)?;
-    let parent = original.parent()?;
-    let meta = fs::symlink_metadata(parent).ok()?;
-    (meta.is_dir()
-        && meta.uid() == uid(run)
-        && meta.dev() == run.device
-        && fs::canonicalize(parent).ok().as_deref() == Some(parent))
-    .then_some(candidate)
+        .find(|c| c.path == original)
 }
 
 /// A unit renamed into its stage, awaiting the staged-tree check.
@@ -1110,6 +1121,14 @@ fn stage_unit(
     let name = format!("{}-{now}", std::process::id());
     let dir = safe_stages(run, true)?.ok_or_else(|| io::Error::other("missing staging root"))?;
     let (stage, intent_path) = (dir.join(&name), dir.join(format!("{name}.intent")));
+    let guarded = run.home_cache_candidates.is_some() || owner.is_some();
+    let identity = guarded.then(|| parent_identity(run, path)).flatten();
+    if guarded && identity.is_none() {
+        report
+            .deferred
+            .push((path.into(), "deferred:incomplete".into()));
+        return Ok(None);
+    }
     fs::create_dir(&stage)?;
     let original = path.strip_prefix(&run.root).map_err(io::Error::other)?;
     let mut intent = Intent {
@@ -1117,21 +1136,12 @@ fn stage_unit(
         original: original.into(),
         device: info.dev(),
         inode: info.ino(),
-        parent_identity: if run.home_cache_candidates.is_some() || in_trash(run, path) {
-            let parent = path
-                .parent()
-                .ok_or_else(|| io::Error::other("missing cache parent"))?;
-            let meta = fs::symlink_metadata(parent)?;
-            Some((meta.dev(), meta.ino()))
-        } else {
-            None
-        },
+        parent_identity: identity,
         newest: seen.newest,
         bytes: 0,
         row: String::new(),
     };
-    let unheld = (run.home_cache_candidates.is_none() && !in_trash(run, path))
-        || protection(run, &read_holds(&run.holds)?, path, true, &seen).is_none();
+    let unheld = !guarded || protection(run, &read_holds(&run.holds)?, path, true, &seen).is_none();
     // Check for concurrent payload restores before publishing our own intent.
     write_intent(&intent_path, &intent)?;
     let item = stage.join("item");
@@ -1240,10 +1250,7 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
             return Err(io::Error::other("foreign Trash transaction"));
         }
         let cause = if present && intent.state == "deleting" {
-            match staged_ok(run, &item, &intent)? {
-                Verdict::Pass(_) => None,
-                Verdict::Fail(c) => Some(c),
-            }
+            staged_ok(run, &item, &intent)?.err()
         } else {
             Some("interrupted-stage".into())
         };
@@ -1298,20 +1305,18 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
             Err(e) => return Err(e),
         };
         let (s, p, item) = (&u.stage, &u.intent_path, u.stage.join("item"));
-        match staged_ok(run, &item, &u.intent)
-            .unwrap_or_else(|e| Verdict::Fail(format!("check-error:{e}")))
-        {
-            Verdict::Pass(_) if Instant::now() >= run.deadline => {
+        match staged_ok(run, &item, &u.intent).unwrap_or_else(|e| Err(format!("check-error:{e}"))) {
+            Ok(_) if Instant::now() >= run.deadline => {
                 report.timed_out = true;
                 restore(run, s, p, &u.intent, "deadline", &mut report)?;
             }
-            Verdict::Pass(repos) => {
+            Ok(repos) => {
                 if run.home_cache_candidates.is_none() && !in_trash(run, path) {
                     best_effort_push(&repos, &u.intent.original, run.deadline);
                 }
                 finish(run, s, p, &mut u.intent, &mut report)?;
             }
-            Verdict::Fail(c) => restore(run, s, p, &u.intent, &c, &mut report)?,
+            Err(c) => restore(run, s, p, &u.intent, &c, &mut report)?,
         }
     }
     Ok(report)
@@ -1359,9 +1364,8 @@ pub fn run(
     let before = options.clean.then(measure).transpose()?;
     let report = sweep(&run)?;
     let after = options.clean.then(measure).transpose()?;
-    let freed = before
-        .zip(after)
-        .map(|(b, a)| i128::from(b) - i128::from(a));
+    let delta = |(b, a)| i128::from(b) - i128::from(a);
+    let freed = before.zip(after).map(delta);
     let ok = report.complete();
     let status = if ok {
         "expired_sweep"

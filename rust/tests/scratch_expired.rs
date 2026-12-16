@@ -4322,3 +4322,98 @@ fn trash_losing_search_permission_during_judgment_is_partial() {
     assert!(!report.complete());
     assert!(second.exists() && !other.exists());
 }
+
+#[test]
+fn trash_restore_origin_protects_individual_session_descendants_and_memory() {
+    let fx = Fx::new("trash-origin");
+    let (_, files, info) = trash_paths(&fx, TrashLayout::Linux);
+    fs::create_dir_all(&files).unwrap();
+    fs::create_dir_all(&info).unwrap();
+    let cases = [
+        (
+            "project-alpha",
+            ".claude/projects/project-alpha",
+            "transcript.jsonl",
+        ),
+        (
+            "memory.1",
+            ".claude/projects/project-alpha/memory",
+            "notes.md",
+        ),
+        (
+            "december",
+            "/home/example/%2Ecodex/sessions/2026/12",
+            "history.txt",
+        ),
+        (
+            "branch",
+            ".gemini/antigravity-cli/brain/branch",
+            "notes.txt",
+        ),
+        (
+            "conversation",
+            "/home/me/.gemini/antigravity-cli/conversations/one",
+            "text",
+        ),
+        ("independent", ".hermes/sessions/some-session", "notes.txt"),
+        ("archived", ".codex/sessions_archive/old", "text"),
+        ("personal", ".pi/agent/sessions/some-project", "text"),
+        ("unrelated-name", "/home/example/repo/memory/sub", "text"),
+    ];
+    let record = |leaf: &str| info.join(format!("{leaf}.trashinfo"));
+    for (leaf, origin, name) in cases {
+        fs::create_dir(files.join(leaf)).unwrap();
+        fs::write(files.join(leaf).join(name), b"keep").unwrap();
+        fs::write(
+            record(leaf),
+            format!("[Trash Info]\nPath={origin}\nDeletionDate=2026-01-01T00:00:00\n"),
+        )
+        .unwrap();
+    }
+    let ordinary = files.join("old-build");
+    fs::write(&ordinary, b"eligible").unwrap();
+    fs::write(
+        record("old-build"),
+        b"[Trash Info]\nPath=runs/tool/build\nDeletionDate=2026-01-01T00:00:00\n",
+    )
+    .unwrap();
+    let run = clean_run(&fx, age());
+    sweep(&run).unwrap();
+    assert!(!ordinary.exists());
+    for (leaf, _, name) in cases {
+        let path = files.join(leaf);
+        assert!(
+            path.join(name).is_file() && record(leaf).is_file(),
+            "{leaf}"
+        );
+        let relative = path.strip_prefix(&fx.root).unwrap().to_str().unwrap();
+        let (item, id) = stage(&fx, dead_pid(), "deleting", relative, true);
+        let receipt = fx.root.join(".diskm-expired").join(format!("{id}.intent"));
+        let mut intent: Intent = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+        let meta = fs::metadata(&files).unwrap();
+        intent.parent_identity = Some((meta.dev(), meta.ino()));
+        fs::write(&receipt, serde_json::to_vec(&intent).unwrap()).unwrap();
+        fs::rename(path.join(name), item.join(name)).unwrap();
+        fs::remove_dir(&path).unwrap();
+        apply(&run, &Default::default()).unwrap();
+        assert!(
+            path.join(name).is_file() && record(leaf).is_file(),
+            "recovery {leaf}"
+        );
+    }
+}
+
+#[test]
+fn trash_memory_collision_without_metadata_is_retained() {
+    let fx = Fx::new("trash-memory-suffix");
+    let (_, files, _) = trash_paths(&fx, TrashLayout::Mac);
+    fs::create_dir_all(files.join("memory.1")).unwrap();
+    let note = files.join("memory.1/notes.md");
+    fs::write(&note, b"protected").unwrap();
+    let transcript = files.join("rollout.jsonl");
+    fs::write(&transcript, b"protected").unwrap();
+    let control = files.join("old-build.txt");
+    fs::write(&control, b"eligible").unwrap();
+    sweep(&clean_run(&fx, age())).unwrap();
+    assert!(note.is_file() && transcript.is_file() && !control.exists());
+}
