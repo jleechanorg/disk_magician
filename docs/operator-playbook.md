@@ -131,16 +131,16 @@ Because `disk_magician` is an internal host-maintenance tool, it opts into a **l
 ## Reading hourly expiry holds
 
 In `diskm scratch-sweep --expired` previews and apply receipts, read
-`report.blocked_gib_by_reason` for the observed allocation of whole units
+`report.blocked_gib_by_reason` for the observed regular-file allocation in held units
 grouped by final reason. `blocked_bytes_by_reason` gives the underlying bytes.
 Totals include units omitted from capped detail lists. An open file found
 during apply replaces the initial eligibility decision. Incomplete scans
-can undercount. Shared blocks can reduce actual recovery.
+can undercount. This excludes directory and symlink allocation. Shared blocks can reduce actual recovery.
 
 On Linux, `suspected_orphan_recorders` lists matching cast paths and PIDs
 for observed units, including fresh ones, when the recording terminal disappeared and its tmux server confirms the pane
 is gone. Missing or inaccessible process evidence can leave the list empty.
-Other platforms return an empty list. A hint does not establish abandonment.
+Check `recorder_probe` for best-effort Linux results, a partial tmux query, deadline, unavailable procfs or an unsupported platform. No result proves that every process was visible. A hint does not establish abandonment.
 Verify the producer and live processes before acting. Disk Magician never
 signals a recorder or releases a hold on the strength of this diagnostic.
 

@@ -164,3 +164,16 @@ fn sweep_counts_final_open_file_and_fresh_reasons_not_planned_eligible_bytes() {
         0
     );
 }
+
+#[test]
+fn empty_directories_and_symlinks_have_no_regular_file_payload() {
+    let fx = Fixture::new();
+    let unit = fx.0.join("empty");
+    fs::create_dir_all(unit.join("child")).unwrap();
+    std::os::unix::fs::symlink("child", unit.join("alias")).unwrap();
+    let mut run = Run::new(&fx.0, fs::metadata(&fx.0).unwrap().dev(), 0);
+    run.holds = fx.0.join("absent.json");
+    let summary = sweep(&run).unwrap().summary();
+    assert_eq!(summary["blocked_bytes_by_reason"]["kept:fresh"], 0);
+    assert_eq!(summary["units"][0]["files"], 0);
+}

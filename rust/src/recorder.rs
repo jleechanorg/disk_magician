@@ -1,5 +1,6 @@
 //! Read-only hints for detached asciinema recordings. Never grants deletion authority.
 
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -10,22 +11,36 @@ const PROC_LIMIT: u64 = 64 * 1024;
 
 /// Return likely abandoned cast files and their still-open recorder PIDs.
 /// Results are diagnostic only; the canonical open-file check still holds.
-pub fn orphaned(units: &[serde_json::Value]) -> Vec<(PathBuf, u32)> {
+pub fn orphaned(units: &[Value], deadline: Instant) -> (Vec<Value>, &'static str) {
     let paths: Vec<_> = units
         .iter()
         .filter_map(|u| u["path"].as_str().map(PathBuf::from))
         .collect();
-    if paths.is_empty() {
-        return Vec::new();
-    }
-    let deadline = Instant::now() + crate::time_windows::RECORDER_PROBE_TIMEOUT;
+    let deadline = deadline.min(Instant::now() + crate::time_windows::RECORDER_PROBE_TIMEOUT);
     let mut cache = BTreeMap::new();
-    scan(Path::new("/proc"), &paths, |uid, socket, server, pane| {
-        let result = cache
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return (found, "unavailable");
+    };
+    let mut probe = |uid, socket: &Path, server, pane: &str| {
+        let panes = cache
             .entry((socket.to_owned(), server))
             .or_insert_with(|| pane_list(uid, socket, server, deadline));
-        result.as_ref().map(|panes| !panes.contains(pane))
-    })
+        panes.as_ref().map(|list| !list.contains(pane))
+    };
+    for e in entries.flatten() {
+        if Instant::now() >= deadline {
+            return (found, "deadline");
+        }
+        let Ok(pid) = e.file_name().to_string_lossy().parse() else {
+            continue;
+        };
+        if let Some(cast) = one(Path::new("/proc"), pid, &paths, deadline, &mut probe) {
+            found.push(json!({"cast":cast,"pid":pid}));
+        }
+    }
+    let partial = cache.values().any(Option::is_none);
+    (found, if partial { "partial" } else { "best_effort" })
 }
 
 fn value<'a>(env: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
@@ -46,16 +61,23 @@ fn tmux(env: &[u8]) -> Option<(PathBuf, u32, String)> {
     Some((parts.next()?.into(), server, pane.to_owned()))
 }
 
-fn candidate_file(proc: &Path, roots: &[PathBuf], uid: u32) -> Option<PathBuf> {
+fn candidate_file(proc: &Path, roots: &[PathBuf], uid: u32, deadline: Instant) -> Option<PathBuf> {
     for fd in fs::read_dir(proc.join("fd")).ok()?.flatten() {
-        let path = fs::read_link(fd.path()).ok()?;
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let Ok(path) = fs::read_link(fd.path()) else {
+            continue;
+        };
         if path.extension().is_none_or(|e| e != "cast")
             || !roots.iter().any(|root| path.starts_with(root))
         {
             continue;
         }
-        let opened = fs::metadata(fd.path()).ok()?;
-        let current = fs::symlink_metadata(&path).ok()?;
+        let (Ok(opened), Ok(current)) = (fs::metadata(fd.path()), fs::symlink_metadata(&path))
+        else {
+            continue;
+        };
         if current.is_file() && current.uid() == uid && same_inode(&opened, &current) {
             return Some(path);
         }
@@ -103,21 +125,14 @@ fn pane_list(uid: u32, socket: &Path, server: u32, deadline: Instant) -> Option<
     {
         return None;
     }
-    let binary = Path::new("/usr/bin/tmux");
-    let bm = fs::metadata(binary).ok()?;
-    if bm.uid() != 0 || !bm.is_file() || bm.mode() & 0o111 == 0 {
-        return None;
-    }
-    let mut cmd = Command::new(binary);
+    let mut cmd = Command::new("/usr/bin/tmux");
     cmd.arg("-S")
         .arg(socket)
         .args(["list-panes", "-a", "-F", "#{pid} #{pane_id}"]);
     let left = deadline.checked_duration_since(Instant::now())?;
     let (status, output, _) =
         crate::scratch_file_transaction::run_capture(&mut cmd, None, left).ok()?;
-    if !status.success() {
-        return None;
-    }
+    status.success().then_some(())?;
     let result = parse_panes(std::str::from_utf8(&output).ok()?, server)?;
     let dm2 = fs::symlink_metadata(dir).ok()?;
     let sm2 = fs::symlink_metadata(socket).ok()?;
@@ -128,6 +143,7 @@ fn one(
     proc_root: &Path,
     pid: u32,
     roots: &[PathBuf],
+    deadline: Instant,
     check: &mut impl FnMut(u32, &Path, u32, &str) -> Option<bool>,
 ) -> Option<PathBuf> {
     let proc = proc_root.join(pid.to_string());
@@ -141,7 +157,7 @@ fn one(
     {
         return None;
     }
-    let cast = candidate_file(&proc, roots, uid)?;
+    let cast = candidate_file(&proc, roots, uid, deadline)?;
     let read = |name: &str| crate::job_receipt::read_bounded(&proc.join(name), PROC_LIMIT).ok();
     let argv = read("cmdline")?;
     let argv: Vec<_> = argv.split(|b| *b == 0).filter(|v| !v.is_empty()).collect();
@@ -162,24 +178,6 @@ fn one(
     }
     check(uid, &socket, server, &pane).filter(|absent| *absent)?;
     Some(cast)
-}
-
-fn scan(
-    proc_root: &Path,
-    roots: &[PathBuf],
-    mut check: impl FnMut(u32, &Path, u32, &str) -> Option<bool>,
-) -> Vec<(PathBuf, u32)> {
-    let mut found: Vec<_> = fs::read_dir(proc_root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let pid = e.file_name().to_str()?.parse().ok()?;
-            Some((one(proc_root, pid, roots, &mut check)?, pid))
-        })
-        .collect();
-    found.sort();
-    found
 }
 
 #[cfg(test)]

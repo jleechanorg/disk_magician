@@ -63,6 +63,7 @@ fn reports_only_owned_casts_in_deferred_paths_when_the_old_pane_is_absent() {
         &root,
         101,
         &[fx.0.clone()],
+        Instant::now() + std::time::Duration::from_secs(5),
         &mut |uid, socket, server, pane| {
             assert_eq!(uid, unsafe { libc::geteuid() });
             assert_eq!(socket, Path::new("/tmp/tmux-1000/default"));
@@ -73,7 +74,13 @@ fn reports_only_owned_casts_in_deferred_paths_when_the_old_pane_is_absent() {
         },
     );
     assert_eq!(p, Some(cast));
-    let active = one(&root, 101, &[fx.0.clone()], &mut |_, _, _, _| Some(false));
+    let active = one(
+        &root,
+        101,
+        &[fx.0.clone()],
+        Instant::now() + std::time::Duration::from_secs(5),
+        &mut |_, _, _, _| Some(false),
+    );
     assert_eq!(active, None);
     assert!(proc.exists());
 }
@@ -83,9 +90,13 @@ fn requires_deleted_tty_existing_open_cast_and_candidate_overlap() {
     let fx = Fixture::new();
     let (proc, cast) = fx.process("/dev/pts/9");
     assert_eq!(
-        one(&fx.proc_root(), 101, &[fx.0.clone()], &mut |_, _, _, _| {
-            Some(true)
-        }),
+        one(
+            &fx.proc_root(),
+            101,
+            &[fx.0.clone()],
+            Instant::now() + std::time::Duration::from_secs(5),
+            &mut |_, _, _, _| { Some(true) }
+        ),
         None
     );
     fs::remove_file(proc.join("fd/0")).unwrap();
@@ -95,29 +106,55 @@ fn requires_deleted_tty_existing_open_cast_and_candidate_overlap() {
             &fx.proc_root(),
             101,
             &[fx.0.join("other")],
+            Instant::now() + std::time::Duration::from_secs(5),
             &mut |_, _, _, _| Some(true)
         ),
         None
     );
     fs::remove_file(&cast).unwrap();
     assert_eq!(
-        one(&fx.proc_root(), 101, &[fx.0.clone()], &mut |_, _, _, _| {
-            Some(true)
-        }),
+        one(
+            &fx.proc_root(),
+            101,
+            &[fx.0.clone()],
+            Instant::now() + std::time::Duration::from_secs(5),
+            &mut |_, _, _, _| { Some(true) }
+        ),
         None
     );
 }
 
 #[test]
-fn query_failure_and_live_pane_never_report_orphans() {
+fn query_failure_and_expired_budget_never_report_orphans() {
     let fx = Fixture::new();
-    let (_, _) = fx.process("/dev/pts/9 (deleted)");
-    let none = scan(&fx.proc_root(), &[fx.0.clone()], |_, _, _, _| None);
-    assert!(none.is_empty());
-    let live = scan(&fx.proc_root(), &[fx.0.clone()], |_, _, _, _| Some(false));
-    assert!(live.is_empty());
-    let stale = scan(&fx.proc_root(), &[fx.0.clone()], |_, _, _, _| Some(true));
-    assert_eq!(stale.len(), 1);
+    let (proc, _) = fx.process("/dev/pts/9 (deleted)");
+    fs::write(proc.join("fd/2"), b"disappearing descriptor").unwrap();
+    let roots = std::slice::from_ref(&fx.0);
+    assert!(one(
+        &fx.proc_root(),
+        101,
+        roots,
+        Instant::now(),
+        &mut |_, _, _, _| Some(true)
+    )
+    .is_none());
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    assert!(
+        one(&fx.proc_root(), 101, roots, deadline, &mut |_, _, _, _| {
+            None
+        })
+        .is_none()
+    );
+    assert!(
+        one(&fx.proc_root(), 101, roots, deadline, &mut |_, _, _, _| {
+            Some(true)
+        })
+        .is_some()
+    );
+    assert_eq!(
+        orphaned(&[serde_json::json!({"path":"/fixture"})], Instant::now()).1,
+        "deadline"
+    );
 }
 
 #[test]
