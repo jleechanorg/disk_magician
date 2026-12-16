@@ -128,6 +128,22 @@ Because `disk_magician` is an internal host-maintenance tool, it opts into a **l
   3. **Evidence Gate** — Publish a complete evidence section for the exact claim. Validate it with `node .github/scripts/validate_evidence.js`, supplying the real PR head in `PR_HEAD_SHA` for a production claim.
   4. **Code Standards (`/cs`)**: Run the 4-lane `/cs` check (`Ponytail`, `ZFC`, `ZFC leveling`, `Root-cause-first`) only when a PR adds `>150` production lines.
 
+## Reading hourly expiry holds
+
+In `diskm scratch-sweep --expired` previews and apply receipts, read
+`report.blocked_gib_by_reason` for the observed regular-file allocation in held units
+grouped by final reason. `blocked_bytes_by_reason` gives the underlying bytes.
+Totals include units omitted from capped detail lists. An open file found
+during apply replaces the initial eligibility decision. Incomplete scans
+can undercount. This excludes directory and symlink allocation. Shared blocks can reduce actual recovery.
+
+On Linux, `suspected_orphan_recorders` lists matching cast paths and PIDs
+for observed units, including fresh ones, when the recording terminal disappeared and its tmux server confirms the pane
+is gone. Missing or inaccessible process evidence can leave the list empty.
+Check `recorder_probe` for best-effort Linux results, a partial tmux query, deadline, unavailable procfs or an unsupported platform. No result proves that every process was visible. A hint does not establish abandonment.
+Verify the producer and live processes before acting. Disk Magician never
+signals a recorder or releases a hold on the strength of this diagnostic.
+
 ## Mac home Godot import caches
 
 For legacy Wyrm QA outputs on the Data volume, the optional `home_godot_cache_candidates` array in the active Disk Magician config enrolls exact import directories. Each entry has a `path` ending in the project's `.godot/imported` under `~/scratch/wyrm-*` and a `source_head` containing the full reviewed Git commit. An absent array enrolls no caches. Keep nested `.godot/.godot/imported`, checkout roots, historical replay evidence, recordings, and loose media outside the registry.

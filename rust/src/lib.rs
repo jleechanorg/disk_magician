@@ -28,6 +28,8 @@ pub mod job_receipt;
 pub mod preview;
 pub mod preview_scopes;
 pub mod reclaim_report;
+#[cfg(target_os = "linux")]
+mod recorder;
 pub mod scan;
 pub mod scratch_dir;
 pub mod scratch_expired;
