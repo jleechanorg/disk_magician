@@ -1150,10 +1150,11 @@ fn stage_unit(
         bytes: 0,
         row: String::new(),
     };
-    write_intent(&intent_path, &intent)?;
-    let item = stage.join("item");
     let unheld = (run.home_cache_candidates.is_none() && !in_trash(run, path))
         || protection(run, &read_holds(&run.holds)?, path, true)?.is_none();
+    // Check for concurrent payload restores before publishing our own intent.
+    write_intent(&intent_path, &intent)?;
+    let item = stage.join("item");
     let ok = unheld
         && (info.is_dir()
             || fs::symlink_metadata(path).is_ok_and(|m| sig(path, &m) == seen.digest));
