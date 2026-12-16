@@ -4417,3 +4417,31 @@ fn trash_memory_collision_without_metadata_is_retained() {
     sweep(&clean_run(&fx, age())).unwrap();
     assert!(note.is_file() && transcript.is_file() && !control.exists());
 }
+
+#[test]
+fn trash_without_metadata_preserves_nested_transcripts_through_recovery() {
+    for layout in [TrashLayout::Linux, TrashLayout::Mac] {
+        let fx = Fx::new("trash-no-restore-path");
+        let (_, files, _) = trash_paths(&fx, layout);
+        let project = files.join("project-alpha");
+        fs::create_dir_all(&project).unwrap();
+        let session = project.join("transcript.jsonl");
+        fs::write(&session, b"keep").unwrap();
+        let other = files.join("build.log");
+        fs::write(&other, b"expire").unwrap();
+        let run = clean_run(&fx, age());
+        sweep(&run).unwrap();
+        assert!(session.exists() && !other.exists());
+        let rel = project.strip_prefix(&fx.root).unwrap().to_str().unwrap();
+        let (item, id) = stage(&fx, dead_pid(), "deleting", rel, true);
+        let receipt = fx.root.join(".diskm-expired").join(format!("{id}.intent"));
+        let mut intent: Intent = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+        let m = fs::metadata(&files).unwrap();
+        intent.parent_identity = Some((m.dev(), m.ino()));
+        fs::write(&receipt, serde_json::to_vec(&intent).unwrap()).unwrap();
+        fs::rename(&session, item.join("transcript.jsonl")).unwrap();
+        fs::remove_dir(&project).unwrap();
+        apply(&run, &Default::default()).unwrap();
+        assert_eq!(fs::read(&session).unwrap(), b"keep");
+    }
+}

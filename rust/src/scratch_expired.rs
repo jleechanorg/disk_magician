@@ -538,8 +538,8 @@ fn collision_base(name: &str) -> &str {
 }
 
 fn protected_data(name: &str) -> bool {
-    let base = collision_base(name);
-    base.eq_ignore_ascii_case("memory") || crate::session_prune::protected_data(base)
+    let base = collision_base(name).to_ascii_lowercase();
+    base == "memory" || base.ends_with(".jsonl") || crate::session_prune::protected_data(&base)
 }
 
 // An origin is data, never a filesystem target. Ambiguous origins stay in Trash.
@@ -551,7 +551,7 @@ fn disposable_origin(run: &Run, parent: &Path, entry: &str) -> Option<bool> {
         let base = collision_base(s);
         protected_data(s) || names.clone().any(|n| n.eq_ignore_ascii_case(base))
     };
-    if sensitive(entry) || collision_base(entry).ends_with(".jsonl") {
+    if sensitive(entry) {
         return Some(false);
     }
     if !parent.ends_with("files") {
