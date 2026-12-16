@@ -729,13 +729,13 @@ pub(crate) fn legacy_lease(
     staged: Option<&Path>,
     strict: bool,
 ) -> io::Result<Option<LegacyLease>> {
-    lease_at(Some(bundle), staged.unwrap_or(bundle), strict, None)
+    lease_at(bundle, staged.unwrap_or(bundle), strict, None)
 }
 
 /// A trashed directory has lost its original pathname. Check every recorded
 /// identity, including older matching leases, before considering it disposable.
 pub(crate) fn lease_at(
-    original: Option<&Path>,
+    original: &Path,
     actual: &Path,
     strict: bool,
     moved: Option<(&std::collections::HashSet<u64>, std::time::Instant)>,
@@ -797,24 +797,20 @@ pub(crate) fn lease_at(
             }
             continue;
         };
-        if original.is_some_and(|p| Path::new(recorded) != p) {
+        if moved.is_none() && Path::new(recorded) != original {
             continue;
         }
         let dev = record["checkout_dev"].as_u64();
         let ino = record["checkout_ino"].as_u64();
         if let Some((dirs, _)) = moved {
-            // Pre-identity records can only be excluded if the original is still observable.
-            let inode = match ino {
-                Some(i) => i,
-                None => fs::symlink_metadata(recorded)?.ino(),
-            };
-            if !dirs.contains(&inode) {
+            // A replacement at the old name is not proof of identity. A
+            // legacy Scratch record without an inode must retain its owner vote.
+            let local = Path::new(recorded).starts_with(original);
+            if !ino.map_or(local, |i| dirs.contains(&i)) {
                 continue;
             }
         } else if strict && (dev.is_none() || ino.is_none()) {
-            return Err(io::Error::other(
-                "legacy lease record has no usable identity",
-            ));
+            return Err(io::Error::other("invalid legacy lease identity"));
         } else if ino != Some(metadata.ino()) || dev.is_some_and(|dev| dev != metadata.dev()) {
             continue;
         }

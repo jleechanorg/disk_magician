@@ -17,7 +17,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const STORES: &[&str] = &[
+pub(crate) const STORES: &[&str] = &[
     ".codex/sessions",
     ".codex/sessions_archive",
     ".claude/projects",

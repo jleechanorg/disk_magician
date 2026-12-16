@@ -129,7 +129,11 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
             }
         };
         if found.owner.is_some() {
-            found.protected_data |= protected_data(name);
+            let mut stores = crate::session_prune::STORES.iter();
+            found.protected_data |= protected_data(name)
+                || stores.any(|s| path.ends_with(s))
+                || path.ends_with(".codex/log")
+                || path.ends_with(".gemini/antigravity-cli/conversations");
             if info.is_dir() {
                 found.trash_dirs.insert(info.ino());
             }
@@ -321,13 +325,8 @@ impl Run {
             return Ok(());
         }
         let candidate = home_candidate(self, original).ok_or("kept:home-cache-parent-identity")?;
-        crate::home_godot_cache::validate(
-            candidate,
-            &self.root,
-            self.device,
-            observed,
-            self.deadline,
-        )
+        use crate::home_godot_cache::validate;
+        validate(candidate, &self.root, self.device, observed, self.deadline)
     }
 }
 
@@ -546,12 +545,18 @@ fn protected_data(name: &str) -> bool {
 fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Option<&'static str> {
     let rel = original.strip_prefix(&run.root).ok()?;
     if in_trash(run, original) {
-        if seen.protected_data || protected_data(original.file_name()?.to_str()?) {
+        let entry = original.file_name()?.to_str()?;
+        let mut stores = crate::session_prune::STORES.iter();
+        if seen.protected_data
+            || protected_data(entry)
+            || stores.any(|s| Path::new(s).starts_with(entry))
+        {
             return Some("protected-data");
         }
         if !seen.trash_dirs.is_empty() {
             let moved = Some((&seen.trash_dirs, run.deadline));
-            if let Some(reason) = legacy_verdict(scratch_lease::lease_at(None, actual, true, moved))
+            if let Some(reason) =
+                legacy_verdict(scratch_lease::lease_at(&run.root, actual, true, moved))
             {
                 return Some(reason);
             }
@@ -629,7 +634,7 @@ fn judge(
     path: PathBuf,
     obs: Observation,
 ) -> io::Result<()> {
-    if existing(&path)?.is_none() {
+    if (obs.complete || !in_trash(run, &path)) && existing(&path)?.is_none() {
         plan.kept.push((path, "deferred:vanished".into()));
         return Ok(());
     }
