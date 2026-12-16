@@ -546,18 +546,18 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
     let rel = original.strip_prefix(&run.root).ok()?;
     if in_trash(run, original) {
         let entry = original.file_name()?.to_str()?;
-        let mut stores = crate::session_prune::STORES.iter();
-        if seen.protected_data
-            || protected_data(entry)
-            || stores.any(|s| Path::new(s).starts_with(entry))
-        {
+        // A discarded store can lose all of its parent components.
+        use crate::session_prune::STORES;
+        let parts = STORES.iter().flat_map(|s| s.split('/'));
+        let mut names = parts.chain(["log", "conversations"]);
+        let store = names.any(|n| n.eq_ignore_ascii_case(entry));
+        if seen.protected_data || protected_data(entry) || store {
             return Some("protected-data");
         }
         if !seen.trash_dirs.is_empty() {
             let moved = Some((&seen.trash_dirs, run.deadline));
-            if let Some(reason) =
-                legacy_verdict(scratch_lease::lease_at(&run.root, actual, true, moved))
-            {
+            let leases = scratch_lease::lease_at(&run.root, actual, true, moved);
+            if let Some(reason) = legacy_verdict(leases) {
                 return Some(reason);
             }
         }
@@ -1081,14 +1081,14 @@ fn stage_unit(
     let stale = seen.complete && plan.metadata.get(path) == Some(&seen.digest);
     let prot = protection(run, &holds, path, true, &seen);
     let gone = || existing(path).map(|found| found.is_none());
+    let vanished = || (path.into(), "deferred:vanished".into());
     if let Some(why) = match prot.as_ref().map(|(r, _)| r.as_str()) {
-        Some(_) if gone()? => Some("deferred:vanished".into()),
+        _ if owner.is_some() && !seen.complete => Some("deferred:incomplete".into()),
+        _ if (prot.is_some() || !seen.complete) && gone()? => Some("deferred:vanished".into()),
         Some(r) if incomplete_reason(r) => Some(format!("deferred:{r}")),
-        Some(_) => Some("deferred:changed".into()),
-        None if !seen.complete && gone()? => Some("deferred:vanished".into()),
-        None if !seen.complete => Some("deferred:incomplete".into()),
-        None if !stale => Some("deferred:changed".into()),
-        None => match probe_open(run, &[path]) {
+        _ if !seen.complete => Some("deferred:incomplete".into()),
+        _ if prot.is_some() || !stale => Some("deferred:changed".into()),
+        _ => match probe_open(run, &[path]) {
             Ok(true) => Some("deferred:open-file".into()),
             Err(e) => Some(format!("deferred:probe-error:{e}")),
             Ok(false) => None,
@@ -1102,23 +1102,18 @@ fn stage_unit(
         return Ok(None);
     }
     let Some(info) = existing(path)? else {
-        report
-            .deferred
-            .push((path.to_path_buf(), "deferred:vanished".into()));
+        report.deferred.push(vanished());
         return Ok(None);
     };
-    let (pid, now) = (std::process::id(), epoch_ns(SystemTime::now()).unwrap_or(0));
-    let name = format!("{pid}-{now}");
+    let now = epoch_ns(SystemTime::now()).unwrap_or(0);
+    let name = format!("{}-{now}", std::process::id());
     let dir = safe_stages(run, true)?.ok_or_else(|| io::Error::other("missing staging root"))?;
     let (stage, intent_path) = (dir.join(&name), dir.join(format!("{name}.intent")));
     fs::create_dir(&stage)?;
-    let original = path
-        .strip_prefix(&run.root)
-        .map_err(io::Error::other)?
-        .to_path_buf();
+    let original = path.strip_prefix(&run.root).map_err(io::Error::other)?;
     let mut intent = Intent {
         state: "staged".into(),
-        original,
+        original: original.into(),
         device: info.dev(),
         inode: info.ino(),
         parent_identity: if run.home_cache_candidates.is_some() || in_trash(run, path) {
@@ -1166,9 +1161,7 @@ fn stage_unit(
     if !info.is_dir() {
         let Some(m) = existing(&item)? else {
             let _ = fs::remove_file(&intent_path).and(fs::remove_dir(&stage));
-            report
-                .deferred
-                .push((path.to_path_buf(), "deferred:vanished".into()));
+            report.deferred.push(vanished());
             return Ok(None);
         }; // a file's rename reset its ctime: record it
         intent.newest = intent.newest.max(nanos(m.ctime(), m.ctime_nsec()));
@@ -1293,8 +1286,15 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
             report.timed_out = true;
             break;
         }
-        let Some(mut u) = stage_unit(run, plan, path, &mut report)? else {
-            continue;
+        let mut u = match stage_unit(run, plan, path, &mut report) {
+            Ok(Some(u)) => u,
+            Ok(None) => continue,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && in_trash(run, path) => {
+                let reason = "deferred:incomplete".into();
+                report.deferred.push((path.clone(), reason));
+                continue;
+            }
+            Err(e) => return Err(e),
         };
         let (s, p, item) = (&u.stage, &u.intent_path, u.stage.join("item"));
         match staged_ok(run, &item, &u.intent)
