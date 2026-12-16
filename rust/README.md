@@ -13,6 +13,25 @@ The age index uses system SQLite. Keep build output on Scratch when testing on
 an operator host. The commands below can run from the new build path in a
 disposable test environment.
 
+## Managed Git worktrees
+
+Run `diskm worktree-new REPO BRANCH [--base REF] [--name NAME]` with a local
+repository or one of its linked checkouts. Success prints the absolute path
+under `~/.worktrees/<repo>/<name>`. The default name replaces branch slashes
+with dashes. Use a fresh name. Existing directories and checkouts are preserved.
+
+An existing local branch rejects `--base`. A branch found only on origin
+tracks its remote tip. For a new branch the start point is the explicit base,
+then origin/HEAD when available, then the main checkout’s HEAD.
+The command reads local refs and does not fetch.
+
+Creation checks free space on the destination volume, records an owner lease
+before Git populates the directory and applies configured sparse exclusions.
+The legacy `WORKTREE_ADMIT_MIN_GB` and `WORKTREE_ADMIT_WARN_GB` thresholds
+default to 10 and 25 GiB. Low space below the minimum returns 75.
+Check the exit status before using stdout. If sparse checkout fails after
+registration, stderr identifies the retained checkout for inspection.
+
 ## Inventory and configurable age
 
 ```bash

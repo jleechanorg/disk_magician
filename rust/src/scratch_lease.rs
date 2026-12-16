@@ -376,8 +376,11 @@ pub(crate) fn live_cwd_in(bundle: &Path) -> io::Result<bool> {
     }))
 }
 
-fn caller_owner() -> io::Result<ProcessOwner> {
-    let pid = unsafe { libc::getppid() } as u32;
+pub(crate) fn caller_owner() -> io::Result<ProcessOwner> {
+    process_owner(unsafe { libc::getppid() } as u32)
+}
+
+pub(crate) fn process_owner(pid: u32) -> io::Result<ProcessOwner> {
     if pid <= 1 {
         return Err(io::Error::other("producer process is unavailable"));
     }
@@ -554,20 +557,14 @@ fn create_bundle(args: &[OsString], system_tmp: bool) -> io::Result<String> {
     let creator = creator(caller.as_ref().ok().map(|p| p.command.as_str()));
     let owner = match owner_pid {
         Some(pid) => {
-            let (uid, host_boot_id, started, command) = owner_details(pid)?;
-            if uid != unsafe { libc::getuid() } {
+            let owner = process_owner(pid)?;
+            if owner.uid != unsafe { libc::getuid() } {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "--owner-pid must name a process of the current user",
                 ));
             }
-            ProcessOwner {
-                pid,
-                uid,
-                host_boot_id,
-                started,
-                command,
-            }
+            owner
         }
         None => caller?,
     };
@@ -720,7 +717,7 @@ pub(crate) enum LegacyLease {
     OtherKind,
 }
 
-/// Reads `worktree_leases/*.json`, written by the retired Python allocator.
+/// Reads native and legacy records in `worktree_leases/*.json`.
 /// A record counts only when both its path and its recorded directory identity
 /// match the run, so a replaced directory never inherits an old lease. Any
 /// process holding a recorded owner PID keeps the run; a PID reused by an
@@ -739,6 +736,8 @@ pub(crate) fn legacy_lease(
         Err(error) => return Err(error),
     };
     let metadata = fs::symlink_metadata(staged.unwrap_or(bundle))?;
+    // AGENTS.md:55-57. A stale lease must never mask a live owner of the same checkout.
+    let mut inactive = None;
     for entry in entries {
         let path = entry?.path();
         if path.extension() != Some(OsStr::new("json"))
@@ -778,7 +777,8 @@ pub(crate) fn legacy_lease(
                 "legacy lease record has no usable identity",
             ));
         }
-        if identity.1 != Some(metadata.ino()) {
+        if identity.1 != Some(metadata.ino()) || identity.0.is_some_and(|dev| dev != metadata.dev())
+        {
             continue;
         }
         if strict && !record["owners"].is_array() {
@@ -788,13 +788,19 @@ pub(crate) fn legacy_lease(
         if !matches!(kind, Some("build" | "worktree")) {
             return Ok(Some(LegacyLease::OtherKind));
         }
+        if matches!(inactive, Some(LegacyLease::Worktree { .. })) && kind == Some("build")
+            || matches!(inactive, Some(LegacyLease::Build { .. })) && kind == Some("worktree")
+        {
+            return Ok(Some(LegacyLease::OtherKind));
+        }
         if kind == Some("worktree")
             && record["pending"].as_bool() == Some(false)
             && record.get("owner").is_some_and(serde_json::Value::is_null)
             && record["owners"].as_array().is_some_and(Vec::is_empty)
             && matches!(record["creator"].as_str(), Some("adopt" | "birth-audit"))
         {
-            return Ok(Some(LegacyLease::Worktree { owner_live: false }));
+            inactive = Some(LegacyLease::Worktree { owner_live: false });
+            continue;
         }
         // An owner entry without a usable PID is an unknown owner; keep the run.
         // Only an absent top-level `owner` key is skipped; a null entry counts
@@ -821,13 +827,17 @@ pub(crate) fn legacy_lease(
                     || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
             })
         };
-        return Ok(Some(if kind == Some("worktree") {
+        let current = if kind == Some("worktree") {
             LegacyLease::Worktree { owner_live }
         } else {
             LegacyLease::Build { owner_live }
-        }));
+        };
+        if owner_live {
+            return Ok(Some(current));
+        }
+        inactive = Some(current);
     }
-    Ok(None)
+    Ok(inactive)
 }
 
 #[cfg(test)]

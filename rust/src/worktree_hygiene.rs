@@ -1,5 +1,7 @@
 //! Native worktree hygiene: sparse-checkout slimming and gated archive-push.
 
+mod create;
+
 use crate::job_receipt::{self, Completion};
 use crate::scratch_file_transaction::run_capture;
 use crate::scratch_lease::{legacy_lease, live_cwd_in, LegacyLease};
@@ -18,12 +20,21 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
     let cmd = args
         .first()?
         .to_str()
-        .filter(|c| matches!(*c, "worktree-slim" | "worktree-archive"))?;
-    Some(match run(cmd, &args[1..]) {
-        Ok(rep) => {
+        .filter(|c| matches!(*c, "worktree-new" | "worktree-slim" | "worktree-archive"))?;
+    let result = if cmd == "worktree-new" {
+        if args[1..].iter().any(|s| s == "--help" || s == "-h") {
+            println!("usage: diskm worktree-new REPO BRANCH [--base REF] [--name NAME]");
+            return Some(ExitCode::SUCCESS);
+        }
+        create::run(&args[1..])
+    } else {
+        run(cmd, &args[1..]).map(|rep| {
             println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
             ExitCode::from(if rep["timed_out"] == true { 75 } else { 0 })
-        }
+        })
+    };
+    Some(match result {
+        Ok(code) => code,
         Err(e) => {
             eprintln!("diskm {cmd}: {e}");
             ExitCode::from(if e.kind() == ErrorKind::InvalidInput {
@@ -255,6 +266,15 @@ fn load_cfg(explicit: Option<&Path>) -> io::Result<BTreeMap<String, Vec<String>>
     parse(include_bytes!("../../config.json.template"))
 }
 
+fn sparse_args(ex: &[String]) -> Vec<String> {
+    let mut args: Vec<String> = ["sparse-checkout", "set", "--no-cone", "/*"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    args.extend(ex.iter().map(|d| format!("!/{d}/")));
+    args
+}
+
 fn slim_one(
     wt: &Path,
     cli: &[String],
@@ -303,11 +323,7 @@ fn slim_one(
             json!({"path": wt, "status": "candidate", "reason": null, "excludes": ex, "apparent_delta_bytes": before}),
         );
     }
-    let mut args: Vec<String> = ["sparse-checkout", "set", "--no-cone", "/*"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    args.extend(ex.iter().map(|d| format!("!/{d}/")));
+    let args = sparse_args(&ex);
     git(wt, &args.iter().map(String::as_str).collect::<Vec<_>>())
         .ok_or("sparse_checkout_failed")?;
     Ok(
