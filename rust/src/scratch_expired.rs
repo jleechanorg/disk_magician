@@ -151,7 +151,11 @@ fn git_cap(dir: &Path, args: &[&str], deadline: Instant) -> Option<(bool, String
         .arg("--git-dir")
         .arg(dir)
         .args(args)
-        .current_dir(repo_root(dir));
+        .current_dir(
+            dir.parent()
+                .filter(|_| dir.ends_with(".git"))
+                .unwrap_or(dir),
+        );
     let (status, stdout, _) = run_capture(
         cmd.env("GIT_TERMINAL_PROMPT", "0"),
         None,
@@ -433,6 +437,12 @@ fn in_trash(run: &Run, path: &Path) -> bool {
 fn trash_items(run: &Run, found: &mut Vec<PathBuf>, gaps: &mut Vec<PathBuf>) {
     for dir in trash_dirs(run) {
         let parent = dir.parent().unwrap();
+        // A non-searchable shared macOS metadata directory is outside our namespace.
+        if parent.ends_with(".Trashes")
+            && fs::symlink_metadata(parent).is_ok_and(|m| m.mode() & 0o111 == 0)
+        {
+            continue;
+        }
         let owned =
             |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && m.uid() == uid(run));
         match crate::preview::check_path(&run.root, &dir, run.device) {
@@ -449,8 +459,7 @@ fn trash_items(run: &Run, found: &mut Vec<PathBuf>, gaps: &mut Vec<PathBuf>) {
 }
 
 fn candidates(run: &Run) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
-    let mut found = Vec::new();
-    let mut gaps = Vec::new();
+    let (mut found, mut gaps) = (Vec::new(), Vec::new());
     if let Some(entries) = &run.home_cache_candidates {
         found.extend(
             entries
@@ -531,14 +540,6 @@ fn candidate_containers(home: &Path, root: &Path) -> io::Result<Vec<PathBuf>> {
         }
     }
     Ok(containers)
-}
-
-fn repo_root(git_dir: &Path) -> &Path {
-    if git_dir.ends_with(".git") {
-        git_dir.parent().unwrap_or(git_dir)
-    } else {
-        git_dir
-    }
 }
 
 /// Recheck leases and Trash entry identity at discovery and after staging.
