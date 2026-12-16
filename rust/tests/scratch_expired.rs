@@ -348,6 +348,7 @@ fn trash_metadata_survives_another_sweeps_pending_stage() {
     fs::write(&sidecar, b"original location").unwrap();
     fx.file(&format!(".diskm-expired/{}-1.intent", std::process::id()));
     let run = clean_run(&fx, age());
+    assert!(!plan(&run).unwrap().removals.contains(&sidecar));
     let report = sweep(&run).unwrap();
     assert!(sidecar.exists());
     assert!(report.removed.is_empty());
@@ -371,6 +372,87 @@ fn trash_open_or_held_payload_stays() {
     let held = plan(&run).unwrap();
     assert!(!held.removals.contains(&payload));
     assert!(kept(&held, &payload).is_some());
+}
+
+#[test]
+fn foreign_owned_trash_descendant_holds_its_item_but_not_siblings() {
+    let uid = unsafe { libc::geteuid() };
+    if uid != 0 {
+        // Run this fixture separately as root in an isolated container.
+        eprintln!("skipping real foreign-owner fixture without chown privilege");
+        return;
+    }
+    let foreign_uid = uid ^ 1;
+    for (name, layout) in [
+        ("trash-linux-foreign-child", TrashLayout::Linux),
+        ("trash-mac-foreign-child", TrashLayout::Mac),
+    ] {
+        let fx = Fx::new(name);
+        let (_, files, _) = trash_paths(&fx, layout);
+        let item = files.join("foreign-item");
+        fs::create_dir_all(&item).unwrap();
+        let foreign = item.join("foreign-child");
+        fs::write(&foreign, b"another UID owns this descendant").unwrap();
+        let sibling = files.join("expired-sibling");
+        fs::write(&sibling, b"owned by this UID").unwrap();
+
+        use std::os::unix::ffi::OsStrExt;
+        let foreign_c = std::ffi::CString::new(foreign.as_os_str().as_bytes()).unwrap();
+        assert_eq!(
+            unsafe { libc::chown(foreign_c.as_ptr(), foreign_uid, libc::getegid()) },
+            0
+        );
+        assert_eq!(fs::metadata(&foreign).unwrap().uid(), foreign_uid);
+        let cutoff = age();
+
+        let report = sweep(&clean_run(&fx, cutoff)).unwrap();
+
+        assert!(
+            report.removed.iter().any(|(path, _)| path == &sibling),
+            "{name}"
+        );
+        assert!(
+            !report.removed.iter().any(|(path, _)| path == &item),
+            "{name}"
+        );
+        assert!(foreign.exists() && item.exists(), "{name}");
+        assert!(!sibling.exists(), "{name}");
+        assert!(report.kept.values().sum::<usize>() > 0, "{name}");
+    }
+}
+
+#[test]
+fn recovery_keeps_a_trash_intent_for_a_different_run_uid() {
+    let fx = Fx::new("trash-cross-uid-recovery");
+    let foreign_uid = unsafe { libc::geteuid() } ^ 1;
+    let original = format!(".Trash-{foreign_uid}/files/foreign-payload");
+    let parent = fx.root.join(format!(".Trash-{foreign_uid}/files"));
+    fs::create_dir_all(&parent).unwrap();
+    let (item, nonce) = stage(&fx, dead_pid(), "deleting", &original, true);
+    let intent_path = fx
+        .root
+        .join(".diskm-expired")
+        .join(format!("{nonce}.intent"));
+    let mut intent: Intent = serde_json::from_slice(&fs::read(&intent_path).unwrap()).unwrap();
+    let meta = fs::symlink_metadata(&parent).unwrap();
+    intent.parent_identity = Some((meta.dev(), meta.ino()));
+    fs::write(&intent_path, serde_json::to_vec(&intent).unwrap()).unwrap();
+    let info = parent.with_file_name("info");
+    fs::create_dir_all(&info).unwrap();
+    let sidecar = info.join("foreign-payload.trashinfo");
+    fs::write(&sidecar, b"original-path=/preserve-foreign-intent").unwrap();
+    let run = clean_run(&fx, age());
+
+    let result = sweep(&run);
+
+    assert!(item.join("f").exists());
+    assert!(intent_path.is_file());
+    assert!(sidecar.is_file());
+    assert!(!fx.root.join(original).exists());
+    assert!(
+        result.is_err(),
+        "foreign Trash transaction must fail closed"
+    );
 }
 
 #[test]
