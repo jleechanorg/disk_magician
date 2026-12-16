@@ -376,8 +376,11 @@ pub(crate) fn live_cwd_in(bundle: &Path) -> io::Result<bool> {
     }))
 }
 
-fn caller_owner() -> io::Result<ProcessOwner> {
-    let pid = unsafe { libc::getppid() } as u32;
+pub(crate) fn caller_owner() -> io::Result<ProcessOwner> {
+    process_owner(unsafe { libc::getppid() } as u32)
+}
+
+pub(crate) fn process_owner(pid: u32) -> io::Result<ProcessOwner> {
     if pid <= 1 {
         return Err(io::Error::other("producer process is unavailable"));
     }
@@ -554,20 +557,14 @@ fn create_bundle(args: &[OsString], system_tmp: bool) -> io::Result<String> {
     let creator = creator(caller.as_ref().ok().map(|p| p.command.as_str()));
     let owner = match owner_pid {
         Some(pid) => {
-            let (uid, host_boot_id, started, command) = owner_details(pid)?;
-            if uid != unsafe { libc::getuid() } {
+            let owner = process_owner(pid)?;
+            if owner.uid != unsafe { libc::getuid() } {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "--owner-pid must name a process of the current user",
                 ));
             }
-            ProcessOwner {
-                pid,
-                uid,
-                host_boot_id,
-                started,
-                command,
-            }
+            owner
         }
         None => caller?,
     };
