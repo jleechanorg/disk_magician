@@ -20,6 +20,7 @@ use std::{collections::BTreeMap, fs, process::Command};
 /// What one complete walk of a unit saw.
 #[derive(Default)]
 pub struct Observation {
+    owner: Option<u32>,
     pub newest: i64,
     pub newest_file: i64,
     pub start: i64,  // wall clock when the walk began
@@ -45,7 +46,17 @@ fn sig(path: &Path, i: &fs::Metadata) -> u64 {
 
 /// Walk `unit` completely. Any gap makes the result incomplete.
 pub fn observe(unit: &Path, device: u64, deadline: Instant, cutoff: i64) -> Observation {
+    inspect(unit, device, deadline, cutoff, None)
+}
+fn inspect(
+    unit: &Path,
+    device: u64,
+    deadline: Instant,
+    cutoff: i64,
+    owner: Option<u32>,
+) -> Observation {
     let mut found = Observation {
+        owner,
         complete: true,
         start: epoch_ns(SystemTime::now()).unwrap_or(i64::MAX),
         ..Observation::default()
@@ -83,7 +94,7 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
         return;
     }
     let Ok(entries) = fs::read_dir(dir).inspect_err(|e| {
-        if !expected_denial(dir, e) {
+        if found.owner.is_some() || !expected_denial(dir, e) {
             found.gaps.push(format!("{}: {e}", dir.display()));
         }
     }) else {
@@ -114,7 +125,11 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
             }
         };
         match name {
-            ".git" => {
+            _ if found.owner.is_some_and(|uid| uid != info.uid()) => {
+                g.push(format!("{}: foreign owner", path.display()));
+                continue;
+            }
+            ".git" if found.owner.is_none() => {
                 if info.is_dir() {
                     found.repos.push(path);
                 }
@@ -146,16 +161,14 @@ fn git_cap(dir: &Path, args: &[&str], deadline: Instant) -> Option<(bool, String
     if rem.is_zero() {
         return None;
     }
+    let parent = dir.parent().unwrap_or(dir);
+    let cwd = if dir.ends_with(".git") { parent } else { dir };
     let mut cmd = Command::new("git");
     cmd.arg("--no-replace-objects")
         .arg("--git-dir")
         .arg(dir)
         .args(args)
-        .current_dir(
-            dir.parent()
-                .filter(|_| dir.ends_with(".git"))
-                .unwrap_or(dir),
-        );
+        .current_dir(cwd);
     let (status, stdout, _) = run_capture(
         cmd.env("GIT_TERMINAL_PROMPT", "0"),
         None,
@@ -434,6 +447,9 @@ fn in_trash(run: &Run, path: &Path) -> bool {
             .parent()
             .is_some_and(|d| trash_dirs(run).iter().any(|dir| dir == d))
 }
+fn trash_owner(run: &Run, path: &Path) -> Option<u32> {
+    in_trash(run, path).then(|| uid(run))
+}
 fn trash_items(run: &Run, found: &mut Vec<PathBuf>, gaps: &mut Vec<PathBuf>) {
     for dir in trash_dirs(run) {
         let parent = dir.parent().unwrap();
@@ -481,11 +497,8 @@ fn candidates(run: &Run) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
             let children = match sorted_children(&dir) {
                 Err(e) if dir != run.root && e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) if dir != run.root && e.kind() == io::ErrorKind::PermissionDenied => {
-                    if depth > 0 {
-                        found.push(dir)
-                    } else {
-                        gaps.push(dir)
-                    }
+                    let destination = if depth > 0 { &mut found } else { &mut gaps };
+                    destination.push(dir);
                     continue;
                 }
                 result => result?,
@@ -562,7 +575,8 @@ fn lease_of(run: &Run, original: &Path, actual: &Path) -> Option<&'static str> {
             let payload = parent.with_file_name("files").join(original.file_stem()?);
             // Another sweep can still restore a staged payload.
             let alone = || {
-                sorted_children(&run.root.join(STAGES)).is_ok_and(|entries| {
+                let dir = run.root.join(STAGES);
+                if_present(sorted_children(&dir)).is_ok_and(|entries| {
                     entries.iter().all(|p| {
                         p.extension().is_none_or(|e| e != "intent")
                             || p.file_stem() == actual.parent().and_then(Path::file_name)
@@ -571,7 +585,7 @@ fn lease_of(run: &Run, original: &Path, actual: &Path) -> Option<&'static str> {
             };
             if original.extension().is_none_or(|e| e != "trashinfo")
                 || !matches!(existing(&payload), Ok(None))
-                || (original != actual && !alone())
+                || !alone()
             {
                 return Some("trash-metadata");
             }
@@ -679,15 +693,15 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
     } else {
         run.deadline
     };
-    let observed = crate::scan::parallel(&found, None, |path| {
+    let items: Vec<_> = found.iter().map(|p| (p, trash_owner(run, p))).collect();
+    let observed = crate::scan::parallel(&items, None, |&(path, owner)| {
         if let Some(hook) = before_observe {
             hook(path);
         }
-        observe(path, device, observe_deadline, cutoff)
+        inspect(path, device, observe_deadline, cutoff, owner)
     });
     let observe_timed_out = Instant::now() >= observe_deadline;
     let holds = read_holds(&run.holds)?;
-    let mut unreadable_sources = Vec::new();
     let mut plan = Plan::default();
     let mut removal_bytes = BTreeMap::new();
     for path in incomplete_containers {
@@ -699,12 +713,8 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
         }));
     }
     for (path, seen) in found.into_iter().zip(observed) {
-        unreadable_sources.extend(
-            seen.gaps
-                .iter()
-                .take(3.min(10 - unreadable_sources.len()))
-                .cloned(),
-        );
+        let gaps = &mut plan.unreadable_sources;
+        gaps.extend(seen.gaps.iter().take(3.min(10 - gaps.len())).cloned());
         let (t, removals) = (&seen.tally, plan.removals.len());
         let bytes = t.bytes[0];
         let mut unit = json!({"path": path.to_string_lossy(), "newest_content_ns": t.content,
@@ -717,26 +727,20 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
             judge(run, &holds, &mut plan, path, seen)?;
         }
         let eligible = plan.removals.len() > removals;
-        if eligible {
-            if let Some(removed_path) = plan.removals.last() {
-                removal_bytes.insert(removed_path.clone(), bytes);
-            }
-        }
-        unit["eligible_bytes"] = json!(unit["bytes"].as_u64().filter(|_| eligible).unwrap_or(0));
-        let why = match plan.kept.last() {
-            Some((_, why)) if !eligible => why.as_str(),
-            _ => "eligible",
+        let why = if eligible {
+            removal_bytes.insert(plan.removals[removals].clone(), bytes);
+            "eligible"
+        } else {
+            plan.kept.last().unwrap().1.as_str()
         };
-        unit["unreadable_sources"] = json!(Option::<&Vec<String>>::None);
+        unit["eligible_bytes"] = json!(if eligible { bytes } else { 0 });
+        unit["unreadable_sources"] = Value::Null;
         unit["disposition"] = json!(why);
         plan.units.push(unit);
     }
     plan.removals
         .sort_by(|a, b| removal_bytes[b].cmp(&removal_bytes[a]));
-    (plan.timed_out, plan.unreadable_sources) = (
-        observe_timed_out || Instant::now() >= run.deadline,
-        unreadable_sources,
-    );
+    plan.timed_out = observe_timed_out || Instant::now() >= run.deadline;
     Ok(plan)
 }
 
@@ -839,7 +843,11 @@ impl Report {
 
 fn incomplete_reason(r: &str) -> bool {
     let a = ["incomplete", "probe-error:", "check-error:"];
-    let b = ["lease-unavailable", "restore-blocked"];
+    let b = [
+        "lease-unavailable",
+        "restore-blocked",
+        "restore-parent-identity",
+    ];
     a.iter().chain(&b).any(|s| r.contains(s))
 }
 
@@ -874,16 +882,8 @@ fn make_writable(path: &Path) -> io::Result<()> {
         return Ok(());
     };
     if info.is_dir() {
-        match fs::set_permissions(path, fs::Permissions::from_mode(0o700)) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            other => other?,
-        }
-        let children = match sorted_children(path) {
-            Ok(children) => children,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        for child in children {
+        if_present(fs::set_permissions(path, fs::Permissions::from_mode(0o700)))?;
+        for child in if_present(sorted_children(path))? {
             make_writable(&child)?;
         }
     }
@@ -938,7 +938,8 @@ fn staged_observation(
     if (info.dev(), info.ino()) != (intent.device, intent.inode) {
         return Ok(Err("identity".into()));
     }
-    let seen = observe(item, run.device, run.deadline, run.cutoff);
+    let owner = trash_owner(run, original);
+    let seen = inspect(item, run.device, run.deadline, run.cutoff, owner);
     if !seen.complete {
         return Ok(Err(format!(
             "incomplete:{}",
@@ -968,9 +969,13 @@ fn staged_observation(
 
 /// Metadata of `path`, or `None` only when it is truly absent.
 fn existing(path: &Path) -> io::Result<Option<fs::Metadata>> {
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        other => other.map(Some),
+    if_present(fs::symlink_metadata(path).map(Some))
+}
+
+fn if_present<T: Default>(result: io::Result<T>) -> io::Result<T> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(T::default()),
+        other => other,
     }
 }
 
@@ -1086,7 +1091,8 @@ fn stage_unit(
     path: &Path,
     report: &mut Report,
 ) -> io::Result<Option<Staged>> {
-    let seen = observe(path, run.device, run.deadline, run.cutoff);
+    let owner = trash_owner(run, path);
+    let seen = inspect(path, run.device, run.deadline, run.cutoff, owner);
     let holds = read_holds(&run.holds)?;
     let stale = seen.complete && plan.metadata.get(path) == Some(&seen.digest);
     let prot = protection(run, &holds, path, true)?;
@@ -1212,12 +1218,7 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
     let Some(dir) = safe_stages(run, false)? else {
         return Ok(());
     };
-    let intents = match sorted_children(&dir) {
-        Ok(children) => children,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    for intent_path in intents {
+    for intent_path in if_present(sorted_children(&dir))? {
         let f = intent_path.file_name().and_then(|n| n.to_str());
         let Some(name) = f.and_then(|n| n.strip_suffix(".intent")) else {
             continue;
@@ -1236,10 +1237,8 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
             return Err(io::Error::other("unsafe stage"));
         }
         let item = stage.join("item");
-        let bytes = match fs::read(&intent_path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+        let Some(bytes) = if_present(fs::read(&intent_path).map(Some))? else {
+            continue;
         };
         let mut intent: Intent = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
         let odd = |c: Component| !matches!(c, Component::Normal(_));
@@ -1247,12 +1246,14 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
             return Err(io::Error::other("unsafe original path"));
         }
         let present = existing(&item)?.is_some();
+        let original = run.root.join(&intent.original);
         if run.home_cache_candidates.is_some() {
-            let original = run.root.join(&intent.original);
             if present && home_candidate(run, &original).is_none() {
                 restore(run, &stage, &intent_path, &intent, "unenrolled", report)?;
                 continue;
             }
+        } else if intent.parent_identity.is_some() && !in_trash(run, &original) {
+            return Err(io::Error::other("foreign Trash transaction"));
         }
         let cause = if present && intent.state == "deleting" {
             match staged_ok(run, &item, &intent)? {
@@ -1268,11 +1269,7 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
             let c = cause.unwrap_or_default();
             restore(run, &stage, &intent_path, &intent, &c, report)?;
         } else {
-            if let Err(error) = fs::remove_file(&intent_path) {
-                if error.kind() != io::ErrorKind::NotFound {
-                    return Err(error);
-                }
-            }
+            if_present(fs::remove_file(&intent_path))?;
             let _ = fs::remove_dir(&stage);
         }
     }
@@ -1318,9 +1315,7 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
                 restore(run, s, p, &u.intent, "deadline", &mut report)?;
             }
             Verdict::Pass(repos) => {
-                if run.home_cache_candidates.is_none()
-                    && !in_trash(run, &run.root.join(&u.intent.original))
-                {
+                if run.home_cache_candidates.is_none() && !in_trash(run, path) {
                     best_effort_push(&repos, &u.intent.original, run.deadline);
                 }
                 finish(run, s, p, &mut u.intent, &mut report)?;
