@@ -431,3 +431,33 @@ fn reboot_dev_shift_protects_live_owner_and_inode_mismatch_still_rejects() {
     );
     assert!(!report.complete());
 }
+
+#[test]
+fn trash_moved_native_lease_is_checked_by_identity() {
+    let mut f = fixture("trash-lease");
+    let pid = std::process::id().to_string();
+    let root = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    let files = root.join(format!(".Trash-{}/files", unsafe { libc::geteuid() }));
+    fs::create_dir_all(&files).unwrap();
+    let live = files.join("renamed-live");
+    let dead = files.join("renamed-exited");
+    fs::rename(allocate(&mut f, "build", &["--owner-pid", &pid]), &live).unwrap();
+    fs::rename(allocate(&mut f, "build", &[]), &dead).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+    let mut run = Run::new(
+        &root,
+        fs::metadata(&root).unwrap().dev(),
+        now - 1_000_000_000,
+    );
+    run.hooks.open = Box::new(|_, _| Ok(false));
+    run.holds = f.state.join("holds.json");
+    run.log = f.state.join("removed.log");
+    run.clean = true;
+    let report = in_fixture_env(&f, || sweep(&run).unwrap());
+    assert!(live.exists() && !dead.exists(), "{:?}", report.kept);
+    assert_eq!(report.removed[0].0, dead);
+}

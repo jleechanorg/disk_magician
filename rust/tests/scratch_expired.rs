@@ -456,6 +456,107 @@ fn recovery_keeps_a_trash_intent_for_a_different_run_uid() {
 }
 
 #[test]
+fn trash_directory_moved_away_and_back_after_intent_is_retained() {
+    let fx = Fx::new("trash-move-race");
+    let (_, files, _) = trash_paths(&fx, TrashLayout::Linux);
+    fs::create_dir_all(&files).unwrap();
+    let target = files.join("moved-directory");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("payload"), b"keep after move race").unwrap();
+    let sibling = files.join("inactive-sibling");
+    fs::write(&sibling, b"eligible control").unwrap();
+    let cutoff = age();
+    let away = fx.root.join(".hidden-moved-away");
+    let once = std::cell::Cell::new(false);
+    let target_hook = target.clone();
+    let away_hook = away.clone();
+    let mut run = clean_run(&fx, cutoff);
+    run.hooks.crash = Box::new(move |point| {
+        if point == "before-trash-rename" && !once.replace(true) {
+            fs::rename(&target_hook, &away_hook).unwrap();
+            fs::rename(&away_hook, &target_hook).unwrap();
+        }
+        false
+    });
+
+    let report = sweep(&run).unwrap();
+
+    assert!(target.join("payload").exists());
+    assert!(!sibling.exists(), "inactive sibling remains eligible");
+    assert!(report.deferred.iter().any(|(path, _)| path == &target));
+}
+
+#[test]
+fn trash_directory_leases_hold_planned_staged_and_recovered_units() {
+    for verdict in ["kept:live-or-unknown-owner", "deferred:lease-unavailable"] {
+        let fx = Fx::new("trash-lease-planned");
+        let (_, files, _) = trash_paths(&fx, TrashLayout::Linux);
+        fs::create_dir_all(&files).unwrap();
+        let target = files.join("leased-directory");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("payload"), b"leased").unwrap();
+        let sibling = files.join("inactive-sibling");
+        fs::write(&sibling, b"eligible").unwrap();
+        let cutoff = age();
+        let mut run = clean_run(&fx, cutoff);
+        run.hooks.lease = Box::new(move |_, original, _| {
+            original.ends_with("leased-directory").then_some(verdict)
+        });
+        let report = sweep(&run).unwrap();
+        assert!(target.join("payload").exists(), "{verdict}: planned");
+        assert!(!sibling.exists(), "{verdict}: planned sibling");
+        assert!(report.kept.values().sum::<usize>() > 0, "{verdict}");
+
+        let fx = Fx::new("trash-lease-staged");
+        let (_, files, _) = trash_paths(&fx, TrashLayout::Linux);
+        fs::create_dir_all(&files).unwrap();
+        let target = files.join("leased-directory");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("payload"), b"leased").unwrap();
+        let sibling = files.join("inactive-sibling");
+        fs::write(&sibling, b"eligible").unwrap();
+        let cutoff = age();
+        let mut run = clean_run(&fx, cutoff);
+        run.hooks.lease = Box::new(move |_, original, actual| {
+            (original.ends_with("leased-directory") && original != actual).then_some(verdict)
+        });
+        let report = sweep(&run).unwrap();
+        assert!(target.join("payload").exists(), "{verdict}: staged");
+        assert!(!sibling.exists(), "{verdict}: staged sibling");
+        assert!(report.removed.iter().any(|(path, _)| path == &sibling));
+
+        let fx = Fx::new("trash-lease-recovery");
+        let (_, files, _) = trash_paths(&fx, TrashLayout::Linux);
+        fs::create_dir_all(&files).unwrap();
+        let original = format!(".Trash-{}/files/leased-directory", unsafe {
+            libc::geteuid()
+        });
+        let (_item, nonce) = stage(&fx, dead_pid(), "deleting", &original, true);
+        let intent_path = fx
+            .root
+            .join(".diskm-expired")
+            .join(format!("{nonce}.intent"));
+        let mut intent: Intent = serde_json::from_slice(&fs::read(&intent_path).unwrap()).unwrap();
+        let parent = fs::symlink_metadata(&files).unwrap();
+        intent.parent_identity = Some((parent.dev(), parent.ino()));
+        fs::write(&intent_path, serde_json::to_vec(&intent).unwrap()).unwrap();
+        let sibling = files.join("inactive-sibling");
+        fs::write(&sibling, b"eligible").unwrap();
+        let cutoff = age();
+        let mut run = clean_run(&fx, cutoff);
+        run.hooks.lease = Box::new(move |_, original, _| {
+            original.ends_with("leased-directory").then_some(verdict)
+        });
+        sweep(&run).unwrap();
+        assert!(
+            fx.root.join(&original).join("f").exists(),
+            "{verdict}: recovery"
+        );
+        assert!(!sibling.exists(), "{verdict}: recovery sibling");
+    }
+}
+
+#[test]
 fn moving_old_file_into_trash_resets_its_content_age() {
     let fx = Fx::new("trash-move-ctime");
     let (_, files, _) = trash_paths(&fx, TrashLayout::Linux);
