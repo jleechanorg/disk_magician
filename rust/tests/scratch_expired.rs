@@ -4223,8 +4223,17 @@ fn trash_keeps_direct_store_directories_and_restore_records() {
             ".codex/log",
             ".gemini/antigravity-cli/conversations",
         ];
-        for store in stores {
-            let leaf = store.rsplit('/').next().unwrap();
+        let targets = stores.map(|store| {
+            (
+                store,
+                match store {
+                    ".hermes/sessions" => "sessions.1",
+                    ".pi/agent/sessions" => "sessions.2",
+                    _ => store.rsplit('/').next().unwrap(),
+                },
+            )
+        });
+        for (store, leaf) in targets {
             let dest = files.join(leaf);
             fs::create_dir_all(&dest).unwrap();
             fs::write(dest.join("record.jsonl"), b"session").unwrap();
@@ -4241,14 +4250,13 @@ fn trash_keeps_direct_store_directories_and_restore_records() {
         let run = clean_run(&fx, age());
         sweep(&run).unwrap();
         assert!(!ordinary.exists());
-        for store in stores {
-            let leaf = store.rsplit('/').next().unwrap();
+        for (_, leaf) in targets {
             assert!(files.join(leaf).join("record.jsonl").exists());
             if linux {
                 assert!(info.join(format!("{leaf}.trashinfo")).exists());
             }
         }
-        let original = files.join("sessions");
+        let original = files.join("sessions.2");
         let rel = original.strip_prefix(&fx.root).unwrap().to_str().unwrap();
         let (item, id) = stage(&fx, dead_pid(), "deleting", rel, true);
         let intent = fx.root.join(".diskm-expired").join(format!("{id}.intent"));
@@ -4261,7 +4269,7 @@ fn trash_keeps_direct_store_directories_and_restore_records() {
         apply(&run, &Default::default()).unwrap();
         assert_eq!(fs::read(original.join("record.jsonl")).unwrap(), b"restore");
         if linux {
-            assert!(info.join("sessions.trashinfo").exists());
+            assert!(info.join("sessions.2.trashinfo").exists());
         }
     }
 }
@@ -4286,4 +4294,31 @@ fn trash_losing_search_permission_after_plan_does_not_block_siblings() {
     let report = result.unwrap();
     assert!(!report.complete());
     assert!(protected.exists() && !other.exists());
+}
+
+#[test]
+fn trash_losing_search_permission_during_judgment_is_partial() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let fx = Fx::new("trash-lost-search-judgment");
+    let (_, files, _) = trash_paths(&fx, TrashLayout::Linux);
+    fs::create_dir_all(files.join("a-first")).unwrap();
+    let second = files.join("b-second");
+    fs::write(&second, b"retained").unwrap();
+    let other = fx.file("ordinary/payload");
+    let mut run = clean_run(&fx, age());
+    let parent = files.clone();
+    run.hooks.lease = Box::new(move |_, original, _| {
+        if original.ends_with("a-first") {
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o400)).unwrap();
+            return Some("kept:live-or-unknown-owner");
+        }
+        None
+    });
+    let result = sweep(&run);
+    fs::set_permissions(&files, fs::Permissions::from_mode(0o700)).unwrap();
+    let report = result.unwrap();
+    assert!(!report.complete());
+    assert!(second.exists() && !other.exists());
 }

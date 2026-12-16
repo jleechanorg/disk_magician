@@ -345,14 +345,12 @@ fn home_restore_parent_matches(run: &Run, original: &Path, identity: Option<(u64
         return false;
     };
     let current = (meta.dev(), meta.ino());
+    let enrolled = || home_candidate(run, original).is_some();
     meta.is_dir()
         && meta.uid() == uid(run)
         && meta.dev() == run.device
         && fs::canonicalize(parent).ok().as_deref() == Some(parent)
-        && identity.map_or_else(
-            || home_candidate(run, original).is_some(),
-            |id| id == current,
-        )
+        && identity.map_or_else(enrolled, |id| id == current)
 }
 
 fn probe_open(run: &Run, paths: &[&Path]) -> io::Result<bool> {
@@ -550,7 +548,9 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
         use crate::session_prune::STORES;
         let parts = STORES.iter().flat_map(|s| s.split('/'));
         let mut names = parts.chain(["log", "conversations"]);
-        let store = names.any(|n| n.eq_ignore_ascii_case(entry));
+        // Trash collisions append a number to the original leaf.
+        let base = entry.trim_end_matches(|c: char| c.is_ascii_digit() || ". ()".contains(c));
+        let store = names.any(|n| n.eq_ignore_ascii_case(base));
         if seen.protected_data || protected_data(entry) || store {
             return Some("protected-data");
         }
@@ -562,14 +562,15 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
             }
         }
         let parent = original.parent()?;
+        let Ok(m) = fs::symlink_metadata(actual) else {
+            return Some("deferred:incomplete");
+        };
+        let payload = !parent.ends_with("info") && (m.is_dir() || m.is_symlink());
         if crate::preview::check_path(&run.root, parent, run.device).is_some()
-            || !fs::symlink_metadata(actual).is_ok_and(|m| {
-                m.uid() == uid(run)
-                    && (m.is_file()
-                        || (!parent.ends_with("info") && (m.is_dir() || m.is_symlink())))
-                    && m.dev() == run.device
-                    && (original != actual || nanos(m.ctime(), m.ctime_nsec()) < run.cutoff)
-            })
+            || m.uid() != uid(run)
+            || m.dev() != run.device
+            || !(m.is_file() || payload)
+            || (original == actual && nanos(m.ctime(), m.ctime_nsec()) >= run.cutoff)
         {
             return Some("trash-changed");
         }
@@ -634,7 +635,7 @@ fn judge(
     path: PathBuf,
     obs: Observation,
 ) -> io::Result<()> {
-    if (obs.complete || !in_trash(run, &path)) && existing(&path)?.is_none() {
+    if !in_trash(run, &path) && existing(&path)?.is_none() {
         plan.kept.push((path, "deferred:vanished".into()));
         return Ok(());
     }
