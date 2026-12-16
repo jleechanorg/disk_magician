@@ -34,6 +34,7 @@ pub struct Options {
     /// root, whatever the capacity.
     pub expired: bool,
     pub home_godot_cache: bool,
+    pub home_clean: bool,
 }
 
 impl Default for Options {
@@ -48,6 +49,7 @@ impl Default for Options {
             paths: Vec::new(),
             expired: false,
             home_godot_cache: false,
+            home_clean: false,
         }
     }
 }
@@ -116,7 +118,9 @@ fn run_root(options: &Options) -> io::Result<(Value, bool)> {
     };
     job_receipt::publish_terminal(
         &state,
-        if options.home_godot_cache {
+        if options.home_clean {
+            "home_clean"
+        } else if options.home_godot_cache {
             "home_godot_cache"
         } else {
             ["scratch_sweep", "tmp_sweep"][usize::from(options.system_tmp)]
@@ -136,11 +140,28 @@ fn sweep(
     started: SystemTime,
     precondition: &mut Value,
 ) -> io::Result<(Value, bool)> {
-    let (root, device) = if options.home_godot_cache {
+    let (root, device) = if options.home_clean || options.home_godot_cache {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .ok_or_else(|| io::Error::other("HOME is unset"))?;
-        crate::home_godot_cache::root(&home)?
+        if options.home_clean {
+            let [path] = options.paths.as_slice() else {
+                return Err(io::Error::other("one path required"));
+            };
+            let device = fs::symlink_metadata(&home)?.dev();
+            crate::scratch_expired::validate_explicit_home_target(&home, device, path)?;
+            if !options.expired
+                || options.system_tmp
+                || options.home_godot_cache
+                || scratch_target::deletion_log_path()?.starts_with(path)
+                || state.starts_with(path)
+            {
+                return Err(io::Error::other("incompatible home-clean scope"));
+            }
+            (home, device)
+        } else {
+            crate::home_godot_cache::root(&home)?
+        }
     } else if options.system_tmp {
         let root = options
             .tmp_root

@@ -114,8 +114,9 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> 
         "state-publish" | "state-commit" => return parse_state(command, args),
         "evidence-holds" => return parse_evidence_holds(args),
         "scratch-manifest" => return parse_scratch_nomination(args, false),
-        "scratch-sweep" => return parse_scratch_sweep(args, false),
-        "home-godot-cache" => return parse_scratch_sweep(args, true),
+        "scratch-sweep" | "home-clean" | "home-godot-cache" => {
+            return parse_scratch_sweep(args, command)
+        }
         "scratch-qualify" => return parse_scratch_nomination(args, true),
         "scratch-target-apply" => return parse_scratch_target_apply(args),
         "status" | "scan" | "history" | "preview" => {}
@@ -257,37 +258,45 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> 
 
 fn parse_scratch_sweep(
     mut args: impl Iterator<Item = OsString>,
-    home_godot_cache: bool,
+    command: &str,
 ) -> Result<Operation, String> {
+    let (home_clean, home_godot_cache) = (command == "home-clean", command == "home-godot-cache");
     let mut options = scratch_sweep::Options {
         limit: 0,
-        expired: home_godot_cache,
+        expired: home_clean || home_godot_cache,
+        home_clean,
         home_godot_cache,
         ..Default::default()
     };
     let mut deadline_set = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
-            Some("--help" | "-h") if home_godot_cache => return Ok(Operation::Help),
+            Some("--help" | "-h") if home_godot_cache || home_clean => return Ok(Operation::Help),
             Some("--clean") => options.clean = true,
-            Some("--expired") if !home_godot_cache => options.expired = true,
-            Some("--root") if !home_godot_cache => options.system_tmp = parse_temp_root(&mut args)?,
+            Some("--expired") if command == "scratch-sweep" => options.expired = true,
+            Some("--root") if command == "scratch-sweep" => {
+                options.system_tmp = parse_temp_root(&mut args)?
+            }
             Some("--min-hours") => options.min_hours = positive(&mut args, "--min-hours")?,
-            Some("--max-candidates") if !home_godot_cache => {
+            Some("--max-candidates") if command == "scratch-sweep" => {
                 options.limit = positive(&mut args, "--max-candidates")?
             }
-            Some("--deadline-ms") => {
+            Some("--deadline-ms") if !home_clean => {
                 deadline_set = true;
                 options.deadline = Duration::from_millis(positive(&mut args, "--deadline-ms")?)
             }
-            Some("--path") if !home_godot_cache => options
-                .paths
-                .push(required_value(&mut args, "--path")?.into()),
-            _ if home_godot_cache => {
-                return Err(format!("unexpected home-godot-cache argument {arg:?}"))
+            Some("--path") if !home_godot_cache && (!home_clean || options.paths.is_empty()) => {
+                let path = PathBuf::from(required_value(&mut args, "--path")?);
+                if home_clean && !path.is_absolute() {
+                    return Err("home-clean --path must be absolute".into());
+                }
+                options.paths.push(path);
             }
-            _ => return Err(format!("unexpected scratch-sweep argument {arg:?}")),
+            _ => return Err(format!("unexpected {command} argument {arg:?}")),
         }
+    }
+    if home_clean && options.paths.len() != 1 {
+        return Err("home-clean requires exactly one --path ABSOLUTE_DIRECTORY".into());
     }
     if options.expired {
         if options.limit != 0 {

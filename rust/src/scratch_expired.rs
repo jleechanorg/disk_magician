@@ -28,6 +28,7 @@ pub struct Observation {
     pub complete: bool,
     pub gaps: Vec<String>,
     pub repos: Vec<PathBuf>,
+    pub protected: bool,
 }
 
 fn nanos(seconds: i64, fraction: i64) -> i64 {
@@ -45,6 +46,16 @@ fn sig(path: &Path, i: &fs::Metadata) -> u64 {
 
 /// Walk `unit` completely. Any gap makes the result incomplete.
 pub fn observe(unit: &Path, device: u64, deadline: Instant, cutoff: i64) -> Observation {
+    observe_mode(unit, device, deadline, cutoff, false)
+}
+
+fn observe_mode(
+    unit: &Path,
+    device: u64,
+    deadline: Instant,
+    cutoff: i64,
+    home_clean: bool,
+) -> Observation {
     let mut found = Observation {
         complete: true,
         start: epoch_ns(SystemTime::now()).unwrap_or(i64::MAX),
@@ -60,7 +71,7 @@ pub fn observe(unit: &Path, device: u64, deadline: Instant, cutoff: i64) -> Obse
         Ok(info) => {
             (found.newest, found.digest) = (mtime(&info), sig(unit, &info));
             if info.is_dir() {
-                walk(unit, device, deadline, &mut found);
+                walk(unit, device, deadline, &mut found, home_clean);
             } else {
                 found.newest_file = found.newest.max(nanos(info.ctime(), info.ctime_nsec()));
                 found.tally.add(&info);
@@ -77,13 +88,13 @@ pub fn expected_denial(path: &Path, error: &io::Error) -> bool {
     error.raw_os_error() == Some(libc::EPERM) && path.ends_with("TemporaryItems")
 }
 
-fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
+fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation, home_clean: bool) {
     if Instant::now() >= deadline {
         found.gaps.push(format!("{}: deadline", dir.display()));
         return;
     }
     let Ok(entries) = fs::read_dir(dir).inspect_err(|e| {
-        if !expected_denial(dir, e) {
+        if home_clean || !expected_denial(dir, e) {
             found.gaps.push(format!("{}: {e}", dir.display()));
         }
     }) else {
@@ -113,6 +124,14 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
                 continue;
             }
         };
+        if home_clean
+            && (info.uid() != unsafe { libc::geteuid() }
+                || !(info.is_file() || info.is_dir())
+                || (info.is_dir() && name.starts_with('.'))
+                || protected_home_name(name))
+        {
+            found.protected = true;
+        }
         match name {
             ".git" => {
                 if info.is_dir() {
@@ -130,7 +149,7 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
         found.digest = found.digest.wrapping_add(sig(&path, &info));
         if info.is_dir() {
             found.newest_file = found.newest_file.max(born(&info).unwrap_or(0));
-            walk(&path, device, deadline, found);
+            walk(&path, device, deadline, found, home_clean);
         } else {
             found.newest_file = found.newest_file.max(changed);
             found.tally.add(&info);
@@ -139,6 +158,13 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
     if bare == [true; 3] {
         found.repos.push(dir.to_path_buf());
     }
+}
+
+fn protected_home_name(name: &str) -> bool {
+    matches!(name, ".git" | "MEMORY.md" | "memory")
+        || name.starts_with(".env")
+        || name.contains(".db")
+        || name.contains(".sqlite")
 }
 
 fn git_cap(dir: &Path, args: &[&str], deadline: Instant) -> Option<(bool, String)> {
@@ -287,6 +313,7 @@ pub struct Run {
     pub system_tmp: bool,
     pub owner_uid: Option<u32>,
     pub home_cache_candidates: Option<Vec<crate::home_godot_cache::Candidate>>,
+    pub home_clean: bool,
 }
 
 impl Run {
@@ -304,10 +331,19 @@ impl Run {
             system_tmp: false,
             owner_uid: None,
             home_cache_candidates: None,
+            home_clean: false,
         }
     }
 
     fn validate_home(&self, original: &Path, observed: &Path) -> Result<(), &'static str> {
+        if self.home_clean {
+            let reason = "kept:home-target-identity";
+            validate_explicit_home_target(&self.root, self.device, original).map_err(|_| reason)?;
+            let m = fs::symlink_metadata(observed).map_err(|_| reason)?;
+            return (m.dev() == self.device && m.uid() == uid(self) && m.is_dir())
+                .then_some(())
+                .ok_or(reason);
+        }
         if self.home_cache_candidates.is_none() {
             return Ok(());
         }
@@ -322,11 +358,61 @@ impl Run {
     }
 }
 
+// Authority: operator request for explicit scratch-paper cleanup and AGENTS.md:55-63.
+pub(crate) fn validate_explicit_home_target(
+    home: &Path,
+    device: u64,
+    target: &Path,
+) -> io::Result<()> {
+    let invalid = || io::Error::other("invalid home-clean target");
+    let owner = unsafe { libc::geteuid() };
+    if home.parent().is_none()
+        || !home.is_absolute()
+        || home == target
+        || fs::canonicalize(home)? != home
+        || fs::metadata(home)?.uid() != owner
+    {
+        return Err(invalid());
+    }
+    let mut ancestor = home.to_path_buf();
+    let relative = target.strip_prefix(home).map_err(|_| invalid())?;
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            return Err(invalid());
+        };
+        let name = part.to_str().ok_or_else(invalid)?;
+        if name.chars().any(char::is_control)
+            || name.starts_with('.')
+            || protected_home_name(name)
+            || existing(&ancestor.join(".git"))?.is_some()
+            || ["HEAD", "objects", "refs"]
+                .iter()
+                .all(|n| ancestor.join(n).exists())
+        {
+            return Err(invalid());
+        }
+        ancestor.push(part);
+        let Some(m) = existing(&ancestor)? else {
+            if ancestor == target {
+                break;
+            }
+            return Err(invalid());
+        };
+        if !m.is_dir() || m.dev() != device || m.uid() != owner {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 fn home_restore_parent_matches(run: &Run, original: &Path, identity: Option<(u64, u64)>) -> bool {
-    if run.home_cache_candidates.is_none() {
+    if !run.home_clean && run.home_cache_candidates.is_none() {
         return true;
     }
-    if crate::home_godot_cache::wyrm_root(original, &run.root).is_none() {
+    if run.home_clean && validate_explicit_home_target(&run.root, run.device, original).is_err() {
+        return false;
+    }
+    if !run.home_clean && crate::home_godot_cache::wyrm_root(original, &run.root).is_none() {
         return false;
     }
     let Some(parent) = original.parent() else {
@@ -420,6 +506,9 @@ fn tmp_keep(path: &Path, owner: u32, dev: u64) -> io::Result<bool> {
 /// `runs/<date>/<repo>/<run>` descends to run level. Registered containers
 /// descend to their configured child candidates.
 fn candidates(run: &Run) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    if run.home_clean {
+        return Ok((run.paths.clone(), Vec::new()));
+    }
     if let Some(entries) = &run.home_cache_candidates {
         return Ok((
             entries
@@ -581,6 +670,13 @@ fn repo_root(git_dir: &Path) -> &Path {
 /// The lease verdict for a run directory (`runs/<date>/<repo>/<run>`) recorded
 /// at `original` and currently at `actual`; other paths have no lease.
 fn lease_of(run: &Run, original: &Path, actual: &Path) -> Option<&'static str> {
+    if run.home_clean {
+        return match scratch_lease::overlaps_managed_path(original) {
+            Ok(true) => Some("managed-lease"),
+            Err(_) => Some("deferred:lease-unavailable"),
+            Ok(false) => None,
+        };
+    }
     let rel = original.strip_prefix(&run.root).ok()?;
     let is_run = rel.components().count() == 4 && rel.starts_with("runs");
     let is_tmp = run.system_tmp
@@ -616,6 +712,7 @@ fn protection(
     if let Some(reason) = lease_of(run, path, path) {
         return Ok(Some((reason.into(), true)));
     }
+
     Ok(below)
 }
 
@@ -636,7 +733,10 @@ fn judge(
     let (t, m) = (&obs.tally, obs.newest.max(obs.newest_file)); // age: file mtime
     let stale =
         obs.complete && m < obs.start && [m, t.content][usize::from(t.files[0] > 0)] < run.cutoff;
-    let held = protection(run, holds, &path, stale)?;
+    let held = protection(run, holds, &path, stale)?.or_else(|| {
+        (run.home_clean && (obs.protected || !obs.repos.is_empty()))
+            .then(|| ("home-protected-content".into(), true))
+    });
     if stale && held.is_none() {
         if let Err(reason) = run.validate_home(&path, &path) {
             plan.kept.push((path, reason.into()));
@@ -669,6 +769,7 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
         if run.paths.iter().any(|path| {
             !found.contains(path)
                 || (!run.system_tmp
+                    && !run.home_clean
                     && run.home_cache_candidates.is_none()
                     && (!path.is_dir()
                         || crate::preview::check_path(&run.root, path, run.device).is_some()))
@@ -680,7 +781,12 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
         }
         found.retain(|path| run.paths.contains(path));
     }
-    let (device, cutoff, before_observe) = (run.device, run.cutoff, run.hooks.before_observe);
+    let (device, cutoff, before_observe, home_clean) = (
+        run.device,
+        run.cutoff,
+        run.hooks.before_observe,
+        run.home_clean,
+    );
     let now = Instant::now();
     let remaining = run.deadline.saturating_duration_since(now);
     let observe_deadline = if remaining > Duration::from_secs(10) {
@@ -693,7 +799,7 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
         if let Some(hook) = before_observe {
             hook(path);
         }
-        observe(path, device, observe_deadline, cutoff)
+        observe_mode(path, device, observe_deadline, cutoff, home_clean)
     });
     let observe_timed_out = Instant::now() >= observe_deadline;
     let holds = read_holds(&run.holds)?;
@@ -909,12 +1015,15 @@ fn staged_observation(
     if (info.dev(), info.ino()) != (intent.device, intent.inode) {
         return Ok(Err("identity".into()));
     }
-    let seen = observe(item, run.device, run.deadline, run.cutoff);
+    let seen = observe_mode(item, run.device, run.deadline, run.cutoff, run.home_clean);
     if !seen.complete {
         return Ok(Err(format!(
             "incomplete:{}",
             seen.gaps.first().map_or("", String::as_str)
         )));
+    }
+    if run.home_clean && (seen.protected || !seen.repos.is_empty()) {
+        return Ok(Err("protected-home-content".into()));
     }
     let staged = i64::from(intent.state == "staged"); // a staged file's ctime is its rename
     if expected_digest.is_some_and(|digest| digest != seen.digest) {
@@ -934,6 +1043,7 @@ fn staged_observation(
         let short = reason.split_once(':').map_or(reason, |(_, s)| s);
         return Ok(Err(format!("lease-{short}")));
     }
+
     Ok(Ok(seen))
 }
 
@@ -1057,7 +1167,7 @@ fn stage_unit(
     path: &Path,
     report: &mut Report,
 ) -> io::Result<Option<Staged>> {
-    let seen = observe(path, run.device, run.deadline, run.cutoff);
+    let seen = observe_mode(path, run.device, run.deadline, run.cutoff, run.home_clean);
     let holds = read_holds(&run.holds)?;
     let stale = seen.complete && plan.metadata.get(path) == Some(&seen.digest);
     let prot = protection(run, &holds, path, true)?;
@@ -1102,7 +1212,7 @@ fn stage_unit(
         original,
         device: info.dev(),
         inode: info.ino(),
-        parent_identity: if run.home_cache_candidates.is_some() {
+        parent_identity: if run.home_clean || run.home_cache_candidates.is_some() {
             let parent = path
                 .parent()
                 .ok_or_else(|| io::Error::other("missing cache parent"))?;
@@ -1117,7 +1227,7 @@ fn stage_unit(
     };
     write_intent(&intent_path, &intent)?;
     let item = stage.join("item");
-    let unheld = run.home_cache_candidates.is_none()
+    let unheld = (run.home_cache_candidates.is_none() && !run.home_clean)
         || protection(run, &read_holds(&run.holds)?, path, true)?.is_none();
     let ok = unheld
         && (info.is_dir()
@@ -1159,7 +1269,9 @@ fn stage_unit(
 
 fn safe_stages(run: &Run, create: bool) -> io::Result<Option<PathBuf>> {
     let s = run.system_tmp.then(|| format!("{STAGES}-{}", uid(run)));
-    let dir = run.root.join(if run.home_cache_candidates.is_some() {
+    let dir = run.root.join(if run.home_clean {
+        ".diskm-home-clean-expired"
+    } else if run.home_cache_candidates.is_some() {
         ".diskm-home-godot-expired"
     } else {
         s.as_deref().unwrap_or(STAGES)
@@ -1170,7 +1282,7 @@ fn safe_stages(run: &Run, create: bool) -> io::Result<Option<PathBuf>> {
     let Some(m) = existing(&dir)? else {
         return Ok(None);
     };
-    let bad = (run.system_tmp || run.home_cache_candidates.is_some())
+    let bad = (run.home_clean || run.system_tmp || run.home_cache_candidates.is_some())
         && (m.uid() != uid(run) || m.mode() & 0o077 != 0);
     if m.file_type().is_symlink() || !m.is_dir() || m.dev() != run.device || bad {
         return Err(io::Error::other("unsafe staging root"));
@@ -1197,7 +1309,7 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
         if pid.is_none_or(alive) {
             continue;
         }
-        if !run.clean {
+        if !run.clean && !run.home_clean {
             report.interrupted.push(name.to_owned());
             continue;
         }
@@ -1216,6 +1328,23 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
         let odd = |c: Component| !matches!(c, Component::Normal(_));
         if intent.original.as_os_str().is_empty() || intent.original.components().any(odd) {
             return Err(io::Error::other("unsafe original path"));
+        }
+        if run.home_clean {
+            let original = run.root.join(&intent.original);
+            if !run.paths.contains(&original) {
+                continue;
+            }
+            report.interrupted.push(name.to_owned());
+            if !run.clean {
+                continue;
+            }
+            if !home_restore_parent_matches(run, &original, intent.parent_identity)
+                || existing(&item)?.is_some_and(|m| {
+                    !m.is_dir() || (m.dev(), m.ino()) != (intent.device, intent.inode)
+                })
+            {
+                return Err(io::Error::other("home stage identity changed"));
+            }
         }
         let present = existing(&item)?.is_some();
         if run.home_cache_candidates.is_some() {
@@ -1289,7 +1418,7 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
                 restore(run, s, p, &u.intent, "deadline", &mut report)?;
             }
             Verdict::Pass(repos) => {
-                if run.home_cache_candidates.is_none() {
+                if run.home_cache_candidates.is_none() && !run.home_clean {
                     best_effort_push(&repos, &u.intent.original, run.deadline);
                 }
                 finish(run, s, p, &mut u.intent, &mut report)?;
@@ -1301,6 +1430,16 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
 }
 
 pub fn sweep(run: &Run) -> io::Result<Report> {
+    if run.home_clean {
+        let mut recovery = Report::default();
+        recover(run, &mut recovery)?;
+        if !recovery.interrupted.is_empty() {
+            return Ok(recovery);
+        }
+        if !run.paths.first().is_some_and(|p| p.is_dir()) {
+            return Err(io::Error::other("missing home target"));
+        }
+    }
     let mut report = apply(run, &plan(run)?)?;
     report.timed_out |= Instant::now() >= run.deadline;
     Ok(report)
@@ -1321,6 +1460,7 @@ pub fn run(
     let run = Run {
         clean: options.clean,
         system_tmp: options.system_tmp,
+        home_clean: options.home_clean,
         home_cache_candidates: options
             .home_godot_cache
             .then(|| crate::home_godot_cache::candidates(root))
@@ -1333,7 +1473,7 @@ pub fn run(
     };
     let u = crate::scratch_target::measure_usage;
     let measure = || {
-        if options.home_godot_cache {
+        if options.home_clean || options.home_godot_cache {
             crate::status::read_capacity(root).map(|c| c.used_bytes)
         } else {
             u(root, device)
