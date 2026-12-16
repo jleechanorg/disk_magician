@@ -729,7 +729,7 @@ pub(crate) fn legacy_lease(
     staged: Option<&Path>,
     strict: bool,
 ) -> io::Result<Option<LegacyLease>> {
-    lease_at(Some(bundle), staged.unwrap_or(bundle), strict)
+    lease_at(Some(bundle), staged.unwrap_or(bundle), strict, None)
 }
 
 /// A trashed directory has lost its original pathname. Check every recorded
@@ -738,10 +738,18 @@ pub(crate) fn lease_at(
     original: Option<&Path>,
     actual: &Path,
     strict: bool,
+    moved: Option<(&std::collections::HashSet<u64>, std::time::Instant)>,
 ) -> io::Result<Option<LegacyLease>> {
     let metadata = fs::symlink_metadata(actual)?;
-    if original.is_none() {
+    let expired = || moved.is_some_and(|(_, end)| std::time::Instant::now() >= end);
+    let within_budget = || {
+        (!expired())
+            .then_some(())
+            .ok_or_else(|| io::Error::other("lease scan deadline"))
+    };
+    if let Some((dirs, _)) = moved {
         for entry in fs::read_dir(records(RECORDS_DIR)?)? {
+            within_budget()?;
             let path = entry?.path();
             let name = path.file_name().unwrap_or_default().as_encoded_bytes();
             let hidden = name.starts_with(b".");
@@ -750,7 +758,8 @@ pub(crate) fn lease_at(
             }
             let bytes = crate::job_receipt::read_bounded(&path, 1 << 20)?;
             let lease: BundleLease = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-            if (lease.device, lease.inode) != (metadata.dev(), metadata.ino()) {
+            // Like record_path, rely on the current volume and inode after remount.
+            if !dirs.contains(&lease.inode) {
                 continue;
             }
             let state = owner_process_state(&lease.owner);
@@ -769,19 +778,18 @@ pub(crate) fn lease_at(
     // AGENTS.md:55-57. A stale lease must never mask a live owner of the same checkout.
     let mut inactive = None;
     for entry in entries {
+        within_budget()?;
         let path = entry?.path();
         let name = path.file_name().unwrap_or_default().as_encoded_bytes();
         if path.extension() != Some(OsStr::new("json")) || name.starts_with(b".") {
             continue;
         }
-        let bytes = match crate::job_receipt::read_bounded(&path, 1 << 20) {
-            Ok(bytes) => bytes,
-            Err(error) if strict && error.kind() != io::ErrorKind::NotFound => return Err(error),
-            Err(_) => continue,
+        let parse = |bytes: Vec<u8>| {
+            serde_json::from_slice::<serde_json::Value>(&bytes).map_err(io::Error::other)
         };
-        let record = match serde_json::from_slice::<serde_json::Value>(&bytes) {
-            Ok(record) => record,
-            Err(error) if strict => return Err(io::Error::other(error)),
+        let record = match crate::job_receipt::read_bounded(&path, 1 << 20).and_then(parse) {
+            Ok(value) => value,
+            Err(e) if strict && e.kind() != io::ErrorKind::NotFound => return Err(e),
             Err(_) => continue,
         };
         // Only a record that clearly belongs to another path is skipped; with
@@ -802,7 +810,11 @@ pub(crate) fn lease_at(
                 "legacy lease record has no usable identity",
             ));
         }
-        if ino != Some(metadata.ino()) || dev.is_some_and(|dev| dev != metadata.dev()) {
+        if let Some((dirs, _)) = moved {
+            if !ino.is_some_and(|i| dirs.contains(&i)) {
+                continue;
+            }
+        } else if ino != Some(metadata.ino()) || dev.is_some_and(|dev| dev != metadata.dev()) {
             continue;
         }
         if strict && !record["owners"].is_array() {

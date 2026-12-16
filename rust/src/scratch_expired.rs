@@ -21,6 +21,8 @@ use std::{collections::BTreeMap, fs, process::Command};
 #[derive(Default)]
 pub struct Observation {
     owner: Option<u32>,
+    trash_dirs: std::collections::HashSet<u64>,
+    protected_data: bool,
     pub newest: i64,
     pub newest_file: i64,
     pub start: i64,  // wall clock when the walk began
@@ -63,14 +65,16 @@ fn inspect(
     };
     found.tally.cutoff = cutoff;
     if unit.to_str().is_none() {
-        found
-            .gaps
-            .push(format!("{}: non-UTF-8 name", unit.display()));
+        let path = unit.display();
+        found.gaps.push(format!("{path}: non-UTF-8 name"));
     }
     match fs::symlink_metadata(unit) {
         Ok(info) => {
             (found.newest, found.digest) = (mtime(&info), sig(unit, &info));
             if info.is_dir() {
+                if owner.is_some() {
+                    found.trash_dirs.insert(info.ino());
+                }
                 walk(unit, device, deadline, &mut found);
             } else {
                 found.newest_file = found.newest.max(nanos(info.ctime(), info.ctime_nsec()));
@@ -124,6 +128,12 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
                 continue;
             }
         };
+        if found.owner.is_some() {
+            found.protected_data |= protected_data(name);
+            if info.is_dir() {
+                found.trash_dirs.insert(info.ino());
+            }
+        }
         match name {
             _ if found.owner.is_some_and(|uid| uid != info.uid()) => {
                 g.push(format!("{}: foreign owner", path.display()));
@@ -224,27 +234,26 @@ fn best_effort_push(repos: &[PathBuf], original: &Path, deadline: Instant) {
 /// A run is protected when its recorded owner may still be running,
 /// whatever kind or completion state it records.
 pub fn lease_protects(_kind: &BundleKind, owner: &OwnerProcessState) -> Option<&'static str> {
-    match owner {
-        OwnerProcessState::Live | OwnerProcessState::Unavailable => {
-            Some("kept:live-or-unknown-owner")
-        }
-        _ => None,
-    }
+    use OwnerProcessState::{Live, Unavailable};
+    matches!(owner, Live | Unavailable).then_some("kept:live-or-unknown-owner")
 }
 
 /// The lease verdict for the run recorded at `run` whose directory is now at
 /// `actual` (the same path unless it is staged).
 fn run_lease(root: &Path, run: &Path, actual: &Path) -> Option<&'static str> {
     // Only runs and direct system temporary files have a stable original name.
-    let named = run.starts_with(root.join("runs")) || run.parent() == Some(root);
-    if named {
-        match scratch_lease::lookup_bundle_at(run, root, (run != actual).then_some(actual)) {
-            Ok(f) => return lease_protects(&f.lease.kind, &f.owner_process_state),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return Some("deferred:lease-unavailable"),
-        }
+    if !run.starts_with(root.join("runs")) && run.parent() != Some(root) {
+        return None;
     }
-    match scratch_lease::lease_at(named.then_some(run), actual, true) {
+    match scratch_lease::lookup_bundle_at(run, root, (run != actual).then_some(actual)) {
+        Ok(f) => return lease_protects(&f.lease.kind, &f.owner_process_state),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Some("deferred:lease-unavailable"),
+    }
+    legacy_verdict(scratch_lease::legacy_lease(run, Some(actual), true))
+}
+fn legacy_verdict(result: io::Result<Option<LegacyLease>>) -> Option<&'static str> {
+    match result {
         Ok(None | Some(LegacyLease::Build { owner_live: false })) => None,
         Ok(Some(_)) => Some("kept:live-or-unknown-owner"),
         Err(_) => Some("deferred:lease-unavailable"),
@@ -324,7 +333,7 @@ impl Run {
 
 fn home_restore_parent_matches(run: &Run, original: &Path, identity: Option<(u64, u64)>) -> bool {
     let trash = in_trash(run, original);
-    if run.home_cache_candidates.is_none() && !trash {
+    if !trash && run.home_cache_candidates.is_none() {
         return true;
     }
     if !trash && crate::home_godot_cache::wyrm_root(original, &run.root).is_none() {
@@ -333,12 +342,11 @@ fn home_restore_parent_matches(run: &Run, original: &Path, identity: Option<(u64
     let Some(parent) = original.parent() else {
         return false;
     };
-    let Some(meta) = fs::symlink_metadata(parent).ok() else {
+    let Ok(meta) = fs::symlink_metadata(parent) else {
         return false;
     };
     let current = (meta.dev(), meta.ino());
     meta.is_dir()
-        && !meta.file_type().is_symlink()
         && meta.uid() == uid(run)
         && meta.dev() == run.device
         && fs::canonicalize(parent).ok().as_deref() == Some(parent)
@@ -436,22 +444,19 @@ fn trash_owner(run: &Run, path: &Path) -> Option<u32> {
 fn trash_items(run: &Run, found: &mut Vec<PathBuf>, gaps: &mut Vec<PathBuf>) {
     for dir in trash_dirs(run) {
         let parent = dir.parent().unwrap();
+        let shared = parent.ends_with(".Trashes");
         // A non-searchable shared macOS metadata directory is outside our namespace.
-        if parent.ends_with(".Trashes")
-            && fs::symlink_metadata(parent).is_ok_and(|m| m.mode() & 0o111 == 0)
-        {
+        if shared && fs::symlink_metadata(parent).is_ok_and(|m| m.mode() & 0o111 == 0) {
             continue;
         }
         let owned =
             |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && m.uid() == uid(run));
         match crate::preview::check_path(&run.root, &dir, run.device) {
             Some("deferred:metadata") => gaps.push(dir),
-            None if owned(&dir) && (parent.ends_with(".Trashes") || owned(parent)) => {
-                match sorted_children(&dir) {
-                    Ok(items) => found.extend(items),
-                    Err(_) => gaps.push(dir),
-                }
-            }
+            None if owned(&dir) && (shared || owned(parent)) => match sorted_children(&dir) {
+                Ok(items) => found.extend(items),
+                Err(_) => gaps.push(dir),
+            },
             _ => {}
         }
     }
@@ -460,12 +465,10 @@ fn trash_items(run: &Run, found: &mut Vec<PathBuf>, gaps: &mut Vec<PathBuf>) {
 fn candidates(run: &Run) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let (mut found, mut gaps) = (Vec::new(), Vec::new());
     if let Some(entries) = &run.home_cache_candidates {
-        found.extend(
-            entries
-                .iter()
-                .filter(|c| crate::home_godot_cache::present(c, &run.root))
-                .map(|c| c.path.clone()),
-        );
+        let current = entries
+            .iter()
+            .filter(|c| crate::home_godot_cache::present(c, &run.root));
+        found.extend(current.map(|c| c.path.clone()));
     } else if run.system_tmp {
         for p in sorted_children(&run.root)? {
             if tmp_keep(&p, uid(run), run.device)? {
@@ -507,22 +510,20 @@ fn candidates(run: &Run) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     Ok((found, gaps))
 }
 
+fn valid_relative(path: &Path) -> bool {
+    !path.as_os_str().is_empty() && path.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
 fn candidate_containers(home: &Path, root: &Path) -> io::Result<Vec<PathBuf>> {
     let config = crate::volume_config::configuration(home)?;
-    let mut containers: Vec<PathBuf> = DEFAULT_CANDIDATE_CONTAINERS
-        .iter()
-        .map(|path| root.join(path))
-        .collect();
+    let defaults = DEFAULT_CANDIDATE_CONTAINERS.iter();
+    let mut containers: Vec<_> = defaults.map(|p| root.join(p)).collect();
     let Some(entries) = config.get("scratch_expired_candidate_containers") else {
         return Ok(containers);
     };
     let extra: Vec<PathBuf> = serde_json::from_value(entries.clone()).map_err(io::Error::other)?;
     for path in extra {
-        if path.as_os_str().is_empty()
-            || path
-                .components()
-                .any(|c| !matches!(c, Component::Normal(_)))
-        {
+        if !valid_relative(&path) {
             return Err(io::Error::other("unsafe Scratch candidate container path"));
         }
         containers.push(root.join(path));
@@ -539,9 +540,22 @@ fn candidate_containers(home: &Path, root: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 /// Recheck leases and Trash entry identity at discovery and after staging.
-fn lease_of(run: &Run, original: &Path, actual: &Path) -> Option<&'static str> {
+fn protected_data(name: &str) -> bool {
+    name.eq_ignore_ascii_case("memory") || crate::session_prune::protected_data(name)
+}
+fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Option<&'static str> {
     let rel = original.strip_prefix(&run.root).ok()?;
     if in_trash(run, original) {
+        if seen.protected_data || protected_data(original.file_name()?.to_str()?) {
+            return Some("protected-data");
+        }
+        if !seen.trash_dirs.is_empty() {
+            let moved = Some((&seen.trash_dirs, run.deadline));
+            if let Some(reason) = legacy_verdict(scratch_lease::lease_at(None, actual, true, moved))
+            {
+                return Some(reason);
+            }
+        }
         let parent = original.parent()?;
         if crate::preview::check_path(&run.root, parent, run.device).is_some()
             || !fs::symlink_metadata(actual).is_ok_and(|m| {
@@ -576,10 +590,8 @@ fn lease_of(run: &Run, original: &Path, actual: &Path) -> Option<&'static str> {
     }
     let is_run =
         in_trash(run, original) || (rel.components().count() == 4 && rel.starts_with("runs"));
-    let is_tmp = run.system_tmp
-        && rel
-            .to_str()
-            .is_some_and(|n| !n.contains('/') && n.starts_with("diskm-temp-"));
+    let name = rel.to_str().unwrap_or_default();
+    let is_tmp = run.system_tmp && !name.contains('/') && name.starts_with("diskm-temp-");
     let Ok(info) = fs::symlink_metadata(actual) else {
         return (is_run || is_tmp).then_some("deferred:lease-unavailable");
     };
@@ -596,14 +608,15 @@ fn protection(
     holds: &[PathBuf],
     path: &Path,
     full: bool,
-) -> io::Result<Option<(String, bool)>> {
+    seen: &Observation,
+) -> Option<(String, bool)> {
     if holds.iter().any(|held| path.starts_with(held)) {
-        return Ok(Some(("pr-evidence".into(), true)));
+        return Some(("pr-evidence".into(), true));
     }
-    if let Some(reason) = lease_of(run, path, path) {
-        return Ok(Some((reason.into(), true)));
-    }
-    Ok((full && holds.iter().any(|h| h.starts_with(path))).then(|| ("pr-evidence".into(), false)))
+    let nested = full && holds.iter().any(|h| h.starts_with(path));
+    lease_of(run, path, path, seen)
+        .map(|r| (r.into(), true))
+        .or_else(|| nested.then(|| ("pr-evidence".into(), false)))
 }
 
 /// Judge one candidate whole: removed when stale, complete and free of
@@ -623,7 +636,7 @@ fn judge(
     let (t, m) = (&obs.tally, obs.newest.max(obs.newest_file)); // age: file mtime
     let stale =
         obs.complete && m < obs.start && [m, t.content][usize::from(t.files[0] > 0)] < run.cutoff;
-    let held = protection(run, holds, &path, stale)?;
+    let held = protection(run, holds, &path, stale, &obs);
     if stale && held.is_none() {
         if let Err(reason) = run.validate_home(&path, &path) {
             plan.kept.push((path, reason.into()));
@@ -631,6 +644,7 @@ fn judge(
         }
     }
     let reason = match held {
+        _ if !obs.complete && in_trash(run, &path) => "deferred:incomplete".into(),
         Some((reason, true)) => format!("kept:protected-subtree:{reason}"),
         Some((reason, false)) => format!("kept:protected-descendant:{reason}"),
         None if !obs.complete => "deferred:incomplete".into(),
@@ -774,19 +788,12 @@ impl Report {
         let t = |p: &Path| p.to_string_lossy().into_owned();
         let rem: Vec<_> = self.removed.iter().map(|(p, b)| json!([t(p), b])).collect();
         let wr: Vec<_> = self.would_remove.iter().map(|p| json!(t(p))).collect();
-        let def: Vec<_> = self
-            .deferred
-            .iter()
-            .map(|(p, w)| json!([t(p), w]))
-            .collect();
+        let reasons = self.deferred.iter();
+        let def = reasons.clone().map(|(p, w)| json!([t(p), w])).collect();
         let int: Vec<_> = self.interrupted.iter().map(|r| json!(r)).collect();
         // Count every observed unit once, including apply-time holds beyond LIST_CAP.
         let mut units = self.units.clone();
-        let deferred: BTreeMap<_, _> = self
-            .deferred
-            .iter()
-            .map(|(p, r)| (p.to_string_lossy(), r))
-            .collect();
+        let deferred: BTreeMap<_, _> = reasons.map(|(p, r)| (t(p), r)).collect();
         let mut blocked = BTreeMap::<String, u64>::new();
         for unit in &mut units {
             if let Some(reason) = deferred.get(unit["path"].as_str().unwrap_or_default()) {
@@ -826,12 +833,8 @@ impl Report {
 
 fn incomplete_reason(r: &str) -> bool {
     let a = ["incomplete", "probe-error:", "check-error:"];
-    let b = [
-        "lease-unavailable",
-        "restore-blocked",
-        "restore-parent-identity",
-    ];
-    a.iter().chain(&b).any(|s| r.contains(s))
+    let b = ["lease-unavailable", "restore-blocked"];
+    r.contains("restore-parent-identity") || a.iter().chain(&b).any(|s| r.contains(s))
 }
 
 fn write_intent(path: &Path, intent: &Intent) -> io::Result<()> {
@@ -852,19 +855,14 @@ fn allocated(path: &Path) -> u64 {
     let Ok(info) = fs::symlink_metadata(path) else {
         return 0;
     };
-    let kids = if info.is_dir() {
-        sorted_children(path).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    info.blocks() * 512 + kids.iter().map(|c| allocated(c)).sum::<u64>()
+    let kids = info
+        .is_dir()
+        .then(|| sorted_children(path).unwrap_or_default());
+    info.blocks() * 512 + kids.iter().flatten().map(|c| allocated(c)).sum::<u64>()
 }
 
 fn make_writable(path: &Path) -> io::Result<()> {
-    let Some(info) = existing(path)? else {
-        return Ok(());
-    };
-    if info.is_dir() {
+    if existing(path)?.is_some_and(|info| info.is_dir()) {
         if_present(fs::set_permissions(path, fs::Permissions::from_mode(0o700)))?;
         for child in if_present(sorted_children(path))? {
             make_writable(&child)?;
@@ -937,13 +935,11 @@ fn staged_observation(
         return Ok(Err("fresh-content".into()));
     }
     let holds = read_holds(&run.holds)?;
-    if holds
-        .iter()
-        .any(|h| original.starts_with(h) || h.starts_with(original))
-    {
+    let touches = |h: &PathBuf| original.starts_with(h) || h.starts_with(original);
+    if holds.iter().any(touches) {
         return Ok(Err("hold".into()));
     }
-    if let Some(reason) = lease_of(run, original, item) {
+    if let Some(reason) = lease_of(run, original, item, &seen) {
         let short = reason.split_once(':').map_or(reason, |(_, s)| s);
         return Ok(Err(format!("lease-{short}")));
     }
@@ -1078,7 +1074,7 @@ fn stage_unit(
     let seen = inspect(path, run.device, run.deadline, run.cutoff, owner);
     let holds = read_holds(&run.holds)?;
     let stale = seen.complete && plan.metadata.get(path) == Some(&seen.digest);
-    let prot = protection(run, &holds, path, true)?;
+    let prot = protection(run, &holds, path, true, &seen);
     let gone = || existing(path).map(|found| found.is_none());
     if let Some(why) = match prot.as_ref().map(|(r, _)| r.as_str()) {
         Some(_) if gone()? => Some("deferred:vanished".into()),
@@ -1134,7 +1130,7 @@ fn stage_unit(
         row: String::new(),
     };
     let unheld = (run.home_cache_candidates.is_none() && !in_trash(run, path))
-        || protection(run, &read_holds(&run.holds)?, path, true)?.is_none();
+        || protection(run, &read_holds(&run.holds)?, path, true, &seen).is_none();
     // Check for concurrent payload restores before publishing our own intent.
     write_intent(&intent_path, &intent)?;
     let item = stage.join("item");
@@ -1231,8 +1227,7 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
             continue;
         };
         let mut intent: Intent = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-        let odd = |c: Component| !matches!(c, Component::Normal(_));
-        if intent.original.as_os_str().is_empty() || intent.original.components().any(odd) {
+        if !valid_relative(&intent.original) {
             return Err(io::Error::other("unsafe original path"));
         }
         let present = existing(&item)?.is_some();

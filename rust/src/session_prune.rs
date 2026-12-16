@@ -93,11 +93,14 @@ fn bad(m: &str) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, m)
 }
 
+pub(crate) fn protected_data(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low == "memory.md" || low.contains(".sqlite") || low.contains(".db")
+}
+
 fn protected(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
-    low == "memory.md"
-        || low.contains(".sqlite")
-        || low.contains(".db")
+    protected_data(&low)
         || low.starts_with(".diskm-prune.")
         || matches!(
             low.as_str(),
