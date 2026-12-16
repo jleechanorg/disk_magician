@@ -134,7 +134,7 @@ Use `diskm home-clean --path "$HOME/finished-run"` to preview an operator-select
 
 The path must be absolute, non-hidden, owned by the caller, and on the home device. Keep repositories, links, hidden directories, foreign files, protected names, fresh content, leased targets, evidence holds, and open files. This command cannot determine whether ordinary files are valuable. Select only known disposable output. For managed runs use the Scratch cleaner instead.
 
-Inspect the deletion log and `receipts/home_clean/` after applying. Capacity deltas include unrelated writes on the home filesystem. If interrupted during a rename, inspect the intent and item in `$HOME/.diskm-home-clean-expired` before retrying. A later call does not recover or delete another staged item.
+Inspect the deletion log and `receipts/home_clean/` after applying. Capacity deltas include unrelated writes on the home filesystem. After interruption, preview and reapply the same path to recover its staged item or replay its audit entry. Recovery runs separately from fresh deletion and skips unrelated stages. Overlapping lease records are kept even after producer exit.
 
 ## Mac home Godot import caches
 

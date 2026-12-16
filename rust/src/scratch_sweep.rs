@@ -146,17 +146,13 @@ fn sweep(
             .ok_or_else(|| io::Error::other("HOME is unset"))?;
         if options.home_clean {
             let [path] = options.paths.as_slice() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "one path required",
-                ));
+                return Err(io::Error::other("one path required"));
             };
             let device = fs::symlink_metadata(&home)?.dev();
             crate::scratch_expired::validate_explicit_home_target(&home, device, path)?;
             if !options.expired
                 || options.system_tmp
                 || options.home_godot_cache
-                || !path.is_dir()
                 || scratch_target::deletion_log_path()?.starts_with(path)
                 || state.starts_with(path)
             {

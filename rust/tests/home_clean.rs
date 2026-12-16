@@ -180,9 +180,85 @@ fn refuses_unsafe_staging_and_invalid_lease_data() {
     assert!(!f.run(&[&p], &["--clean"]).status.success());
     assert!(p.exists());
     assert_eq!(fs::read_dir(f.0.join("outside")).unwrap().count(), 0);
+    fs::remove_file(f.home().join(".diskm-home-clean-expired")).unwrap();
     let leases = f.0.join("state/worktree_leases");
     fs::create_dir_all(&leases).unwrap();
     fs::write(leases.join("broken.json"), "invalid").unwrap();
-    let result = report(f.run(&[&p], &[]));
+    let o = f.run(&[&p], &[]);
+    assert!(!o.status.success());
+    let result: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(result["report"]["would_remove"], serde_json::json!([]));
+}
+
+#[test]
+fn rejects_bare_ancestors_and_lease_overlap() {
+    let f = Fixture::new();
+    let p = f.stale("repo.git/objects");
+    for n in ["refs", "HEAD"] {
+        fs::create_dir(p.parent().unwrap().join(n)).unwrap();
+    }
+    assert!(!f.run(&[&p], &["--clean"]).status.success());
+    for (dir, key) in [("scratch-runs", "filepath"), ("worktree_leases", "path")] {
+        let d = f.0.join("state").join(dir);
+        fs::create_dir_all(&d).unwrap();
+        let p = f.stale(&format!("{dir}/parent/paper"));
+        for lease in [p.parent().unwrap().to_owned(), p.join("child"), p.clone()] {
+            fs::write(
+                d.join("active.json"),
+                serde_json::to_vec(
+                    &serde_json::json!({(key):lease,"owner":{"pid":std::process::id()}}),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let r = report(f.run(&[&p], &["--clean"]));
+            assert!(p.exists());
+            assert_eq!(
+                r["report"]["kept"]["kept:protected-subtree:managed-lease"],
+                1
+            );
+        }
+    }
+}
+#[test]
+fn replays_only_the_named_interrupted_operation() {
+    use std::os::unix::fs::MetadataExt;
+    let f = Fixture::new();
+    let home = f.home();
+    let meta = fs::metadata(&home).unwrap();
+    let stages = home.join(".diskm-home-clean-expired");
+    for (i, state) in ["staged", "deleting"].iter().enumerate() {
+        let name = format!("2147483647-{i}");
+        let stage = stages.join(&name);
+        fs::create_dir_all(&stage).unwrap();
+        let p = f.stale(state);
+        let inode = fs::metadata(&p).unwrap().ino();
+        if i == 0 {
+            fs::rename(&p, stage.join("item")).unwrap();
+        } else {
+            fs::remove_dir_all(&p).unwrap();
+        }
+        let intent = serde_json::json!({"original":state,"state":state,"device":meta.dev(),"inode":inode,"parent_identity":[meta.dev(),meta.ino()],"newest":0,"bytes":4096,"row":format!("time\tdiskm-expired\tremove\t4\t{}\t{name}\n",p.display())});
+        fs::write(
+            stages.join(format!("{name}.intent")),
+            serde_json::to_vec(&intent).unwrap(),
+        )
+        .unwrap();
+    }
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&stages, fs::Permissions::from_mode(0o700)).unwrap();
+    let p = home.join("staged");
+    let preview = report(f.run(&[&p], &[]));
+    assert_eq!(
+        preview["report"]["interrupted"].as_array().unwrap().len(),
+        1
+    );
+    assert!(!p.exists());
+    f.run(&[&p], &["--clean"]);
+    assert!(p.join("finished.log").exists());
+    assert!(stages.join("2147483647-1.intent").exists());
+    report(f.run(&[&home.join("deleting")], &["--clean"]));
+    assert!(fs::read_to_string(f.0.join("deletions.log"))
+        .unwrap()
+        .contains("2147483647-1"));
 }

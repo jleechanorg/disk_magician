@@ -720,6 +720,34 @@ pub(crate) enum LegacyLease {
     OtherKind,
 }
 
+// AGENTS.md:55-63. Home cleanup must never subsume a managed lease or carve out a child.
+pub(crate) fn overlaps_managed_path(target: &Path) -> io::Result<bool> {
+    let state = crate::job_receipt::state_dir(None)?;
+    for (dir, key) in [(RECORDS_DIR, "filepath"), ("worktree_leases", "path")] {
+        let entries = match fs::read_dir(state.join(dir)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            other => other?,
+        };
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension() != Some(OsStr::new("json")) {
+                continue;
+            }
+            let bytes = crate::job_receipt::read_bounded(&path, 1 << 20)?;
+            let r: serde_json::Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            let p = Path::new(
+                r[key]
+                    .as_str()
+                    .ok_or_else(|| io::Error::other("unknown lease path"))?,
+            );
+            if !p.is_absolute() || p.starts_with(target) || target.starts_with(p) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Reads `worktree_leases/*.json`, written by the retired Python allocator.
 /// A record counts only when both its path and its recorded directory identity
 /// match the run, so a replaced directory never inherits an old lease. Any

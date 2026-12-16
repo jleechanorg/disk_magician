@@ -364,12 +364,7 @@ pub(crate) fn validate_explicit_home_target(
     device: u64,
     target: &Path,
 ) -> io::Result<()> {
-    let invalid = || {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "home-clean requires one real non-hidden directory under the current home",
-        )
-    };
+    let invalid = || io::Error::other("invalid home-clean target");
     let owner = unsafe { libc::geteuid() };
     if home.parent().is_none()
         || !home.is_absolute()
@@ -380,11 +375,8 @@ pub(crate) fn validate_explicit_home_target(
         return Err(invalid());
     }
     let mut ancestor = home.to_path_buf();
-    for component in target
-        .strip_prefix(home)
-        .map_err(|_| invalid())?
-        .components()
-    {
+    let relative = target.strip_prefix(home).map_err(|_| invalid())?;
+    for component in relative.components() {
         let Component::Normal(part) = component else {
             return Err(invalid());
         };
@@ -393,6 +385,9 @@ pub(crate) fn validate_explicit_home_target(
             || name.starts_with('.')
             || protected_home_name(name)
             || existing(&ancestor.join(".git"))?.is_some()
+            || ["HEAD", "objects", "refs"]
+                .iter()
+                .all(|n| ancestor.join(n).exists())
         {
             return Err(invalid());
         }
@@ -676,10 +671,10 @@ fn repo_root(git_dir: &Path) -> &Path {
 /// at `original` and currently at `actual`; other paths have no lease.
 fn lease_of(run: &Run, original: &Path, actual: &Path) -> Option<&'static str> {
     if run.home_clean {
-        return match scratch_lease::legacy_lease(original, Some(actual), true) {
-            Ok(Some(_)) => Some("live-or-unknown-lease"),
+        return match scratch_lease::overlaps_managed_path(original) {
+            Ok(true) => Some("managed-lease"),
             Err(_) => Some("deferred:lease-unavailable"),
-            Ok(None) => None,
+            Ok(false) => None,
         };
     }
     let rel = original.strip_prefix(&run.root).ok()?;
@@ -1314,7 +1309,7 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
         if pid.is_none_or(alive) {
             continue;
         }
-        if !run.clean {
+        if !run.clean && !run.home_clean {
             report.interrupted.push(name.to_owned());
             continue;
         }
@@ -1333,6 +1328,23 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
         let odd = |c: Component| !matches!(c, Component::Normal(_));
         if intent.original.as_os_str().is_empty() || intent.original.components().any(odd) {
             return Err(io::Error::other("unsafe original path"));
+        }
+        if run.home_clean {
+            let original = run.root.join(&intent.original);
+            if !run.paths.contains(&original) {
+                continue;
+            }
+            report.interrupted.push(name.to_owned());
+            if !run.clean {
+                continue;
+            }
+            if !home_restore_parent_matches(run, &original, intent.parent_identity)
+                || existing(&item)?.is_some_and(|m| {
+                    !m.is_dir() || (m.dev(), m.ino()) != (intent.device, intent.inode)
+                })
+            {
+                return Err(io::Error::other("home stage identity changed"));
+            }
         }
         let present = existing(&item)?.is_some();
         if run.home_cache_candidates.is_some() {
@@ -1382,7 +1394,7 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
             *report.kept.entry(reason.clone()).or_default() += 1;
         }
     }
-    if !run.home_clean && (run.paths.is_empty() || run.home_cache_candidates.is_some()) {
+    if run.paths.is_empty() || run.home_cache_candidates.is_some() {
         recover(run, &mut report)?;
     }
     if !run.clean {
@@ -1418,6 +1430,16 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
 }
 
 pub fn sweep(run: &Run) -> io::Result<Report> {
+    if run.home_clean {
+        let mut recovery = Report::default();
+        recover(run, &mut recovery)?;
+        if !recovery.interrupted.is_empty() {
+            return Ok(recovery);
+        }
+        if !run.paths.first().is_some_and(|p| p.is_dir()) {
+            return Err(io::Error::other("missing home target"));
+        }
+    }
     let mut report = apply(run, &plan(run)?)?;
     report.timed_out |= Instant::now() >= run.deadline;
     Ok(report)
