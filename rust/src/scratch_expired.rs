@@ -369,6 +369,8 @@ pub struct Plan {
     pub timed_out: bool,
     pub units: Vec<Value>,
     pub unreadable_sources: Vec<String>,
+    /// Linux only: exact held paths -> live holder PIDs observed for deferred:open-file.
+    pub holder_pids: BTreeMap<PathBuf, Vec<u32>>,
 }
 
 fn read_holds(path: &Path) -> io::Result<Vec<PathBuf>> {
@@ -689,7 +691,19 @@ fn judge(
         None if !obs.complete => "deferred:incomplete".into(),
         None if !stale => "kept:fresh".into(),
         None => match (!run.clean).then(|| probe_open(run, &[&path])) {
-            Some(Ok(true)) => "deferred:open-file".into(),
+            Some(Ok(true)) => {
+                #[cfg(target_os = "linux")]
+                if let Ok(mut pids) = crate::scratch_file_transaction::open_pids_in_proc_until(
+                    Path::new("/proc"),
+                    &path,
+                    Some(run.deadline),
+                ) {
+                    pids.sort_unstable();
+                    pids.dedup();
+                    plan.holder_pids.insert(path.clone(), pids);
+                }
+                "deferred:open-file".into()
+            }
             Some(Err(error)) => format!("deferred:probe-error:{error}"),
             _ => {
                 plan.metadata.insert(path.clone(), obs.digest);
@@ -806,6 +820,8 @@ pub struct Report {
     pub timed_out: bool,
     pub units: Vec<Value>,
     pub unreadable_sources: Vec<String>,
+    /// Linux only: exact held paths -> verified live holder PIDs (deferred:open-file).
+    pub holder_pids: BTreeMap<PathBuf, Vec<u32>>,
 }
 
 const LIST_CAP: usize = 500;
@@ -859,6 +875,7 @@ impl Report {
             "units": cap("units", units), "kept": self.kept, "timed_out": self.timed_out,
             "blocked_bytes_by_reason": blocked, "blocked_gib_by_reason": gib,
             "recorder_probe":probe, "suspected_orphan_recorders": cap("suspected_orphan_recorders", recorders),
+            "holder_pids": self.holder_pids.iter().map(|(p, pids)| (t(p), json!(pids))).collect::<serde_json::Map<_, _>>(),
             "totals": totals, "truncated": truncated,
             "unreadable_sources": self.unreadable_sources})
     }
@@ -1275,6 +1292,7 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
         timed_out: plan.timed_out,
         units: plan.units.clone(),
         unreadable_sources: plan.unreadable_sources.clone(),
+        holder_pids: plan.holder_pids.clone(),
         ..Report::default()
     };
     for (path, reason) in &plan.kept {
