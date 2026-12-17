@@ -432,7 +432,27 @@ fn mirror_holder_identity() {
         ])
         .spawn()
         .unwrap();
-    std::thread::sleep(Duration::from_millis(300));
+    let ready = |path: &Path, pid: u32| -> bool {
+        diskm_shadow::scratch_expired::open_paths(path).unwrap_or(false)
+            && open_pids_in_proc(std::path::Path::new("/proc"), path)
+                .map(|pids| pids.contains(&pid))
+                .unwrap_or(false)
+    };
+    let ready_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < ready_deadline {
+        if ready(&held_a, cwd_child.id()) && ready(&held_ab, fd_child.id()) {
+            break;
+        }
+        assert!(
+            cwd_child.try_wait().unwrap().is_none() && fd_child.try_wait().unwrap().is_none(),
+            "holder child exited before setup"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        ready(&held_a, cwd_child.id()) && ready(&held_ab, fd_child.id()),
+        "holder children not ready before deadline"
+    );
 
     let cutoff = SystemTime::now()
         .duration_since(UNIX_EPOCH)
