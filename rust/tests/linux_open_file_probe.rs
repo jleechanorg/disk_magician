@@ -401,3 +401,80 @@ fn real_linux_expired_sweep_parity_with_controls_and_terminal_receipt() {
         doc["id"]
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mirror_holder_identity() {
+    use diskm_shadow::scratch_expired::{plan, Run};
+    use std::process::Command;
+
+    let fx = TempTree::new("holder-identity");
+    let root = fs::canonicalize(&fx.root).unwrap();
+    let held_a = root.join("held-a");
+    let held_ab = root.join("held-ab");
+    let idle = root.join("idle");
+    for d in [&held_a, &held_ab, &idle] {
+        fs::create_dir_all(d).unwrap();
+        fs::write(d.join("f.txt"), b"fixture").unwrap();
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut cwd_child = Command::new("sh")
+        .args(["-c", &format!("cd '{}' && sleep 60", held_a.display())])
+        .spawn()
+        .unwrap();
+    let mut fd_child = Command::new("sh")
+        .args([
+            "-c",
+            &format!("exec 3< '{}'; sleep 60", held_ab.join("f.txt").display()),
+        ])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+
+    let cutoff = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64
+        + Duration::from_secs(60).as_nanos() as i64;
+    let dev = fs::symlink_metadata(&root).unwrap().dev();
+    let mut run = Run::new(&root, dev, cutoff);
+    run.deadline = deadline;
+    let planned = plan(&run).unwrap();
+    let report = diskm_shadow::scratch_expired::apply(&run, &planned).unwrap();
+    let json = report.summary();
+    let holders = json
+        .get("holder_pids")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let expect_a = serde_json::json!([cwd_child.id()]);
+    let got_a = holders
+        .get(held_a.to_string_lossy().as_ref())
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    assert_eq!(got_a, expect_a, "HOLDER_MISSING");
+    let expect_ab = serde_json::json!([fd_child.id()]);
+    let got_ab = holders
+        .get(held_ab.to_string_lossy().as_ref())
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    assert_eq!(got_ab, expect_ab, "HOLDER_MISSING");
+    assert!(
+        holders.get(idle.to_string_lossy().as_ref()).is_none(),
+        "idle must not appear in holder_pids"
+    );
+
+    let _ = cwd_child.kill();
+    let _ = cwd_child.wait();
+    let _ = fd_child.kill();
+    let _ = fd_child.wait();
+    let mut run2 = Run::new(&root, dev, cutoff);
+    run2.deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let report2 = diskm_shadow::scratch_expired::sweep(&run2).unwrap();
+    let json2 = report2.summary();
+    let holders2 = json2
+        .get("holder_pids")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    assert_eq!(holders2, serde_json::json!({}), "HOLDER_MISSING");
+    assert!(held_a.join("f.txt").exists() && held_ab.join("f.txt").exists());
+}
