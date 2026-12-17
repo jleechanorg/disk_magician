@@ -447,3 +447,87 @@ fn multilevel_parallel_frontier_completes_nested_tree_accurately() {
     assert!(measured_kb >= 7 * 1024, "measured_kb={measured_kb}");
     assert!(history::qualifying_sample(&ledger, "c1", 7).is_some());
 }
+
+#[test]
+fn orphan_git_temp_packs_are_reported_as_read_only_allocated_bytes() {
+    let tmp = TempDir::new("tmp-pack");
+    let repo = tmp.0.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("README.md"), "base\n").unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["add", "README.md"]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+
+    let pack = repo.join(".git/objects/pack");
+    fs::create_dir_all(&pack).unwrap();
+    let temps = [
+        ("tmp_pack_AbC123", 2),
+        ("tmp_idx_DeF456", 2),
+        ("tmp_rev_GhI789", 2),
+    ];
+    for (name, mib) in temps {
+        write_mb_file(&pack.join(name), mib);
+    }
+    let regular = [
+        ("pack-0123456789abcdef.pack", 2),
+        ("pack-0123456789abcdef.idx", 2),
+    ];
+    for (name, mib) in regular {
+        write_mb_file(&pack.join(name), mib);
+    }
+
+    let (ledger, complete) = frontier::run(&frontier::Options {
+        root: Some(repo.clone()),
+        min_mb: 1,
+        deadline: Duration::from_secs(30),
+        output: None,
+        state_dir: None,
+    })
+    .unwrap();
+    assert!(complete);
+    assert_eq!(ledger["mode"], "complete");
+
+    let reported = ledger["orphan_git_temp_packs"]
+        .as_array()
+        .expect("frontier ledger must report orphan_git_temp_packs");
+    assert_eq!(reported.len(), temps.len(), "ledger={ledger}");
+    let mut reported_paths = Vec::new();
+    for entry in reported {
+        let path = PathBuf::from(entry["path"].as_str().unwrap());
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(
+            temps.iter().any(|(expected, _)| *expected == name),
+            "unexpected orphan temp pack {name}"
+        );
+        assert_eq!(entry["read_only"], true, "entry={entry}");
+        let allocated = fs::metadata(&path).unwrap().blocks() * 512;
+        assert_eq!(entry["allocated_bytes"], allocated, "entry={entry}");
+        assert_eq!(entry["apparent_bytes"], 2 * 1024 * 1024, "entry={entry}");
+        reported_paths.push(name);
+    }
+    reported_paths.sort();
+    let mut expected: Vec<String> = temps.iter().map(|(n, _)| (*n).to_owned()).collect();
+    expected.sort();
+    assert_eq!(reported_paths, expected);
+    for (name, _) in regular {
+        assert!(
+            !reported_paths.iter().any(|p| p == name),
+            "normal pack file {name} must not be classified as an orphan temp pack"
+        );
+    }
+
+    let temp_bytes: u64 = reported
+        .iter()
+        .map(|e| e["allocated_bytes"].as_u64().unwrap())
+        .sum();
+    assert_eq!(
+        ledger["orphan_git_temp_pack_bytes"], temp_bytes,
+        "temp pack bytes must be summarized"
+    );
+    let measured_kb = ledger["measured_total_kb"].as_u64().unwrap();
+    assert!(
+        measured_kb >= 10 * 1024,
+        "temp pack allocated bytes must stay in measured total: {measured_kb}"
+    );
+    assert!(history::qualifying_sample(&ledger, "c1", 7).is_some());
+}
