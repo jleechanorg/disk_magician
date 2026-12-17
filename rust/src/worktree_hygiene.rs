@@ -6,7 +6,7 @@ use crate::job_receipt::{self, Completion};
 use crate::scratch_file_transaction::run_capture;
 use crate::scratch_lease::{legacy_lease, live_cwd_in, LegacyLease};
 use crate::scratch_target::{deletion_log_path, flush_audit};
-use crate::time_windows::{self, CONTENT_FLOOR_HOURS};
+use crate::time_windows::{self, WORKTREE_ARCHIVE_MIN_HOURS};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -76,7 +76,7 @@ fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
                 if floor.is_some_and(|(previous, _)| previous != hours) {
                     return Err(bad("mixed age units"));
                 }
-                let min = if hours { CONTENT_FLOOR_HOURS } else { 1 };
+                let min = if hours { WORKTREE_ARCHIVE_MIN_HOURS } else { 1 };
                 let age = val(&mut it, s)?
                     .parse::<u32>()
                     .ok()
