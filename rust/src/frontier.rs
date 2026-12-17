@@ -26,7 +26,16 @@ pub struct Options {
 type Hl = Mutex<HashSet<(u64, u64)>>;
 type Gap = (String, ScanGapKind, String);
 type Rows = Vec<Value>;
-type Acc = (Rows, Rows, Rows, Vec<Gap>, u64, u64, BTreeSet<String>);
+type Acc = (
+    Rows,
+    Rows,
+    Rows,
+    Vec<Gap>,
+    u64,
+    u64,
+    BTreeSet<String>,
+    Vec<Value>,
+);
 
 fn pstr(p: &Path) -> String {
     scan::path_parts_for_report(p).0
@@ -40,6 +49,23 @@ fn pgap(acc: &mut Acc, p: &Path, k: ScanGapKind, m: &str) {
 fn leaf(p: &Path, alloc: u64, app: u64, kind: &str) -> Value {
     json!({"path": pstr(p), "measured_kb": alloc / 1024, "apparent_bytes": app, "kind": kind})
 }
+fn orphan_temp_pack(p: &Path) -> bool {
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let temp = ["tmp_pack_", "tmp_idx_", "tmp_rev_"]
+        .iter()
+        .any(|pfx| name.starts_with(pfx));
+    temp && p
+        .parent()
+        .and_then(|pack| pack.file_name())
+        .is_some_and(|d| d == "pack")
+        && p.parent()
+            .and_then(|pack| pack.parent())
+            .and_then(|o| o.file_name())
+            .is_some_and(|d| d == "objects")
+}
+
 fn add_file(p: &Path, m: &FsMeta, hl: &Hl, b: &mut Vec<Value>, o: &mut Vec<Value>) -> (u64, u64) {
     let (fa, mut fl) = (m.len(), scan::allocated_bytes(m));
     let kind = if m.is_symlink() { "symlink" } else { "file" };
@@ -109,6 +135,9 @@ fn walk(
             acc.4 += u64::from(root);
             let dst = if root { &mut acc.1 } else { &mut sub_b };
             let (fa, fl) = add_file(&p, &m, hl, dst, &mut acc.2);
+            if orphan_temp_pack(&p) {
+                acc.7.push(json!({"path": pstr(&p), "allocated_bytes": fl, "apparent_bytes": fa, "read_only": true, "kind": "git-temp-pack"}));
+            }
             app += fa;
             alloc += fl;
         }
@@ -132,6 +161,7 @@ fn walk(
             acc.2.extend(c.2);
             acc.3.extend(c.3);
             acc.6.extend(c.6);
+            acc.7.extend(c.7);
         }
     } else {
         for (sub, metadata) in dirs {
@@ -218,6 +248,7 @@ pub fn run(options: &Options) -> io::Result<(Value, bool)> {
         "disk_total_gb": gib(cap.total_bytes), "disk_used_gb": gib(cap.used_bytes), "disk_free_gb": gib(cap.available_bytes),
         "measured_total_kb": measured_total_kb, "entries": acc.0, "granularity_buckets": acc.1, "oversize_indivisible_files": acc.2,
         "opaque_intrinsic_gates": [], "frontier_unfinished": unfinished, "unfinished": unfinished, "gaps": gaps, "excluded_mounts": acc.6,
+        "orphan_git_temp_packs": acc.7, "orphan_git_temp_pack_bytes": acc.7.iter().filter_map(|e| e["allocated_bytes"].as_u64()).sum::<u64>(),
         "coverage_envelope": { "complete": complete, "fda_preflight_status": fda, "fda_user_preflight_status": fda, "reachable_top_level_roots": acc.4, "measured_top_level_roots": acc.4.saturating_sub(acc.5), "unfinished_top_level_roots": acc.5 },
         "accounting_equation": { "data_used_kb": disk_used_kb, "displayed_buckets_kb": db_kb, "oversize_indivisible_files_kb": ov_kb, "sub_granularity_tail_kb": measured_total_kb.saturating_sub(db_kb + ov_kb), "purgeable_kb": 0, "residual_kb": res_raw.max(0) as u64, "clone_shared_kb": res_raw.min(0) as i64, "display_ledger_valid": true, "displayed_balanced": true },
     });
