@@ -3632,6 +3632,106 @@ fn mirrors_and_worldarchitect_unknown_are_umbrellas_judged_per_child() {
 }
 
 #[test]
+fn mirror_output_is_judged_per_branch_key() {
+    let fx = Fx::new("mirror-output-branches");
+    fx.file("mirror-output/3973095348/1141096397/old/out.bin");
+    fx.file("mirror-output/3973095348/2222222222/fresh/out.bin");
+    fx.file("mirror-output/1111111111/3333333333/held/out.bin");
+    fx.file("mirror-output/1111111111/4444444444/held/out.bin");
+    let cutoff = age();
+    fx.file("mirror-output/3973095348/5555555555/fresh/out.bin");
+    fx.file("mirror-output/6666666666/.hidden-branch/out.bin");
+
+    let run = clean_run(&fx, cutoff);
+    fs::write(
+        &run.holds,
+        serde_json::json!({
+            fx.root.join("mirror-output/3973095348/2222222222/fresh/out.bin").to_str().unwrap(): "auto:https://pr/7",
+            fx.root.join("mirror-output/1111111111/3333333333/held/out.bin").to_str().unwrap(): "auto:https://pr/8",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let planned = plan(&run).unwrap();
+    for (relative, why) in [
+        ("mirror-output/3973095348/1141096397", "remove"),
+        (
+            "mirror-output/3973095348/2222222222",
+            "kept:protected-descendant",
+        ),
+        ("mirror-output/3973095348/5555555555", "kept:fresh"),
+        (
+            "mirror-output/1111111111/3333333333",
+            "kept:protected-descendant",
+        ),
+        ("mirror-output/1111111111/4444444444", "remove"),
+    ] {
+        let path = fx.root.join(relative);
+        if why == "remove" {
+            assert!(planned.removals.contains(&path), "{relative}");
+        } else {
+            assert!(
+                kept(&planned, &path).unwrap().starts_with(why),
+                "{relative}"
+            );
+        }
+    }
+    for container in ["mirror-output", "mirror-output/3973095348"] {
+        assert!(
+            !planned.removals.contains(&fx.root.join(container)),
+            "{container}"
+        );
+    }
+    let mut targeted = clean_run(&fx, cutoff);
+    targeted.paths = vec![fx.root.join("mirror-output/3973095348/1141096397")];
+    assert_eq!(
+        plan(&targeted).unwrap().removals,
+        vec![fx.root.join("mirror-output/3973095348/1141096397")]
+    );
+    targeted.paths = vec![fx.root.join("mirror-output/3973095348")];
+    assert!(plan(&targeted).is_err(), "container is not a candidate");
+
+    let mut probed = run_for(&fx, cutoff);
+    probed.clean = false;
+    probed.hooks.open = Box::new(|_, _| Ok(true));
+    let open_plan = plan(&probed).unwrap();
+    assert!(open_plan.removals.is_empty());
+    assert_eq!(
+        kept(
+            &open_plan,
+            &fx.root.join("mirror-output/3973095348/1141096397")
+        ),
+        Some("deferred:open-file")
+    );
+
+    let report = apply(&run, &planned).unwrap();
+    let mut removed: Vec<PathBuf> = report.removed.into_iter().map(|(p, _)| p).collect();
+    removed.sort();
+    assert_eq!(
+        removed,
+        vec![
+            fx.root.join("mirror-output/1111111111/4444444444"),
+            fx.root.join("mirror-output/3973095348/1141096397"),
+        ]
+    );
+    assert!(fx
+        .root
+        .join("mirror-output/3973095348/2222222222/fresh/out.bin")
+        .exists());
+    assert!(fx
+        .root
+        .join("mirror-output/1111111111/3333333333/held/out.bin")
+        .exists());
+    assert!(!planned
+        .removals
+        .contains(&fx.root.join("mirror-output/6666666666/.hidden-branch")));
+    assert!(fx
+        .root
+        .join("mirror-output/6666666666/.hidden-branch/out.bin")
+        .exists());
+}
+
+#[test]
 fn evidence_and_worldai2d_are_registered_candidate_containers() {
     let fx = Fx::new("evidence-candidates");
     fx.file("evidence/wyrm-stale/payload");

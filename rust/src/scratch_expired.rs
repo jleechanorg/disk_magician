@@ -398,6 +398,7 @@ const DEFAULT_CANDIDATE_CONTAINERS: &[&str] = &[
     "worldarchitect.ai/unknown",
     "evidence",
     "evidence/worldai2d",
+    "mirror-output",
 ];
 
 fn uid(run: &Run) -> u32 {
@@ -486,10 +487,13 @@ fn candidates(run: &Run) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
                     continue;
                 }
                 let Some(m) = existing(&path)? else { continue };
+                let branch = path.parent() == Some(run.root.join("mirror-output").as_path());
                 if m.is_dir() && dir == run.root && name == "runs" {
                     pending.push((path, 3));
-                } else if m.is_dir() && (depth > 1 || (depth == 0 && containers.contains(&path))) {
-                    pending.push((path, depth.saturating_sub(1)));
+                } else if m.is_dir()
+                    && (depth > 1 || (depth == 0 && (containers.contains(&path) || branch)))
+                {
+                    pending.push((path, if branch { 0 } else { depth.saturating_sub(1) }));
                 } else {
                     found.push(path)
                 }
