@@ -425,7 +425,10 @@ fn mirror_holder_identity() {
     let mut fd_child = Command::new("sh")
         .args([
             "-c",
-            &format!("exec 3< '{}'; exec sleep 60", held_ab.join("f.txt").display()),
+            &format!(
+                "exec 3< '{}'; exec sleep 60",
+                held_ab.join("f.txt").display()
+            ),
         ])
         .spawn()
         .unwrap();
