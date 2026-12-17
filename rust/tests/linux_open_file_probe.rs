@@ -419,13 +419,13 @@ fn mirror_holder_identity() {
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let mut cwd_child = Command::new("sh")
-        .args(["-c", &format!("cd '{}' && sleep 60", held_a.display())])
+        .args(["-c", &format!("cd '{}' && exec sleep 60", held_a.display())])
         .spawn()
         .unwrap();
     let mut fd_child = Command::new("sh")
         .args([
             "-c",
-            &format!("exec 3< '{}'; sleep 60", held_ab.join("f.txt").display()),
+            &format!("exec 3< '{}'; exec sleep 60", held_ab.join("f.txt").display()),
         ])
         .spawn()
         .unwrap();
