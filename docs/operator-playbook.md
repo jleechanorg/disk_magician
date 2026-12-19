@@ -114,6 +114,169 @@ the conversation. `DISKM_SESSION_ID`, `CODEX_THREAD_ID`, `CODEX_SESSION_ID`,
 inherited from another process. Keep secrets out of these fields. Treat them
 as leads and verify current use independently before cleanup.
 
+### Optional worker growth pilot
+
+For one explicitly opted-in build, observe output placement and shared Git
+temporary-pack allocation independently. Sampling has its own short timeout
+budget. It runs before and after the worker without reducing the worker's
+configured timeout. Sampling errors are recorded as unknown. The worker's
+result and lease finish callback are preserved. The summary describes
+co-occurring pack changes and does not identify the writer.
+
+The supervisor supplies `sample_growth` by running the native command with
+captured output bounded to 64 KiB, a supervisor-supplied deadline and strict JSON field
+validation. It accepts exit 0 or 75 only when stdout is one complete v1 JSON
+object and stderr is empty. For exit 75, valid placement may be retained while
+the pack fields are unknown. Malformed, oversized, timed-out or failed samples
+are unknown. Use only the checkout's verified primary object store, after
+checking `objects/info/alternates`; skip alternate stores and protected roots.
+Never log command output or supplied paths.
+
+This standard-library helper pairs samples returned by that callback. Integrate
+it only into a supervisor that already owns the build's output setting,
+deadline and lease finish callback. Its observation budget is independently
+bounded and cannot take time from the worker or its finish handler.
+
+```python
+def sample_growth(diskm, run, output, pack, timeout):
+    """Return one bounded CLI sample, or None when it is incomplete."""
+    import json
+    import os
+    import selectors
+    import subprocess
+    import time
+
+    if not 0 < timeout < float("inf"):
+        return None
+    try:
+        process = subprocess.Popen(
+            [diskm, "growth", "--run", run, "--output", output,
+             "--pack", pack],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+    except OSError:
+        return None
+    selector = selectors.DefaultSelector()
+    selector.register(process.stdout, selectors.EVENT_READ)
+    selector.register(process.stderr, selectors.EVENT_READ)
+    output, errors = bytearray(), bytearray()
+    deadline = time.monotonic() + timeout
+    try:
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                process.kill()
+                process.wait()
+                return None
+            for key, _ in selector.select(remaining):
+                chunk = os.read(key.fileobj.fileno(), 4096)
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    key.fileobj.close()
+                    continue
+                target = output if key.fileobj is process.stdout else errors
+                target.extend(chunk)
+                if len(target) > 65536:
+                    process.kill()
+                    process.wait()
+                    return None
+        return_code = process.wait(timeout=max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        return None
+    finally:
+        selector.close()
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    if errors:
+        return None
+    if return_code not in (0, 75) or output.count(b"\n") != 1:
+        return None
+    try:
+        value = json.loads(output)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(value, dict) or type(value.get("v")) is not int or value["v"] != 1:
+        return None
+    if return_code == 0 and value.get("gap") is not None:
+        return None
+    if return_code == 75 and not isinstance(value.get("gap"), str):
+        return None
+    return value
+
+
+def run_growth_pilot(diskm, run, output_at_start, output_at_finish, pack,
+                     worker, finish, emit, sample_timeout):
+    """Run one opted-in job; each sample has its own fixed time budget."""
+    import time
+
+    def sample(output):
+        if output is None:
+            return None
+        try:
+            started = time.monotonic()
+            v = sample_growth(diskm, run, output, pack, sample_timeout)
+            if time.monotonic() - started > sample_timeout:
+                return None
+            if not isinstance(v, dict) or set(v) != {
+                "v", "run", "pack", "placement", "gap", "temp_files", "allocated_bytes"
+            } or type(v["v"]) is not int or v["v"] != 1:
+                return None
+
+            def unsigned(n):
+                return type(n) is int and 0 <= n < 2**64
+
+            def identity(pair):
+                return isinstance(pair, list) and len(pair) == 2 and all(map(unsigned, pair))
+
+            if not identity(v["run"]) or v["placement"] not in ("in_run", "outside_run"):
+                return None
+            if v["gap"] == "pack":
+                return v if all(v[k] is None for k in ("pack", "allocated_bytes", "temp_files")) else None
+            if v["gap"] is not None or not identity(v["pack"]):
+                return None
+            return v if unsigned(v["temp_files"]) and unsigned(v["allocated_bytes"]) else None
+        except Exception:
+            return None
+
+    before = sample(output_at_start)
+    try:
+        result = worker()
+        return_code = result if type(result) is int else 0
+        return result
+    except BaseException:
+        return_code = 1
+        raise
+    finally:
+        try:
+            after_output = output_at_finish()
+        except Exception:
+            after_output = None
+        after = sample(after_output) if after_output is not None else None
+        delta = None
+        if before is not None and after is not None:
+            same_run = before["run"] == after["run"]
+            same_pack = before["pack"] == after["pack"]
+            complete = before["gap"] is None and after["gap"] is None
+            if same_run and same_pack and complete:
+                delta = after["allocated_bytes"] - before["allocated_bytes"]
+        try:
+            emit({
+                "placement_before": before["placement"] if before else None,
+                "placement_after": after["placement"] if after else None,
+                "shared_temp_delta_bytes": delta,
+            })
+        except Exception:
+            pass
+        finally:
+            finish(return_code)
+```
+
+The parent test extracts and exercises this exact example. Do not activate it
+fleet-wide until ten opted-in jobs have at least nine independently validated
+pairs, no false classifications, unchanged producer and lease results, and
+measured sampling overhead. Missing observations count as gaps.
+
 Shared attribution needs writable private state and a filesystem that reports
 directory birth time. A missing record leaves the creator unknown. It does
 not change whether the folder can be used or reclaimed.

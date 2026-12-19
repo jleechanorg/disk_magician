@@ -23,6 +23,7 @@ pub mod cleanup_health;
 pub mod evidence_holds;
 pub mod expired_report;
 pub mod frontier;
+pub mod growth;
 pub mod history;
 pub mod home_godot_cache;
 pub mod job_receipt;
