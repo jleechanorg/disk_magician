@@ -215,19 +215,19 @@ fn content_floor_env_var_reaches_a_real_run() {
             Some(v) => cmd.env("DISK_MAGICIAN_CONTENT_FLOOR_HOURS", v),
             None => cmd.env_remove("DISK_MAGICIAN_CONTENT_FLOOR_HOURS"),
         };
+        let output = cmd.output().unwrap();
         assert!(
-            cmd.output().unwrap().status.success(),
-            "time-windows failed"
+            output.status.success(),
+            "time-windows failed: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
-        String::from_utf8_lossy(&cmd.output().unwrap().stdout).to_string()
+        let windows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        windows["CONTENT_FLOOR_SECONDS"].as_u64().unwrap()
     };
-    assert!(run(None).contains("CONTENT_FLOOR_SECONDS"));
-    // Malformed and out-of-range values must not change the reported window.
+    let expected = u64::from(CONTENT_FLOOR_HOURS) * 3600;
+    assert_eq!(run(None), expected);
     for bad in ["bogus", "", "0", "99999", "-5"] {
-        assert!(
-            run(Some(bad)).contains("43200"),
-            "value {bad:?} must fall back to 12 h"
-        );
+        assert_eq!(run(Some(bad)), expected, "invalid floor {bad:?}");
     }
 }
 
