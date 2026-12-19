@@ -49,13 +49,19 @@ fn pgap(acc: &mut Acc, p: &Path, k: ScanGapKind, m: &str) {
 fn leaf(p: &Path, alloc: u64, app: u64, kind: &str) -> Value {
     json!({"path": pstr(p), "measured_kb": alloc / 1024, "apparent_bytes": app, "kind": kind})
 }
-fn orphan_temp_pack(p: &Path) -> bool {
-    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+pub(crate) fn temp_pack_name(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
         return false;
     };
-    let temp = ["tmp_pack_", "tmp_idx_", "tmp_rev_"]
+    ["tmp_pack_", "tmp_idx_", "tmp_rev_"]
         .iter()
-        .any(|pfx| name.starts_with(pfx));
+        .any(|pfx| name.starts_with(pfx))
+}
+fn orphan_temp_pack(p: &Path) -> bool {
+    let Some(name) = p.file_name() else {
+        return false;
+    };
+    let temp = temp_pack_name(name);
     temp && p
         .parent()
         .and_then(|pack| pack.file_name())
