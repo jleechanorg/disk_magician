@@ -111,7 +111,17 @@ fn same_mount(run: &Path, out: &Path) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     return Ok(mount_id(run)? == mount_id(out)?);
     #[cfg(target_os = "macos")]
-    Ok(dir(run)?.dev() == dir(out)?.dev())
+    {
+        fn mount(path: &Path) -> io::Result<[libc::c_char; 1024]> {
+            let fd = open_dir(path)?;
+            let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+            if unsafe { libc::fstatfs(fd.as_raw_fd(), info.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(unsafe { info.assume_init() }.f_mntonname)
+        }
+        Ok(mount(run)? == mount(out)?)
+    }
 }
 fn under(child: &Path, parent: &Path) -> bool {
     child.ancestors().any(|p| {
@@ -246,7 +256,26 @@ fn observe(run: &Path, out: &Path, pack: &Path) -> (Value, bool) {
     {
         return (gap("run", None, None), false);
     }
-    let id = [rm.dev(), rm.ino()];
+    sample(run, out, pack, [rm.dev(), rm.ino()], || {
+        scratch_lease::lookup_bundle(run).is_ok_and(|l| {
+            l.finish.is_none()
+                && matches!(l.owner_process_state, OwnerProcessState::Live)
+                && l.lease.bundle_id == bundle_id
+        })
+    })
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/growth.rs"]
+mod tests;
+
+fn sample(
+    run: &Path,
+    out: &Path,
+    pack: &Path,
+    id: [u64; 2],
+    still_live: impl FnOnce() -> bool,
+) -> (Value, bool) {
     let om = match dir(out) {
         Ok(x) => x,
         Err(_) => return (gap("output", Some(id), None), false),
@@ -259,35 +288,18 @@ fn observe(run: &Path, out: &Path, pack: &Path) -> (Value, bool) {
     if place == "in_run" && !same_mount(run, out).unwrap_or(false) {
         return (gap("output", Some(id), None), false);
     }
-    if pack
-        .components()
-        .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
-    {
-        return (gap("pack", Some(id), Some(place)), false);
+    let observation = scan_pack(pack);
+    if !still_live() || !dir(run).is_ok_and(|m| [m.dev(), m.ino()] == id) {
+        return (gap("run", None, None), false);
     }
-    match scan_pack(pack) {
-        Ok((n, b, pid)) => {
-            let stable = dir(run)
-                .ok()
-                .is_some_and(|m| m.dev() == id[0] && m.ino() == id[1])
-                && dir(out)
-                    .ok()
-                    .is_some_and(|m| m.dev() == om.dev() && m.ino() == om.ino())
-                && scratch_lease::lookup_bundle(run).is_ok_and(|l| {
-                    l.finish.is_none()
-                        && matches!(l.owner_process_state, OwnerProcessState::Live)
-                        && l.lease.filepath == run
-                        && l.lease.root == lease.lease.root
-                        && l.lease.bundle_id == bundle_id
-                });
-            if !stable {
-                return (gap("run", None, None), false);
-            }
-            (
-                json!({"v":1,"run":id,"placement":place,"pack":pid,"temp_files":n,"allocated_bytes":b,"gap":null}),
-                true,
-            )
-        }
+    if !dir(out).is_ok_and(|m| (m.dev(), m.ino()) == (om.dev(), om.ino())) {
+        return (gap("output", Some(id), None), false);
+    }
+    match observation {
+        Ok((n, b, pid)) => (
+            json!({"v":1,"run":id,"placement":place,"pack":pid,"temp_files":n,"allocated_bytes":b,"gap":null}),
+            true,
+        ),
         Err(_) => (gap("pack", Some(id), Some(place)), false),
     }
 }

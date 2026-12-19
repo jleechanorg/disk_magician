@@ -215,9 +215,27 @@ fn diskm_date() -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
+// Unconfigured hosts deliberately allocate under the system temp root.
+// Exercise that rejection through the binary. Unit tests cover measurement
+// independently of host registration on every platform.
+fn registered_fixture() -> Option<Fixture> {
+    let f = Fixture::new();
+    if f.root != fs::canonicalize("/tmp").unwrap() {
+        return Some(f);
+    }
+    let output = f.command(&f.run, &f.run, &f.pack);
+    assert_eq!(output.status.code(), Some(75));
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["gap"], "run");
+    assert!(value["placement"].is_null() && value["allocated_bytes"].is_null());
+    None
+}
+
 #[test]
 fn reports_lease_identity_and_output_location_without_changing_lease() {
-    let fixture = Fixture::new();
+    let Some(fixture) = registered_fixture() else {
+        return;
+    };
     let before = fs::read_dir(fixture.state.join("scratch-runs"))
         .unwrap()
         .next()
@@ -250,7 +268,9 @@ fn reports_lease_identity_and_output_location_without_changing_lease() {
 
 #[test]
 fn placement_uses_directory_ancestry_not_prefix_or_symlink_resolution() {
-    let mut fixture = Fixture::new();
+    let Some(mut fixture) = registered_fixture() else {
+        return;
+    };
     let sibling_prefix = fixture.run.with_file_name(format!(
         "{}-sibling",
         fixture.run.file_name().unwrap().to_string_lossy()
@@ -273,7 +293,9 @@ fn placement_uses_directory_ancestry_not_prefix_or_symlink_resolution() {
 
 #[test]
 fn counts_only_temporary_regular_files_and_deduplicates_hardlinks() {
-    let fixture = Fixture::new();
+    let Some(fixture) = registered_fixture() else {
+        return;
+    };
     let temp = fixture.pack.join("tmp_pack_a");
     fs::write(&temp, vec![0_u8; 8192]).unwrap();
     let normal = fixture.pack.join("pack-real.pack");
@@ -289,7 +311,9 @@ fn counts_only_temporary_regular_files_and_deduplicates_hardlinks() {
 
 #[test]
 fn excludes_symlink_pack_entries() {
-    let fixture = Fixture::new();
+    let Some(fixture) = registered_fixture() else {
+        return;
+    };
     let temp = fixture.pack.join("tmp_pack_target");
     fs::write(&temp, b"target").unwrap();
     symlink(&temp, fixture.pack.join("tmp_pack_link")).unwrap();
@@ -303,7 +327,9 @@ fn excludes_symlink_pack_entries() {
 
 #[test]
 fn missing_pack_returns_a_partial_gap_and_keeps_valid_placement() {
-    let fixture = Fixture::new();
+    let Some(fixture) = registered_fixture() else {
+        return;
+    };
     let result = fixture.command(&fixture.run, &fixture.run, &fixture.pack.join("missing"));
     assert_eq!(result.status.code(), Some(75));
     assert!(result.stderr.is_empty());
@@ -317,7 +343,9 @@ fn missing_pack_returns_a_partial_gap_and_keeps_valid_placement() {
 
 #[test]
 fn rejects_more_than_the_bounded_pack_entry_limit() {
-    let fixture = Fixture::new();
+    let Some(fixture) = registered_fixture() else {
+        return;
+    };
     for i in 0..4097 {
         fs::write(fixture.pack.join(format!("tmp_pack_{i:04}")), []).unwrap();
     }
@@ -332,7 +360,9 @@ fn rejects_more_than_the_bounded_pack_entry_limit() {
 
 #[test]
 fn rejects_protected_conversation_store_as_a_pack_source() {
-    let fixture = Fixture::new();
+    let Some(fixture) = registered_fixture() else {
+        return;
+    };
     if !fixture.config.is_file() {
         return;
     }
