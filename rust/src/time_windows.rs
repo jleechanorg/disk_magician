@@ -79,6 +79,12 @@ pub const WORKTREE_HYGIENE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60)
 pub const SESSION_STORE_FLOOR_DAYS: u32 = 90;
 pub const SESSION_PRUNE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Receipts older than this are reported stale by cleanup-health.
+pub const CLEANUP_HEALTH_RECEIPT_STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+/// Allow small clock differences between a host and its receipt producer.
+pub const CLEANUP_HEALTH_CLOCK_SKEW_TOLERANCE: Duration = Duration::from_secs(5 * 60);
+pub const CLEANUP_HEALTH_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
 /// Every window above, by placeholder name.
 pub fn listing() -> Vec<(&'static str, Duration)> {
     let hours = |h: u32| Duration::from_secs(u64::from(h) * 3600);
@@ -121,5 +127,14 @@ pub fn listing() -> Vec<(&'static str, Duration)> {
             Duration::from_secs(u64::from(SESSION_STORE_FLOOR_DAYS) * 86_400),
         ),
         ("SESSION_PRUNE_INTERVAL", SESSION_PRUNE_INTERVAL),
+        (
+            "CLEANUP_HEALTH_RECEIPT_STALE_AFTER",
+            CLEANUP_HEALTH_RECEIPT_STALE_AFTER,
+        ),
+        (
+            "CLEANUP_HEALTH_CLOCK_SKEW_TOLERANCE",
+            CLEANUP_HEALTH_CLOCK_SKEW_TOLERANCE,
+        ),
+        ("CLEANUP_HEALTH_INTERVAL", CLEANUP_HEALTH_INTERVAL),
     ]
 }

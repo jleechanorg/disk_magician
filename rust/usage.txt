@@ -27,6 +27,8 @@ diskm — Disk Magician migration candidate; inventory output is JSON
   diskm worktree-slim [--root DIR ...] [--config FILE] [--exclude DIR ...] [--clean] [--state-dir DIR]
   diskm worktree-archive [--root DIR ...] [--min-days N | --min-hours N] [--push-only] [--clean] [--archive-suffix STR] [--state-dir DIR]
   diskm session-prune [--clean] [--min-days N] [--deadline-ms N] [--state-dir DIR]
+  diskm cleanup-health [--state-dir DIR] [--root DIR] [--log-dir DIR] [--json]
+  diskm rotate-logs --dir DIR [--max-bytes N] [--clean] [--json]
 
 Use scratch-lease PATH to inspect the creator of a new run or shared directory.
 Shared directories report a null lease. Creator hints do not protect a path.

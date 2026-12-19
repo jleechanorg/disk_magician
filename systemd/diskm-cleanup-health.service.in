@@ -1,0 +1,11 @@
+[Unit]
+Description=Disk Magician cleanup health report
+After=local-fs.target
+
+[Service]
+Type=oneshot
+Environment="DISK_MAGICIAN_STATE_DIR=@STATE_PATH@"
+Environment=DISK_MAGICIAN_TRIGGER=cleanup-health-timer
+ExecStart="%h/.local/bin/diskm" cleanup-health --state-dir "@STATE_PATH@" --root "@ROOT_PATH@" --json
+TimeoutStartSec=@SCAN_DEADLINE_SECONDS@
+Restart=no
