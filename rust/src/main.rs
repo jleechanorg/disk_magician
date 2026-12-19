@@ -850,6 +850,7 @@ fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     if let Some(status) = scratch_index_cli::dispatch(&args)
         .or_else(|| diskm_shadow::scratch_lease::dispatch(&args))
+        .or_else(|| diskm_shadow::cleanup_health::dispatch(&args))
         .or_else(|| diskm_shadow::worktree_hygiene::dispatch(&args))
         .or_else(|| diskm_shadow::session_prune::dispatch(&args))
     {

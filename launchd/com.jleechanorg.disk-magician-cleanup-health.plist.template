@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.jleechanorg.disk-magician-cleanup-health</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@HOME@/.local/bin/diskm</string>
+    <string>cleanup-health</string>
+    <string>--state-dir</string>
+    <string>@HOME@/.disk_magician_state</string>
+    <string>--root</string>
+    <string>/System/Volumes/Data</string>
+    <string>--log-dir</string>
+    <string>@HOME@/Library/Logs</string>
+    <string>--json</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>DISK_MAGICIAN_TRIGGER</key>
+    <string>cleanup-health-timer</string>
+    <key>HOME</key>
+    <string>@HOME@</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>@CLEANUP_HEALTH_INTERVAL_SECONDS@</integer>
+  <key>StandardOutPath</key>
+  <string>@HOME@/Library/Logs/disk-magician-cleanup-health.log</string>
+  <key>StandardErrorPath</key>
+  <string>@HOME@/Library/Logs/disk-magician-cleanup-health.log</string>
+</dict>
+</plist>

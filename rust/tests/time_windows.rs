@@ -46,8 +46,12 @@ const ACTIVE_TEMPLATES: &[&str] = &[
     "systemd/disk-magician-worktree-hygiene.service.in",
     "systemd/disk-magician-worktree-hygiene.timer.in",
     "launchd/com.jleechanorg.disk-magician-session-prune.plist.template",
+    "launchd/com.jleechanorg.disk-magician-cleanup-health.plist.template",
+    "launchd/com.jleechanorg.disk-magician-log-rotate.plist.template",
     "systemd/diskm-session-prune.service.in",
     "systemd/diskm-session-prune.timer.in",
+    "systemd/diskm-cleanup-health.service.in",
+    "systemd/diskm-cleanup-health.timer.in",
 ];
 
 #[test]
@@ -199,6 +203,163 @@ fn installed_worktree_schedulers_archive_with_standing_approval() {
             "{template} needs standing approval"
         );
     }
+}
+
+#[test]
+fn cleanup_health_window_and_templates_exist_and_render_validly() {
+    let listing: std::collections::HashMap<_, _> =
+        diskm_shadow::time_windows::listing().into_iter().collect();
+    assert_eq!(listing["CLEANUP_HEALTH_INTERVAL"].as_secs(), 3600);
+    assert_eq!(
+        listing["CLEANUP_HEALTH_RECEIPT_STALE_AFTER"].as_secs(),
+        86_400
+    );
+    assert_eq!(
+        listing["CLEANUP_HEALTH_CLOCK_SKEW_TOLERANCE"].as_secs(),
+        300
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_diskm"))
+        .arg("time-windows")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let windows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(windows["CLEANUP_HEALTH_INTERVAL_SECONDS"], 3600);
+    assert_eq!(
+        windows["CLEANUP_HEALTH_RECEIPT_STALE_AFTER_SECONDS"],
+        86_400
+    );
+    assert_eq!(windows["CLEANUP_HEALTH_CLOCK_SKEW_TOLERANCE_SECONDS"], 300);
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    for template in [
+        "launchd/com.jleechanorg.disk-magician-cleanup-health.plist.template",
+        "launchd/com.jleechanorg.disk-magician-log-rotate.plist.template",
+        "systemd/diskm-cleanup-health.timer.in",
+    ] {
+        let text = std::fs::read_to_string(root.join(template)).unwrap();
+        assert!(!text.is_empty(), "{template}");
+        assert!(
+            text.contains("@CLEANUP_HEALTH_INTERVAL_SECONDS@"),
+            "{template}"
+        );
+    }
+    let systemd_files = [
+        "systemd/diskm-cleanup-health.service.in",
+        "systemd/diskm-cleanup-health.timer.in",
+    ];
+    for template in systemd_files {
+        let text = std::fs::read_to_string(root.join(template)).unwrap();
+        assert!(!text.contains("rotate-logs"), "{template}");
+    }
+    assert!(
+        !root.join("systemd/diskm-log-rotate.service.in").exists(),
+        "log rotation is macOS-only"
+    );
+}
+
+#[test]
+fn cleanup_health_plists_render_and_parse() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    for template in [
+        "launchd/com.jleechanorg.disk-magician-cleanup-health.plist.template",
+        "launchd/com.jleechanorg.disk-magician-log-rotate.plist.template",
+    ] {
+        let text = std::fs::read_to_string(root.join(template)).unwrap();
+        assert!(text.starts_with("<?xml"), "{template}");
+        assert!(
+            text.contains("<plist version=\"1.0\">") && text.contains("</plist>"),
+            "{template}"
+        );
+        let out = std::env::temp_dir().join(format!(
+            "diskm-render-{}-{}.plist",
+            std::process::id(),
+            template.len()
+        ));
+        let status = Command::new("python3")
+            .arg(root.join("scripts/render_template.py"))
+            .arg(root.join(template))
+            .arg(&out)
+            .arg("--diskm")
+            .arg(env!("CARGO_BIN_EXE_diskm"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to render {template}");
+        let rendered = std::fs::read_to_string(&out).unwrap();
+        assert!(
+            !rendered.contains('@'),
+            "unfilled placeholder in {template}"
+        );
+        let expected = if template.contains("cleanup-health") {
+            "cleanup-health"
+        } else {
+            "rotate-logs"
+        };
+        assert!(
+            rendered.contains(&format!("<string>{expected}</string>")),
+            "{template}"
+        );
+        if expected == "cleanup-health" {
+            let home = std::env::var("HOME").unwrap();
+            assert!(rendered.contains("<string>--state-dir</string>"));
+            assert!(rendered.contains(&format!("<string>{home}/.disk_magician_state</string>")));
+            assert!(rendered.contains("<string>/System/Volumes/Data</string>"));
+            assert!(rendered.contains("<string>--log-dir</string>"));
+            assert!(rendered.contains(&format!("<string>{home}/Library/Logs</string>")));
+            assert!(rendered.contains("<string>--json</string>"));
+        } else {
+            assert!(rendered.contains("<string>--clean</string>"));
+            assert!(rendered.contains("<string>--json</string>"));
+        }
+        let status = Command::new("python3")
+            .args([
+                "-c",
+                "import plistlib,sys; plistlib.load(open(sys.argv[1],'rb'))",
+            ])
+            .arg(&out)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{template} did not parse as plist");
+        let _ = std::fs::remove_file(&out);
+    }
+}
+
+#[test]
+fn cleanup_health_systemd_renders_paths_and_service_flags() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let rendered = std::env::temp_dir().join(format!(
+        "diskm-render-{}-cleanup-health.service",
+        std::process::id()
+    ));
+    let status = Command::new("python3")
+        .arg(root.join("scripts/render_template.py"))
+        .arg(root.join("systemd/diskm-cleanup-health.service.in"))
+        .arg(&rendered)
+        .arg("--diskm")
+        .arg(env!("CARGO_BIN_EXE_diskm"))
+        .arg("--set")
+        .arg("STATE_PATH=/state with spaces")
+        .arg("--set")
+        .arg("ROOT_PATH=/")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let text = std::fs::read_to_string(&rendered).unwrap();
+    assert!(!text.contains('@'), "unfilled systemd placeholder: {text}");
+    assert!(
+        text.contains("cleanup-health --state-dir \"/state with spaces\" --root \"/\" --json"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Environment=\"DISK_MAGICIAN_STATE_DIR=/state with spaces\""),
+        "{text}"
+    );
+    assert!(
+        text.contains("DISK_MAGICIAN_TRIGGER=cleanup-health-timer"),
+        "{text}"
+    );
+    assert!(!text.contains("rotate-logs"), "log rotation is macOS-only");
+    let _ = std::fs::remove_file(&rendered);
 }
 
 #[test]
