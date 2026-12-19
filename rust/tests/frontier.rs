@@ -531,3 +531,70 @@ fn orphan_git_temp_packs_are_reported_as_read_only_allocated_bytes() {
     );
     assert!(history::qualifying_sample(&ledger, "c1", 7).is_some());
 }
+#[test]
+fn stale_frontier_refuses_floor() {
+    let tmp = TempDir::new("stale-floor");
+    let root = tmp.0.join("root");
+    let state = tmp.0.join("state");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    git(&state, &["init", "-q", "-b", "main"]);
+    let now = SystemTime::now();
+    let capture = |ago: u64| diskm_shadow::job_receipt::timestamp(
+        now - Duration::from_secs(ago)).unwrap();
+    let commit = |path: &str, value: &Value| {
+        let file = state.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, value.to_string()).unwrap();
+        git(&state, &["add", path]);
+        git(&state, &["commit", "-qm", "sample"]);
+    };
+    write_mb_file(&root.join("users/alice/docs/f1.bin"), 2);
+    write_mb_file(&root.join("users/alice/cache/f2.bin"), 3);
+    write_mb_file(&root.join("users/bob/work/f3.bin"), 2);
+    let mut complete = frontier::run(&frontier::Options {
+        root: Some(root.clone()), min_mb: 1, deadline: Duration::from_secs(20),
+        output: None, state_dir: None,
+    }).unwrap().0;
+    assert!(history::qualifying_sample(&complete, "fixture", 7).is_some(), "{complete}");
+    let used_kb = complete["disk_used_kb"].as_u64().unwrap();
+    complete["captured_at"] = capture(72 * 3600).into();
+    assert!(history::qualifying_sample(&complete, "fixture", 7).is_some(), "{complete}");
+    commit("ledger/topdown-5g.json", &complete);
+    complete["captured_at"] = capture(49 * 3600).into();
+    assert!(history::qualifying_sample(&complete, "fixture", 7).is_some(), "{complete}");
+    commit("ledger/topdown-5g.json", &complete);
+
+    let report = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_diskm"))
+            .args(args).arg("--state-dir").arg(&state).arg("--json")
+            .output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    for days in ["7", "30"] {
+        let got = report(&["history", "--days", days]);
+        assert_eq!(got["floor"], Value::Null, "STALE_FLOOR");
+        assert_eq!(got["reason"], "stale_ledger", "{got}");
+    }
+
+    let mut unrelated = complete.clone();
+    unrelated["captured_at"] = capture(90 * 3600).into();
+    unrelated["hostname"] = "other-host".into();
+    unrelated["scope"]["hostname"] = "other-host".into();
+    commit("ledger/topdown-5g.json", &unrelated);
+    complete["captured_at"] = diskm_shadow::job_receipt::timestamp(
+        now - Duration::from_secs(3600)).unwrap().into();
+    commit("ledger/topdown-5g.json", &complete);
+    assert_eq!(report(&["history", "--days", "7"])["floor"]["disk_used_kb"], used_kb);
+
+    let mut capacity = serde_json::json!({"timestamp":capture(72*3600),"disk_used_gb":1.0,
+        "snapshot_metadata":{"scope":"capacity_only","hostname":"ubuntu","filesystem":"/dev/test",
+        "mounted_at":"/","used_kib":1_000_000}});
+    commit("snapshots/disk_snapshot.json", &capacity);
+    capacity["timestamp"] = capture(49*3600).into();
+    commit("snapshots/disk_snapshot.json", &capacity);
+    let still_available = report(&["history", "--capacity", "--days", "7"]);
+    assert_eq!(still_available["availability"], "available");
+    assert_eq!(still_available["floor"]["disk_used_kib"], 1_000_000);
+}
