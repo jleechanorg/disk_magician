@@ -50,29 +50,6 @@ impl Drop for TempTree {
 }
 
 #[test]
-fn task_scan_checks_nonleader_cwds_and_descriptors_and_requires_visibility() {
-    let proc = TempTree::new("threads");
-    let task = proc.pid_dir(11).join("task");
-    for tid in ["11", "12"] {
-        let dir = task.join(tid);
-        fs::create_dir_all(dir.join("fd")).unwrap();
-        for name in ["exe", "root", "cwd"] {
-            symlink("/elsewhere", dir.join(name)).unwrap();
-        }
-        fs::write(dir.join("maps"), "").unwrap();
-    }
-    let scan = || open_pids_in_proc(&task, Path::new("/scratch/build"));
-    assert!(scan().unwrap().is_empty());
-    symlink("/scratch/build/bin", task.join("12/fd/5")).unwrap();
-    assert_eq!(scan().unwrap(), vec![12]);
-    fs::remove_file(task.join("12/fd/5")).unwrap();
-    fs::remove_file(task.join("12/cwd")).unwrap();
-    assert!(scan().is_err());
-    symlink("/scratch/build/inner", task.join("12/cwd")).unwrap();
-    assert_eq!(scan().unwrap(), vec![12]);
-}
-
-#[test]
 fn proc_scan_detects_held_fd_deleted_fd_and_ignores_similar_prefixes() {
     let proc = TempTree::new("fd");
     let p1 = proc.pid_dir(101);

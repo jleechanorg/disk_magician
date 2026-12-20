@@ -1,10 +1,12 @@
 //! Hourly removal of Scratch folders whose newest content is past the floor.
 
 use crate::scan::{created_epoch_nanos as born, time_epoch_nanos as epoch_ns};
+#[cfg(target_os = "macos")]
+pub use crate::scratch_file_transaction::owner_clear;
 use crate::scratch_file_transaction::rename_noreplace;
 pub use crate::scratch_file_transaction::{
     open_paths, open_paths_any, open_paths_any_with, open_paths_any_with_timeout,
-    open_pids_in_proc, owner_clear, run_capture,
+    open_pids_in_proc, run_capture,
 };
 use crate::scratch_lease::{self, BundleKind, LegacyLease, OwnerProcessState};
 use crate::time_windows::GIT_REMOTE_PROBE_TIMEOUT;
@@ -605,7 +607,9 @@ fn completed_build_ready(
     actual: &Path,
     seen: &Observation,
 ) -> Option<bool> {
-    use OwnerProcessState::{Exited, Live};
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
     let cutoff = run.build_cutoff?;
     let rel = original.strip_prefix(&run.root).ok()?;
     if !seen.complete
@@ -633,8 +637,9 @@ fn completed_build_ready(
         return Some(false);
     }
     match bundle.owner_process_state {
-        Live => Some(owner_clear(bundle.lease.owner.pid, actual, run.deadline)),
-        Exited => Some(true),
+        #[cfg(target_os = "macos")]
+        OwnerProcessState::Live => Some(owner_clear(bundle.lease.owner.pid, actual, run.deadline)),
+        OwnerProcessState::Exited => Some(true),
         _ => None,
     }
 }
@@ -1432,7 +1437,10 @@ pub fn run(
         json!({"root":root,"min_hours":options.min_hours,"expired":true,"paths":options.paths});
     let cutoff = crate::preview::current_cutoff(options.min_hours)? * 1_000_000_000;
     let run = Run {
-        build_cutoff: if options.system_tmp || options.home_godot_cache {
+        build_cutoff: if !cfg!(target_os = "macos")
+            || options.system_tmp
+            || options.home_godot_cache
+        {
             None
         } else {
             Some(crate::preview::current_cutoff(options.build_hours)? * 1_000_000_000)

@@ -213,6 +213,7 @@ fn abandoned_finish_qualifies() {
     assert_eq!(verdict(&f, &run), Ok(()));
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
     let mut f = fixture("live-completed-sweep");
@@ -344,6 +345,7 @@ fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn live_owner_must_be_fully_observable_and_outside_the_build() {
     use diskm_shadow::scratch_expired::owner_clear;
@@ -378,6 +380,29 @@ fn live_owner_must_be_fully_observable_and_outside_the_build() {
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
     assert_eq!(observed, [true, false, false]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_keeps_the_live_parent_hold_even_with_a_build_cutoff() {
+    let mut f = fixture("linux-owner");
+    let pid = std::process::id().to_string();
+    let build = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    assert!(finish(&f, &build, "completed").status.success());
+    let root = PathBuf::from(lease(&f, &build)["lease"]["root"].as_str().unwrap());
+    let mut run = Run::new(
+        &root,
+        fs::metadata(&root).unwrap().dev(),
+        future_cutoff_ns(),
+    );
+    run.build_cutoff = Some(future_cutoff_ns());
+    run.paths = vec![build];
+    let report = in_fixture_env(&f, || sweep(&run).unwrap());
+    assert!(report.would_remove.is_empty());
+    assert!(report
+        .kept
+        .keys()
+        .any(|r| r.contains("live-or-unknown-owner")));
 }
 
 #[test]

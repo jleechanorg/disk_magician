@@ -532,11 +532,11 @@ pub fn open_paths(path: &Path) -> io::Result<bool> {
     open_paths_any_with(&[path], default_lsof())
 }
 
-fn proc_opt<T>(strict: bool, res: io::Result<T>) -> io::Result<Option<T>> {
+fn proc_opt<T>(res: io::Result<T>) -> io::Result<Option<T>> {
     let ignore = [libc::ENOENT, libc::EACCES, libc::EPERM, libc::ESRCH];
     match res {
         Ok(v) => Ok(Some(v)),
-        Err(e) if !strict && e.raw_os_error().is_some_and(|c| ignore.contains(&c)) => Ok(None),
+        Err(e) if e.raw_os_error().is_some_and(|c| ignore.contains(&c)) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -556,30 +556,8 @@ fn proc_match(entry: &[u8], prefix: &[u8]) -> bool {
             .is_some_and(|r| r.is_empty() || r.starts_with(b"/") || r == b" (deleted)")
 }
 
-/// Unlike a global scan, an identified live owner must be fully observable.
-pub fn owner_clear(pid: u32, path: &Path, deadline: Instant) -> bool {
-    #[cfg(not(target_os = "linux"))]
-    {
-        let limit = deadline.saturating_duration_since(Instant::now());
-        let args = ["-nP", "-p", &pid.to_string(), "-Ffn"];
-        run_lsof(default_lsof(), &args, &[path], false, limit).is_ok_and(|listing| {
-            listing.is_some_and(|text| {
-                text.starts_with(&format!("p{pid}\nfcwd\nn/"))
-                    && matches!(listing_busy(&text, &[path]), Ok(false))
-            })
-        })
-    }
-    #[cfg(target_os = "linux")]
-    {
-        // Threads may have private working directories and descriptor tables.
-        let tasks = Path::new("/proc").join(pid.to_string()).join("task");
-        open_pids_in_proc_until(&tasks, path, Some(deadline)).is_ok_and(|hits| hits.is_empty())
-    }
-}
-
 fn inspect_proc_pid(
     dir: &Path,
-    strict: bool,
     matches: &impl Fn(&[u8]) -> bool,
     deadline: Option<Instant>,
 ) -> io::Result<(bool, bool)> {
@@ -588,7 +566,7 @@ fn inspect_proc_pid(
     let hit_link = |p: std::path::PathBuf| matches(p.as_os_str().as_bytes());
     for link in ["cwd", "root", "exe"] {
         check_proc_deadline(deadline)?;
-        if let Some(target) = proc_opt(strict, fs::read_link(dir.join(link)))? {
+        if let Some(target) = proc_opt(fs::read_link(dir.join(link)))? {
             seen = true;
             if hit_link(target) {
                 return Ok((true, true));
@@ -596,18 +574,18 @@ fn inspect_proc_pid(
         }
     }
     check_proc_deadline(deadline)?;
-    if let Some(fds) = proc_opt(strict, fs::read_dir(dir.join("fd")))? {
+    if let Some(fds) = proc_opt(fs::read_dir(dir.join("fd")))? {
         seen = true;
         for entry in fds {
             check_proc_deadline(deadline)?;
-            let link = entry.and_then(|e| fs::read_link(e.path()));
-            if proc_opt(strict, link)?.is_some_and(hit_link) {
+            let Some(e) = proc_opt(entry)? else { continue };
+            if proc_opt(fs::read_link(e.path()))?.is_some_and(hit_link) {
                 return Ok((true, true));
             }
         }
     }
     check_proc_deadline(deadline)?;
-    if let Some(bytes) = proc_opt(strict, fs::read(dir.join("maps")))? {
+    if let Some(bytes) = proc_opt(fs::read(dir.join("maps")))? {
         seen = true;
         for line in bytes.split(|&b| b == b'\n') {
             check_proc_deadline(deadline)?;
@@ -653,7 +631,6 @@ pub(crate) fn open_pids_in_proc_until(
         .map(|p| trim(p.as_os_str().as_bytes()))
         .filter(|b| *b != raw);
     let matches = |e: &[u8]| proc_match(e, raw) || canon.is_some_and(|c| proc_match(e, c));
-    let strict = proc_root.ends_with("task");
     let (require_self, self_pid) = (proc_root == Path::new("/proc"), std::process::id());
     let (mut pids, mut readable, mut saw_self) = (Vec::new(), 0usize, false);
     for entry in fs::read_dir(proc_root)? {
@@ -662,7 +639,7 @@ pub(crate) fn open_pids_in_proc_until(
         let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
             continue;
         };
-        let (matched, seen) = inspect_proc_pid(&entry.path(), strict, &matches, deadline)?;
+        let (matched, seen) = inspect_proc_pid(&entry.path(), &matches, deadline)?;
         if matched {
             pids.push(pid);
         }
@@ -674,6 +651,19 @@ pub(crate) fn open_pids_in_proc_until(
         return Err(io::Error::other("proc scan read no process"));
     }
     Ok(pids)
+}
+
+#[cfg(target_os = "macos")]
+/// Unlike a global scan, an identified live owner must be fully observable.
+pub fn owner_clear(pid: u32, path: &Path, deadline: Instant) -> bool {
+    let limit = deadline.saturating_duration_since(Instant::now());
+    let args = ["-nP", "-p", &pid.to_string(), "-Ffn"];
+    run_lsof(default_lsof(), &args, &[path], false, limit).is_ok_and(|listing| {
+        listing.is_some_and(|text| {
+            text.starts_with(&format!("p{pid}\nfcwd\nn/"))
+                && matches!(listing_busy(&text, &[path]), Ok(false))
+        })
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
