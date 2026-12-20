@@ -104,7 +104,7 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   workspaces.
   - **Completed builds.** The hourly sweep may release a verified completed
     build with a live or exited owner after both completion and content activity
-    pass `COMPLETED_BUILD_HOURS`. Keep repository runs and backup-named runs
+    pass `COMPLETED_BUILD_HOURS`. Keep repositories, protected data and backup or archive runs
     on normal retention. Preserve open-file, cwd and evidence holds. Allocate
     backups as evidence.
   - **Dirty-work scope, exactly:** uncommitted working-tree edits and unpushed

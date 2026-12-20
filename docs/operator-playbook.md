@@ -835,7 +835,7 @@ children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
   change. Only a live or exited owner qualifies. The cleaner rechecks the
   receipt at staging, checks open files and working directories, and honors
   evidence holds. An explicit stricter `--min-hours` wins. Allocate backups
-  as evidence. Runs with Git metadata or `backup` in their bundle ID retain
+  as evidence. Runs with Git metadata, protected files, or `backup` or `archive` in their bundle ID retain
   ordinary protection, as do evidence and abandoned runs.
 - **Protected descendants.** A protected descendant blocks removal of every
   ancestor up to the Scratch root and is an opaque, indivisible subtree: any

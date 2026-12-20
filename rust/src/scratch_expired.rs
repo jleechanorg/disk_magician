@@ -129,15 +129,15 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
                 continue;
             }
         };
-        if found.owner.is_some() {
+        if !found.protected_data {
             let mut stores = crate::session_prune::STORES.iter();
             found.protected_data |= protected_data(name)
                 || stores.any(|s| path.ends_with(s))
                 || path.ends_with(".codex/log")
                 || path.ends_with(".gemini/antigravity-cli/conversations");
-            if info.is_dir() {
-                found.trash_dirs.insert(info.ino());
-            }
+        }
+        if found.owner.is_some() && info.is_dir() {
+            found.trash_dirs.insert(info.ino());
         }
         match name {
             _ if found.owner.is_some_and(|uid| uid != info.uid()) => {
@@ -606,6 +606,7 @@ fn completed_build_ready(
     let cutoff = run.build_cutoff?;
     let rel = original.strip_prefix(&run.root).ok()?;
     if !seen.complete
+        || seen.protected_data
         || seen.git_marker
         || !seen.repos.is_empty()
         || !rel.starts_with("runs")
@@ -620,23 +621,21 @@ fn completed_build_ready(
     )
     .ok()?;
     let finish = bundle.finish?;
+    let id = bundle.lease.bundle_id.to_ascii_lowercase();
     if !matches!(bundle.lease.kind, BundleKind::Build)
         || finish.outcome != FinishOutcome::Completed
-        || bundle
-            .lease
-            .bundle_id
-            .to_ascii_lowercase()
-            .contains("backup")
+        || id.contains("backup")
+        || id.contains("archive")
     {
         return None;
     }
     // Child ctime catches restored mtimes. The staged root contributes
     // only its mtime because the cleaner itself changed its ctime.
-    Some(
-        matches!(bundle.owner_process_state, Live | Exited)
-            && finish.finished_epoch_nanos < cutoff
-            && seen.newest.max(seen.newest_file) < cutoff,
-    )
+    if finish.finished_epoch_nanos >= cutoff || seen.newest.max(seen.newest_file) >= cutoff {
+        return Some(false);
+    }
+    // PID reuse does not shorten or extend ordinary lease retention.
+    matches!(bundle.owner_process_state, Live | Exited).then_some(true)
 }
 
 /// Recheck leases and Trash entry identity at discovery and after staging.
