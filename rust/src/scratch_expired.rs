@@ -1,6 +1,8 @@
 //! Hourly removal of Scratch folders whose newest content is past the floor.
 
 use crate::scan::{created_epoch_nanos as born, time_epoch_nanos as epoch_ns};
+#[cfg(target_os = "macos")]
+pub use crate::scratch_file_transaction::owner_clear;
 use crate::scratch_file_transaction::rename_noreplace;
 pub use crate::scratch_file_transaction::{
     open_paths, open_paths_any, open_paths_any_with, open_paths_any_with_timeout,
@@ -128,32 +130,33 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
                 continue;
             }
         };
-        if found.owner.is_some() {
+        if !found.protected_data {
+            let path = PathBuf::from(path.as_os_str().to_ascii_lowercase());
             let mut stores = crate::session_prune::STORES.iter();
-            found.protected_data |= protected_data(name)
+            found.protected_data = protected_data(name)
+                || (found.owner.is_none() && name.eq_ignore_ascii_case(".git"))
                 || stores.any(|s| path.ends_with(s))
                 || path.ends_with(".codex/log")
                 || path.ends_with(".gemini/antigravity-cli/conversations");
-            if info.is_dir() {
-                found.trash_dirs.insert(info.ino());
-            }
         }
-        match name {
-            _ if found.owner.is_some_and(|uid| uid != info.uid()) => {
+        if let Some(uid) = found.owner {
+            if uid != info.uid() {
                 g.push(format!("{}: foreign owner", path.display()));
                 continue;
             }
-            ".git" if found.owner.is_none() => {
-                if info.is_dir() {
-                    found.repos.push(path);
-                }
-                continue;
+            if info.is_dir() {
+                found.trash_dirs.insert(info.ino());
             }
-            "HEAD" if !info.is_dir() => bare[0] = true,
-            "objects" if info.is_dir() || info.is_symlink() => bare[1] = true,
-            "refs" if info.is_dir() || info.is_symlink() => bare[2] = true,
-            _ => {}
+        } else if name == ".git" {
+            if info.is_dir() {
+                found.repos.push(path);
+            }
+            continue;
         }
+        let directory = info.is_dir() || info.is_symlink();
+        bare[0] |= name.eq_ignore_ascii_case("HEAD") && !info.is_dir();
+        bare[1] |= name.eq_ignore_ascii_case("objects") && directory;
+        bare[2] |= name.eq_ignore_ascii_case("refs") && directory;
         let changed = mtime(&info).max(nanos(info.ctime(), info.ctime_nsec()));
         found.newest = found.newest.max(changed);
         found.digest = found.digest.wrapping_add(sig(&path, &info));
@@ -235,8 +238,7 @@ fn best_effort_push(repos: &[PathBuf], original: &Path, deadline: Instant) {
     }
 }
 
-/// A run is protected when its recorded owner may still be running,
-/// whatever kind or completion state it records.
+/// Default protection outside the verified completed-build exception.
 pub fn lease_protects(_kind: &BundleKind, owner: &OwnerProcessState) -> Option<&'static str> {
     use OwnerProcessState::{Live, Unavailable};
     matches!(owner, Live | Unavailable).then_some("kept:live-or-unknown-owner")
@@ -292,6 +294,7 @@ pub struct Run {
     pub device: u64,
     /// Content newer than this (nanoseconds since the epoch) is fresh.
     pub cutoff: i64,
+    pub build_cutoff: Option<i64>,
     pub clean: bool,
     pub deadline: Instant,
     pub log: PathBuf,
@@ -305,10 +308,12 @@ pub struct Run {
 impl Run {
     pub fn new(root: &Path, device: u64, cutoff: i64) -> Self {
         Self {
-            root: root.to_path_buf(),
+            // Use one spelling for probe byte prefixes and staged lease keys.
+            root: root.components().collect(),
             paths: Vec::new(),
             device,
             cutoff,
+            build_cutoff: None,
             clean: false,
             deadline: Instant::now() + crate::time_windows::EXPIRED_SWEEP_DEADLINE,
             log: PathBuf::new(),
@@ -364,13 +369,20 @@ fn probe_open(run: &Run, paths: &[&Path]) -> io::Result<bool> {
 #[derive(Default)]
 pub struct Plan {
     pub removals: Vec<PathBuf>,
-    pub metadata: BTreeMap<PathBuf, u64>, // digest as planned; any later change defers
+    pub metadata: BTreeMap<PathBuf, (u64, bool)>, // digest and required completed lease
     pub kept: Vec<(PathBuf, String)>,
     pub timed_out: bool,
     pub units: Vec<Value>,
     pub unreadable_sources: Vec<String>,
     /// Linux only: exact held paths -> live holder PIDs observed for deferred:open-file.
     pub holder_pids: BTreeMap<PathBuf, Vec<u32>>,
+}
+
+// Staging moves the original, so the hold must also match without canonicalization.
+pub(crate) fn held_under(path: &Path, parent: &Path) -> bool {
+    let folded = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    path.starts_with(parent)
+        || (cfg!(target_os = "macos") && folded(path).starts_with(folded(parent)))
 }
 
 fn read_holds(path: &Path) -> io::Result<Vec<PathBuf>> {
@@ -580,6 +592,55 @@ fn disposable_origin(run: &Run, parent: &Path, entry: &str, content: i64) -> Opt
     Some(valid && !origin.split('/').any(|s| s == ".." || sensitive(s)))
 }
 
+fn content_time(seen: &Observation) -> i64 {
+    if seen.tally.files[0] > 0 {
+        seen.tally.content
+    } else {
+        seen.newest.max(seen.newest_file)
+    }
+}
+
+// None uses ordinary retention. A verified build's grace period also
+// applies when its files already qualify for ordinary expiry.
+fn completed_build_ready(
+    run: &Run,
+    original: &Path,
+    actual: &Path,
+    seen: &Observation,
+) -> Option<bool> {
+    let cutoff = run.build_cutoff.filter(|_| cfg!(target_os = "macos"))?;
+    let rel = original.strip_prefix(run.root.join("runs")).ok()?;
+    if !seen.complete
+        || seen.protected_data
+        || !seen.repos.is_empty()
+        || rel.components().count() != 3
+    {
+        return None;
+    }
+    let staged = (original != actual).then_some(actual);
+    let bundle = scratch_lease::lookup_bundle_at(original, &run.root, staged).ok()?;
+    let finish = bundle.finish.as_ref()?;
+    let id = bundle.lease.bundle_id.to_ascii_lowercase();
+    if !matches!(bundle.lease.kind, BundleKind::Build)
+        || finish.outcome != scratch_lease::FinishOutcome::Completed
+        || id.contains("backup")
+        || id.contains("archive")
+    {
+        return None;
+    }
+    // Child ctime catches restored mtimes. The staged root contributes
+    // only its mtime because the cleaner itself changed its ctime.
+    if finish.finished_epoch_nanos >= cutoff || seen.newest.max(seen.newest_file) >= cutoff {
+        return Some(false);
+    }
+    match bundle.owner_process_state {
+        #[cfg(target_os = "macos")]
+        OwnerProcessState::Live => Some(owner_clear(bundle.lease.owner.pid, actual, run.deadline)),
+        OwnerProcessState::Exited => Some(true),
+        _ => None,
+    }
+}
+
 /// Recheck leases and Trash entry identity at discovery and after staging.
 fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Option<&'static str> {
     let rel = original.strip_prefix(&run.root).ok()?;
@@ -636,6 +697,9 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
     let Ok(info) = fs::symlink_metadata(actual) else {
         return (is_run || is_tmp).then_some("deferred:lease-unavailable");
     };
+    if let Some(ready) = completed_build_ready(run, original, actual, seen) {
+        return (!ready).then_some("build-not-ready");
+    }
     ((is_run && info.is_dir()) || (is_tmp && info.is_file()))
         .then(|| (run.hooks.lease)(&run.root, original, actual))
         .flatten()
@@ -651,10 +715,10 @@ fn protection(
     full: bool,
     seen: &Observation,
 ) -> Option<(String, bool)> {
-    if holds.iter().any(|held| path.starts_with(held)) {
+    if holds.iter().any(|held| held_under(path, held)) {
         return Some(("pr-evidence".into(), true));
     }
-    let nested = full && holds.iter().any(|h| h.starts_with(path));
+    let nested = full && holds.iter().any(|h| held_under(h, path));
     lease_of(run, path, path, seen)
         .map(|r| (r.into(), true))
         .or_else(|| nested.then(|| ("pr-evidence".into(), false)))
@@ -674,9 +738,10 @@ fn judge(
         plan.kept.push((path, "deferred:vanished".into()));
         return Ok(());
     }
-    let (t, m) = (&obs.tally, obs.newest.max(obs.newest_file)); // age: file mtime
-    let stale =
-        obs.complete && m < obs.start && [m, t.content][usize::from(t.files[0] > 0)] < run.cutoff;
+    let build = completed_build_ready(run, &path, &path, &obs) == Some(true);
+    let stale = obs.complete
+        && obs.newest.max(obs.newest_file) < obs.start
+        && (build || content_time(&obs) < run.cutoff);
     let held = protection(run, holds, &path, stale, &obs);
     if stale && held.is_none() {
         if let Err(reason) = run.validate_home(&path, &path) {
@@ -706,7 +771,7 @@ fn judge(
             }
             Some(Err(error)) => format!("deferred:probe-error:{error}"),
             _ => {
-                plan.metadata.insert(path.clone(), obs.digest);
+                plan.metadata.insert(path.clone(), (obs.digest, build));
                 plan.removals.push(path);
                 return Ok(());
             }
@@ -805,6 +870,8 @@ pub struct Intent {
     pub inode: u64,
     #[serde(default)]
     pub parent_identity: Option<(u64, u64)>,
+    #[serde(default)]
+    pub build: bool,
     pub newest: i64,
     pub bytes: u64,
     pub row: String,
@@ -931,6 +998,10 @@ type Verdict = Result<Vec<PathBuf>, String>;
 
 fn staged_ok(run: &Run, item: &Path, intent: &Intent) -> io::Result<Verdict> {
     let original = run.root.join(&intent.original);
+    // Bind both probes and the last walk to the same lease and completion.
+    // The final read is metadata only. Never launch a process after it.
+    let read = || scratch_lease::bundle_data(&original, &run.root, Some(item)).ok();
+    let receipt = intent.build.then(read);
     let seen = match staged_observation(run, item, &original, intent, None)? {
         Ok(seen) => seen,
         Err(reason) => return Ok(Err(reason)),
@@ -947,7 +1018,13 @@ fn staged_ok(run: &Run, item: &Path, intent: &Intent) -> io::Result<Verdict> {
         let detail = reason.split_once(':').map_or(reason, |(_, s)| s);
         return Ok(Err(detail.into()));
     }
+    if intent.build && completed_build_ready(run, &original, item, &seen) != Some(true) {
+        return Ok(Err("completed-lease-changed".into()));
+    }
     let after = staged_observation(run, item, &original, intent, Some(seen.digest))?;
+    if receipt.is_some_and(|old| !matches!(old, Some((_, Some(_)))) || read() != old) {
+        return Ok(Err("completed-lease-changed".into()));
+    }
     Ok(after.map(|seen| seen.repos))
 }
 
@@ -981,13 +1058,15 @@ fn staged_observation(
         return Ok(Err("fresh-content".into()));
     }
     let holds = read_holds(&run.holds)?;
-    let touches = |h: &PathBuf| original.starts_with(h) || h.starts_with(original);
+    let touches = |h: &PathBuf| held_under(original, h) || held_under(h, original);
     if holds.iter().any(touches) {
         return Ok(Err("hold".into()));
     }
-    if let Some(reason) = lease_of(run, original, item, &seen) {
-        let short = reason.split_once(':').map_or(reason, |(_, s)| s);
-        return Ok(Err(format!("lease-{short}")));
+    if !intent.build {
+        if let Some(reason) = lease_of(run, original, item, &seen) {
+            let short = reason.split_once(':').map_or(reason, |(_, s)| s);
+            return Ok(Err(format!("lease-{short}")));
+        }
     }
     Ok(Ok(seen))
 }
@@ -1110,7 +1189,8 @@ fn stage_unit(
     let owner = trash_owner(run, path);
     let seen = inspect(path, run.device, run.deadline, run.cutoff, owner);
     let holds = read_holds(&run.holds)?;
-    let stale = seen.complete && plan.metadata.get(path) == Some(&seen.digest);
+    let build = completed_build_ready(run, path, path, &seen) == Some(true);
+    let stale = seen.complete && plan.metadata.get(path) == Some(&(seen.digest, build));
     let prot = protection(run, &holds, path, true, &seen);
     let gone = || existing(path).map(|found| found.is_none());
     let vanished = || (path.into(), "deferred:vanished".into());
@@ -1156,6 +1236,7 @@ fn stage_unit(
         device: info.dev(),
         inode: info.ino(),
         parent_identity: identity,
+        build,
         newest: seen.newest,
         bytes: 0,
         row: String::new(),
@@ -1361,6 +1442,11 @@ pub fn run(
         json!({"root":root,"min_hours":options.min_hours,"expired":true,"paths":options.paths});
     let cutoff = crate::preview::current_cutoff(options.min_hours)? * 1_000_000_000;
     let run = Run {
+        build_cutoff: if options.system_tmp || options.home_godot_cache {
+            None
+        } else {
+            Some(crate::preview::current_cutoff(options.build_hours)? * 1_000_000_000)
+        },
         clean: options.clean,
         system_tmp: options.system_tmp,
         home_cache_candidates: options

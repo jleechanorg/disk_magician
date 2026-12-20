@@ -132,7 +132,7 @@ fn roots() -> Vec<(String, String)> {
 
 #[test]
 fn extracts_paths_from_markdown_code_and_links() {
-    let text = "See `/tmp/review evidence/video.mp4` and [run](/Volumes/scratch/runs/a b/log.txt).\n\
+    let text = "Artifact `/Volumes//./scratch///runs/team/Build-123/report` and /tmp//../blocked. See `/tmp/review evidence/video.mp4` and [run](/Volumes/scratch/runs/a b/log.txt).\n\
                 Plain /Volumes/scratch/evidence/x.png, and /Volumes/scratch/pr/.\n\
                 Not /home/u/tmp/y or a/tmp/z or /tmp/../etc.\nUnterminated `/tmp/cut here\nnext line";
     let found: Vec<PathBuf> = evidence_holds::extract(text, &roots())
@@ -142,6 +142,7 @@ fn extracts_paths_from_markdown_code_and_links() {
         "/Volumes/scratch/evidence/x.png",
         "/Volumes/scratch/pr",
         "/Volumes/scratch/runs/a b/log.txt",
+        "/Volumes/scratch/runs/team/Build-123/report",
         "/private/tmp/cut here",
         "/private/tmp/review evidence/video.mp4",
     ]

@@ -28,7 +28,10 @@ impl Drop for Fixture {
 }
 
 fn fixture(name: &str) -> Fixture {
-    let state = std::env::temp_dir().join(format!("diskm-lease-{name}-{}", std::process::id()));
+    let state = std::env::var_os("OUTPUT_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("diskm-lease-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&state);
     fs::create_dir_all(&state).unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
@@ -85,12 +88,15 @@ fn in_fixture_env<T>(f: &Fixture, action: impl FnOnce() -> T) -> T {
 /// Allocates through a short-lived `sh`, as `$(diskm scratch-new ...)` does,
 /// so the recorded owner exits as soon as allocation returns.
 fn allocate(f: &mut Fixture, kind: &str, extra: &[&str]) -> PathBuf {
+    allocate_named(f, kind, extra, "lease-lifecycle")
+}
+fn allocate_named(f: &mut Fixture, kind: &str, extra: &[&str], purpose: &str) -> PathBuf {
     let output = Command::new("sh")
         .arg("-c")
         .arg(r#"exec_out=$("$0" scratch-new "$@") || exit $?; printf '%s' "$exec_out""#)
         .arg(DISKM)
         .arg(repo())
-        .arg("lease-lifecycle")
+        .arg(purpose)
         .arg("--kind")
         .arg(kind)
         .args(extra)
@@ -205,6 +211,259 @@ fn abandoned_finish_qualifies() {
     let run = allocate(&mut f, "build", &[]);
     assert!(finish(&f, &run, "abandoned").status.success());
     assert_eq!(verdict(&f, &run), Ok(()));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
+    let mut f = fixture("live-completed-sweep");
+    let pid = std::process::id().to_string();
+    let completed = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    assert!(finish(&f, &completed, "completed").status.success());
+    assert_eq!(lease(&f, &completed)["owner_process_state"], "live");
+    let abandoned = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    assert!(finish(&f, &abandoned, "abandoned").status.success());
+    let evidence = allocate(&mut f, "evidence", &["--owner-pid", &pid]);
+    let backup = allocate_named(&mut f, "build", &["--owner-pid", &pid], "compiler-backup");
+    let late = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    let linked = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    fs::create_dir(linked.join("checkout")).unwrap();
+    fs::write(
+        linked.join("checkout/.GIT"),
+        "gitdir: ../../shared/worktrees/linked",
+    )
+    .unwrap();
+    fs::write(linked.join("checkout/dirty"), "local edits").unwrap();
+    let archive = allocate_named(&mut f, "build", &["--owner-pid", &pid], "archive-extra");
+    let bare = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    fs::write(bare.join("head"), "ref: refs/heads/main").unwrap();
+    fs::create_dir(bare.join("Objects")).unwrap();
+    fs::create_dir(bare.join("rEFs")).unwrap();
+    assert!(finish(&f, &bare, "completed").status.success());
+    let logs = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    fs::create_dir_all(logs.join(".CODEX/LOG")).unwrap();
+    assert!(finish(&f, &logs, "completed").status.success());
+    let database = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    fs::write(database.join("build.db"), b"protected").unwrap();
+    for path in [&evidence, &backup, &late, &linked, &archive, &database] {
+        assert!(finish(&f, path, "completed").status.success());
+    }
+    let recent = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    let exited = allocate(&mut f, "build", &[]);
+    assert_eq!(lease(&f, &exited)["owner_process_state"], "exited");
+    let recent_cutoff = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    )
+    .unwrap();
+    assert!(finish(&f, &recent, "completed").status.success());
+    assert!(finish(&f, &exited, "completed").status.success());
+    fs::write(late.join("new-output"), b"fresh").unwrap();
+    fs::File::open(late.join("new-output"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+
+    let root = PathBuf::from(lease(&f, &completed)["lease"]["root"].as_str().unwrap());
+    let device = fs::symlink_metadata(&root).unwrap().dev();
+    let alias = PathBuf::from(format!(
+        "{}//./{}/",
+        root.parent().unwrap().display(),
+        root.file_name().unwrap().to_string_lossy()
+    ));
+    let mut old = Run::new(&alias, device, 0);
+    assert_eq!(old.root.as_os_str(), root.as_os_str());
+    old.build_cutoff = Some(future_cutoff_ns());
+    old.paths = vec![
+        completed.clone(),
+        abandoned.clone(),
+        backup.clone(),
+        evidence.clone(),
+        linked.clone(),
+        archive.clone(),
+        database.clone(),
+        logs.clone(),
+        bare.clone(),
+    ];
+    old.hooks = Hooks {
+        open: Box::new(|_, _timeout| Ok(false)),
+        ..Hooks::default()
+    };
+    let report = in_fixture_env(&f, || sweep(&old).unwrap());
+    assert_eq!(
+        report.would_remove,
+        vec![completed.clone()],
+        "kept={:?}",
+        report.kept
+    );
+    assert!(report
+        .kept
+        .iter()
+        .any(|(reason, count)| *count == 8 && reason.contains("live-or-unknown-owner")));
+
+    let mut fresh = Run::new(&root, device, 0);
+    fresh.build_cutoff = Some(recent_cutoff);
+    fresh.paths = vec![recent.clone(), late.clone()];
+    fresh.hooks = Hooks {
+        open: Box::new(|_, _timeout| Ok(false)),
+        ..Hooks::default()
+    };
+    let report = in_fixture_env(&f, || sweep(&fresh).unwrap());
+    assert!(
+        report.would_remove.is_empty(),
+        "removed={:?}",
+        report.would_remove
+    );
+    assert!(report
+        .kept
+        .iter()
+        .any(|(reason, count)| *count == 2 && reason.contains("build-not-ready")));
+
+    // Even when ordinary expiry sees stale content, a new completion holds it.
+    fresh.cutoff = future_cutoff_ns();
+    fresh.paths = vec![exited.clone()];
+    let report = in_fixture_env(&f, || sweep(&fresh).unwrap());
+    assert!(report.would_remove.is_empty());
+    assert!(report.kept.keys().any(|r| r.contains("build-not-ready")));
+    fresh.build_cutoff = Some(future_cutoff_ns());
+    assert_eq!(
+        in_fixture_env(&f, || sweep(&fresh).unwrap()).would_remove,
+        vec![exited]
+    );
+
+    old.hooks.open = Box::new(|_, _| Ok(true));
+    assert!(in_fixture_env(&f, || sweep(&old).unwrap())
+        .would_remove
+        .is_empty());
+    old.hooks.open = Box::new(|_, _| Ok(false));
+    old.clean = true;
+    old.log = f.state.join("deletions.log");
+    let removed = in_fixture_env(&f, || sweep(&old).unwrap());
+    assert_eq!(removed.removed.len(), 1, "{:?}", removed.deferred);
+    assert!(!completed.exists());
+    assert!(logs.exists() && bare.exists());
+    assert!(
+        [recent, abandoned, backup, evidence, late, linked, archive, database]
+            .iter()
+            .all(|p| p.exists())
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn missing_completed_lease_after_stage_restores_old_live_build() {
+    check_lost_lease(false);
+    check_lost_lease(true);
+}
+
+#[cfg(target_os = "macos")]
+fn check_lost_lease(during_probe: bool) {
+    let mut f = fixture("lost-lease");
+    let pid = std::process::id().to_string();
+    let build = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    fs::write(build.join("payload"), b"preserve").unwrap();
+    assert!(finish(&f, &build, "completed").status.success());
+    let root = PathBuf::from(lease(&f, &build)["lease"]["root"].as_str().unwrap());
+    let mut run = Run::new(
+        &root,
+        fs::metadata(&root).unwrap().dev(),
+        future_cutoff_ns(),
+    );
+    run.build_cutoff = Some(future_cutoff_ns());
+    run.paths = vec![build.clone()];
+    run.clean = true;
+    run.log = f.state.join("deletions.log");
+    run.hooks.open = Box::new(|_, _| Ok(false));
+    let state = f.state.clone();
+    let displace = move || {
+        let dir = state.join("scratch-runs");
+        let target = if during_probe {
+            fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.to_string_lossy().ends_with(".finished.json"))
+                .unwrap()
+        } else {
+            dir
+        };
+        fs::rename(target, state.join("displaced")).unwrap();
+    };
+    if during_probe {
+        run.hooks.open = Box::new(move |paths, _| {
+            if paths.len() > 1 {
+                displace();
+            }
+            Ok(false)
+        });
+    } else {
+        run.hooks.after_stage = Box::new(move |_, _| displace());
+    }
+    let result = in_fixture_env(&f, || sweep(&run).unwrap());
+    assert!(f.state.join("displaced").exists());
+    assert!(result.removed.is_empty());
+    assert_eq!(fs::read(build.join("payload")).unwrap(), b"preserve");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn live_owner_must_be_fully_observable_and_outside_the_build() {
+    use diskm_shadow::scratch_expired::owner_clear;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let f = fixture("owner-probe");
+    // Probe a stable descriptor table, independent of other parallel test threads.
+    // The cleaner passes canonical paths, even when the temp dir is a /var alias.
+    let root = f.state.canonicalize().unwrap();
+    let held = root.join("held");
+    let free = root.join("free");
+    let cwd = root.join("cwd");
+    for dir in [&held, &free, &cwd] {
+        fs::create_dir(dir).unwrap();
+    }
+    let clear = |pid, path: &Path| owner_clear(pid, path, Instant::now() + Duration::from_secs(10));
+    assert!(
+        !clear(2_000_000_000, &free),
+        "invisible owner must fail closed"
+    );
+    let mut child = Command::new("cat")
+        .current_dir(&cwd)
+        .stdin(Stdio::piped())
+        .stdout(fs::File::create(held.join("artifact")).unwrap())
+        .spawn()
+        .unwrap();
+    let observed = [
+        clear(child.id(), &free),
+        clear(child.id(), &held),
+        clear(child.id(), &cwd),
+    ];
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    assert_eq!(observed, [true, false, false]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_keeps_the_live_parent_hold_even_with_a_build_cutoff() {
+    let mut f = fixture("linux-owner");
+    let pid = std::process::id().to_string();
+    let build = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    assert!(finish(&f, &build, "completed").status.success());
+    let root = PathBuf::from(lease(&f, &build)["lease"]["root"].as_str().unwrap());
+    let mut run = Run::new(
+        &root,
+        fs::metadata(&root).unwrap().dev(),
+        future_cutoff_ns(),
+    );
+    run.build_cutoff = Some(future_cutoff_ns());
+    run.paths = vec![build];
+    let report = in_fixture_env(&f, || sweep(&run).unwrap());
+    assert!(report.would_remove.is_empty());
+    assert!(report
+        .kept
+        .keys()
+        .any(|r| r.contains("live-or-unknown-owner")));
 }
 
 #[test]

@@ -1247,6 +1247,7 @@ fn stage(fx: &Fx, pid: u32, state: &str, original: &str, with_item: bool) -> (Pa
     }
     let info = fs::symlink_metadata(if with_item { &item } else { &fx.root }).unwrap();
     let intent = Intent {
+        build: false,
         state: state.into(),
         original: original.into(),
         device: info.dev(),
@@ -1444,6 +1445,39 @@ fn content_created_during_open_probe_restores_staged_tree() {
     sweep(&run).unwrap();
     assert!(fx.root.join("a/f").exists());
     assert!(fx.root.join("a/late").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mixed_case_holds_cover_the_original_before_and_after_staging() {
+    let fx = Fx::new("mixed-holds");
+    fx.file("build-123/artifact");
+    fx.file("build-1234/artifact");
+    let mut run = clean_run(&fx, age());
+    let spelling = fx.root.display().to_string();
+    let reference = format!(
+        "PR 🎯 `{}/Build-123/Artifact`",
+        spelling.to_ascii_uppercase()
+    );
+    let extracted =
+        diskm_shadow::evidence_holds::extract(&reference, &[(spelling.clone(), spelling)]);
+    let hold = extracted
+        .into_iter()
+        .next()
+        .expect("mixed-case PR reference");
+    assert_eq!(hold, fx.root.join("Build-123/Artifact"));
+    let data = serde_json::json!({hold.to_str().unwrap(): "pr"}).to_string();
+    fs::write(&run.holds, &data).unwrap();
+    let preview = plan(&run).unwrap();
+    assert_eq!(preview.removals, vec![fx.root.join("build-1234")]);
+    fs::write(&run.holds, "{}").unwrap();
+    let holds = run.holds.clone();
+    run.paths = vec![fx.root.join("build-123")];
+    run.hooks.after_stage = Box::new(move |_, _| fs::write(&holds, &data).unwrap());
+    let result = sweep(&run).unwrap();
+    assert!(result.removed.is_empty());
+    assert!(fx.root.join("build-123/artifact").is_file());
+    fs::remove_file(&run.holds).unwrap();
 }
 
 #[test]
@@ -2692,6 +2726,15 @@ fn grouped_open_listing_fails_closed_for_either_prefix() {
     let original = fx.root.join("original");
     let staged = fx.root.join("staged");
     let paths = &[original.as_path(), staged.as_path()];
+    #[cfg(target_os = "macos")]
+    {
+        let other_case = original.display().to_string().to_ascii_uppercase();
+        let busy = fake_lsof(&fx, &format!("printf 'p91\\nfcwd\\nn{other_case}/leaf\\n'"));
+        assert!(open_paths_any_with(paths, &busy).unwrap());
+        let warning = fake_lsof(&fx, &format!(
+            "printf 'p91\\nn/other\\n'; printf 'lsof: WARNING: cannot stat() file system {other_case}\\n' >&2"));
+        assert!(open_paths_any_with(paths, &warning).is_err());
+    }
     for target in paths {
         let hit = fake_lsof(
             &fx,
@@ -3489,6 +3532,7 @@ fn resumed_partial_deletion_logs_its_row_once() {
     let info = fs::symlink_metadata(&item).unwrap();
     let original = fx.root.join("part");
     let intent = Intent {
+        build: false,
         state: "deleting".into(),
         original: "part".into(),
         device: info.dev(),

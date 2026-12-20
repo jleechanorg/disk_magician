@@ -91,7 +91,7 @@ def main():
             print(json.dumps({"repo": str(repo), "eligible": 0}))
             return
         root = Path(run(diskm, "scratch-dir")).resolve(strict=True)
-        scratch = Path(run(diskm, "scratch-new", repo, "git-pack-backup", "--kind", "build"))
+        scratch = Path(run(diskm, "scratch-new", repo, "git-pack-backup", "--kind", "evidence"))
         if not scratch.is_relative_to(root / "runs") or scratch.resolve(strict=True) != scratch:
             raise RuntimeError("disallowed Scratch allocation")
         status = "abandoned"

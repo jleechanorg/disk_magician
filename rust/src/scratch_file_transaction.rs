@@ -653,6 +653,19 @@ pub(crate) fn open_pids_in_proc_until(
     Ok(pids)
 }
 
+#[cfg(target_os = "macos")]
+/// Unlike a global scan, an identified live owner must be fully observable.
+pub fn owner_clear(pid: u32, path: &Path, deadline: Instant) -> bool {
+    let limit = deadline.saturating_duration_since(Instant::now());
+    let args = ["-nP", "-p", &pid.to_string(), "-Ffn"];
+    run_lsof(default_lsof(), &args, &[path], false, limit).is_ok_and(|listing| {
+        listing.is_some_and(|text| {
+            text.starts_with(&format!("p{pid}\nfcwd\nn/"))
+                && matches!(listing_busy(&text, &[path]), Ok(false))
+        })
+    })
+}
+
 #[cfg(not(target_os = "linux"))]
 fn default_lsof() -> &'static Path {
     Path::new("/usr/sbin/lsof")
@@ -729,6 +742,10 @@ pub fn open_paths_any_with_limit(
     let Some(listing) = run_lsof(lsof, &["-nP", "-F", "n"], paths, false, timeout)? else {
         return Err(io::Error::other("lsof listed nothing"));
     };
+    listing_busy(&listing, paths)
+}
+
+fn listing_busy(listing: &str, paths: &[&Path]) -> io::Result<bool> {
     let (mut found, mut processes) = (false, false);
     for line in listing.lines() {
         let ([field, name @ ..], true) = (
@@ -746,16 +763,15 @@ pub fn open_paths_any_with_limit(
                 let full = path.as_os_str().as_encoded_bytes();
                 let short = full.strip_prefix(b"/private").unwrap_or(full);
                 [full, short].iter().any(|prefix| {
-                    name.starts_with(prefix)
+                    name.get(..prefix.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
                         && matches!(name.get(prefix.len()), None | Some(b'/' | b' '))
                 })
             });
     }
-    if processes {
-        Ok(found)
-    } else {
-        Err(io::Error::other("lsof listing has no process"))
-    }
+    processes
+        .then_some(found)
+        .ok_or_else(|| io::Error::other("lsof listing has no process"))
 }
 
 /// Run a command to completion within `limit`, draining stdout and stderr
@@ -838,9 +854,9 @@ fn lsof_stderr_ok(stderr: &[u8], targets: &[&Path]) -> bool {
                 return true;
             }
             let overlap = l.rsplit_once("file system ").is_some_and(|(_, m)| {
-                targets
-                    .iter()
-                    .any(|t| t.starts_with(m) || Path::new(m).starts_with(t))
+                use crate::scratch_expired::held_under;
+                let m = Path::new(m);
+                targets.iter().any(|t| held_under(t, m) || held_under(m, t))
             });
             ok_warn = l.contains("stat()") && l.contains("file system") && !overlap;
             ok_warn

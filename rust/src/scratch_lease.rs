@@ -20,7 +20,7 @@ const RUNS_DIR: &str = "runs";
 const RECORDS_DIR: &str = "scratch-runs";
 const CREATOR_RECORDS_DIR: &str = "scratch-creators";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BundleKind {
     Scratch,
@@ -40,7 +40,7 @@ pub struct ProcessOwner {
     pub command: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Creator {
     pub label: String,
     pub cwd: Option<PathBuf>,
@@ -80,7 +80,7 @@ pub(crate) fn current_creator() -> Creator {
     creator(owner.as_ref().map(|owner| owner.command.as_str()))
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BundleLease {
     pub schema_version: u8,
     pub bundle_id: String,
@@ -121,7 +121,7 @@ pub struct FinishEvent {
     pub finished_by: Option<ProcessOwner>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OwnerProcessState {
     Live,
@@ -130,7 +130,7 @@ pub enum OwnerProcessState {
     Unavailable,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VerifiedBundle {
     pub lease: BundleLease,
     pub finish: Option<FinishEvent>,
@@ -299,15 +299,6 @@ fn owner_details(pid: u32) -> io::Result<(u32, Option<String>, String, String)> 
         .env("TZ", "UTC")
         .output()?;
     if !output.status.success() {
-        // ps exit 1 alone cannot distinguish an absent PID from a probe failure.
-        if unsafe { libc::kill(pid as libc::pid_t, 0) } == -1
-            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "producer has exited",
-            ));
-        }
         return Err(io::Error::other("producer process identity is unavailable"));
     }
     let value = String::from_utf8(output.stdout).map_err(io::Error::other)?;
@@ -396,11 +387,11 @@ pub(crate) fn process_owner(pid: u32) -> io::Result<ProcessOwner> {
 
 /// `staged` names where a bundle's directory now lives while `bundle` is the
 /// path its lease was recorded under: identity is read from `staged`.
-fn record_path(
+pub(crate) fn bundle_data(
     bundle: &Path,
     root: &Path,
     staged: Option<&Path>,
-) -> io::Result<(PathBuf, BundleLease)> {
+) -> io::Result<(BundleLease, Option<FinishEvent>)> {
     let (absolute, metadata) = if let Some(staged) = staged {
         (bundle.to_path_buf(), fs::symlink_metadata(staged)?)
     } else {
@@ -435,7 +426,25 @@ fn record_path(
             "lease does not match the current bundle identity",
         ));
     }
-    Ok((record, lease))
+    let finish_path = record.with_extension("finished.json");
+    let finish = match fs::read(finish_path) {
+        Ok(bytes) => {
+            let event: FinishEvent = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            if event.bundle_id != lease.bundle_id
+                || event.filepath != lease.filepath
+                || event.owner != lease.owner
+                || event.finished_epoch_nanos < lease.created_epoch_nanos
+            {
+                return Err(io::Error::other(
+                    "finish event does not match the verified bundle lease",
+                ));
+            }
+            Some(event)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    Ok((lease, finish))
 }
 
 /// Read and validate a lease against the current Scratch root, bundle path and
@@ -457,30 +466,11 @@ pub(crate) fn lookup_bundle_at(
     root: &Path,
     staged: Option<&Path>,
 ) -> io::Result<VerifiedBundle> {
-    let (record_path, lease) = record_path(bundle, root, staged)?;
-    let finish_path = record_path.with_extension("finished.json");
-    let finish = match fs::read(finish_path) {
-        Ok(bytes) => {
-            let event: FinishEvent = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-            if event.bundle_id != lease.bundle_id
-                || event.filepath != lease.filepath
-                || event.owner != lease.owner
-                || event.finished_epoch_nanos < lease.created_epoch_nanos
-            {
-                return Err(io::Error::other(
-                    "finish event does not match the verified bundle lease",
-                ));
-            }
-            Some(event)
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
-    };
-    let owner_process_state = owner_process_state(&lease.owner);
+    let (lease, finish) = bundle_data(bundle, root, staged)?;
     Ok(VerifiedBundle {
+        owner_process_state: owner_process_state(&lease.owner),
         lease,
         finish,
-        owner_process_state,
     })
 }
 
@@ -494,7 +484,14 @@ fn owner_process_state(expected: &ProcessOwner) -> OwnerProcessState {
             OwnerProcessState::Live
         }
         Ok(_) => OwnerProcessState::IdentityChanged,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => OwnerProcessState::Exited,
+        // Missing identity metadata (including Linux boot_id) is not proof
+        // of exit. Signal zero sends no signal and ESRCH confirms absence.
+        Err(_)
+            if unsafe { libc::kill(expected.pid as libc::pid_t, 0) } == -1
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) =>
+        {
+            OwnerProcessState::Exited
+        }
         Err(_) => OwnerProcessState::Unavailable,
     }
 }
