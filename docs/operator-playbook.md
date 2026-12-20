@@ -353,6 +353,22 @@ For legacy Wyrm QA outputs on the Data volume, the optional `home_godot_cache_ca
 
 Use `diskm home-godot-cache` for a preview. The Mac job calls `diskm home-godot-cache --clean` at `EXPIRED_SWEEP_INTERVAL`. It applies the configured content floor, verifies source and generated files and checks process use before removal. A missing cache may simply mean that the checkout has not been imported again. New disposable QA runs should allocate their output using `diskm scratch-new` on the execution host.
 
+## Reading cleanup health
+
+`diskm cleanup-health [--state-dir DIR] [--root PATH] [--log-dir DIR]` summarizes
+the last terminal receipt for every job under `receipts/`, consecutive
+non-success streaks, unreadable or truncated receipt counts, stale valid
+receipts, freed bytes, blocked GiB by reason and holder PIDs. Three consecutive
+non-success runs, a valid receipt older than the staleness window, or an owned
+`disk-magician-*.log` over the default 64 MiB limit sets `status: alert` and
+exits 75. Unreadable receipts, missing or empty receipt directories, stale or
+partial snapshot/ledger coverage, and unreadable log directories appear as
+`status: degraded` (or `coverage_warnings` / `log_dir_error`) and exit 0 without
+an alert. `diskm rotate-logs --dir DIR --clean` truncates over-limit owned
+single-link job logs in place, preserving the inode for open append writers.
+The deletion audit log is excluded. The Mac rotation job uses
+`CLEANUP_HEALTH_INTERVAL`. Linux health output goes to journald.
+
 ## Standing agent session-store retention
 
 Under the 2026-12-03 standing operator rule, `diskm session-prune` manages aged transcript files inside the six explicit agent session roots under `$HOME`: `.codex/sessions`, `.codex/sessions_archive`, `.claude/projects`, `.gemini/antigravity-cli/brain`, `.hermes/sessions`, and `.pi/agent/sessions`.

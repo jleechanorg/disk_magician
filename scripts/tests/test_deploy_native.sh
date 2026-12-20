@@ -67,6 +67,7 @@ if [ "${FAIL_ACTIVATION:-0}" = 1 ] && [ "$1" = --user ] && [ "$2" = try-restart 
   exit 1
 fi
 if [ "${FAIL_FIRST_ENABLE:-0}" = 1 ] && [ "$1" = --user ] && [ "$2" = enable ]; then
+  if [ "${FAIL_CLEANUP_HEALTH_ENABLE:-0}" = 1 ] && [ "${*: -1}" = diskm-cleanup-health.timer ]; then exit 1; fi
   exit 1
 fi
 if [ "$1" = --user ] && [ "$2" = start ]; then : > "$DISKM_DEPLOY_TEST_ROOT/timer-active"; fi
@@ -140,6 +141,11 @@ grep -q 'OnUnitActiveSec=60s' "$HOME/.config/systemd/user/diskm-session-prune.ti
 grep -Fq 'worktree-archive --clean' "$HOME/.config/systemd/user/disk-magician-worktree-hygiene.service"
 grep -Fq 'Environment=WORKTREE_APPROVED=1' "$HOME/.config/systemd/user/disk-magician-worktree-hygiene.service"
 grep -Fq -- '--user enable --now diskm-session-prune.timer' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log"
+test -f "$HOME/.config/systemd/user/diskm-cleanup-health.service"
+test -f "$HOME/.config/systemd/user/diskm-cleanup-health.timer"
+grep -q 'OnUnitActiveSec=60s' "$HOME/.config/systemd/user/diskm-cleanup-health.timer"
+grep -Fq 'cleanup-health' "$HOME/.config/systemd/user/diskm-cleanup-health.service"
+grep -Fq -- '--user enable --now diskm-cleanup-health.timer' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log"
 ! grep -qE -- 'enable --now diskm-(scratch|temp)' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log"
 
 mkdir -p "$HOME/.config/disk-magician"
@@ -150,6 +156,7 @@ grep -Fq "Environment=DISK_MAGICIAN_STATE_DIR=$fake/custom-state" "$HOME/.config
 grep -q '"source_sha"' "$fake/custom-state/deployed.json"
 scripts/deploy_native.sh
 test "$(grep -Fc -- '--user enable --now diskm-session-prune.timer' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log")" -eq 1
+test "$(grep -Fc -- '--user enable --now diskm-cleanup-health.timer' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log")" -eq 1
 
 old_diskm=$(readlink "$HOME/.local/bin/diskm")
 old_metadata=$(cat "$HOME/.disk_magician_state/deployed.json")
@@ -186,6 +193,18 @@ test ! -e "$HOME/.config/systemd/user/diskm-session-prune.timer"
 grep -Fq -- '--user disable --now diskm-session-prune.timer' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log"
 test "$(readlink "$HOME/.local/bin/diskm")" = "$old_diskm"
 test "$(cat "$HOME/.disk_magician_state/deployed.json")" = "$old_metadata"
+
+rm -f "$HOME/.config/systemd/user/diskm-cleanup-health.timer"
+export FAIL_CLEANUP_HEALTH_ENABLE=1
+export FAIL_FIRST_ENABLE=1
+if scripts/deploy_native.sh; then
+  printf '%s\n' 'cleanup-health first enable failure unexpectedly succeeded' >&2
+  exit 1
+fi
+unset FAIL_CLEANUP_HEALTH_ENABLE
+unset FAIL_FIRST_ENABLE
+test ! -e "$HOME/.config/systemd/user/diskm-cleanup-health.timer"
+grep -Fq -- '--user disable --now diskm-cleanup-health.timer' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log"
 
 export FAIL_ACTIVATION=0
 export FAKE_PLATFORM=Darwin
@@ -248,6 +267,12 @@ grep -Fq '<string>home-godot-cache</string>' "$cache_plist"
 session_plist="$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-session-prune.plist"
 grep -Fq "bootstrap gui/$(id -u) $session_plist" "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
 grep -Fq '<string>session-prune</string>' "$session_plist"
+health_plist="$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-cleanup-health.plist"
+rotate_plist="$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-log-rotate.plist"
+grep -Fq '<string>cleanup-health</string>' "$health_plist"
+grep -Fq '<string>rotate-logs</string>' "$rotate_plist"
+grep -Fq "bootstrap gui/$(id -u) $health_plist" "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
+grep -Fq "bootstrap gui/$(id -u) $rotate_plist" "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
 hygiene_plist="$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-worktree-hygiene.plist"
 grep -Fq 'worktree-archive --clean --root "$HOME/.worktrees" --root "$HOME/scratch"' "$hygiene_plist"
 old_plist=$(cat "$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-snapshot.plist")
