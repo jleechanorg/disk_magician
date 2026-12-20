@@ -614,12 +614,8 @@ fn completed_build_ready(
     {
         return None;
     }
-    let bundle = scratch_lease::lookup_bundle_at(
-        original,
-        &run.root,
-        (original != actual).then_some(actual),
-    )
-    .ok()?;
+    let staged = (original != actual).then_some(actual);
+    let bundle = scratch_lease::lookup_bundle_at(original, &run.root, staged).ok()?;
     let finish = bundle.finish?;
     let id = bundle.lease.bundle_id.to_ascii_lowercase();
     if !matches!(bundle.lease.kind, BundleKind::Build)
@@ -637,11 +633,7 @@ fn completed_build_ready(
     #[cfg(target_os = "linux")]
     if matches!(bundle.owner_process_state, Live) {
         let dir = Path::new("/proc").join(bundle.lease.owner.pid.to_string());
-        return Some(crate::scratch_file_transaction::owner_clear(
-            &dir,
-            actual,
-            run.deadline,
-        ));
+        return Some(owner_clear(&dir, actual, run.deadline));
     }
     // PID reuse does not shorten or extend ordinary lease retention.
     matches!(bundle.owner_process_state, Live | Exited).then_some(true)
