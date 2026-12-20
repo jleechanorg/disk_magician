@@ -151,9 +151,13 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
                 }
                 continue;
             }
-            "HEAD" if !info.is_dir() => bare[0] = true,
-            "objects" if info.is_dir() || info.is_symlink() => bare[1] = true,
-            "refs" if info.is_dir() || info.is_symlink() => bare[2] = true,
+            _ if name.eq_ignore_ascii_case("HEAD") && !info.is_dir() => bare[0] = true,
+            _ if name.eq_ignore_ascii_case("objects") && (info.is_dir() || info.is_symlink()) => {
+                bare[1] = true
+            }
+            _ if name.eq_ignore_ascii_case("refs") && (info.is_dir() || info.is_symlink()) => {
+                bare[2] = true
+            }
             _ => {}
         }
         let changed = mtime(&info).max(nanos(info.ctime(), info.ctime_nsec()));
@@ -374,6 +378,13 @@ pub struct Plan {
     pub unreadable_sources: Vec<String>,
     /// Linux only: exact held paths -> live holder PIDs observed for deferred:open-file.
     pub holder_pids: BTreeMap<PathBuf, Vec<u32>>,
+}
+
+// Staging moves the original, so the hold must also match without canonicalization.
+fn held_under(path: &Path, parent: &Path) -> bool {
+    let folded = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    path.starts_with(parent)
+        || (cfg!(target_os = "macos") && folded(path).starts_with(folded(parent)))
 }
 
 fn read_holds(path: &Path) -> io::Result<Vec<PathBuf>> {
@@ -712,10 +723,10 @@ fn protection(
     full: bool,
     seen: &Observation,
 ) -> Option<(String, bool)> {
-    if holds.iter().any(|held| path.starts_with(held)) {
+    if holds.iter().any(|held| held_under(path, held)) {
         return Some(("pr-evidence".into(), true));
     }
-    let nested = full && holds.iter().any(|h| h.starts_with(path));
+    let nested = full && holds.iter().any(|h| held_under(h, path));
     lease_of(run, path, path, seen)
         .map(|r| (r.into(), true))
         .or_else(|| nested.then(|| ("pr-evidence".into(), false)))
@@ -1043,7 +1054,7 @@ fn staged_observation(
         return Ok(Err("fresh-content".into()));
     }
     let holds = read_holds(&run.holds)?;
-    let touches = |h: &PathBuf| original.starts_with(h) || h.starts_with(original);
+    let touches = |h: &PathBuf| held_under(original, h) || held_under(h, original);
     if holds.iter().any(touches) {
         return Ok(Err("hold".into()));
     }

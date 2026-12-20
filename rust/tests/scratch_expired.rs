@@ -1446,6 +1446,28 @@ fn content_created_during_open_probe_restores_staged_tree() {
     assert!(fx.root.join("a/late").exists());
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn mixed_case_holds_cover_the_original_before_and_after_staging() {
+    let fx = Fx::new("mixed-holds");
+    fx.file("build-123/artifact");
+    fx.file("build-1234/artifact");
+    let mut run = clean_run(&fx, age());
+    let hold = fx.root.join("Build-123/Artifact");
+    let data = serde_json::json!({hold.to_str().unwrap(): "pr"}).to_string();
+    fs::write(&run.holds, &data).unwrap();
+    let preview = plan(&run).unwrap();
+    assert_eq!(preview.removals, vec![fx.root.join("build-1234")]);
+    fs::write(&run.holds, "{}").unwrap();
+    let holds = run.holds.clone();
+    run.paths = vec![fx.root.join("build-123")];
+    run.hooks.after_stage = Box::new(move |_, _| fs::write(&holds, &data).unwrap());
+    let result = sweep(&run).unwrap();
+    assert!(result.removed.is_empty());
+    assert!(fx.root.join("build-123/artifact").is_file());
+    fs::remove_file(&run.holds).unwrap();
+}
+
 #[test]
 fn hold_added_after_stage_restores() {
     let fx = Fx::new("hold-after-stage");

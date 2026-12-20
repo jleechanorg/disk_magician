@@ -233,6 +233,11 @@ fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
     .unwrap();
     fs::write(linked.join("checkout/dirty"), "local edits").unwrap();
     let archive = allocate_named(&mut f, "build", &["--owner-pid", &pid], "archive-extra");
+    let bare = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    fs::write(bare.join("head"), "ref: refs/heads/main").unwrap();
+    fs::create_dir(bare.join("Objects")).unwrap();
+    fs::create_dir(bare.join("rEFs")).unwrap();
+    assert!(finish(&f, &bare, "completed").status.success());
     let logs = allocate(&mut f, "build", &["--owner-pid", &pid]);
     fs::create_dir_all(logs.join(".CODEX/LOG")).unwrap();
     assert!(finish(&f, &logs, "completed").status.success());
@@ -272,6 +277,7 @@ fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
         archive.clone(),
         database.clone(),
         logs.clone(),
+        bare.clone(),
     ];
     old.hooks = Hooks {
         open: Box::new(|_, _timeout| Ok(false)),
@@ -287,7 +293,7 @@ fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
     assert!(report
         .kept
         .iter()
-        .any(|(reason, count)| *count == 7 && reason.contains("live-or-unknown-owner")));
+        .any(|(reason, count)| *count == 8 && reason.contains("live-or-unknown-owner")));
 
     let mut fresh = Run::new(&root, device, 0);
     fresh.build_cutoff = Some(recent_cutoff);
@@ -329,7 +335,7 @@ fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
     let removed = in_fixture_env(&f, || sweep(&old).unwrap());
     assert_eq!(removed.removed.len(), 1, "{:?}", removed.deferred);
     assert!(!completed.exists());
-    assert!(logs.exists());
+    assert!(logs.exists() && bare.exists());
     assert!(
         [recent, abandoned, backup, evidence, late, linked, archive, database]
             .iter()
