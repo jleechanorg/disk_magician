@@ -28,7 +28,10 @@ impl Drop for Fixture {
 }
 
 fn fixture(name: &str) -> Fixture {
-    let state = std::env::temp_dir().join(format!("diskm-lease-{name}-{}", std::process::id()));
+    let state = std::env::var_os("OUTPUT_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("diskm-lease-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&state);
     fs::create_dir_all(&state).unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
@@ -85,12 +88,15 @@ fn in_fixture_env<T>(f: &Fixture, action: impl FnOnce() -> T) -> T {
 /// Allocates through a short-lived `sh`, as `$(diskm scratch-new ...)` does,
 /// so the recorded owner exits as soon as allocation returns.
 fn allocate(f: &mut Fixture, kind: &str, extra: &[&str]) -> PathBuf {
+    allocate_named(f, kind, extra, "lease-lifecycle")
+}
+fn allocate_named(f: &mut Fixture, kind: &str, extra: &[&str], purpose: &str) -> PathBuf {
     let output = Command::new("sh")
         .arg("-c")
         .arg(r#"exec_out=$("$0" scratch-new "$@") || exit $?; printf '%s' "$exec_out""#)
         .arg(DISKM)
         .arg(repo())
-        .arg("lease-lifecycle")
+        .arg(purpose)
         .arg("--kind")
         .arg(kind)
         .args(extra)
@@ -205,6 +211,103 @@ fn abandoned_finish_qualifies() {
     let run = allocate(&mut f, "build", &[]);
     assert!(finish(&f, &run, "abandoned").status.success());
     assert_eq!(verdict(&f, &run), Ok(()));
+}
+
+#[test]
+fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
+    let mut f = fixture("live-completed-sweep");
+    let pid = std::process::id().to_string();
+    let completed = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    assert!(finish(&f, &completed, "completed").status.success());
+    let abandoned = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    assert!(finish(&f, &abandoned, "abandoned").status.success());
+    let evidence = allocate(&mut f, "evidence", &["--owner-pid", &pid]);
+    let backup = allocate_named(&mut f, "build", &["--owner-pid", &pid], "compiler-backup");
+    let late = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    let linked = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    fs::create_dir(linked.join("checkout")).unwrap();
+    fs::write(
+        linked.join("checkout/.git"),
+        "gitdir: ../../shared/worktrees/linked",
+    )
+    .unwrap();
+    fs::write(linked.join("checkout/dirty"), "local edits").unwrap();
+    for path in [&evidence, &backup, &late, &linked] {
+        assert!(finish(&f, path, "completed").status.success());
+    }
+    let recent = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    let recent_cutoff = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    )
+    .unwrap();
+    assert!(finish(&f, &recent, "completed").status.success());
+    fs::write(late.join("new-output"), b"fresh").unwrap();
+    fs::File::open(late.join("new-output"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+
+    let root = PathBuf::from(lease(&f, &completed)["lease"]["root"].as_str().unwrap());
+    let device = fs::symlink_metadata(&root).unwrap().dev();
+    let mut old = Run::new(&root, device, 0);
+    old.build_cutoff = Some(future_cutoff_ns());
+    old.paths = vec![
+        completed.clone(),
+        abandoned.clone(),
+        backup.clone(),
+        evidence.clone(),
+        linked.clone(),
+    ];
+    old.hooks = Hooks {
+        open: Box::new(|_, _timeout| Ok(false)),
+        ..Hooks::default()
+    };
+    let report = in_fixture_env(&f, || sweep(&old).unwrap());
+    assert_eq!(
+        report.would_remove,
+        vec![completed.clone()],
+        "kept={:?}",
+        report.kept
+    );
+    assert!(report
+        .kept
+        .iter()
+        .any(|(reason, count)| *count == 4 && reason.contains("live-or-unknown-owner")));
+
+    let mut fresh = Run::new(&root, device, 0);
+    fresh.build_cutoff = Some(recent_cutoff);
+    fresh.paths = vec![recent.clone(), late.clone()];
+    fresh.hooks = Hooks {
+        open: Box::new(|_, _timeout| Ok(false)),
+        ..Hooks::default()
+    };
+    let report = in_fixture_env(&f, || sweep(&fresh).unwrap());
+    assert!(
+        report.would_remove.is_empty(),
+        "removed={:?}",
+        report.would_remove
+    );
+    assert!(report
+        .kept
+        .iter()
+        .any(|(reason, count)| *count == 2 && reason.contains("live-or-unknown-owner")));
+
+    old.hooks.open = Box::new(|_, _| Ok(true));
+    assert!(in_fixture_env(&f, || sweep(&old).unwrap())
+        .would_remove
+        .is_empty());
+    old.hooks.open = Box::new(|_, _| Ok(false));
+    old.clean = true;
+    old.log = f.state.join("deletions.log");
+    let removed = in_fixture_env(&f, || sweep(&old).unwrap());
+    assert_eq!(removed.removed.len(), 1, "{:?}", removed.deferred);
+    assert!(!completed.exists());
+    assert!([recent, abandoned, backup, evidence, late, linked]
+        .iter()
+        .all(|p| p.exists()));
 }
 
 #[test]

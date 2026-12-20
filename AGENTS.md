@@ -75,7 +75,8 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   idle Scratch content is removed on a schedule, whatever the Scratch fill
   level. A registered-Scratch folder whose newest content is past the content
   floor (`CONTENT_FLOOR_HOURS`, including `evidence/` and `--kind evidence`
-  runs) is removed whole unless a hold applies (live or unknown lease owner,
+  runs) is removed whole unless a hold applies (live or unknown lease owner
+  subject to the completed-build exception below,
   `evidence-holds.json` for active open PRs updated within `CONTENT_FLOOR_HOURS`
   plus manual holds, open files or working directories, or incomplete
   observation of that candidate itself). An unreadable candidate is kept as
@@ -101,6 +102,11 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   fresh candidate, or one containing a protected descendant, is kept whole and
   its stale children are never removed. This is the protection for active
   workspaces.
+  - **Completed builds.** The hourly sweep may release a verified completed
+    build with a live or exited owner after both completion and content activity
+    pass `COMPLETED_BUILD_HOURS`. Keep repository runs and backup-named runs
+    on normal retention. Preserve open-file, cwd and evidence holds. Allocate
+    backups as evidence.
   - **Dirty-work scope, exactly:** uncommitted working-tree edits and unpushed
     or unreferenced Git state (after best-effort push) inside a stale Scratch
     candidate that is otherwise unheld are disposable. Leased runs are governed

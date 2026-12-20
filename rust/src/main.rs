@@ -272,7 +272,10 @@ fn parse_scratch_sweep(
             Some("--clean") => options.clean = true,
             Some("--expired") if !home_godot_cache => options.expired = true,
             Some("--root") if !home_godot_cache => options.system_tmp = parse_temp_root(&mut args)?,
-            Some("--min-hours") => options.min_hours = positive(&mut args, "--min-hours")?,
+            Some("--min-hours") => {
+                options.explicit_floor = true;
+                options.min_hours = positive(&mut args, "--min-hours")?;
+            }
             Some("--max-candidates") if !home_godot_cache => {
                 options.limit = positive(&mut args, "--max-candidates")?
             }

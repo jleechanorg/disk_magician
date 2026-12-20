@@ -30,6 +30,7 @@ pub struct Observation {
     pub tally: crate::expired_report::Tally,
     pub complete: bool,
     pub gaps: Vec<String>,
+    git_marker: bool,
     pub repos: Vec<PathBuf>,
 }
 
@@ -144,6 +145,7 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
                 continue;
             }
             ".git" if found.owner.is_none() => {
+                found.git_marker = true;
                 if info.is_dir() {
                     found.repos.push(path);
                 }
@@ -235,8 +237,7 @@ fn best_effort_push(repos: &[PathBuf], original: &Path, deadline: Instant) {
     }
 }
 
-/// A run is protected when its recorded owner may still be running,
-/// whatever kind or completion state it records.
+/// Default protection outside the verified completed-build exception.
 pub fn lease_protects(_kind: &BundleKind, owner: &OwnerProcessState) -> Option<&'static str> {
     use OwnerProcessState::{Live, Unavailable};
     matches!(owner, Live | Unavailable).then_some("kept:live-or-unknown-owner")
@@ -292,6 +293,7 @@ pub struct Run {
     pub device: u64,
     /// Content newer than this (nanoseconds since the epoch) is fresh.
     pub cutoff: i64,
+    pub build_cutoff: Option<i64>,
     pub clean: bool,
     pub deadline: Instant,
     pub log: PathBuf,
@@ -309,6 +311,7 @@ impl Run {
             paths: Vec::new(),
             device,
             cutoff,
+            build_cutoff: None,
             clean: false,
             deadline: Instant::now() + crate::time_windows::EXPIRED_SWEEP_DEADLINE,
             log: PathBuf::new(),
@@ -580,6 +583,46 @@ fn disposable_origin(run: &Run, parent: &Path, entry: &str, content: i64) -> Opt
     Some(valid && !origin.split('/').any(|s| s == ".." || sensitive(s)))
 }
 
+fn content_time(seen: &Observation) -> i64 {
+    if seen.tally.files[0] > 0 {
+        seen.tally.content
+    } else {
+        seen.newest.max(seen.newest_file)
+    }
+}
+
+// Revalidate the receipt against the same directory even after staging.
+fn completed_build(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> bool {
+    use scratch_lease::{
+        FinishOutcome,
+        OwnerProcessState::{Exited, Live},
+    };
+    let Some(cutoff) = run.build_cutoff else {
+        return false;
+    };
+    if !seen.complete
+        // Child ctime catches restored mtimes. The staged root contributes
+        // only its mtime because the cleaner itself changed its ctime.
+        || seen.newest.max(seen.newest_file) >= cutoff
+        || seen.git_marker
+        || !seen.repos.is_empty()
+        || !original
+            .strip_prefix(&run.root)
+            .is_ok_and(|rel| rel.starts_with("runs") && rel.components().count() == 4)
+    {
+        return false;
+    }
+    scratch_lease::lookup_bundle_at(original, &run.root, (original != actual).then_some(actual))
+        .is_ok_and(|f| {
+            matches!(f.lease.kind, BundleKind::Build)
+                && matches!(f.owner_process_state, Live | Exited)
+                && !f.lease.bundle_id.to_ascii_lowercase().contains("backup")
+                && f.finish.is_some_and(|e| {
+                    e.outcome == FinishOutcome::Completed && e.finished_epoch_nanos < cutoff
+                })
+        })
+}
+
 /// Recheck leases and Trash entry identity at discovery and after staging.
 fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Option<&'static str> {
     let rel = original.strip_prefix(&run.root).ok()?;
@@ -636,6 +679,14 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
     let Ok(info) = fs::symlink_metadata(actual) else {
         return (is_run || is_tmp).then_some("deferred:lease-unavailable");
     };
+    if is_run && info.is_dir() && !in_trash(run, original) && run.build_cutoff.is_some() {
+        if completed_build(run, original, actual, seen) {
+            return None;
+        }
+        if actual != original && content_time(seen) >= run.cutoff && seen.complete {
+            return Some("fresh");
+        }
+    }
     ((is_run && info.is_dir()) || (is_tmp && info.is_file()))
         .then(|| (run.hooks.lease)(&run.root, original, actual))
         .flatten()
@@ -674,9 +725,9 @@ fn judge(
         plan.kept.push((path, "deferred:vanished".into()));
         return Ok(());
     }
-    let (t, m) = (&obs.tally, obs.newest.max(obs.newest_file)); // age: file mtime
-    let stale =
-        obs.complete && m < obs.start && [m, t.content][usize::from(t.files[0] > 0)] < run.cutoff;
+    let stale = obs.complete
+        && obs.newest.max(obs.newest_file) < obs.start
+        && (content_time(&obs) < run.cutoff || completed_build(run, &path, &path, &obs));
     let held = protection(run, holds, &path, stale, &obs);
     if stale && held.is_none() {
         if let Err(reason) = run.validate_home(&path, &path) {
@@ -1110,7 +1161,9 @@ fn stage_unit(
     let owner = trash_owner(run, path);
     let seen = inspect(path, run.device, run.deadline, run.cutoff, owner);
     let holds = read_holds(&run.holds)?;
-    let stale = seen.complete && plan.metadata.get(path) == Some(&seen.digest);
+    let stale = seen.complete
+        && plan.metadata.get(path) == Some(&seen.digest)
+        && (content_time(&seen) < run.cutoff || completed_build(run, path, path, &seen));
     let prot = protection(run, &holds, path, true, &seen);
     let gone = || existing(path).map(|found| found.is_none());
     let vanished = || (path.into(), "deferred:vanished".into());
@@ -1361,6 +1414,17 @@ pub fn run(
         json!({"root":root,"min_hours":options.min_hours,"expired":true,"paths":options.paths});
     let cutoff = crate::preview::current_cutoff(options.min_hours)? * 1_000_000_000;
     let run = Run {
+        build_cutoff: if options.system_tmp || options.home_godot_cache {
+            None
+        } else {
+            let mut hours = crate::time_windows::COMPLETED_BUILD_HOURS;
+            if options.explicit_floor
+                || options.min_hours != crate::time_windows::CONTENT_FLOOR_HOURS
+            {
+                hours = hours.max(options.min_hours);
+            }
+            Some(crate::preview::current_cutoff(hours)? * 1_000_000_000)
+        },
         clean: options.clean,
         system_tmp: options.system_tmp,
         home_cache_candidates: options

@@ -7,6 +7,7 @@ use std::time::Duration;
 /// Content-inactivity floor for disposable cleanup, in hours
 /// (operator decision 2026-11-22). `--min-hours` overrides it per invocation.
 pub const CONTENT_FLOOR_HOURS: u32 = 12;
+pub const COMPLETED_BUILD_HOURS: u32 = 2;
 
 /// The floor for one run: `DISK_MAGICIAN_CONTENT_FLOOR_HOURS` when it parses to a
 /// sane hour count, otherwise `CONTENT_FLOOR_HOURS`. `--min-hours` still wins
