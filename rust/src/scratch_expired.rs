@@ -137,29 +137,24 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
                 || path.ends_with(".codex/log")
                 || path.ends_with(".gemini/antigravity-cli/conversations");
         }
-        if found.owner.is_some() && info.is_dir() {
-            found.trash_dirs.insert(info.ino());
-        }
-        match name {
-            _ if found.owner.is_some_and(|uid| uid != info.uid()) => {
+        if let Some(uid) = found.owner {
+            if uid != info.uid() {
                 g.push(format!("{}: foreign owner", path.display()));
                 continue;
             }
-            ".git" if found.owner.is_none() => {
-                if info.is_dir() {
-                    found.repos.push(path);
-                }
-                continue;
+            if info.is_dir() {
+                found.trash_dirs.insert(info.ino());
             }
-            _ if name.eq_ignore_ascii_case("HEAD") && !info.is_dir() => bare[0] = true,
-            _ if name.eq_ignore_ascii_case("objects") && (info.is_dir() || info.is_symlink()) => {
-                bare[1] = true
+        } else if name == ".git" {
+            if info.is_dir() {
+                found.repos.push(path);
             }
-            _ if name.eq_ignore_ascii_case("refs") && (info.is_dir() || info.is_symlink()) => {
-                bare[2] = true
-            }
-            _ => {}
+            continue;
         }
+        let directory = info.is_dir() || info.is_symlink();
+        bare[0] |= name.eq_ignore_ascii_case("HEAD") && !info.is_dir();
+        bare[1] |= name.eq_ignore_ascii_case("objects") && directory;
+        bare[2] |= name.eq_ignore_ascii_case("refs") && directory;
         let changed = mtime(&info).max(nanos(info.ctime(), info.ctime_nsec()));
         found.newest = found.newest.max(changed);
         found.digest = found.digest.wrapping_add(sig(&path, &info));
@@ -381,7 +376,7 @@ pub struct Plan {
 }
 
 // Staging moves the original, so the hold must also match without canonicalization.
-fn held_under(path: &Path, parent: &Path) -> bool {
+pub(crate) fn held_under(path: &Path, parent: &Path) -> bool {
     let folded = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
     path.starts_with(parent)
         || (cfg!(target_os = "macos") && folded(path).starts_with(folded(parent)))

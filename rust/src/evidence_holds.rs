@@ -47,10 +47,16 @@ fn filename_char(character: char) -> bool {
 /// Absolute paths under any root, in canonical spelling.
 pub fn extract(text: &str, roots: &[Root]) -> BTreeSet<PathBuf> {
     let mut found = BTreeSet::new();
+    // Preserve byte offsets in the original PR text when folding Mac roots.
+    let folded = cfg!(target_os = "macos").then(|| text.to_ascii_lowercase());
+    let search = folded.as_deref().unwrap_or(text);
     for (spelling, canonical) in roots {
-        let prefix = format!("{}/", spelling.trim_end_matches('/'));
+        let mut prefix = format!("{}/", spelling.trim_end_matches('/'));
+        if cfg!(target_os = "macos") {
+            prefix.make_ascii_lowercase();
+        }
         let mut offset = 0;
-        while let Some(position) = text[offset..].find(&prefix) {
+        while let Some(position) = search[offset..].find(&prefix) {
             let start = offset + position;
             offset = start + prefix.len();
             let before = text[..start].chars().next_back();

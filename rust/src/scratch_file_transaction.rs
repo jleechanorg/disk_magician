@@ -775,7 +775,8 @@ fn listing_busy(listing: &str, paths: &[&Path]) -> io::Result<bool> {
                 let full = path.as_os_str().as_encoded_bytes();
                 let short = full.strip_prefix(b"/private").unwrap_or(full);
                 [full, short].iter().any(|prefix| {
-                    name.starts_with(prefix)
+                    name.get(..prefix.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
                         && matches!(name.get(prefix.len()), None | Some(b'/' | b' '))
                 })
             });
@@ -867,9 +868,9 @@ fn lsof_stderr_ok(stderr: &[u8], targets: &[&Path]) -> bool {
                 return true;
             }
             let overlap = l.rsplit_once("file system ").is_some_and(|(_, m)| {
-                targets
-                    .iter()
-                    .any(|t| t.starts_with(m) || Path::new(m).starts_with(t))
+                use crate::scratch_expired::held_under;
+                let m = Path::new(m);
+                targets.iter().any(|t| held_under(t, m) || held_under(m, t))
             });
             ok_warn = l.contains("stat()") && l.contains("file system") && !overlap;
             ok_warn

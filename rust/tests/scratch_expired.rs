@@ -1453,7 +1453,18 @@ fn mixed_case_holds_cover_the_original_before_and_after_staging() {
     fx.file("build-123/artifact");
     fx.file("build-1234/artifact");
     let mut run = clean_run(&fx, age());
-    let hold = fx.root.join("Build-123/Artifact");
+    let spelling = fx.root.display().to_string();
+    let reference = format!(
+        "PR 🎯 `{}/Build-123/Artifact`",
+        spelling.to_ascii_uppercase()
+    );
+    let extracted =
+        diskm_shadow::evidence_holds::extract(&reference, &[(spelling.clone(), spelling)]);
+    let hold = extracted
+        .into_iter()
+        .next()
+        .expect("mixed-case PR reference");
+    assert_eq!(hold, fx.root.join("Build-123/Artifact"));
     let data = serde_json::json!({hold.to_str().unwrap(): "pr"}).to_string();
     fs::write(&run.holds, &data).unwrap();
     let preview = plan(&run).unwrap();
@@ -2714,6 +2725,15 @@ fn grouped_open_listing_fails_closed_for_either_prefix() {
     let original = fx.root.join("original");
     let staged = fx.root.join("staged");
     let paths = &[original.as_path(), staged.as_path()];
+    #[cfg(target_os = "macos")]
+    {
+        let other_case = original.display().to_string().to_ascii_uppercase();
+        let busy = fake_lsof(&fx, &format!("printf 'p91\\nfcwd\\nn{other_case}/leaf\\n'"));
+        assert!(open_paths_any_with(paths, &busy).unwrap());
+        let warning = fake_lsof(&fx, &format!(
+            "printf 'p91\\nn/other\\n'; printf 'lsof: WARNING: cannot stat() file system {other_case}\\n' >&2"));
+        assert!(open_paths_any_with(paths, &warning).is_err());
+    }
     for target in paths {
         let hit = fake_lsof(
             &fx,
