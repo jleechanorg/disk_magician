@@ -1,0 +1,241 @@
+//! Contract checks for the managed `diskm run` launcher.
+//!
+//! Harness state is isolated under `OUTPUT_ROOT` when set, with the established
+//! CI temp fallback. Production run output must remain on registered Scratch.
+
+use serde_json::Value;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const DISKM: &str = env!("CARGO_BIN_EXE_diskm");
+
+struct Fixture {
+    root: PathBuf,
+    state: PathBuf,
+    output_root: Option<PathBuf>,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let output_root = std::env::var_os("OUTPUT_ROOT").map(PathBuf::from);
+        let base = output_root.clone().unwrap_or_else(std::env::temp_dir);
+        assert!(base.is_absolute());
+        let root = base.join(format!(
+            "diskm-managed-run-{}-{name}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = root.canonicalize().unwrap();
+        let state = root.join("state");
+        fs::create_dir(&state).unwrap();
+        // Mirror the established lease fixture so the real CLI verifies the
+        // same registered Scratch identity as the host.
+        let registry = PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join(".disk_magician_state/volumes/registry.json");
+        if registry.is_file() {
+            fs::create_dir_all(state.join("volumes")).unwrap();
+            fs::copy(registry, state.join("volumes/registry.json")).unwrap();
+        }
+        if cfg!(target_os = "linux") {
+            fs::create_dir_all(state.join("repo/config")).unwrap();
+            fs::write(state.join("repo/config/config.json"), "{}").unwrap();
+        }
+        Self {
+            root,
+            state,
+            output_root,
+        }
+    }
+
+    fn invoke(&self, purpose: &str, budget: Option<u64>, child: &str) -> Output {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("rust manifest has repository root");
+        let mut command = Command::new(DISKM);
+        command
+            .arg("run")
+            .arg("--repo")
+            .arg(repo)
+            .arg("--purpose")
+            .arg(purpose)
+            .arg("--kind")
+            .arg("build");
+        if let Some(bytes) = budget {
+            command.arg("--budget-bytes").arg(bytes.to_string());
+        }
+        command
+            .arg("--receipt-fd")
+            .arg("1")
+            .arg("--")
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg(child)
+            .env("DISKM_JOB_ID", format!("test-{purpose}"))
+            .env("DISKM_TEST_ROOT", &self.root)
+            .env("DISKM_BIN", DISKM)
+            .env("DISK_MAGICIAN_STATE_DIR", &self.state);
+        if cfg!(target_os = "linux") {
+            command.env("DISK_MAGICIAN_STATE_REPO", self.state.join("repo"));
+        }
+        command.output().unwrap()
+    }
+
+    fn marker(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    fn registered_root(&self) -> Option<PathBuf> {
+        let output = Command::new(DISKM)
+            .arg("scratch-dir")
+            .env("DISK_MAGICIAN_STATE_DIR", &self.state)
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()))
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn receipt_records(output: &Output) -> Vec<Value> {
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+fn json_values(output: &Output) -> Vec<Value> {
+    serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter::<Value>()
+        .filter_map(Result::ok)
+        .collect()
+}
+
+#[test]
+fn managed_run_exports_leased_output_and_finishes_successful_child() {
+    let fixture = Fixture::new("success");
+    let registered_root = fixture.registered_root();
+    let child = "test -n \"$OUTPUT_ROOT\" && test \"$OUTPUT_ROOT\" != \"$DISKM_TEST_ROOT\" && \"$DISKM_BIN\" scratch-lease \"$OUTPUT_ROOT\"";
+    let output = fixture.invoke("success", Some(1_000_000_000), &child);
+
+    if registered_root.is_none() {
+        assert_eq!(output.status.code(), Some(75));
+        return;
+    }
+    assert!(
+        output.status.success(),
+        "status={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let records = receipt_records(&output);
+    let admitted = records
+        .iter()
+        .find(|record| record["event"] == "admitted")
+        .expect("admission receipt");
+    let run = PathBuf::from(admitted["root"].as_str().expect("leased run root"));
+    assert!(run.is_absolute());
+    assert_ne!(run, fixture.root);
+    assert!(run.is_dir());
+    assert!(run.starts_with(registered_root.unwrap().join("runs")));
+    if let Some(parent_output) = &fixture.output_root {
+        assert!(!run.starts_with(parent_output));
+    }
+    let child_lease = json_values(&output)
+        .into_iter()
+        .find(|row| row["owner_process_state"] == "live")
+        .expect("child observes its active lease");
+    assert_eq!(
+        child_lease["lease"]["filepath"],
+        run.to_string_lossy().as_ref()
+    );
+    assert!(child_lease["lease"]["owner"]["pid"].as_u64().unwrap_or(0) > 0);
+    let finished = records
+        .iter()
+        .find(|record| record["event"] == "finished")
+        .expect("finish receipt");
+    assert_eq!(finished["result"], "completed");
+    let mut lease = Command::new(DISKM);
+    lease
+        .arg("scratch-lease")
+        .arg(&run)
+        .env("DISK_MAGICIAN_STATE_DIR", &fixture.state);
+    if cfg!(target_os = "linux") {
+        lease.env("DISK_MAGICIAN_STATE_REPO", fixture.state.join("repo"));
+    }
+    let inspected = lease.output().unwrap();
+    assert!(inspected.status.success());
+    let finished_lease = json_values(&inspected)
+        .into_iter()
+        .find(|row| row["lease"]["filepath"] == run.to_string_lossy().as_ref())
+        .expect("finished lease row");
+    assert_eq!(finished_lease["owner_process_state"], "exited");
+    assert_eq!(finished_lease["finish"]["outcome"], "completed");
+}
+
+#[test]
+fn managed_run_refuses_missing_budget_before_starting_child() {
+    let fixture = Fixture::new("missing-budget");
+    let marker = fixture.marker("must-not-start");
+    let child = format!("printf started > '{}'", marker.display());
+    let output = fixture.invoke("missing-budget", None, &child);
+
+    assert_eq!(output.status.code(), Some(75));
+    assert!(!marker.exists());
+    let records = receipt_records(&output);
+    assert!(records
+        .iter()
+        .any(|record| { record["event"] == "deferred" && record["reason"] == "budget_required" }));
+}
+
+#[test]
+fn managed_run_refuses_budget_larger_than_available_capacity() {
+    let fixture = Fixture::new("over-capacity");
+    let marker = fixture.marker("must-not-start");
+    let child = format!("printf started > '{}'", marker.display());
+    let output = fixture.invoke("over-capacity", Some(u64::MAX), &child);
+
+    assert_eq!(output.status.code(), Some(75));
+    assert!(!marker.exists());
+    assert!(receipt_records(&output)
+        .iter()
+        .any(|record| { record["event"] == "deferred" && record["reason"] == "capacity" }));
+}
+
+#[test]
+fn managed_run_records_failed_child_and_closes_its_lease() {
+    let fixture = Fixture::new("failed-child");
+    if fixture.registered_root().is_none() {
+        let output = fixture.invoke(
+            "failed-child",
+            Some(1_000_000_000),
+            "printf unexpected-start > \"$DISKM_TEST_ROOT/child-started\"",
+        );
+        assert!(!output.status.success());
+        assert!(!fixture.marker("child-started").exists());
+        return;
+    }
+    let output = fixture.invoke("failed-child", Some(1_000_000_000), "exit 23");
+
+    assert_eq!(output.status.code(), Some(23));
+    let records = receipt_records(&output);
+    assert!(records.iter().any(|record| record["event"] == "admitted"));
+    assert!(records.iter().any(|record| {
+        record["event"] == "finished"
+            && record["result"] == "abandoned"
+            && record["child_status"] == 23
+    }));
+}
