@@ -781,11 +781,9 @@ fn listing_busy(listing: &str, paths: &[&Path]) -> io::Result<bool> {
                 })
             });
     }
-    if processes {
-        Ok(found)
-    } else {
-        Err(io::Error::other("lsof listing has no process"))
-    }
+    processes
+        .then_some(found)
+        .ok_or_else(|| io::Error::other("lsof listing has no process"))
 }
 
 /// Run a command to completion within `limit`, draining stdout and stderr
