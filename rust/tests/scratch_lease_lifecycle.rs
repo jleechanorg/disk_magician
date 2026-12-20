@@ -268,7 +268,13 @@ fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
 
     let root = PathBuf::from(lease(&f, &completed)["lease"]["root"].as_str().unwrap());
     let device = fs::symlink_metadata(&root).unwrap().dev();
-    let mut old = Run::new(&root, device, 0);
+    let alias = PathBuf::from(format!(
+        "{}//./{}/",
+        root.parent().unwrap().display(),
+        root.file_name().unwrap().to_string_lossy()
+    ));
+    let mut old = Run::new(&alias, device, 0);
+    assert_eq!(old.root.as_os_str(), root.as_os_str());
     old.build_cutoff = Some(future_cutoff_ns());
     old.paths = vec![
         completed.clone(),

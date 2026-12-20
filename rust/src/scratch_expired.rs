@@ -308,7 +308,8 @@ pub struct Run {
 impl Run {
     pub fn new(root: &Path, device: u64, cutoff: i64) -> Self {
         Self {
-            root: root.to_path_buf(),
+            // Use one spelling for probe byte prefixes and staged lease keys.
+            root: root.components().collect(),
             paths: Vec::new(),
             device,
             cutoff,
