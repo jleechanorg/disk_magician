@@ -47,9 +47,13 @@ fn filename_char(character: char) -> bool {
 /// Absolute paths under any root, in canonical spelling.
 pub fn extract(text: &str, roots: &[Root]) -> BTreeSet<PathBuf> {
     let mut found = BTreeSet::new();
-    // Preserve byte offsets in the original PR text when folding Mac roots.
+    let mut text = text.to_owned();
+    while text.contains("//") || text.contains("/./") {
+        text = text.replace("//", "/").replace("/./", "/");
+    }
+    // Preserve byte offsets in the normalized PR text when folding Mac roots.
     let folded = cfg!(target_os = "macos").then(|| text.to_ascii_lowercase());
-    let search = folded.as_deref().unwrap_or(text);
+    let search = folded.as_deref().unwrap_or(&text);
     for (spelling, canonical) in roots {
         let mut prefix = format!("{}/", spelling.trim_end_matches('/'));
         if cfg!(target_os = "macos") {
@@ -89,7 +93,7 @@ pub fn extract(text: &str, roots: &[Root]) -> BTreeSet<PathBuf> {
             let relative = path
                 .get(prefix.len()..)
                 .unwrap_or_default()
-                .trim_matches('/');
+                .trim_end_matches('/');
             if relative.is_empty() || relative.split('/').any(|part| part == "..") {
                 continue;
             }

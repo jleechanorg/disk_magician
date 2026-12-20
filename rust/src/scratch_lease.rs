@@ -299,15 +299,6 @@ fn owner_details(pid: u32) -> io::Result<(u32, Option<String>, String, String)> 
         .env("TZ", "UTC")
         .output()?;
     if !output.status.success() {
-        // ps exit 1 alone cannot distinguish an absent PID from a probe failure.
-        if unsafe { libc::kill(pid as libc::pid_t, 0) } == -1
-            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "producer has exited",
-            ));
-        }
         return Err(io::Error::other("producer process identity is unavailable"));
     }
     let value = String::from_utf8(output.stdout).map_err(io::Error::other)?;
@@ -494,7 +485,14 @@ fn owner_process_state(expected: &ProcessOwner) -> OwnerProcessState {
             OwnerProcessState::Live
         }
         Ok(_) => OwnerProcessState::IdentityChanged,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => OwnerProcessState::Exited,
+        // Missing identity metadata (including Linux boot_id) is not proof
+        // of exit. Signal zero sends no signal and ESRCH confirms absence.
+        Err(_)
+            if unsafe { libc::kill(expected.pid as libc::pid_t, 0) } == -1
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) =>
+        {
+            OwnerProcessState::Exited
+        }
         Err(_) => OwnerProcessState::Unavailable,
     }
 }

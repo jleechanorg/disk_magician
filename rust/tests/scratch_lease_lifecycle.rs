@@ -219,6 +219,7 @@ fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
     let pid = std::process::id().to_string();
     let completed = allocate(&mut f, "build", &["--owner-pid", &pid]);
     assert!(finish(&f, &completed, "completed").status.success());
+    assert_eq!(lease(&f, &completed)["owner_process_state"], "live");
     let abandoned = allocate(&mut f, "build", &["--owner-pid", &pid]);
     assert!(finish(&f, &abandoned, "abandoned").status.success());
     let evidence = allocate(&mut f, "evidence", &["--owner-pid", &pid]);
