@@ -1020,6 +1020,10 @@ fn staged_ok(run: &Run, item: &Path, intent: &Intent) -> io::Result<Verdict> {
         let detail = reason.split_once(':').map_or(reason, |(_, s)| s);
         return Ok(Err(detail.into()));
     }
+    // Finish all owner subprocesses before the final walk and hold snapshot.
+    if intent.build && completed_build_ready(run, &original, item, &seen) != Some(true) {
+        return Ok(Err("completed-lease-changed".into()));
+    }
     let after = staged_observation(run, item, &original, intent, Some(seen.digest))?;
     Ok(after.map(|seen| seen.repos))
 }
@@ -1058,15 +1062,11 @@ fn staged_observation(
     if holds.iter().any(touches) {
         return Ok(Err("hold".into()));
     }
-    // A staged build has exactly one authoritative lease decision. Never
-    // fall through to the unleased path after a verified lookup.
-    if intent.build {
-        if completed_build_ready(run, original, item, &seen) != Some(true) {
-            return Ok(Err("completed-lease-changed".into()));
+    if !intent.build {
+        if let Some(reason) = lease_of(run, original, item, &seen) {
+            let short = reason.split_once(':').map_or(reason, |(_, s)| s);
+            return Ok(Err(format!("lease-{short}")));
         }
-    } else if let Some(reason) = lease_of(run, original, item, &seen) {
-        let short = reason.split_once(':').map_or(reason, |(_, s)| s);
-        return Ok(Err(format!("lease-{short}")));
     }
     Ok(Ok(seen))
 }
