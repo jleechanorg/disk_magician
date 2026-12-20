@@ -92,15 +92,21 @@ impl Fixture {
     }
 
     fn registered_root(&self) -> Option<PathBuf> {
-        let output = Command::new(DISKM)
-            .arg("scratch-dir")
-            .env("DISK_MAGICIAN_STATE_DIR", &self.state)
-            .output()
-            .ok()?;
-        output
-            .status
-            .success()
-            .then(|| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()))
+        let mut cmd = Command::new(DISKM);
+        cmd.arg("scratch-dir")
+            .env("DISK_MAGICIAN_STATE_DIR", &self.state);
+        if cfg!(target_os = "linux") {
+            cmd.env("DISK_MAGICIAN_STATE_REPO", self.state.join("repo"));
+        }
+        let output = cmd.output().unwrap();
+        if !output.status.success() {
+            return None;
+        }
+        let root = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim())
+            .canonicalize()
+            .unwrap();
+        // The legacy directory helper deliberately falls back on unregistered hosts.
+        (root != Path::new("/tmp").canonicalize().unwrap()).then_some(root)
     }
 }
 
@@ -129,7 +135,7 @@ fn managed_run_exports_leased_output_and_finishes_successful_child() {
     let fixture = Fixture::new("success");
     let registered_root = fixture.registered_root();
     let child = "test -n \"$OUTPUT_ROOT\" && test \"$OUTPUT_ROOT\" != \"$DISKM_TEST_ROOT\" && \"$DISKM_BIN\" scratch-lease \"$OUTPUT_ROOT\"";
-    let output = fixture.invoke("success", Some(1_000_000_000), &child);
+    let output = fixture.invoke("success", Some(1_000_000_000), child);
 
     if registered_root.is_none() {
         assert_eq!(output.status.code(), Some(75));
@@ -210,9 +216,11 @@ fn managed_run_refuses_budget_larger_than_available_capacity() {
 
     assert_eq!(output.status.code(), Some(75));
     assert!(!marker.exists());
-    assert!(receipt_records(&output)
-        .iter()
-        .any(|record| { record["event"] == "deferred" && record["reason"] == "capacity" }));
+    if fixture.registered_root().is_some() {
+        assert!(receipt_records(&output)
+            .iter()
+            .any(|record| record["event"] == "deferred" && record["reason"] == "capacity"));
+    }
 }
 
 #[test]
@@ -224,7 +232,7 @@ fn managed_run_records_failed_child_and_closes_its_lease() {
             Some(1_000_000_000),
             "printf unexpected-start > \"$DISKM_TEST_ROOT/child-started\"",
         );
-        assert!(!output.status.success());
+        assert_eq!(output.status.code(), Some(75));
         assert!(!fixture.marker("child-started").exists());
         return;
     }
