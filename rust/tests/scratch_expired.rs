@@ -1247,6 +1247,7 @@ fn stage(fx: &Fx, pid: u32, state: &str, original: &str, with_item: bool) -> (Pa
     }
     let info = fs::symlink_metadata(if with_item { &item } else { &fx.root }).unwrap();
     let intent = Intent {
+        build: false,
         state: state.into(),
         original: original.into(),
         device: info.dev(),
@@ -3531,6 +3532,7 @@ fn resumed_partial_deletion_logs_its_row_once() {
     let info = fs::symlink_metadata(&item).unwrap();
     let original = fx.root.join("part");
     let intent = Intent {
+        build: false,
         state: "deleting".into(),
         original: "part".into(),
         device: info.dev(),

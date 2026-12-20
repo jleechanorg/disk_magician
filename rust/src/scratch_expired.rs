@@ -369,7 +369,7 @@ fn probe_open(run: &Run, paths: &[&Path]) -> io::Result<bool> {
 #[derive(Default)]
 pub struct Plan {
     pub removals: Vec<PathBuf>,
-    pub metadata: BTreeMap<PathBuf, u64>, // digest as planned; any later change defers
+    pub metadata: BTreeMap<PathBuf, (u64, bool)>, // digest and required completed lease
     pub kept: Vec<(PathBuf, String)>,
     pub timed_out: bool,
     pub units: Vec<Value>,
@@ -612,12 +612,11 @@ fn completed_build_ready(
         return None;
     }
     let cutoff = run.build_cutoff?;
-    let rel = original.strip_prefix(&run.root).ok()?;
+    let rel = original.strip_prefix(run.root.join("runs")).ok()?;
     if !seen.complete
         || seen.protected_data
         || !seen.repos.is_empty()
-        || !rel.starts_with("runs")
-        || rel.components().count() != 4
+        || rel.components().count() != 3
     {
         return None;
     }
@@ -705,9 +704,6 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
         if let Some(ready) = completed_build_ready(run, original, actual, seen) {
             return (!ready).then_some("build-not-ready");
         }
-        if actual != original && content_time(seen) >= run.cutoff && seen.complete {
-            return Some("fresh");
-        }
     }
     ((is_run && info.is_dir()) || (is_tmp && info.is_file()))
         .then(|| (run.hooks.lease)(&run.root, original, actual))
@@ -747,10 +743,10 @@ fn judge(
         plan.kept.push((path, "deferred:vanished".into()));
         return Ok(());
     }
+    let build = completed_build_ready(run, &path, &path, &obs) == Some(true);
     let stale = obs.complete
         && obs.newest.max(obs.newest_file) < obs.start
-        && (content_time(&obs) < run.cutoff
-            || completed_build_ready(run, &path, &path, &obs) == Some(true));
+        && (build || content_time(&obs) < run.cutoff);
     let held = protection(run, holds, &path, stale, &obs);
     if stale && held.is_none() {
         if let Err(reason) = run.validate_home(&path, &path) {
@@ -780,7 +776,7 @@ fn judge(
             }
             Some(Err(error)) => format!("deferred:probe-error:{error}"),
             _ => {
-                plan.metadata.insert(path.clone(), obs.digest);
+                plan.metadata.insert(path.clone(), (obs.digest, build));
                 plan.removals.push(path);
                 return Ok(());
             }
@@ -879,6 +875,8 @@ pub struct Intent {
     pub inode: u64,
     #[serde(default)]
     pub parent_identity: Option<(u64, u64)>,
+    #[serde(default)]
+    pub build: bool,
     pub newest: i64,
     pub bytes: u64,
     pub row: String,
@@ -1059,6 +1057,9 @@ fn staged_observation(
     if holds.iter().any(touches) {
         return Ok(Err("hold".into()));
     }
+    if intent.build && completed_build_ready(run, original, item, &seen) != Some(true) {
+        return Ok(Err("completed-lease-changed".into()));
+    }
     if let Some(reason) = lease_of(run, original, item, &seen) {
         let short = reason.split_once(':').map_or(reason, |(_, s)| s);
         return Ok(Err(format!("lease-{short}")));
@@ -1184,10 +1185,8 @@ fn stage_unit(
     let owner = trash_owner(run, path);
     let seen = inspect(path, run.device, run.deadline, run.cutoff, owner);
     let holds = read_holds(&run.holds)?;
-    let stale = seen.complete
-        && plan.metadata.get(path) == Some(&seen.digest)
-        && (content_time(&seen) < run.cutoff
-            || completed_build_ready(run, path, path, &seen) == Some(true));
+    let build = completed_build_ready(run, path, path, &seen) == Some(true);
+    let stale = seen.complete && plan.metadata.get(path) == Some(&(seen.digest, build));
     let prot = protection(run, &holds, path, true, &seen);
     let gone = || existing(path).map(|found| found.is_none());
     let vanished = || (path.into(), "deferred:vanished".into());
@@ -1233,6 +1232,7 @@ fn stage_unit(
         device: info.dev(),
         inode: info.ino(),
         parent_identity: identity,
+        build,
         newest: seen.newest,
         bytes: 0,
         row: String::new(),

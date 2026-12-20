@@ -353,6 +353,35 @@ fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn missing_completed_lease_after_stage_restores_old_live_build() {
+    let mut f = fixture("lost-lease");
+    let pid = std::process::id().to_string();
+    let build = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    fs::write(build.join("payload"), b"preserve").unwrap();
+    assert!(finish(&f, &build, "completed").status.success());
+    let root = PathBuf::from(lease(&f, &build)["lease"]["root"].as_str().unwrap());
+    let mut run = Run::new(
+        &root,
+        fs::metadata(&root).unwrap().dev(),
+        future_cutoff_ns(),
+    );
+    run.build_cutoff = Some(future_cutoff_ns());
+    run.paths = vec![build.clone()];
+    run.clean = true;
+    run.log = f.state.join("deletions.log");
+    run.hooks.open = Box::new(|_, _| Ok(false));
+    let state = f.state.clone();
+    run.hooks.after_stage = Box::new(move |_, _| {
+        fs::rename(state.join("scratch-runs"), state.join("displaced")).unwrap();
+    });
+    let result = in_fixture_env(&f, || sweep(&run).unwrap());
+    assert!(f.state.join("displaced").exists());
+    assert!(result.removed.is_empty());
+    assert_eq!(fs::read(build.join("payload")).unwrap(), b"preserve");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn live_owner_must_be_fully_observable_and_outside_the_build() {
     use diskm_shadow::scratch_expired::owner_clear;
     use std::process::Stdio;
