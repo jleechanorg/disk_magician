@@ -175,7 +175,11 @@ fn device(m: &Metadata) -> u64 {
 }
 pub(crate) fn allocated_bytes(m: &Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
-    m.blocks().saturating_mul(512)
+    allocation_from_blocks(m.blocks())
+}
+
+pub(crate) fn allocation_from_blocks(blocks: u64) -> u64 {
+    blocks.saturating_mul(512)
 }
 
 pub fn path_parts_for_report(path: &Path) -> (String, Option<String>) {
