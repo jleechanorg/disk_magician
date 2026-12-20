@@ -10,6 +10,7 @@ diskm — Disk Magician migration candidate; inventory output is JSON
   diskm scratch-temp-file REPO PURPOSE
   diskm scratch-lease PATH
   diskm growth --run PATH --output PATH --pack PATH
+  diskm git-temp-packs --repo ABSOLUTE_REPO [--clean --backup-manifest PATH]
   diskm scratch-finish PATH [completed|abandoned]
   diskm scratch-index refresh [--root scratch|system-tmp|user-tmp]
   diskm scratch-search --older-than Nh [--root scratch|system-tmp|user-tmp] [--limit N|--all]

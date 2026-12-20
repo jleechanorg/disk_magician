@@ -854,6 +854,7 @@ fn main() -> ExitCode {
         .or_else(|| diskm_shadow::worktree_hygiene::dispatch(&args))
         .or_else(|| diskm_shadow::session_prune::dispatch(&args))
         .or_else(|| diskm_shadow::growth::dispatch(&args))
+        .or_else(|| diskm_shadow::git_temp_packs::dispatch(&args))
     {
         return status;
     }

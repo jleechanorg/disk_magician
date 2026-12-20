@@ -1042,3 +1042,36 @@ findings (`scripts/safety_check.sh --findings`). When you discover a new
 hotspot/trap, add BOTH a findings_wiki doc (knowledge, fork commit) and a
 safety.local.json rule when enforcement applies — cross-linked. Keep findings
 commits separate from code commits so code can be cherry-picked upstream.
+
+## Git temporary packs
+
+Run `diskm git-temp-packs --repo /absolute/checkout` for a read-only
+inventory. Use the main checkout, with an ordinary local Git object store.
+The report includes only single-link, stale, closed files recognized by Git
+as garbage with a six-character temporary pack suffix and a PACK header.
+The age threshold is CONTENT_FLOOR_HOURS. This command never prunes Git
+objects or removes published packs, indexes, refs or working files.
+
+For an authorized cleanup, run
+`python3 scripts/git_pack_maintenance.py --diskm /absolute/path/to/diskm --repo /absolute/checkout --clean`.
+Omit `--clean` to prepare the backup only. The helper requires Git, Python
+3.9+, zstd and registered Scratch. It serializes maintenance per repository,
+writes a private `packs.tar.zst` to a fresh run and verifies all decompressed
+SHA-256 values before submitting the name-to-digest JSON manifest to diskm.
+Treat the archive as private source material. Recovery is available only until
+the normal Scratch expiry. Decompress with `zstd -dc --long=29` into a tar
+reader in a separate recovery directory. Keep the manifest with the archive.
+
+The low-level `--clean --backup-manifest PATH` interface trusts the caller to
+have verified that backup. It rechecks Git's classification, content hash,
+age, file identity and open handles. Each attempted removal records a prepare
+line with its stage name followed by a remove line on success. If interrupted,
+inspect the named stage and the backup before retrying. Measure free space
+with df because the backup also consumes space. Review any changed or skipped
+files before reporting completion.
+
+On macOS the opt-in launchd template uses CLEANUP_HEALTH_INTERVAL. Render it
+with scripts/render_template.py, setting REPO to the trusted installed helper
+root and GIT_REPO to the single authorized checkout. Check that the stable
+binary supports this command and that the launchd PATH includes zstd. Install
+one job for that checkout only. Boot out its exact label to disable it.
