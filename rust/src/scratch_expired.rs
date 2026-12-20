@@ -30,7 +30,6 @@ pub struct Observation {
     pub tally: crate::expired_report::Tally,
     pub complete: bool,
     pub gaps: Vec<String>,
-    git_marker: bool,
     pub repos: Vec<PathBuf>,
 }
 
@@ -131,7 +130,8 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
         };
         if !found.protected_data {
             let mut stores = crate::session_prune::STORES.iter();
-            found.protected_data |= protected_data(name)
+            found.protected_data = protected_data(name)
+                || (found.owner.is_none() && name.eq_ignore_ascii_case(".git"))
                 || stores.any(|s| path.ends_with(s))
                 || path.ends_with(".codex/log")
                 || path.ends_with(".gemini/antigravity-cli/conversations");
@@ -145,7 +145,6 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
                 continue;
             }
             ".git" if found.owner.is_none() => {
-                found.git_marker = true;
                 if info.is_dir() {
                     found.repos.push(path);
                 }
@@ -599,15 +598,11 @@ fn completed_build_ready(
     actual: &Path,
     seen: &Observation,
 ) -> Option<bool> {
-    use scratch_lease::{
-        FinishOutcome,
-        OwnerProcessState::{Exited, Live},
-    };
+    use OwnerProcessState::{Exited, Live};
     let cutoff = run.build_cutoff?;
     let rel = original.strip_prefix(&run.root).ok()?;
     if !seen.complete
         || seen.protected_data
-        || seen.git_marker
         || !seen.repos.is_empty()
         || !rel.starts_with("runs")
         || rel.components().count() != 4
@@ -619,7 +614,7 @@ fn completed_build_ready(
     let finish = bundle.finish?;
     let id = bundle.lease.bundle_id.to_ascii_lowercase();
     if !matches!(bundle.lease.kind, BundleKind::Build)
-        || finish.outcome != FinishOutcome::Completed
+        || finish.outcome != scratch_lease::FinishOutcome::Completed
         || id.contains("backup")
         || id.contains("archive")
     {
@@ -630,13 +625,12 @@ fn completed_build_ready(
     if finish.finished_epoch_nanos >= cutoff || seen.newest.max(seen.newest_file) >= cutoff {
         return Some(false);
     }
-    #[cfg(target_os = "linux")]
-    if matches!(bundle.owner_process_state, Live) {
-        let dir = Path::new("/proc").join(bundle.lease.owner.pid.to_string());
-        return Some(owner_clear(&dir, actual, run.deadline));
+    let pid = bundle.lease.owner.pid;
+    match bundle.owner_process_state {
+        Live => Some(owner_clear(pid, actual, run.deadline)),
+        Exited => Some(true),
+        _ => None,
     }
-    // PID reuse does not shorten or extend ordinary lease retention.
-    matches!(bundle.owner_process_state, Live | Exited).then_some(true)
 }
 
 /// Recheck leases and Trash entry identity at discovery and after staging.
@@ -1435,13 +1429,13 @@ pub fn run(
         build_cutoff: if options.system_tmp || options.home_godot_cache {
             None
         } else {
-            let mut hours = crate::time_windows::COMPLETED_BUILD_HOURS;
-            if options.explicit_floor
-                || options.min_hours != crate::time_windows::CONTENT_FLOOR_HOURS
-            {
-                hours = hours.max(options.min_hours);
-            }
-            Some(crate::preview::current_cutoff(hours)? * 1_000_000_000)
+            let hours = crate::time_windows::COMPLETED_BUILD_HOURS;
+            let build = crate::preview::current_cutoff(hours)? * 1_000_000_000;
+            Some(if options.explicit_floor {
+                build.min(cutoff)
+            } else {
+                build
+            })
         },
         clean: options.clean,
         system_tmp: options.system_tmp,

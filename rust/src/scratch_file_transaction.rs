@@ -533,13 +533,10 @@ pub fn open_paths(path: &Path) -> io::Result<bool> {
 }
 
 fn proc_opt<T>(strict: bool, res: io::Result<T>) -> io::Result<Option<T>> {
-    if strict {
-        return res.map(Some);
-    }
     let ignore = [libc::ENOENT, libc::EACCES, libc::EPERM, libc::ESRCH];
     match res {
         Ok(v) => Ok(Some(v)),
-        Err(e) if e.raw_os_error().is_some_and(|c| ignore.contains(&c)) => Ok(None),
+        Err(e) if !strict && e.raw_os_error().is_some_and(|c| ignore.contains(&c)) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -560,12 +557,24 @@ fn proc_match(entry: &[u8], prefix: &[u8]) -> bool {
 }
 
 /// Unlike a global scan, an identified live owner must be fully observable.
-pub fn owner_clear(dir: &Path, path: &Path, deadline: Instant) -> bool {
-    let prefix = path.as_os_str().as_bytes();
-    matches!(
-        inspect_proc_pid(dir, true, &|e| proc_match(e, prefix), Some(deadline)),
-        Ok((false, true))
-    )
+pub fn owner_clear(pid: u32, path: &Path, deadline: Instant) -> bool {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let limit = deadline.saturating_duration_since(Instant::now());
+        let args = ["-nP", "-p", &pid.to_string(), "-Ffn"];
+        run_lsof(default_lsof(), &args, &[path], false, limit).is_ok_and(|listing| {
+            listing.is_some_and(|text| text.starts_with(&format!("p{pid}\nfcwd\nn/")))
+        })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let dir = &Path::new("/proc").join(pid.to_string());
+        let prefix = path.as_os_str().as_bytes();
+        matches!(
+            inspect_proc_pid(dir, true, &|e| proc_match(e, prefix), Some(deadline)),
+            Ok((false, true))
+        )
+    }
 }
 
 fn inspect_proc_pid(
@@ -591,10 +600,8 @@ fn inspect_proc_pid(
         seen = true;
         for entry in fds {
             check_proc_deadline(deadline)?;
-            let Some(e) = proc_opt(strict, entry)? else {
-                continue;
-            };
-            if proc_opt(strict, fs::read_link(e.path()))?.is_some_and(hit_link) {
+            let link = entry.and_then(|e| fs::read_link(e.path()));
+            if proc_opt(strict, link)?.is_some_and(hit_link) {
                 return Ok((true, true));
             }
         }

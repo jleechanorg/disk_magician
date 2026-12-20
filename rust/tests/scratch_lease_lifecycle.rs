@@ -227,7 +227,7 @@ fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
     let linked = allocate(&mut f, "build", &["--owner-pid", &pid]);
     fs::create_dir(linked.join("checkout")).unwrap();
     fs::write(
-        linked.join("checkout/.git"),
+        linked.join("checkout/.GIT"),
         "gitdir: ../../shared/worktrees/linked",
     )
     .unwrap();
@@ -335,21 +335,19 @@ fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
 #[test]
 fn live_owner_must_be_fully_observable_and_outside_the_build() {
     use diskm_shadow::scratch_expired::owner_clear;
-    use std::os::unix::fs::symlink;
     use std::time::{Duration, Instant};
-    let f = fixture("strict-owner");
-    let pid = f.state.join("proc-owner");
-    fs::create_dir_all(pid.join("fd")).unwrap();
-    let build = f.state.join("build");
-    let clear = || owner_clear(&pid, &build, Instant::now() + Duration::from_secs(10));
-    for name in ["cwd", "root", "exe"] {
-        symlink(&f.state, pid.join(name)).unwrap();
+    let f = fixture("owner-probe");
+    let clear = |pid| owner_clear(pid, &f.state, Instant::now() + Duration::from_secs(10));
+    assert!(!clear(2_000_000_000), "invisible owner must fail closed");
+    assert!(
+        clear(std::process::id()),
+        "current owner should be observable"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let _held = fs::File::create(f.state.join("artifact")).unwrap();
+        assert!(!clear(std::process::id()));
     }
-    assert!(!clear(), "missing maps must fail closed");
-    fs::write(pid.join("maps"), b"").unwrap();
-    assert!(clear());
-    symlink(build.join("artifact"), pid.join("fd/9")).unwrap();
-    assert!(!clear(), "live descriptor must hold the build");
 }
 
 #[test]
