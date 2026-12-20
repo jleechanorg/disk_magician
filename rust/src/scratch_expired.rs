@@ -1057,10 +1057,13 @@ fn staged_observation(
     if holds.iter().any(touches) {
         return Ok(Err("hold".into()));
     }
-    if intent.build && completed_build_ready(run, original, item, &seen) != Some(true) {
-        return Ok(Err("completed-lease-changed".into()));
-    }
-    if let Some(reason) = lease_of(run, original, item, &seen) {
+    // A staged build has exactly one authoritative lease decision. Never
+    // fall through to the unleased path after a verified lookup.
+    if intent.build {
+        if completed_build_ready(run, original, item, &seen) != Some(true) {
+            return Ok(Err("completed-lease-changed".into()));
+        }
+    } else if let Some(reason) = lease_of(run, original, item, &seen) {
         let short = reason.split_once(':').map_or(reason, |(_, s)| s);
         return Ok(Err(format!("lease-{short}")));
     }

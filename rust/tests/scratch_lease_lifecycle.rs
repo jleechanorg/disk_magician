@@ -354,6 +354,12 @@ fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
 #[cfg(target_os = "macos")]
 #[test]
 fn missing_completed_lease_after_stage_restores_old_live_build() {
+    check_lost_lease(false);
+    check_lost_lease(true);
+}
+
+#[cfg(target_os = "macos")]
+fn check_lost_lease(during_probe: bool) {
     let mut f = fixture("lost-lease");
     let pid = std::process::id().to_string();
     let build = allocate(&mut f, "build", &["--owner-pid", &pid]);
@@ -371,9 +377,17 @@ fn missing_completed_lease_after_stage_restores_old_live_build() {
     run.log = f.state.join("deletions.log");
     run.hooks.open = Box::new(|_, _| Ok(false));
     let state = f.state.clone();
-    run.hooks.after_stage = Box::new(move |_, _| {
-        fs::rename(state.join("scratch-runs"), state.join("displaced")).unwrap();
-    });
+    let displace = move || fs::rename(state.join("scratch-runs"), state.join("displaced")).unwrap();
+    if during_probe {
+        run.hooks.open = Box::new(move |paths, _| {
+            if paths.len() > 1 {
+                displace();
+            }
+            Ok(false)
+        });
+    } else {
+        run.hooks.after_stage = Box::new(move |_, _| displace());
+    }
     let result = in_fixture_env(&f, || sweep(&run).unwrap());
     assert!(f.state.join("displaced").exists());
     assert!(result.removed.is_empty());
