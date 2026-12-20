@@ -116,7 +116,18 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
 - Allocate worktrees via `diskm worktree-new`. Use
   `diskm scratch-new <repo> <purpose> --kind build` for disposable run output
   and retain the returned producer lease until the run finishes. Publish
-  evidence that must survive cleanup through the durable evidence route.
+  evidence that must survive cleanup through the durable evidence route. Pass
+  each leased output path explicitly to workers and tools. Do not let them
+  fall back to home-directory or OS temporary paths. For temporary evidence,
+  especially files over 10 MB, prefer authorized GCS storage. Verify that a
+  Delete rule with age 7 applies to the object prefix using
+  `gcloud storage buckets describe gs://BUCKET --format='json(lifecycle_config)'`. Soft-delete
+  duration and link expiry do not establish the object lifetime. Leave bucket
+  policy unchanged and exclude secrets.
+  Verify the uploaded object's checksum and save its receipt or link
+  before finishing the Scratch lease with `diskm scratch-finish`. If no
+  qualifying destination is available, use the approved evidence route
+   and report its retention limits.
   Use `diskm scratch-dir` for ad hoc scratch paths. Keep writes on the
   registered volume and preserve `.diskm-ballast`. Follow the playbook's
   pressure and LRU rules only for the requested scope. A usage target supplies
