@@ -20,7 +20,7 @@ const RUNS_DIR: &str = "runs";
 const RECORDS_DIR: &str = "scratch-runs";
 const CREATOR_RECORDS_DIR: &str = "scratch-creators";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BundleKind {
     Scratch,
@@ -40,7 +40,7 @@ pub struct ProcessOwner {
     pub command: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Creator {
     pub label: String,
     pub cwd: Option<PathBuf>,
@@ -80,7 +80,7 @@ pub(crate) fn current_creator() -> Creator {
     creator(owner.as_ref().map(|owner| owner.command.as_str()))
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BundleLease {
     pub schema_version: u8,
     pub bundle_id: String,
@@ -121,7 +121,7 @@ pub struct FinishEvent {
     pub finished_by: Option<ProcessOwner>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OwnerProcessState {
     Live,
@@ -130,7 +130,7 @@ pub enum OwnerProcessState {
     Unavailable,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VerifiedBundle {
     pub lease: BundleLease,
     pub finish: Option<FinishEvent>,

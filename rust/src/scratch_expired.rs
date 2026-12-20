@@ -608,10 +608,7 @@ fn completed_build_ready(
     actual: &Path,
     seen: &Observation,
 ) -> Option<bool> {
-    if !cfg!(target_os = "macos") {
-        return None;
-    }
-    let cutoff = run.build_cutoff?;
+    let cutoff = run.build_cutoff.filter(|_| cfg!(target_os = "macos"))?;
     let rel = original.strip_prefix(run.root.join("runs")).ok()?;
     if !seen.complete
         || seen.protected_data
@@ -621,8 +618,9 @@ fn completed_build_ready(
         return None;
     }
     let staged = (original != actual).then_some(actual);
-    let bundle = scratch_lease::lookup_bundle_at(original, &run.root, staged).ok()?;
-    let finish = bundle.finish?;
+    let lookup = || scratch_lease::lookup_bundle_at(original, &run.root, staged);
+    let bundle = lookup().ok()?;
+    let finish = bundle.finish.as_ref()?;
     let id = bundle.lease.bundle_id.to_ascii_lowercase();
     if !matches!(bundle.lease.kind, BundleKind::Build)
         || finish.outcome != scratch_lease::FinishOutcome::Completed
@@ -638,7 +636,12 @@ fn completed_build_ready(
     }
     match bundle.owner_process_state {
         #[cfg(target_os = "macos")]
-        OwnerProcessState::Live => Some(owner_clear(bundle.lease.owner.pid, actual, run.deadline)),
+        OwnerProcessState::Live => {
+            // A slow owner probe can outlive the lease. Recheck the same
+            // completion and kind after it, without another open-file probe.
+            let clear = owner_clear(bundle.lease.owner.pid, actual, run.deadline);
+            Some(clear && lookup().is_ok_and(|now| now == bundle))
+        }
         OwnerProcessState::Exited => Some(true),
         _ => None,
     }
@@ -700,10 +703,8 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
     let Ok(info) = fs::symlink_metadata(actual) else {
         return (is_run || is_tmp).then_some("deferred:lease-unavailable");
     };
-    if is_run && info.is_dir() && !in_trash(run, original) && run.build_cutoff.is_some() {
-        if let Some(ready) = completed_build_ready(run, original, actual, seen) {
-            return (!ready).then_some("build-not-ready");
-        }
+    if let Some(ready) = completed_build_ready(run, original, actual, seen) {
+        return (!ready).then_some("build-not-ready");
     }
     ((is_run && info.is_dir()) || (is_tmp && info.is_file()))
         .then(|| (run.hooks.lease)(&run.root, original, actual))
@@ -1441,10 +1442,7 @@ pub fn run(
         json!({"root":root,"min_hours":options.min_hours,"expired":true,"paths":options.paths});
     let cutoff = crate::preview::current_cutoff(options.min_hours)? * 1_000_000_000;
     let run = Run {
-        build_cutoff: if !cfg!(target_os = "macos")
-            || options.system_tmp
-            || options.home_godot_cache
-        {
+        build_cutoff: if options.system_tmp || options.home_godot_cache {
             None
         } else {
             Some(crate::preview::current_cutoff(options.build_hours)? * 1_000_000_000)
