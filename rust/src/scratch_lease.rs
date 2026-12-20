@@ -387,11 +387,11 @@ pub(crate) fn process_owner(pid: u32) -> io::Result<ProcessOwner> {
 
 /// `staged` names where a bundle's directory now lives while `bundle` is the
 /// path its lease was recorded under: identity is read from `staged`.
-fn record_path(
+pub(crate) fn bundle_data(
     bundle: &Path,
     root: &Path,
     staged: Option<&Path>,
-) -> io::Result<(PathBuf, BundleLease)> {
+) -> io::Result<(BundleLease, Option<FinishEvent>)> {
     let (absolute, metadata) = if let Some(staged) = staged {
         (bundle.to_path_buf(), fs::symlink_metadata(staged)?)
     } else {
@@ -426,7 +426,25 @@ fn record_path(
             "lease does not match the current bundle identity",
         ));
     }
-    Ok((record, lease))
+    let finish_path = record.with_extension("finished.json");
+    let finish = match fs::read(finish_path) {
+        Ok(bytes) => {
+            let event: FinishEvent = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            if event.bundle_id != lease.bundle_id
+                || event.filepath != lease.filepath
+                || event.owner != lease.owner
+                || event.finished_epoch_nanos < lease.created_epoch_nanos
+            {
+                return Err(io::Error::other(
+                    "finish event does not match the verified bundle lease",
+                ));
+            }
+            Some(event)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    Ok((lease, finish))
 }
 
 /// Read and validate a lease against the current Scratch root, bundle path and
@@ -448,30 +466,11 @@ pub(crate) fn lookup_bundle_at(
     root: &Path,
     staged: Option<&Path>,
 ) -> io::Result<VerifiedBundle> {
-    let (record_path, lease) = record_path(bundle, root, staged)?;
-    let finish_path = record_path.with_extension("finished.json");
-    let finish = match fs::read(finish_path) {
-        Ok(bytes) => {
-            let event: FinishEvent = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-            if event.bundle_id != lease.bundle_id
-                || event.filepath != lease.filepath
-                || event.owner != lease.owner
-                || event.finished_epoch_nanos < lease.created_epoch_nanos
-            {
-                return Err(io::Error::other(
-                    "finish event does not match the verified bundle lease",
-                ));
-            }
-            Some(event)
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
-    };
-    let owner_process_state = owner_process_state(&lease.owner);
+    let (lease, finish) = bundle_data(bundle, root, staged)?;
     Ok(VerifiedBundle {
+        owner_process_state: owner_process_state(&lease.owner),
         lease,
         finish,
-        owner_process_state,
     })
 }
 

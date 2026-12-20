@@ -618,8 +618,7 @@ fn completed_build_ready(
         return None;
     }
     let staged = (original != actual).then_some(actual);
-    let lookup = || scratch_lease::lookup_bundle_at(original, &run.root, staged);
-    let bundle = lookup().ok()?;
+    let bundle = scratch_lease::lookup_bundle_at(original, &run.root, staged).ok()?;
     let finish = bundle.finish.as_ref()?;
     let id = bundle.lease.bundle_id.to_ascii_lowercase();
     if !matches!(bundle.lease.kind, BundleKind::Build)
@@ -636,12 +635,7 @@ fn completed_build_ready(
     }
     match bundle.owner_process_state {
         #[cfg(target_os = "macos")]
-        OwnerProcessState::Live => {
-            // A slow owner probe can outlive the lease. Recheck the same
-            // completion and kind after it, without another open-file probe.
-            let clear = owner_clear(bundle.lease.owner.pid, actual, run.deadline);
-            Some(clear && lookup().is_ok_and(|now| now == bundle))
-        }
+        OwnerProcessState::Live => Some(owner_clear(bundle.lease.owner.pid, actual, run.deadline)),
         OwnerProcessState::Exited => Some(true),
         _ => None,
     }
@@ -1004,6 +998,10 @@ type Verdict = Result<Vec<PathBuf>, String>;
 
 fn staged_ok(run: &Run, item: &Path, intent: &Intent) -> io::Result<Verdict> {
     let original = run.root.join(&intent.original);
+    // Bind both probes and the last walk to the same lease and completion.
+    // The final read is metadata only. Never launch a process after it.
+    let read = || scratch_lease::bundle_data(&original, &run.root, Some(item)).ok();
+    let receipt = intent.build.then(read);
     let seen = match staged_observation(run, item, &original, intent, None)? {
         Ok(seen) => seen,
         Err(reason) => return Ok(Err(reason)),
@@ -1020,11 +1018,13 @@ fn staged_ok(run: &Run, item: &Path, intent: &Intent) -> io::Result<Verdict> {
         let detail = reason.split_once(':').map_or(reason, |(_, s)| s);
         return Ok(Err(detail.into()));
     }
-    // Finish all owner subprocesses before the final walk and hold snapshot.
     if intent.build && completed_build_ready(run, &original, item, &seen) != Some(true) {
         return Ok(Err("completed-lease-changed".into()));
     }
     let after = staged_observation(run, item, &original, intent, Some(seen.digest))?;
+    if receipt.is_some_and(|old| old.is_none() || read() != old) {
+        return Ok(Err("completed-lease-changed".into()));
+    }
     Ok(after.map(|seen| seen.repos))
 }
 
