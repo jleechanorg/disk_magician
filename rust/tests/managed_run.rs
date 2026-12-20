@@ -35,6 +35,7 @@ impl Fixture {
         let root = root.canonicalize().unwrap();
         let state = root.join("state");
         fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
         // Mirror the established lease fixture so the real CLI verifies the
         // same registered Scratch identity as the host.
         let registry = PathBuf::from(std::env::var_os("HOME").unwrap())
@@ -246,4 +247,21 @@ fn managed_run_records_failed_child_and_closes_its_lease() {
             && record["result"] == "abandoned"
             && record["child_status"] == 23
     }));
+}
+
+#[test]
+fn managed_run_denies_final_output_over_budget() {
+    let fixture = Fixture::new("oversize");
+    if fixture.registered_root().is_none() {
+        return;
+    }
+    let output = fixture.invoke(
+        "oversize",
+        Some(1),
+        r#"printf oversized > "$OUTPUT_ROOT/payload""#,
+    );
+    assert_eq!(output.status.code(), Some(74), "{output:?}");
+    assert!(receipt_records(&output)
+        .iter()
+        .any(|r| r["reason"] == "output_budget_exceeded" && r["result"] == "abandoned"));
 }

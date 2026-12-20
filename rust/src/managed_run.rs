@@ -118,7 +118,11 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
         }
     };
     let dir = crate::job_receipt::state_dir(None)?.join("managed-runs");
-    std::fs::create_dir_all(&dir)?;
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
     let mut log = OpenOptions::new()
         .write(true)
         .create_new(true)

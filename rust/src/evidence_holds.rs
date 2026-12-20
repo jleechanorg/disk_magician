@@ -27,7 +27,10 @@ pub(crate) struct UpdateLock(fs::File);
 
 impl UpdateLock {
     pub(crate) fn acquire(state: &Path) -> io::Result<Self> {
+        fs::create_dir_all(state)?;
         let file = fs::OpenOptions::new()
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW)
             .read(true)
             .write(true)
             .create(true)
