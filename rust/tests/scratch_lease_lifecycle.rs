@@ -346,16 +346,37 @@ fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
 #[test]
 fn live_owner_must_be_fully_observable_and_outside_the_build() {
     use diskm_shadow::scratch_expired::owner_clear;
+    use std::process::Stdio;
     use std::time::{Duration, Instant};
     let f = fixture("owner-probe");
-    let clear = |pid| owner_clear(pid, &f.state, Instant::now() + Duration::from_secs(10));
-    assert!(!clear(2_000_000_000), "invisible owner must fail closed");
+    // Probe a stable descriptor table, independent of other parallel test threads.
+    // The cleaner passes canonical paths, even when the temp dir is a /var alias.
+    let root = f.state.canonicalize().unwrap();
+    let held = root.join("held");
+    let free = root.join("free");
+    let cwd = root.join("cwd");
+    for dir in [&held, &free, &cwd] {
+        fs::create_dir(dir).unwrap();
+    }
+    let clear = |pid, path: &Path| owner_clear(pid, path, Instant::now() + Duration::from_secs(10));
     assert!(
-        clear(std::process::id()),
-        "current owner should be observable"
+        !clear(2_000_000_000, &free),
+        "invisible owner must fail closed"
     );
-    let _held = fs::File::create(f.state.join("artifact")).unwrap();
-    assert!(!clear(std::process::id()));
+    let mut child = Command::new("cat")
+        .current_dir(&cwd)
+        .stdin(Stdio::piped())
+        .stdout(fs::File::create(held.join("artifact")).unwrap())
+        .spawn()
+        .unwrap();
+    let observed = [
+        clear(child.id(), &free),
+        clear(child.id(), &held),
+        clear(child.id(), &cwd),
+    ];
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    assert_eq!(observed, [true, false, false]);
 }
 
 #[test]
