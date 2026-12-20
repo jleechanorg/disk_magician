@@ -86,8 +86,10 @@ pub fn extract(text: &str, roots: &[Root]) -> BTreeSet<PathBuf> {
             if closer.is_none() {
                 path = path.trim_end_matches(['.', ',', ';', ':', '!', '?']);
             }
-            let path = path.trim_end_matches('/');
-            let relative = &path[prefix.len().min(path.len())..];
+            let relative = path
+                .get(prefix.len()..)
+                .unwrap_or_default()
+                .trim_matches('/');
             if relative.is_empty() || relative.split('/').any(|part| part == "..") {
                 continue;
             }

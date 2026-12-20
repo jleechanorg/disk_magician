@@ -571,12 +571,9 @@ pub fn owner_clear(pid: u32, path: &Path, deadline: Instant) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        let dir = &Path::new("/proc").join(pid.to_string());
-        let prefix = path.as_os_str().as_bytes();
-        matches!(
-            inspect_proc_pid(dir, true, &|e| proc_match(e, prefix), Some(deadline)),
-            Ok((false, true))
-        )
+        // Threads may have private working directories and descriptor tables.
+        let tasks = Path::new("/proc").join(pid.to_string()).join("task");
+        open_pids_in_proc_until(&tasks, path, Some(deadline)).is_ok_and(|hits| hits.is_empty())
     }
 }
 
@@ -656,6 +653,7 @@ pub(crate) fn open_pids_in_proc_until(
         .map(|p| trim(p.as_os_str().as_bytes()))
         .filter(|b| *b != raw);
     let matches = |e: &[u8]| proc_match(e, raw) || canon.is_some_and(|c| proc_match(e, c));
+    let strict = proc_root.ends_with("task");
     let (require_self, self_pid) = (proc_root == Path::new("/proc"), std::process::id());
     let (mut pids, mut readable, mut saw_self) = (Vec::new(), 0usize, false);
     for entry in fs::read_dir(proc_root)? {
@@ -664,7 +662,7 @@ pub(crate) fn open_pids_in_proc_until(
         let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
             continue;
         };
-        let (matched, seen) = inspect_proc_pid(&entry.path(), false, &matches, deadline)?;
+        let (matched, seen) = inspect_proc_pid(&entry.path(), strict, &matches, deadline)?;
         if matched {
             pids.push(pid);
         }
