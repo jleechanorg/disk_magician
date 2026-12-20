@@ -1022,7 +1022,7 @@ fn staged_ok(run: &Run, item: &Path, intent: &Intent) -> io::Result<Verdict> {
         return Ok(Err("completed-lease-changed".into()));
     }
     let after = staged_observation(run, item, &original, intent, Some(seen.digest))?;
-    if receipt.is_some_and(|old| old.is_none() || read() != old) {
+    if receipt.is_some_and(|old| !matches!(old, Some((_, Some(_)))) || read() != old) {
         return Ok(Err("completed-lease-changed".into()));
     }
     Ok(after.map(|seen| seen.repos))

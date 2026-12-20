@@ -377,7 +377,19 @@ fn check_lost_lease(during_probe: bool) {
     run.log = f.state.join("deletions.log");
     run.hooks.open = Box::new(|_, _| Ok(false));
     let state = f.state.clone();
-    let displace = move || fs::rename(state.join("scratch-runs"), state.join("displaced")).unwrap();
+    let displace = move || {
+        let dir = state.join("scratch-runs");
+        let target = if during_probe {
+            fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.to_string_lossy().ends_with(".finished.json"))
+                .unwrap()
+        } else {
+            dir
+        };
+        fs::rename(target, state.join("displaced")).unwrap();
+    };
     if during_probe {
         run.hooks.open = Box::new(move |paths, _| {
             if paths.len() > 1 {
