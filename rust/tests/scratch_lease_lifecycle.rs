@@ -474,13 +474,11 @@ fn linux_reclaims_old_completed_build_after_owner_exits() {
     assert!(finish(&f, &build, "completed").status.success());
     assert_eq!(lease(&f, &build)["owner_process_state"], "exited");
     let root = PathBuf::from(lease(&f, &build)["lease"]["root"].as_str().unwrap());
-    let mut run = Run::new(
-        &root,
-        fs::metadata(&root).unwrap().dev(),
-        future_cutoff_ns(),
-    );
-    run.build_cutoff = Some(future_cutoff_ns());
+    let mut run = Run::new(&root, fs::metadata(&root).unwrap().dev(), 0);
     run.paths = vec![build.clone()];
+    let report = in_fixture_env(&f, || sweep(&run).unwrap());
+    assert!(report.would_remove.is_empty());
+    run.build_cutoff = Some(future_cutoff_ns());
     let report = in_fixture_env(&f, || sweep(&run).unwrap());
     assert_eq!(report.would_remove, vec![build]);
 }
