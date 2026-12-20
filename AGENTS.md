@@ -102,8 +102,9 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   fresh candidate, or one containing a protected descendant, is kept whole and
   its stale children are never removed. This is the protection for active
   workspaces.
-  - **Completed builds.** The macOS hourly sweep may release a verified completed
-    build with a live or exited owner after both completion and content activity
+  - **Completed builds.** The hourly sweep may release a verified completed
+    build on Linux or macOS with an exited owner, or on macOS with a live owner,
+    after both completion and content activity
     pass `COMPLETED_BUILD_HOURS`. Keep repositories, protected data and backup or archive runs
     on normal retention. Preserve open-file, cwd and evidence holds. Allocate
     backups as evidence.

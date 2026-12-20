@@ -466,6 +466,23 @@ fn linux_keeps_the_live_parent_hold_even_with_a_build_cutoff() {
         .any(|r| r.contains("live-or-unknown-owner")));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_reclaims_old_completed_build_after_owner_exits() {
+    let mut f = fixture("linux-exited-completed-build");
+    let build = allocate(&mut f, "build", &[]);
+    assert!(finish(&f, &build, "completed").status.success());
+    assert_eq!(lease(&f, &build)["owner_process_state"], "exited");
+    let root = PathBuf::from(lease(&f, &build)["lease"]["root"].as_str().unwrap());
+    let mut run = Run::new(&root, fs::metadata(&root).unwrap().dev(), 0);
+    run.paths = vec![build.clone()];
+    let report = in_fixture_env(&f, || sweep(&run).unwrap());
+    assert!(report.would_remove.is_empty());
+    run.build_cutoff = Some(future_cutoff_ns());
+    let report = in_fixture_env(&f, || sweep(&run).unwrap());
+    assert_eq!(report.would_remove, vec![build]);
+}
+
 #[test]
 fn unfinished_evidence_run_is_kept() {
     let mut f = fixture("evidence");

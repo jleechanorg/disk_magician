@@ -608,7 +608,9 @@ fn completed_build_ready(
     actual: &Path,
     seen: &Observation,
 ) -> Option<bool> {
-    let cutoff = run.build_cutoff.filter(|_| cfg!(target_os = "macos"))?;
+    let cutoff = run
+        .build_cutoff
+        .filter(|_| cfg!(any(target_os = "linux", target_os = "macos")))?;
     let rel = original.strip_prefix(run.root.join("runs")).ok()?;
     if !seen.complete
         || seen.protected_data
