@@ -532,7 +532,10 @@ pub fn open_paths(path: &Path) -> io::Result<bool> {
     open_paths_any_with(&[path], default_lsof())
 }
 
-fn proc_opt<T>(res: io::Result<T>) -> io::Result<Option<T>> {
+fn proc_opt<T>(strict: bool, res: io::Result<T>) -> io::Result<Option<T>> {
+    if strict {
+        return res.map(Some);
+    }
     let ignore = [libc::ENOENT, libc::EACCES, libc::EPERM, libc::ESRCH];
     match res {
         Ok(v) => Ok(Some(v)),
@@ -556,8 +559,18 @@ fn proc_match(entry: &[u8], prefix: &[u8]) -> bool {
             .is_some_and(|r| r.is_empty() || r.starts_with(b"/") || r == b" (deleted)")
 }
 
+/// Unlike a global scan, an identified live owner must be fully observable.
+pub fn owner_clear(dir: &Path, path: &Path, deadline: Instant) -> bool {
+    let prefix = path.as_os_str().as_bytes();
+    matches!(
+        inspect_proc_pid(dir, true, &|e| proc_match(e, prefix), Some(deadline)),
+        Ok((false, true))
+    )
+}
+
 fn inspect_proc_pid(
     dir: &Path,
+    strict: bool,
     matches: &impl Fn(&[u8]) -> bool,
     deadline: Option<Instant>,
 ) -> io::Result<(bool, bool)> {
@@ -566,7 +579,7 @@ fn inspect_proc_pid(
     let hit_link = |p: std::path::PathBuf| matches(p.as_os_str().as_bytes());
     for link in ["cwd", "root", "exe"] {
         check_proc_deadline(deadline)?;
-        if let Some(target) = proc_opt(fs::read_link(dir.join(link)))? {
+        if let Some(target) = proc_opt(strict, fs::read_link(dir.join(link)))? {
             seen = true;
             if hit_link(target) {
                 return Ok((true, true));
@@ -574,18 +587,20 @@ fn inspect_proc_pid(
         }
     }
     check_proc_deadline(deadline)?;
-    if let Some(fds) = proc_opt(fs::read_dir(dir.join("fd")))? {
+    if let Some(fds) = proc_opt(strict, fs::read_dir(dir.join("fd")))? {
         seen = true;
         for entry in fds {
             check_proc_deadline(deadline)?;
-            let Some(e) = proc_opt(entry)? else { continue };
-            if proc_opt(fs::read_link(e.path()))?.is_some_and(hit_link) {
+            let Some(e) = proc_opt(strict, entry)? else {
+                continue;
+            };
+            if proc_opt(strict, fs::read_link(e.path()))?.is_some_and(hit_link) {
                 return Ok((true, true));
             }
         }
     }
     check_proc_deadline(deadline)?;
-    if let Some(bytes) = proc_opt(fs::read(dir.join("maps")))? {
+    if let Some(bytes) = proc_opt(strict, fs::read(dir.join("maps")))? {
         seen = true;
         for line in bytes.split(|&b| b == b'\n') {
             check_proc_deadline(deadline)?;
@@ -639,7 +654,7 @@ pub(crate) fn open_pids_in_proc_until(
         let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
             continue;
         };
-        let (matched, seen) = inspect_proc_pid(&entry.path(), &matches, deadline)?;
+        let (matched, seen) = inspect_proc_pid(&entry.path(), false, &matches, deadline)?;
         if matched {
             pids.push(pid);
         }

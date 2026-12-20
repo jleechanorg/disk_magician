@@ -333,6 +333,26 @@ fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
 }
 
 #[test]
+fn live_owner_must_be_fully_observable_and_outside_the_build() {
+    use diskm_shadow::scratch_expired::owner_clear;
+    use std::os::unix::fs::symlink;
+    use std::time::{Duration, Instant};
+    let f = fixture("strict-owner");
+    let pid = f.state.join("proc-owner");
+    fs::create_dir_all(pid.join("fd")).unwrap();
+    let build = f.state.join("build");
+    let clear = || owner_clear(&pid, &build, Instant::now() + Duration::from_secs(10));
+    for name in ["cwd", "root", "exe"] {
+        symlink(&f.state, pid.join(name)).unwrap();
+    }
+    assert!(!clear(), "missing maps must fail closed");
+    fs::write(pid.join("maps"), b"").unwrap();
+    assert!(clear());
+    symlink(build.join("artifact"), pid.join("fd/9")).unwrap();
+    assert!(!clear(), "live descriptor must hold the build");
+}
+
+#[test]
 fn unfinished_evidence_run_is_kept() {
     let mut f = fixture("evidence");
     let run = allocate(&mut f, "evidence", &[]);

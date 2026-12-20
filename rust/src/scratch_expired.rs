@@ -4,7 +4,7 @@ use crate::scan::{created_epoch_nanos as born, time_epoch_nanos as epoch_ns};
 use crate::scratch_file_transaction::rename_noreplace;
 pub use crate::scratch_file_transaction::{
     open_paths, open_paths_any, open_paths_any_with, open_paths_any_with_timeout,
-    open_pids_in_proc, run_capture,
+    open_pids_in_proc, owner_clear, run_capture,
 };
 use crate::scratch_lease::{self, BundleKind, LegacyLease, OwnerProcessState};
 use crate::time_windows::GIT_REMOTE_PROBE_TIMEOUT;
@@ -633,6 +633,15 @@ fn completed_build_ready(
     // only its mtime because the cleaner itself changed its ctime.
     if finish.finished_epoch_nanos >= cutoff || seen.newest.max(seen.newest_file) >= cutoff {
         return Some(false);
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(bundle.owner_process_state, Live) {
+        let dir = Path::new("/proc").join(bundle.lease.owner.pid.to_string());
+        return Some(crate::scratch_file_transaction::owner_clear(
+            &dir,
+            actual,
+            run.deadline,
+        ));
     }
     // PID reuse does not shorten or extend ordinary lease retention.
     matches!(bundle.owner_process_state, Live | Exited).then_some(true)
