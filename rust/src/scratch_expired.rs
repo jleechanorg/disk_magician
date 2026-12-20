@@ -591,36 +591,52 @@ fn content_time(seen: &Observation) -> i64 {
     }
 }
 
-// Revalidate the receipt against the same directory even after staging.
-fn completed_build(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> bool {
+// None uses ordinary retention. A verified build's grace period also
+// applies when its files already qualify for ordinary expiry.
+fn completed_build_ready(
+    run: &Run,
+    original: &Path,
+    actual: &Path,
+    seen: &Observation,
+) -> Option<bool> {
     use scratch_lease::{
         FinishOutcome,
         OwnerProcessState::{Exited, Live},
     };
-    let Some(cutoff) = run.build_cutoff else {
-        return false;
-    };
+    let cutoff = run.build_cutoff?;
+    let rel = original.strip_prefix(&run.root).ok()?;
     if !seen.complete
-        // Child ctime catches restored mtimes. The staged root contributes
-        // only its mtime because the cleaner itself changed its ctime.
-        || seen.newest.max(seen.newest_file) >= cutoff
         || seen.git_marker
         || !seen.repos.is_empty()
-        || !original
-            .strip_prefix(&run.root)
-            .is_ok_and(|rel| rel.starts_with("runs") && rel.components().count() == 4)
+        || !rel.starts_with("runs")
+        || rel.components().count() != 4
     {
-        return false;
+        return None;
     }
-    scratch_lease::lookup_bundle_at(original, &run.root, (original != actual).then_some(actual))
-        .is_ok_and(|f| {
-            matches!(f.lease.kind, BundleKind::Build)
-                && matches!(f.owner_process_state, Live | Exited)
-                && !f.lease.bundle_id.to_ascii_lowercase().contains("backup")
-                && f.finish.is_some_and(|e| {
-                    e.outcome == FinishOutcome::Completed && e.finished_epoch_nanos < cutoff
-                })
-        })
+    let bundle = scratch_lease::lookup_bundle_at(
+        original,
+        &run.root,
+        (original != actual).then_some(actual),
+    )
+    .ok()?;
+    let finish = bundle.finish?;
+    if !matches!(bundle.lease.kind, BundleKind::Build)
+        || finish.outcome != FinishOutcome::Completed
+        || bundle
+            .lease
+            .bundle_id
+            .to_ascii_lowercase()
+            .contains("backup")
+    {
+        return None;
+    }
+    // Child ctime catches restored mtimes. The staged root contributes
+    // only its mtime because the cleaner itself changed its ctime.
+    Some(
+        matches!(bundle.owner_process_state, Live | Exited)
+            && finish.finished_epoch_nanos < cutoff
+            && seen.newest.max(seen.newest_file) < cutoff,
+    )
 }
 
 /// Recheck leases and Trash entry identity at discovery and after staging.
@@ -680,8 +696,8 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
         return (is_run || is_tmp).then_some("deferred:lease-unavailable");
     };
     if is_run && info.is_dir() && !in_trash(run, original) && run.build_cutoff.is_some() {
-        if completed_build(run, original, actual, seen) {
-            return None;
+        if let Some(ready) = completed_build_ready(run, original, actual, seen) {
+            return (!ready).then_some("build-not-ready");
         }
         if actual != original && content_time(seen) >= run.cutoff && seen.complete {
             return Some("fresh");
@@ -727,7 +743,8 @@ fn judge(
     }
     let stale = obs.complete
         && obs.newest.max(obs.newest_file) < obs.start
-        && (content_time(&obs) < run.cutoff || completed_build(run, &path, &path, &obs));
+        && (content_time(&obs) < run.cutoff
+            || completed_build_ready(run, &path, &path, &obs) == Some(true));
     let held = protection(run, holds, &path, stale, &obs);
     if stale && held.is_none() {
         if let Err(reason) = run.validate_home(&path, &path) {
@@ -1163,7 +1180,8 @@ fn stage_unit(
     let holds = read_holds(&run.holds)?;
     let stale = seen.complete
         && plan.metadata.get(path) == Some(&seen.digest)
-        && (content_time(&seen) < run.cutoff || completed_build(run, path, path, &seen));
+        && (content_time(&seen) < run.cutoff
+            || completed_build_ready(run, path, path, &seen) == Some(true));
     let prot = protection(run, &holds, path, true, &seen);
     let gone = || existing(path).map(|found| found.is_none());
     let vanished = || (path.into(), "deferred:vanished".into());

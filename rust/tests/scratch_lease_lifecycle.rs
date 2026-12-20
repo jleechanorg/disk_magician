@@ -236,6 +236,8 @@ fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
         assert!(finish(&f, path, "completed").status.success());
     }
     let recent = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    let exited = allocate(&mut f, "build", &[]);
+    assert_eq!(lease(&f, &exited)["owner_process_state"], "exited");
     let recent_cutoff = i64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -244,6 +246,7 @@ fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
     )
     .unwrap();
     assert!(finish(&f, &recent, "completed").status.success());
+    assert!(finish(&f, &exited, "completed").status.success());
     fs::write(late.join("new-output"), b"fresh").unwrap();
     fs::File::open(late.join("new-output"))
         .unwrap()
@@ -293,7 +296,19 @@ fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
     assert!(report
         .kept
         .iter()
-        .any(|(reason, count)| *count == 2 && reason.contains("live-or-unknown-owner")));
+        .any(|(reason, count)| *count == 2 && reason.contains("build-not-ready")));
+
+    // Even when ordinary expiry sees stale content, a new completion holds it.
+    fresh.cutoff = future_cutoff_ns();
+    fresh.paths = vec![exited.clone()];
+    let report = in_fixture_env(&f, || sweep(&fresh).unwrap());
+    assert!(report.would_remove.is_empty());
+    assert!(report.kept.keys().any(|r| r.contains("build-not-ready")));
+    fresh.build_cutoff = Some(future_cutoff_ns());
+    assert_eq!(
+        in_fixture_env(&f, || sweep(&fresh).unwrap()).would_remove,
+        vec![exited]
+    );
 
     old.hooks.open = Box::new(|_, _| Ok(true));
     assert!(in_fixture_env(&f, || sweep(&old).unwrap())
