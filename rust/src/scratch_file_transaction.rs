@@ -563,7 +563,10 @@ pub fn owner_clear(pid: u32, path: &Path, deadline: Instant) -> bool {
         let limit = deadline.saturating_duration_since(Instant::now());
         let args = ["-nP", "-p", &pid.to_string(), "-Ffn"];
         run_lsof(default_lsof(), &args, &[path], false, limit).is_ok_and(|listing| {
-            listing.is_some_and(|text| text.starts_with(&format!("p{pid}\nfcwd\nn/")))
+            listing.is_some_and(|text| {
+                text.starts_with(&format!("p{pid}\nfcwd\nn/"))
+                    && matches!(listing_busy(&text, &[path]), Ok(false))
+            })
         })
     }
     #[cfg(target_os = "linux")]
@@ -751,6 +754,10 @@ pub fn open_paths_any_with_limit(
     let Some(listing) = run_lsof(lsof, &["-nP", "-F", "n"], paths, false, timeout)? else {
         return Err(io::Error::other("lsof listed nothing"));
     };
+    listing_busy(&listing, paths)
+}
+
+fn listing_busy(listing: &str, paths: &[&Path]) -> io::Result<bool> {
     let (mut found, mut processes) = (false, false);
     for line in listing.lines() {
         let ([field, name @ ..], true) = (

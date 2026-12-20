@@ -129,6 +129,7 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
             }
         };
         if !found.protected_data {
+            let path = PathBuf::from(path.as_os_str().to_ascii_lowercase());
             let mut stores = crate::session_prune::STORES.iter();
             found.protected_data = protected_data(name)
                 || (found.owner.is_none() && name.eq_ignore_ascii_case(".git"))
@@ -625,9 +626,8 @@ fn completed_build_ready(
     if finish.finished_epoch_nanos >= cutoff || seen.newest.max(seen.newest_file) >= cutoff {
         return Some(false);
     }
-    let pid = bundle.lease.owner.pid;
     match bundle.owner_process_state {
-        Live => Some(owner_clear(pid, actual, run.deadline)),
+        Live => Some(owner_clear(bundle.lease.owner.pid, actual, run.deadline)),
         Exited => Some(true),
         _ => None,
     }
@@ -1429,13 +1429,7 @@ pub fn run(
         build_cutoff: if options.system_tmp || options.home_godot_cache {
             None
         } else {
-            let hours = crate::time_windows::COMPLETED_BUILD_HOURS;
-            let build = crate::preview::current_cutoff(hours)? * 1_000_000_000;
-            Some(if options.explicit_floor {
-                build.min(cutoff)
-            } else {
-                build
-            })
+            Some(crate::preview::current_cutoff(options.build_hours)? * 1_000_000_000)
         },
         clean: options.clean,
         system_tmp: options.system_tmp,

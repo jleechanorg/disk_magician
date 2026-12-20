@@ -233,6 +233,9 @@ fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
     .unwrap();
     fs::write(linked.join("checkout/dirty"), "local edits").unwrap();
     let archive = allocate_named(&mut f, "build", &["--owner-pid", &pid], "archive-extra");
+    let logs = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    fs::create_dir_all(logs.join(".CODEX/LOG")).unwrap();
+    assert!(finish(&f, &logs, "completed").status.success());
     let database = allocate(&mut f, "build", &["--owner-pid", &pid]);
     fs::write(database.join("build.db"), b"protected").unwrap();
     for path in [&evidence, &backup, &late, &linked, &archive, &database] {
@@ -268,6 +271,7 @@ fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
         linked.clone(),
         archive.clone(),
         database.clone(),
+        logs.clone(),
     ];
     old.hooks = Hooks {
         open: Box::new(|_, _timeout| Ok(false)),
@@ -283,7 +287,7 @@ fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
     assert!(report
         .kept
         .iter()
-        .any(|(reason, count)| *count == 6 && reason.contains("live-or-unknown-owner")));
+        .any(|(reason, count)| *count == 7 && reason.contains("live-or-unknown-owner")));
 
     let mut fresh = Run::new(&root, device, 0);
     fresh.build_cutoff = Some(recent_cutoff);
@@ -325,6 +329,7 @@ fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
     let removed = in_fixture_env(&f, || sweep(&old).unwrap());
     assert_eq!(removed.removed.len(), 1, "{:?}", removed.deferred);
     assert!(!completed.exists());
+    assert!(logs.exists());
     assert!(
         [recent, abandoned, backup, evidence, late, linked, archive, database]
             .iter()
@@ -343,11 +348,8 @@ fn live_owner_must_be_fully_observable_and_outside_the_build() {
         clear(std::process::id()),
         "current owner should be observable"
     );
-    #[cfg(target_os = "linux")]
-    {
-        let _held = fs::File::create(f.state.join("artifact")).unwrap();
-        assert!(!clear(std::process::id()));
-    }
+    let _held = fs::File::create(f.state.join("artifact")).unwrap();
+    assert!(!clear(std::process::id()));
 }
 
 #[test]
