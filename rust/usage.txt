@@ -5,6 +5,7 @@ diskm — Disk Magician migration candidate; inventory output is JSON
   diskm frontier [--root PATH] [--min-mb N] [--deadline-ms N] [--output FILE | --state-dir DIR] [--json]
   diskm reclaim-ledger --read-existing [--state-dir DIR]
   diskm history --state-dir DIR [--days 7|30] [--capacity] [--json]
+  diskm run --repo REPO --purpose NAME --kind build|evidence --budget-bytes N [--receipt-fd FD] [--publish-sanitized FILE] -- COMMAND [ARG...]
   diskm scratch-dir [SUBPATH]
   diskm scratch-new REPO PURPOSE [--kind build|evidence|scratch]
   diskm scratch-temp-file REPO PURPOSE

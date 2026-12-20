@@ -28,11 +28,16 @@ pub mod growth;
 pub mod history;
 pub mod home_godot_cache;
 pub mod job_receipt;
+pub mod managed_run;
 pub mod preview;
 pub mod preview_scopes;
 pub mod reclaim_report;
 #[cfg(target_os = "linux")]
 mod recorder;
+mod run_admission;
+mod run_handoff;
+mod run_hold;
+mod run_supervisor;
 pub mod scan;
 pub mod scratch_dir;
 pub mod scratch_expired;

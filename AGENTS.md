@@ -120,9 +120,18 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   - **Accepted residual risks:** (a) a repository outside Scratch or inside an
     unreadable directory that borrows objects from a Scratch clone; (b) a
     best-effort remote push that fails or is offline before deletion.
-- Allocate worktrees via `diskm worktree-new`. Use
-  `diskm scratch-new <repo> <purpose> --kind build` for disposable run output
-  and retain the returned producer lease until the run finishes. Publish
+- Allocate worktrees via `diskm worktree-new`. Launch disposable builds, tests,
+  renders and agent workers through `diskm run --repo "$PWD" --purpose
+  "$purpose" --kind build --budget-bytes "$bytes" -- COMMAND ...` when the
+  installed dispatcher supports it. Give workers and retries one explicit
+  positive shared budget, use the assigned `OUTPUT_ROOT` in every output flag,
+  and stop the launch if allocation fails. Until `diskm run` is installed,
+  check available space and retain a `diskm scratch-new <repo> <purpose>
+  --kind build` producer lease for each independent job. Verify the lease has
+  a live producer and resolves to the registered Scratch mount. Export
+  `OUTPUT_ROOT` and install an exit trap before starting. Stop owned helpers,
+  await child exit and evidence handoff, then finish the lease as completed or
+  abandoned on failure. Publish
   evidence that must survive cleanup through the durable evidence route. Pass
   each leased output path explicitly to workers and tools. Do not let them
   fall back to home-directory or OS temporary paths. For temporary evidence,
@@ -154,9 +163,9 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
 
 ## Rust migration production LOC budget
 
-The Rust migration's agreed maximum is **18,250 production lines, not counting Rust comment-only lines** (the cap was raised from 18,000 with operator approval on 2026-12-19 for verified Git temporary pack cleanup. The previous increase from 16,419 was made with operator approval on 2026-12-17 for the expiry/observation work: orphan Git temp-pack accounting, Linux holder PIDs, mirror-output per-branch qualification. The native worktree-new restoration adds 226 to the previous 16,193 ceiling for disk_magician-qab7. The recorder diagnostics and expiry reporting change increases the previous 15,978 ceiling by 215. Under the operator decision of 2026-12-08: the cap ignores docs and test code, and was re-based from the 16,280 physical-line cap for the hourly worktree archive and TemporaryItems fix, PR #462; the 16,280 cap had been raised from 15,230 for the 2026-12-03 standing `SESSION_STORE_FLOOR_DAYS` `diskm session-prune` retention rule; previously raised from 15,100 with operator approval 2026-12-03 for PR #459 after #458 verification; previously raised from 14,695 with operator approval 2026-12-03 for the combined deadline and scheduled Godot cache work; previously raised from 14,667 with operator approval 2026-12-01 for the Linux pressure-cleaner fix, PR #450; 14,667 had been raised from 14,600 with operator approval 2026-11-29 for the read-only reclaim report, PR #444; 14,600 had been raised from 14,300 with operator approval for Phase 4 native `diskm frontier` / `disk_magician-5fba`; 14,300 had been raised from 14,100 on 2026-11-26, 14,100 from 14,000 on 2026-11-25, and 14,000 from 13,500 on 2026-11-23) across tracked Rust source files anywhere under the rust directory. Unit test implementations belong under rust/tests. Other tracked production sources there count toward the existing-code net-growth budget.
+The Rust migration's agreed maximum is **25,000 production lines, not counting Rust comment-only lines** (raised by operator approval on 2026-12-20 for the native `diskm run` launcher and its enforcement, lease, and evidence handling) across tracked Rust source files anywhere under the rust directory. Unit test implementations belong under rust/tests. Other tracked production sources there count toward the existing-code net-growth budget.
 
-- Rust production may not exceed 18,250 lines, not counting comment-only lines.
+- Rust production may not exceed 25,000 lines, not counting comment-only lines.
 - Existing non-Rust non-generated production code may grow by at most 250 net lines per pull request compared with the PR base. Production source additions and deletions both count. Unit tests, test fixtures, documentation, `.github` tooling, and the generated `src/disk_magician/` package mirror are excluded.
 
 To change either limit, update the policy and the shared values in `.github/workflows/loc-budget.yml` in the same reviewed change.

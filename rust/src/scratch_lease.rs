@@ -497,6 +497,14 @@ fn owner_process_state(expected: &ProcessOwner) -> OwnerProcessState {
 }
 
 fn create_bundle(args: &[OsString], system_tmp: bool) -> io::Result<String> {
+    allocate(args, system_tmp, None)
+}
+
+pub(crate) fn allocate(
+    args: &[OsString],
+    system_tmp: bool,
+    registered: Option<&Path>,
+) -> io::Result<String> {
     if args.len() < 2 || (system_tmp && args.len() != 2) {
         return Err(invalid("usage: diskm scratch-new <repo> <purpose> [--kind scratch|build|evidence] [--owner-pid PID]"));
     }
@@ -544,7 +552,10 @@ fn create_bundle(args: &[OsString], system_tmp: bool) -> io::Result<String> {
         "evidence" => BundleKind::Evidence,
         _ => return Err(invalid("kind must be scratch, build, or evidence")),
     };
-    let root = if system_tmp {
+    let root = if let Some(expected) = registered {
+        crate::verified_scratch_volume(Some(expected), false)?
+            .ok_or_else(|| invalid("Scratch unavailable"))?
+    } else if system_tmp {
         temp_path()?
     } else {
         scratch_root()?
@@ -619,7 +630,7 @@ fn create_bundle(args: &[OsString], system_tmp: bool) -> io::Result<String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
-fn finish_bundle(args: &[OsString]) -> io::Result<String> {
+pub(crate) fn finish_bundle(args: &[OsString]) -> io::Result<String> {
     if !(1..=2).contains(&args.len()) {
         return Err(invalid(
             "usage: diskm scratch-finish <bundle-path> [completed|abandoned]",
