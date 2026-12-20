@@ -114,10 +114,15 @@ source in place and report it as held.
   through the single-path canonical cleaner below. Refresh owner, open-file,
   lease, hold, age, and approval checks immediately before applying. The GCS
   copy does not grant local deletion authority or override a hold.
-- For new producers, use `diskm run --repo "$PWD" --purpose "$purpose"
-  --kind evidence --budget-bytes "$bytes" -- COMMAND ...` and give the
-  producer the assigned `OUTPUT_ROOT`. Keep evidence held until upload receipts
-  are durable. Finish the lease only after checksum and generation verification.
+- For new producers check the installed dispatcher with `diskm run --help`.
+  The managed launcher is deployed separately from this skill. If unavailable,
+  report the missing capability and leave the producer unstarted. Never bypass
+  a refusal. For one reviewed, sanitized output use
+  `diskm run --repo "$PWD" --purpose "$purpose" --kind evidence --budget-bytes "$bytes" --publish-sanitized "$relative_file" -- COMMAND ...`.
+  Give the producer the assigned `OUTPUT_ROOT`. The relative path must name
+  the selected file beneath that root. Check the handoff and finish receipts.
+  The launcher owns lease closure. Never finish a held run manually or treat
+  one verified file as proof of a multi-file transfer.
 
 ## Qualify and apply one directory at a time
 
