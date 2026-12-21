@@ -26,7 +26,11 @@ pub const LARGE_OUTPUT_MIN_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Operator policy: prioritize known disposable outputs inside eligible builds.
 pub fn large_output(path: &Path, allocated_bytes: u64) -> bool {
-    if allocated_bytes < LARGE_OUTPUT_MIN_BYTES || path.to_str().is_none() {
+    allocated_bytes >= LARGE_OUTPUT_MIN_BYTES && disposable_output(path)
+}
+
+pub fn disposable_output(path: &Path) -> bool {
+    if path.to_str().is_none() {
         return false;
     }
     if path.components().any(|part| {
@@ -87,6 +91,7 @@ pub struct Options {
     /// root, whatever the capacity.
     pub expired: bool,
     pub large_files: bool,
+    pub outputs: bool,
     pub home_godot_cache: bool,
 }
 
@@ -103,7 +108,38 @@ impl Default for Options {
             paths: Vec::new(),
             expired: false,
             large_files: false,
+            outputs: false,
             home_godot_cache: false,
+        }
+    }
+}
+
+pub fn directory_budget(options: &Options) -> Duration {
+    if output_followup(options) {
+        options.deadline - (options.deadline / 3).min(crate::time_windows::SCAN_DEADLINE)
+    } else {
+        options.deadline
+    }
+}
+
+pub fn output_followup(options: &Options) -> bool {
+    options.expired && !options.system_tmp && !options.home_godot_cache && options.paths.is_empty()
+}
+
+impl Options {
+    fn file_mode(&self) -> bool {
+        self.outputs || self.large_files
+    }
+
+    fn select_files(&self, paths: &mut Vec<PathBuf>) {
+        if self.file_mode() {
+            paths.retain(|p| {
+                if self.outputs {
+                    disposable_output(p)
+                } else {
+                    output_size(p) != 0
+                }
+            });
         }
     }
 }
@@ -213,13 +249,45 @@ fn sweep(
             io::Error::new(kind, e)
         })?
     };
-    if options.large_files && (options.system_tmp || options.expired || options.home_godot_cache) {
+    if options.file_mode()
+        && (options.system_tmp
+            || options.expired
+            || options.home_godot_cache
+            || (options.large_files && options.outputs))
+    {
         return Err(io::Error::other(
             "large files require the Scratch file sweep",
         ));
     }
     if options.expired {
-        return crate::scratch_expired::run(state, options, &root, device, precondition);
+        let end = Instant::now() + options.deadline;
+        let mut units = options.clone();
+        units.deadline = directory_budget(options);
+        let (mut report, complete) =
+            crate::scratch_expired::run(state, &units, &root, device, precondition)?;
+        if !output_followup(options) {
+            return Ok((report, complete));
+        }
+        let remaining = end.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            report["outputs"] = json!({"status":"deadline"});
+            return Ok((report, false));
+        }
+        let pass = Options {
+            expired: false,
+            outputs: true,
+            deadline: remaining.min(crate::time_windows::SCAN_DEADLINE),
+            ..options.clone()
+        };
+        let (files, done) = match sweep(state, &pass, started, &mut Value::Null) {
+            Ok(result) => result,
+            Err(error) => (json!({"status":"error","error":error.to_string()}), false),
+        };
+        report["outputs"] = files;
+        if !done && complete {
+            report["status"] = json!("partial");
+        }
+        return Ok((report, complete && done));
     }
     let operation_deadline = Instant::now() + options.deadline;
     // Keep one third of the job window for staging/removal/finalization. A
@@ -235,7 +303,7 @@ fn sweep(
     let recovery = recover_before_sweep(state, &root, options)?;
     let recovered = recovery.iter().all(|entry| entry.get("error").is_none());
     *precondition = json!({"root":root,"min_hours":options.min_hours});
-    let file_pass = options.system_tmp || options.large_files;
+    let file_pass = options.system_tmp || options.file_mode();
     let target_used = if file_pass {
         Some(1)
     } else {
@@ -256,7 +324,9 @@ fn sweep(
     let mut holds = BTreeMap::new();
     let checkpoint =
         (options.clean && !options.system_tmp && options.paths.is_empty()).then(|| {
-            state.join(if options.large_files {
+            state.join(if options.outputs {
+                "scratch-outputs-discovery.json"
+            } else if options.large_files {
                 "scratch-large-discovery.json"
             } else {
                 "scratch-discovery.json"
@@ -292,13 +362,13 @@ fn sweep(
             discovery_options,
             &mut holds,
             checkpoint.as_deref(),
-            options.large_files,
+            options,
         )?
     };
     let input_count = paths.len();
-    if options.large_files && !options.paths.is_empty() {
-        paths.retain(|p| output_size(p) != 0);
-        prioritize_outputs(&mut paths);
+    if options.file_mode() && !options.paths.is_empty() {
+        options.select_files(&mut paths);
+        order_queue(&mut paths, options);
     }
     let tag = if root != scratch_lease::temp_path()? {
         "-user"
@@ -357,7 +427,7 @@ fn sweep(
     if !options.system_tmp {
         eligible.sort_by_cached_key(|row| {
             let bytes = row.allocated_bytes.unwrap_or(0);
-            std::cmp::Reverse(if large_output(&row.path, bytes) {
+            std::cmp::Reverse(if options.outputs || large_output(&row.path, bytes) {
                 bytes
             } else {
                 0
@@ -368,7 +438,7 @@ fn sweep(
         && unchecked == 0
         && !holds.keys().any(|reason| reason.starts_with("deferred:"))
         && qualification.as_ref().is_none_or(|report| report.complete);
-    let mut result = json!({"status":"dry_run","large_files":options.large_files,"filtered":input_count - paths.len(),"before_epoch_seconds":cutoff,"scan_complete":scan_complete,"gaps":gaps,"unchecked":unchecked,"discovery_holds":holds,
+    let mut result = json!({"status":"dry_run","outputs":options.outputs,"large_files":options.large_files,"filtered":input_count - paths.len(),"before_epoch_seconds":cutoff,"scan_complete":scan_complete,"gaps":gaps,"unchecked":unchecked,"discovery_holds":holds,
         "qualification":qualification,"eligible":eligible.len(),"removed":0,"freed_bytes":null,"recovery":recovery});
     if !options.clean {
         return Ok((result, plan_complete));
@@ -605,6 +675,16 @@ fn discover_temp(
     Ok((old.into_iter().map(|(_, _, path)| path).collect(), complete))
 }
 
+fn order_queue(paths: &mut [PathBuf], mode: &Options) {
+    if mode.outputs {
+        paths.sort_by_cached_key(|p| {
+            std::cmp::Reverse(fs::symlink_metadata(p).map_or(0, |m| m.blocks()))
+        });
+    } else {
+        prioritize_outputs(paths);
+    }
+}
+
 pub fn discover(
     root: &Path,
     device: u64,
@@ -612,7 +692,7 @@ pub fn discover(
     options: scan::ScanOptions,
     holds: &mut Holds,
     checkpoint: Option<&Path>,
-    large_only: bool,
+    mode: &Options,
 ) -> io::Result<(Vec<PathBuf>, bool, Vec<scan::ScanGap>)> {
     let runs = root.join("runs");
     let identity = match fs::symlink_metadata(&runs) {
@@ -628,9 +708,7 @@ pub fn discover(
             preview::load_checkpoint::<Discovery>(path)?.filter(|saved| saved.0 == identity);
         if let Some(saved) = saved.as_mut().filter(|saved| !saved.2.is_empty()) {
             prune_queue(root, device, &mut saved.2, holds);
-            if large_only {
-                saved.2.retain(|p| output_size(p) != 0);
-            }
+            mode.select_files(&mut saved.2);
             preview::write_checkpoint(path, &*saved)?;
             if !saved.2.is_empty() {
                 return Ok((saved.2.clone(), saved.1.is_empty(), saved.1.clone()));
@@ -716,10 +794,8 @@ pub fn discover(
     prune_queue(root, device, &mut paths, holds);
     // Persist the actual processing order. Resuming must never promote retries
     // ahead of unchecked paths or fail advance_queue's identity check.
-    if large_only {
-        paths.retain(|p| output_size(p) != 0);
-    }
-    prioritize_outputs(&mut paths);
+    mode.select_files(&mut paths);
+    order_queue(&mut paths, mode);
     let budget = preview::CHECKPOINT_MAX_BYTES / 2;
     let truncated = bound_queue(&mut paths, &previous, &mut report.gaps, budget);
     if let Some(path) = checkpoint {
@@ -773,7 +849,7 @@ fn write_durable(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn recover_before_sweep(state: &Path, root: &Path, options: &Options) -> io::Result<Vec<Value>> {
-    if options.clean && (options.large_files || options.paths.is_empty()) {
+    if options.clean && (options.file_mode() || options.paths.is_empty()) {
         return scratch_target::recover_sweeps(state, root);
     }
     Ok(Vec::new())

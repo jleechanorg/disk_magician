@@ -89,7 +89,8 @@ if [ "$mode" = apply ] && ! git -C "$repo" diff-index --quiet HEAD --; then
   exit 75
 fi
 binary_hash=$(shasum -a 256 "$candidate" | awk '{print $1}')
-"$candidate" --help >/dev/null
+# An older folder-only binary must not silently replace individual output expiry.
+"$candidate" --help | grep -F -- '--outputs' >/dev/null
 "$candidate" time-windows >/dev/null
 if [ "$mode" = check ]; then
   printf 'candidate_sha=%s\nversion=%s\nbinary_sha256=%s\nplatform=%s\n' "$sha" "$version" "$binary_hash" "$platform"

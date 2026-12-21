@@ -75,33 +75,86 @@ Linux Scratch image consumes root space. Never add their free-space deltas.
 5. Normalize paths separately on each host, including the Mac /tmp alias.
    Preserve the union of reported and observed use throughout this run.
    Reject equality and overlap in **both directions**, comparing path components.
-   A file open inside a candidate protects its entire parent unit.
+   An open file protects itself and blocks removal of its parent as a unit.
+   Check its siblings individually.
 
-## Qualify and apply one directory at a time
+## Preserve media and evidence with GCS when retention is uncertain
+
+When a media or evidence file might be worth keeping but its local owner,
+retention need, or regeneration path is unclear, prefer a verified private GCS
+copy before considering local cleanup. Uncertainty is a reason to preserve the
+file and check with its owner, not permission to upload it. Upload only content
+explicitly authorized for sharing and reviewed as sanitized. Never upload
+credentials, session data, private prompts, user data, or material whose
+sensitivity is unknown. If sanitization or authorization is unclear, keep the
+source in place and report it as held.
+
+- Use `gs://wa-test-evidence/agent-evidence-7d/<repo>/<unique-run>/` for
+  temporary evidence. First verify that the bucket's lifecycle configuration
+  has a `Delete` rule with age `7` matching `agent-evidence-7d/` using
+  `gcloud storage buckets describe gs://wa-test-evidence --format='json(lifecycle_config)'`.
+  Soft-delete duration and link expiry do not prove the object lifetime. Do
+  not change bucket policy or access.
+- Upload each individually authorized sanitized file with a unique object name
+  and create-only semantics, for example
+  `gcloud storage cp --if-generation-match=0 "$file" "$object"`. Refuse an
+  existing destination. Do not recursively upload a candidate, a whole media
+  directory, a checkout, or an evidence bundle whose contents have not each
+  been reviewed.
+- Verify the uploaded object's size and checksum against the local file, then
+  obtain its generation and verify the same `object#generation`. Record the
+  object URI with generation, byte size, and checksum in the durable run
+  receipt before any local cleanup. If upload or verification fails, keep the
+  local source and its hold. Do not claim a verified handoff.
+- Use the normal per-run evidence route for retained evidence. Aggregate every
+  output, retry, and media frame when deciding how much temporary evidence a
+  run creates. Use GCS for temporary evidence when authorized even when one
+  file is small. Never let uncertainty about destination justify uploading
+  unsanitized data.
+- After a verified handoff, qualify and remove only the exact source path
+  through the single-path canonical cleaner below. Refresh owner, open-file,
+  lease, hold, age, and approval checks immediately before applying. The GCS
+  copy does not grant local deletion authority or override a hold.
+- For new producers check the installed dispatcher with `diskm run --help`.
+  The managed launcher is deployed separately from this skill. If unavailable,
+  report the missing capability and leave the producer unstarted. Never bypass
+  a refusal. For one reviewed, sanitized output use
+  `diskm run --repo "$PWD" --purpose "$purpose" --kind evidence --budget-bytes "$bytes" --publish-sanitized "$relative_file" -- COMMAND ...`.
+  Give the producer the assigned `OUTPUT_ROOT`. The relative path must name
+  the selected file beneath that root. Check the handoff and finish receipts.
+  The launcher owns lease closure. Never finish a held run manually or treat
+  one verified file as proof of a multi-file transfer.
+
+## Qualify and apply one target at a time
 
 Use the configured content floor. Compare `diskm time-windows` with
 [time_windows.rs](../../../rust/src/time_windows.rs). Report discrepancies and
 keep the installed floor unless a per-run override is authorized.
 
-- Inventory only complete, canonical whole-directory candidates under the four
-  roots. Follow the registered containers and run layout in AGENTS.md. Preserve
-  hidden infrastructure, ballast, unsafe paths, links across boundaries, other
-  owners, shared files, active or unknown leases, holds and live work.
+- Inventory complete canonical directory and individual-output candidates
+  under the four roots. Follow the registered containers and run layout in
+  AGENTS.md. Apply per-file age and size ranking to recognized disposable
+  outputs inside mixed-age build runs. Preserve hidden infrastructure, ballast,
+  unsafe paths, links across boundaries, other owners, shared files, active or
+  unknown leases, holds and live work.
 - Check descendants for databases, memory, sessions, secrets, PR evidence,
   dirty or unpushed repositories and dependent worktrees. Keep any match or
   incomplete check. An expired sweep alone does not enforce these exclusions.
-- Order units by oldest newest regular-file modification time, ignoring Git
-  metadata only for ranking. Break ties by absolute path. Do not use parent
-  mtime. Record incomplete or truncated coverage.
+- Order directory units by oldest newest regular-file modification time,
+  ignoring Git metadata only for ranking. Order individual output files by
+  allocated size, largest first. Do not use parent mtime as file age. Record
+  incomplete or truncated coverage.
 - For each remaining unit, refresh use, age, holds, path identity, concurrent
   cleaner state and free space. Stop on that root as soon as it meets the goal.
   Never run overlapping cleaners. Set `kind` to `scratch` or `system-tmp`.
-  Require a nonempty validated absolute directory in `candidate`. Preview
-  the **single path** and require it to be the only would-remove entry, with
+  Require a nonempty validated absolute path in `candidate`. Preview the
+  **single path** and require it to be the sole eligible file (or sole would-remove unit), with
   complete coverage and no deferral.
 
   ```bash
-  diskm scratch-sweep --expired --root "${kind:?}" --path "${candidate:?}"
+  # Individual managed build output
+  diskm scratch-sweep --outputs --path "${candidate:?}"
+  # For an exact expired unit instead, use --expired --root "$kind" --path "$candidate".
   ```
 
 - Recheck the same conditions and approval immediately before applying.
@@ -109,7 +162,8 @@ keep the installed floor unless a per-run override is authorized.
   Run only the following apply for that candidate, then remeasure.
 
   ```bash
-  diskm scratch-sweep --expired --root "${kind:?}" --path "${candidate:?}" --clean
+  # Use the same mode and path as the successful preview.
+  diskm scratch-sweep --outputs --path "${candidate:?}" --clean
   df -kP "$root"
   ```
 
