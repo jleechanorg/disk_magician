@@ -271,7 +271,7 @@ fn cleanup_health_plists_render_and_parse() {
             text.contains("<plist version=\"1.0\">") && text.contains("</plist>"),
             "{template}"
         );
-        let out = std::env::temp_dir().join(format!(
+        let out = test_output().join(format!(
             "diskm-render-{}-{}.plist",
             std::process::id(),
             template.len()
@@ -327,7 +327,7 @@ fn cleanup_health_plists_render_and_parse() {
 #[test]
 fn cleanup_health_systemd_renders_paths_and_service_flags() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let rendered = std::env::temp_dir().join(format!(
+    let rendered = test_output().join(format!(
         "diskm-render-{}-cleanup-health.service",
         std::process::id()
     ));
@@ -416,4 +416,10 @@ fn expired_service_has_terminal_receipt_headroom() {
         diskm_shadow::time_windows::listing().into_iter().collect();
     assert!(template.contains("TimeoutStartSec=@EXPIRED_SWEEP_SERVICE_TIMEOUT_SECONDS@"));
     assert!(listing["EXPIRED_SWEEP_SERVICE_TIMEOUT"] > listing["EXPIRED_SWEEP_DEADLINE"]);
+}
+
+fn test_output() -> std::path::PathBuf {
+    std::env::var_os("OUTPUT_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
 }
