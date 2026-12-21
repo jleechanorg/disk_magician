@@ -1,5 +1,7 @@
 # Disk Magician agent instructions
 
+Keep `AGENTS.md` <= 200 lines and < 24,000 bytes (extract overflow detail into repo-local `.claude/skills/<name>/SKILL.md`), and keep `CLAUDE.md` and `GEMINI.md` directly symlinked to `AGENTS.md`. Edit `AGENTS.md` only; never replace either symlink with a copy.
+
 ## Primary goal — find and reclaim disposable agent-generated data
 
 **Find the exact files and folders we can safely delete, show the evidence,
