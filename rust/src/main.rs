@@ -266,10 +266,18 @@ fn parse_scratch_sweep(
         ..Default::default()
     };
     let mut deadline_set = false;
+    let mut release_build = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") if home_godot_cache => return Ok(Operation::Help),
             Some("--clean") => options.clean = true,
+            Some("--release-build") if !home_godot_cache => {
+                if required_value(&mut args, "--release-build")? != "DELETION APPROVED" {
+                    return Err("--release-build requires DELETION APPROVED".into());
+                }
+                release_build = true;
+            }
+            Some("--outputs") if !home_godot_cache => options.outputs = true,
             Some("--large-files") if !home_godot_cache => options.large_files = true,
             Some("--expired") if !home_godot_cache => options.expired = true,
             Some("--root") if !home_godot_cache => options.system_tmp = parse_temp_root(&mut args)?,
@@ -292,6 +300,19 @@ fn parse_scratch_sweep(
             }
             _ => return Err(format!("unexpected scratch-sweep argument {arg:?}")),
         }
+    }
+    if release_build {
+        if !options.expired || options.system_tmp || options.paths.is_empty() {
+            return Err(
+                "--release-build requires --expired and exact Scratch --path targets".into(),
+            );
+        }
+        options.build_hours = 0;
+    }
+    if options.outputs && (options.expired || options.system_tmp || options.large_files) {
+        return Err(
+            "--outputs requires registered Scratch without --expired or --large-files".into(),
+        );
     }
     if options.large_files && (options.expired || options.system_tmp) {
         return Err("--large-files requires registered Scratch without --expired".into());

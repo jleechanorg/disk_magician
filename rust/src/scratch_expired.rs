@@ -295,6 +295,7 @@ pub struct Run {
     /// Content newer than this (nanoseconds since the epoch) is fresh.
     pub cutoff: i64,
     pub build_cutoff: Option<i64>,
+    pub release_build: bool,
     pub clean: bool,
     pub deadline: Instant,
     pub log: PathBuf,
@@ -314,6 +315,7 @@ impl Run {
             device,
             cutoff,
             build_cutoff: None,
+            release_build: false,
             clean: false,
             deadline: Instant::now() + crate::time_windows::EXPIRED_SWEEP_DEADLINE,
             log: PathBuf::new(),
@@ -637,7 +639,9 @@ fn completed_build_ready(
     }
     match bundle.owner_process_state {
         #[cfg(target_os = "macos")]
-        OwnerProcessState::Live => Some(owner_clear(bundle.lease.owner.pid, actual, run.deadline)),
+        OwnerProcessState::Live if !run.release_build => {
+            Some(owner_clear(bundle.lease.owner.pid, actual, run.deadline))
+        }
         OwnerProcessState::Exited => Some(true),
         _ => None,
     }
@@ -645,6 +649,9 @@ fn completed_build_ready(
 
 /// Recheck leases and Trash entry identity at discovery and after staging.
 fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Option<&'static str> {
+    if run.release_build && completed_build_ready(run, original, actual, seen) != Some(true) {
+        return Some("not-completed-exited-build");
+    }
     let rel = original.strip_prefix(&run.root).ok()?;
     if in_trash(run, original) {
         let parent = original.parent()?;
@@ -1442,8 +1449,18 @@ pub fn run(
     let deadline = Instant::now() + options.deadline;
     *precondition =
         json!({"root":root,"min_hours":options.min_hours,"expired":true,"paths":options.paths});
+    let release_build = options.build_hours == 0;
+    if release_build {
+        if options.paths.is_empty() || options.system_tmp || options.home_godot_cache {
+            return Err(io::Error::other(
+                "early build release needs exact Scratch paths",
+            ));
+        }
+        precondition["operator_approval"] = json!("DELETION APPROVED");
+    }
     let cutoff = crate::preview::current_cutoff(options.min_hours)? * 1_000_000_000;
     let run = Run {
+        release_build,
         build_cutoff: if options.system_tmp || options.home_godot_cache {
             None
         } else {

@@ -97,18 +97,23 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   plus `evidence/` and nested `evidence/worldai2d/` (operator request
   2026-12-03). The machine config key `scratch_expired_candidate_containers`
   adds relative paths to these mandatory defaults. A nested path requires its
-  parent to be registered explicitly. Registered containers are traversed,
-  and each one's direct children are independently judged whole: a
-  fresh candidate, or one containing a protected descendant, is kept whole and
-  the whole-directory sweep leaves its children alone.
-  - **Large non-code files (operator decision 2026-12-20).** Use
-    `diskm scratch-sweep --large-files` to preview individual disposable
-    outputs of at least 10 MiB allocated in managed build runs, even with
-    newer siblings. Apply through the same command with `--clean`. Use
-    `CONTENT_FLOOR_HOURS` and retain all lease, evidence, repository,
-    identity, link, open-file and working-directory checks. Preserve source,
-    unknown formats, databases and archives in this mode. The scheduled
-    pressure pass prioritizes these files, then continues its usual queue.
+  parent to be registered explicitly. A recent or protected descendant blocks
+  removal of the enclosing folder. Always check unrelated build outputs
+  independently, even when their enclosing folder must stay.
+  - **Individual disposable outputs (operator request 2026-12-20).**
+    `diskm scratch-sweep --outputs` previews recognized generated media,
+    compiled objects, caches and logs individually in managed Scratch build
+    runs. Files use their own content age under `CONTENT_FLOOR_HOURS`; fresh
+    siblings do not reset that age. Candidates are ordered by allocated size,
+    largest first. Use `--path ABSOLUTE_FILE` to focus a preview and add
+    `--clean` to apply. `--large-files` applies the same policy only to files
+    of at least 10 MiB. The unscoped scheduled `--expired` run checks these
+    files after directory expiry, even when a sibling remains fresh or held.
+    Explicit `--expired --path` remains scoped to that directory. A hold
+    protects its own subtree. A sibling-only hold does not block an unrelated
+    stale file. Keep live-owner and lease checks, Git and source files,
+    evidence, databases, archives, identity checks, hard links, open files and
+    working directories protected.
   - **Completed builds.** The hourly sweep may release a verified completed
     build on Linux or macOS with an exited owner, or on macOS with a live owner,
     after both completion and content activity

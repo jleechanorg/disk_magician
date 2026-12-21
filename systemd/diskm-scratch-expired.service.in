@@ -1,5 +1,5 @@
 [Unit]
-Description=Disk Magician expired Scratch sweep
+Description=Disk Magician expired Scratch units and individual build outputs
 After=local-fs.target
 
 [Service]

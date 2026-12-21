@@ -35,8 +35,9 @@ All temporary, disposable build, test scratch, and evidence paths resolve dynami
    ```
 
    - Any process of the same user can finish a run. Finish each independently when its writers are done. Use `abandoned` for unused runs.
-   - The expired sweep judges each run whole. Even unfinished evidence can expire after the content floor if the owner has exited and no hold applies. Preserve required material in durable storage with appropriate access controls or verify an active evidence hold before releasing ownership. Never publish private delivery records to a public destination.
-   - For an existing mixed run, preserve the whole candidate while it has a hold or recent activity. Confirm a scheduled job runs independently of Scratch before retiring its original dependencies.
+   - The directory-expiry pass judges each candidate as a unit. The `--outputs` pass judges recognized generated media, compiled objects, caches and logs by each file's content age and allocated size. A fresh sibling does not renew a stale file. Parent holds cover their subtrees, while a hold on one sibling leaves other files eligible.
+   - Even unfinished evidence can expire after the content floor if the owner has exited and no hold applies. Preserve required material in durable storage with appropriate access controls or verify an active evidence hold before releasing ownership. Never publish private delivery records to a public destination.
+   - Confirm a scheduled job runs independently of Scratch before retiring its original dependencies.
    - Pass `--owner-pid <PID>` (a process of the same user) to bind the run to a long-lived producer; the run is then kept while that process lives.
    - `diskm scratch-new --kind build|evidence` places new leased runs at `<Scratch>/runs/YYYYMMDD/<repo>/<purpose>-<owner pid>-<creation time in nanoseconds>/`. The lease records its kind and producer owner. Detached Git worktrees created with `--detach` stay under `~/.worktrees/<repo>/`. The ordinary cleanup floor is `CONTENT_FLOOR_HOURS` in `rust/src/time_windows.rs`. See the [operator playbook](../../../docs/operator-playbook.md#disposable-content-uses-the-default-content-floor) for cleanup policy and scoped overrides.
 

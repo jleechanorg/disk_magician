@@ -55,6 +55,32 @@ fn large_output_requires_a_recognizable_non_protected_file_type_and_size() {
 }
 
 #[test]
+fn disposable_output_uses_the_same_types_without_a_size_floor() {
+    assert!(scratch_sweep::disposable_output(Path::new(
+        "renders/shot.MP4"
+    )));
+    assert!(scratch_sweep::disposable_output(Path::new(
+        "build/object.o"
+    )));
+    for path in [
+        ".cache/render.mp4",
+        "evidence/render.mp4",
+        "memory/render.mp4",
+        "renders/secret-token.mp4",
+        "renders/source.rs",
+        "renders/archive.tar.zst",
+        "objects/pack-abc.pack",
+        "data.sqlite.log",
+        "file.db-wal.png",
+        "data.sqlite",
+        "data.db",
+        "unknown",
+    ] {
+        assert!(!scratch_sweep::disposable_output(Path::new(path)), "{path}");
+    }
+}
+
+#[test]
 fn prioritize_outputs_orders_only_large_single_link_regular_outputs() {
     let base = test_root().join(format!("diskm-output-order-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
@@ -529,6 +555,21 @@ fn large_files_cannot_select_directory_expiration_or_temp() {
 }
 
 #[test]
+fn outputs_mode_cannot_select_expiration_large_only_or_temp() {
+    for args in [
+        vec!["--expired"],
+        vec!["--large-files"],
+        vec!["--root", "system-tmp"],
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_diskm"));
+        cmd.args(["scratch-sweep", "--outputs"]).args(args);
+        let result = cmd.output().unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("--outputs"));
+    }
+}
+
+#[test]
 fn persisted_priority_survives_a_held_head_and_resumes_at_the_tail() {
     let f = fixture("priority-resume", 1);
     let run = f.paths[0].parent().unwrap();
@@ -546,8 +587,21 @@ fn persisted_priority_survives_a_held_head_and_resumes_at_the_tail() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
-    for large in [false, true] {
-        let cp = f.base.join(format!("state/queue-{large}.json"));
+    for options in [
+        scratch_sweep::Options::default(),
+        scratch_sweep::Options {
+            large_files: true,
+            ..scratch_sweep::Options::default()
+        },
+        scratch_sweep::Options {
+            outputs: true,
+            ..scratch_sweep::Options::default()
+        },
+    ] {
+        let large = options.large_files;
+        let cp = f
+            .base
+            .join(format!("state/queue-{large}-{}.json", options.outputs));
         let read = || {
             scratch_sweep::discover(
                 &f.root,
@@ -559,13 +613,13 @@ fn persisted_priority_survives_a_held_head_and_resumes_at_the_tail() {
                 },
                 &mut BTreeMap::new(),
                 Some(&cp),
-                large,
+                &options,
             )
             .unwrap()
             .0
         };
         let first = read();
-        assert_eq!(first.len(), if large { 2 } else { 3 });
+        assert_eq!(first.len(), if options.outputs || large { 2 } else { 3 });
         assert_eq!(first[0], held);
         assert_eq!(first[1], second);
         scratch_sweep::advance_queue(Some(&cp), &first, 1, std::iter::once(held.clone())).unwrap();
@@ -573,4 +627,129 @@ fn persisted_priority_survives_a_held_head_and_resumes_at_the_tail() {
         assert_eq!(resumed.first(), Some(&second));
         assert_eq!(resumed.last(), Some(&held));
     }
+}
+
+#[test]
+fn outputs_queue_keeps_individual_stale_files_in_mixed_builds() {
+    let mut f = fixture("individual-outputs", 1);
+    let run = f.paths[0].parent().unwrap();
+    let held = run.join("held.mp4");
+    let small = run.join("small.png");
+    let source = run.join("source.rs");
+    let recent = run.join("recent.webp");
+    fs::write(&held, vec![3u8; 11 * 1024 * 1024]).unwrap();
+    fs::write(&small, vec![4u8; 128 * 1024]).unwrap();
+    fs::write(&source, vec![5u8; 128 * 1024]).unwrap();
+    fs::write(
+        f.base.join("state/evidence-holds.json"),
+        serde_json::to_vec(&json!({held.to_str().unwrap(): "manual:test"})).unwrap(),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    let cutoff = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    fs::write(&recent, vec![6u8; 128 * 1024]).unwrap();
+    let cp = f.base.join("state/queue-outputs.json");
+    let options = scratch_sweep::Options {
+        outputs: true,
+        ..scratch_sweep::Options::default()
+    };
+    let paths = scratch_sweep::discover(
+        &f.root,
+        fs::metadata(&f.root).unwrap().dev(),
+        cutoff,
+        scan::ScanOptions {
+            deadline: Duration::from_secs(20),
+            max_entries: usize::MAX,
+        },
+        &mut BTreeMap::new(),
+        Some(&cp),
+        &options,
+    )
+    .unwrap()
+    .0;
+    assert!(paths.contains(&held));
+    assert!(paths.contains(&small));
+    assert!(!paths.contains(&source));
+    assert!(!paths.contains(&recent));
+    assert!(scratch_sweep::output_followup(&scratch_sweep::Options {
+        expired: true,
+        ..options
+    }));
+}
+
+#[test]
+fn outputs_followup_is_limited_to_unscoped_registered_scratch_expiration() {
+    let defaults = scratch_sweep::Options::default();
+    assert!(!scratch_sweep::output_followup(&defaults));
+    assert!(scratch_sweep::output_followup(&scratch_sweep::Options {
+        expired: true,
+        ..defaults.clone()
+    }));
+    assert!(scratch_sweep::output_followup(&scratch_sweep::Options {
+        expired: true,
+        clean: true,
+        ..defaults.clone()
+    }));
+    assert!(!scratch_sweep::output_followup(&scratch_sweep::Options {
+        expired: true,
+        paths: vec![PathBuf::from("/registered-scratch/runs/one/output.mp4")],
+        ..defaults.clone()
+    }));
+    assert!(!scratch_sweep::output_followup(&scratch_sweep::Options {
+        expired: true,
+        system_tmp: true,
+        ..defaults.clone()
+    }));
+    assert!(!scratch_sweep::output_followup(&scratch_sweep::Options {
+        expired: true,
+        home_godot_cache: true,
+        ..defaults
+    }));
+}
+
+#[test]
+fn early_build_release_requires_exact_scoped_approval() {
+    for args in [
+        vec!["--expired", "--release-build", "DELETION APPROVED"],
+        vec!["--expired", "--release-build", "yes", "--path", "/unused"],
+        vec!["--release-build", "DELETION APPROVED", "--path", "/unused"],
+        vec![
+            "--expired",
+            "--release-build",
+            "DELETION APPROVED",
+            "--root",
+            "system-tmp",
+            "--path",
+            "/unused",
+        ],
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_diskm"))
+            .arg("scratch-sweep")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("--release-build requires"));
+    }
+}
+
+#[test]
+fn directory_timeout_reserves_time_for_independent_file_expiry() {
+    let mut opts = scratch_sweep::Options {
+        expired: true,
+        deadline: Duration::from_millis(300),
+        ..Default::default()
+    };
+    assert_eq!(
+        opts.deadline - scratch_sweep::directory_budget(&opts),
+        Duration::from_millis(100)
+    );
+    opts.paths.push(PathBuf::from("/exact"));
+    assert_eq!(scratch_sweep::directory_budget(&opts), opts.deadline);
+    opts.paths.clear();
+    opts.system_tmp = true;
+    assert_eq!(scratch_sweep::directory_budget(&opts), opts.deadline);
 }

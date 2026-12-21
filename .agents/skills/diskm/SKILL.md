@@ -177,6 +177,17 @@ Check progress before restarting that work.
 Use the matching dry run first. Apply only the operator-authorized scope and
 run independent lanes in parallel when the host has capacity.
 
+For managed Scratch, inspect recognized generated files independently with
+`diskm scratch-sweep --outputs`. Files are aged individually with
+`CONTENT_FLOOR_HOURS` and ordered largest first by allocated size. A recent
+sibling does not make an older generated output fresh. Add `--clean` to apply,
+or `--path ABSOLUTE_FILE` to focus the pass. `--large-files` restricts it to
+files of at least 10 MiB. The scheduled unscoped `--expired --clean` runs a
+bounded output pass after directory expiry. Explicit `--expired --path`
+remains directory scoped. Parent holds protect descendants, while a hold on a
+sibling leaves other files eligible. Live producers, Git repositories, source,
+evidence, archives, databases, links and open files retain their checks.
+
 ```bash
 diskm cleanup-xcode --clean                 # macOS: DerivedData + simulator caches
 diskm prune-aside-sessions --clean          # see trap: dry-run overstates

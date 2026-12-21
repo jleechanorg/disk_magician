@@ -301,22 +301,39 @@ a specific installed identity when needed. Verify the new signature with
 requirement with `codesign -dr - ~/.local/bin/diskm`. Compare it with the
 previous build and verify the next scheduled receipt after any change.
 
-## Individual large outputs in mixed-age builds
+## Individual generated outputs in mixed-age builds
 
-Run `diskm scratch-sweep --large-files` for a fresh preview of recognized media,
-compiled objects, caches and logs in registered Scratch build runs. The minimum
-is 10 MiB of allocated blocks per regular file. Age follows
-`CONTENT_FLOOR_HOURS`. A recent sibling does not reset an old file's clock.
-Use `--path ABSOLUTE_FILE` to narrow the pass and add `--clean` to apply.
-This mode runs regardless of pressure, without consuming the pressure cursor.
-Clean runs resume from their own checkpoint and recover interrupted file
-transactions. Previews start fresh, so narrow a timed-out preview with explicit
-paths.
-It excludes evidence leases, live producers, repositories, open files, shared
-links and unrecognized types. Never combine it with `--expired` or host temp.
-The pressure timer considers large outputs first during qualification and
-apply. Remaining pressure candidates retain their existing rules. The
-directory expiration pass still evaluates each folder as a unit.
+Run `diskm scratch-sweep --outputs` for a fresh preview of recognized generated
+media, compiled objects, caches and logs in managed Scratch build runs. Each
+file uses its own content age from `CONTENT_FLOOR_HOURS`, so a recent sibling
+does not renew it. Candidates are ordered by allocated size, largest first.
+Add `--clean` to apply, or use `--path ABSOLUTE_FILE` to check one file.
+`--large-files` restricts the same behavior to files at least 10 MiB allocated.
+Explicit paths identify files. Unscoped `--expired --clean` first performs the
+directory expiry pass, then runs a bounded individual-output pass over managed
+build runs even when sibling content is recent or held. An explicit
+`--expired --path DIRECTORY` retains its directory-only scope. System temp
+continues to use its existing exact-root policy.
+
+The individual pass uses the existing lease, evidence, repository, identity,
+hard-link, open-file and working-directory checks. A parent hold protects all
+files beneath it. A hold on one sibling leaves unrelated candidates
+independently eligible. Evidence, source code, databases, archives, live
+producers and unknown formats remain protected. Clean runs use a separate
+discovery checkpoint and recover interrupted file transactions. A preview
+starts fresh after timeout, so narrow it with explicit paths.
+
+The scheduled Scratch job reserves one third of its deadline, capped at
+`SCAN_DEADLINE`, for the independent file pass. Read the nested `outputs`
+result separately. Preview counts can overlap when a whole unit is eligible.
+
+### Operator-approved early build release
+
+Only on live operator approval for the exact paths, use
+`diskm scratch-sweep --expired --path "$run" --release-build "DELETION APPROVED"`
+and inspect the preview before adding `--clean`. This waives age for an
+exited producer's finished native build only. The receipt records the approval.
+It does not release evidence, active builds, archives or protected files.
 
 ## Lightweight PR Workflow (/prw) — Internal Tool Contract
 
@@ -825,12 +842,12 @@ Rules that follow, and that any new reclaim code must obey:
   discovered beside a fresh one, `.git` tree not descended, symlink not followed,
   ordinary directory ignored, depth bound respected.
 
-### Expired Scratch folders: the folder rule and protected descendants
+### Expired Scratch content: directory and file rules
 
 `diskm scratch-sweep --expired --clean` (job `scratch-expired`; interval and
 deadline are `EXPIRED_SWEEP_INTERVAL` and `EXPIRED_SWEEP_DEADLINE` in
-`rust/src/time_windows.rs`) is the one deliberate exception to per-file
-judgement, for direct children of the registered Scratch root, each run
+`rust/src/time_windows.rs`) applies the whole-directory rule to direct children
+of registered Scratch, each run
 under `runs/<date>/<repo>/<run>` (operator decision 2026-11-22), and direct
 children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
 (operator decision 2026-11-26; the umbrella directories themselves stay):
@@ -839,7 +856,14 @@ children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
   mtime strictly under it, excluding `.git` contents; a candidate with no
   regular file falls back to the max of mtime and ctime over every entry plus
   the root's own mtime) is past the content floor is removed **whole**, even
-  when it holds old files beside newer ones. Ctime and directory times are
+  when it holds old files beside newer ones. After the directory pass, the
+  scheduled sweep runs the individual-output pass on recognized generated
+  files in managed build runs. Those files are judged by their own content
+  age and ordered largest first, even if siblings are recent or protected.
+  Parent holds cover their subtrees. A sibling-only hold does not hide another
+  eligible file. Explicit per-path output cleanup uses
+  `diskm scratch-sweep --outputs --path ABSOLUTE_FILE [--clean]`.
+  `--large-files` limits this pass to files at least 10 MiB allocated. Ctime and directory times are
   change detection, not age: a candidate with any timestamp at or after the
   start of its walk is not eligible, staging re-walks it and defers it unless
   every entry's path, inode, mtime, ctime and size match the plan (so a
@@ -862,10 +886,9 @@ children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
   and `--kind evidence` runs expire on the same `CONTENT_FLOOR_HOURS` floor
   unless actively held in `evidence-holds.json`. Unreadable paths defer only
   their own candidate (`deferred:incomplete`) and never blind unrelated
-  candidates. Each candidate is judged **whole**: a candidate with fresh
-  content, or containing a protected descendant, is kept whole, and its stale
-  children are never removed beside it. This is the protection for active
-  workspaces.
+  candidates. A fresh or protected file keeps its enclosing directory in
+  place. The output pass evaluates other files individually and rechecks
+  each file and its ancestors for active work before staging.
 - Removal is staged (`<root>/.diskm-expired/`), rechecked on the staged tree
   (open files, holds, active lease, newest content) and restored on any doubt;
   interrupted stages are recovered at the next run. Before deleting a verified
