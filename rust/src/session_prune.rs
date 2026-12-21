@@ -943,20 +943,29 @@ fn remove_closed(
         };
         // A hold can arrive during discovery or the open-file probe. Serialize
         // the last check with hold writers until this batch is committed.
-        let _lock = if staged.iter().any(|s| s.artifact) {
+        let _lock = if store_rel == ".gemini/antigravity-cli/brain" {
             let state = ctx
                 .intent_dir
                 .parent()
                 .expect("intent directory has a parent");
-            let fresh = crate::evidence_holds::UpdateLock::acquire(state).and_then(|lock| {
-                job_receipt::read_json_if_exists(&state.join("evidence-holds.json"), 16 << 20)
-                    .map(|holds| (lock, holds))
-            });
+            let fresh =
+                crate::evidence_holds::UpdateLock::acquire_before(state, Some(ctx.deadline))
+                    .and_then(|lock| {
+                        job_receipt::read_json_if_exists(
+                            &state.join("evidence-holds.json"),
+                            16 << 20,
+                        )
+                        .map(|holds| (lock, holds))
+                    });
             let Ok((lock, holds)) = fresh else {
                 for s in &staged {
                     restore_staged(s, root_fd, c);
                 }
-                c.unreadable += staged.len() as u64;
+                if Instant::now() >= ctx.deadline {
+                    ctx.timed_out = true;
+                } else {
+                    c.unreadable += staged.len() as u64;
+                }
                 return Ok(pruned_parents);
             };
             if Instant::now() >= ctx.deadline {
@@ -997,7 +1006,7 @@ fn remove_closed(
                 !m.file_type().is_symlink() && m.dev() == ctx.home_dev && m.ino() == s.ino
             });
             let still_eligible = path_bound
-                && !(s.artifact && held(&s.orig_path, ctx.holds.as_ref()))
+                && !(gemini_artifact(&s.orig_rel) && held(&s.orig_path, ctx.holds.as_ref()))
                 && matches!(
                     stat_matches(pfd, &s.stage, s.ino, s.artifact, ctx),
                     Ok(true)

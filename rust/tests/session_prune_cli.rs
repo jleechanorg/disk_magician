@@ -345,18 +345,24 @@ fn keeps_open_and_linked_gemini_artifacts_and_unrelated_paths() {
 
 #[test]
 fn restores_gemini_output_when_hold_arrives_after_discovery() {
+    late_hold(10, &[]);
+    late_hold(100, &["--min-days", "90"]);
+}
+
+fn late_hold(days: u64, args: &[&str]) {
     use std::os::fd::AsRawFd;
     use std::time::{Duration, Instant};
     let home = make_temp_home("late-hold");
     let state = home.join("state");
     fs::create_dir_all(&state).unwrap();
     let output = home.join(".gemini/antigravity-cli/brain/123e4567-e89b-12d3-a456-426614174000/.system_generated/steps/1/output.txt");
-    write_aged(&output, b"evidence", 10);
+    write_aged(&output, b"evidence", days);
     let lock = File::create(state.join("evidence-holds.lock")).unwrap();
     assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
     let mut child = Command::new(env!("CARGO_BIN_EXE_diskm"))
         .args(["session-prune", "--clean", "--state-dir"])
         .arg(&state)
+        .args(args)
         .env("HOME", &home)
         .env("DISK_MAGICIAN_DELETION_LOG", home.join("deletions.log"))
         .stdout(std::process::Stdio::piped())
@@ -381,6 +387,36 @@ fn restores_gemini_output_when_hold_arrives_after_discovery() {
     assert_eq!(fs::read(&output).unwrap(), b"evidence");
     let d: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(d["totals"]["artifact_removed_files"], 0);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn contention_restores_output_before_deadline_exit() {
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
+    let home = make_temp_home("hold-timeout");
+    let state = home.join(".disk_magician_state");
+    fs::create_dir_all(&state).unwrap();
+    let path = home.join(".gemini/antigravity-cli/brain/123e4567-e89b-12d3-a456-426614174000/.system_generated/tasks/task-7.log");
+    write_aged(&path, b"safe", 10);
+    let lock = File::create(state.join("evidence-holds.lock")).unwrap();
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(5));
+        drop(lock);
+    });
+    let started = std::time::Instant::now();
+    let result = diskm(
+        &home,
+        &home.join("log"),
+        &["session-prune", "--clean", "--deadline-ms", "1500"],
+    );
+    assert_eq!(result.status.code(), Some(75));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let data: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(data["timed_out"], true);
+    assert_eq!(fs::read(&path).unwrap(), b"safe");
+    worker.join().unwrap();
     let _ = fs::remove_dir_all(&home);
 }
 
