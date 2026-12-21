@@ -5,6 +5,8 @@ fn interrupted_large_file_audit_is_only_replayed_once_on_clean() {
     let base = std::env::var_os("OUTPUT_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
+        .canonicalize()
+        .unwrap()
         .join(format!(
             "diskm-audit-{}-{}",
             std::process::id(),
@@ -43,7 +45,7 @@ fn interrupted_large_file_audit_is_only_replayed_once_on_clean() {
     opts.clean = true;
     opts.paths.push(root.join("other.log"));
     let recovery = recover_before_sweep(&base, &root, &opts).unwrap();
-    assert_eq!(recovery[0]["audit_replayed"], true);
+    assert_eq!(recovery[0]["audit_replayed"], true, "{recovery:?}");
     opts.paths.clear();
     assert!(recover_before_sweep(&base, &root, &opts)
         .unwrap()
