@@ -16,7 +16,10 @@ impl Drop for TempRoot {
 }
 
 fn temp_root(name: &str) -> TempRoot {
-    let path = std::env::temp_dir().join(format!("diskm-wt-{name}-{}", std::process::id()));
+    let base = std::env::var_os("OUTPUT_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let path = base.join(format!("diskm-wt-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&path);
     fs::create_dir_all(&path).unwrap();
     TempRoot(path)
@@ -195,8 +198,9 @@ fn archive_supports_the_twelve_hour_content_floor() {
         ],
         None,
     );
-    assert_eq!(central_default["min_hours"], 24);
-    assert_eq!(find_wt(&central_default, &wt_old)["reason"], "too_recent");
+    assert_eq!(central_default["min_hours"], 12);
+    assert_eq!(find_wt(&central_default, &wt_old)["status"], "candidate");
+    assert_eq!(find_wt(&central_default, &wt_recent)["reason"], "too_recent");
 
     let longer_default = run_diskm(
         &[
