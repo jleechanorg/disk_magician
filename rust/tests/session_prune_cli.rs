@@ -344,6 +344,47 @@ fn keeps_open_and_linked_gemini_artifacts_and_unrelated_paths() {
 }
 
 #[test]
+fn restores_gemini_output_when_hold_arrives_after_discovery() {
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+    let home = make_temp_home("late-hold");
+    let state = home.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let output = home.join(".gemini/antigravity-cli/brain/123e4567-e89b-12d3-a456-426614174000/.system_generated/steps/1/output.txt");
+    write_aged(&output, b"evidence", 10);
+    let lock = File::create(state.join("evidence-holds.lock")).unwrap();
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_diskm"))
+        .args(["session-prune", "--clean", "--state-dir"])
+        .arg(&state)
+        .env("HOME", &home)
+        .env("DISK_MAGICIAN_DELETION_LOG", home.join("deletions.log"))
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while output.exists() && child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let staged = !output.exists();
+    fs::write(
+        state.join("evidence-holds.json"),
+        serde_json::to_vec(&json!({
+            (output.to_str().unwrap()): "manual:late"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    drop(lock);
+    let result = child.wait_with_output().unwrap();
+    assert!(staged && result.status.success(), "{result:?}");
+    assert_eq!(fs::read(&output).unwrap(), b"evidence");
+    let d: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(d["totals"]["artifact_removed_files"], 0);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
 fn explicit_ninety_day_floor_keeps_seven_to_ninety_day_gemini_artifacts() {
     let home = make_temp_home("gemini-artifacts-90d");
     let log = home.join("deletions.log");
