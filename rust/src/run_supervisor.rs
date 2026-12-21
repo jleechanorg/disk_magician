@@ -140,7 +140,7 @@ pub(crate) fn supervise(command: &mut Command, root: &Path, budget: u64) -> io::
     }
 }
 
-fn allocated_tree(root: &Path) -> io::Result<u64> {
+pub(crate) fn allocated_tree(root: &Path) -> io::Result<u64> {
     let mut total = 0u64;
     let mut pending = vec![root.to_path_buf()];
     while let Some(path) = pending.pop() {
