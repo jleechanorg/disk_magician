@@ -3,7 +3,9 @@
 use crate::job_receipt::{self, create_once, Completion};
 use crate::scratch_file_transaction::{open_paths_any_until, rename_exclusive};
 use crate::scratch_target::{deletion_log_path, flush_audit};
-use crate::time_windows::{EXPIRED_SWEEP_DEADLINE, SESSION_STORE_FLOOR_DAYS};
+use crate::time_windows::{
+    EXPIRED_SWEEP_DEADLINE, GEMINI_ARTIFACT_FLOOR_DAYS, SESSION_STORE_FLOOR_DAYS,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -33,6 +35,10 @@ struct Counts {
     removed_files: u64,
     removed_dirs: u64,
     freed_bytes: u64,
+    artifact_eligible_files: u64,
+    artifact_eligible_bytes: u64,
+    artifact_removed_files: u64,
+    artifact_freed_bytes: u64,
     protected_skipped: u64,
     unreadable: u64,
 }
@@ -54,6 +60,8 @@ struct Ctx {
     nonce: u64,
     started_ns: u128,
     min_days: u32,
+    artifact_cutoff: Option<SystemTime>,
+    holds: Option<crate::evidence_holds::Holds>,
     intent_dir: PathBuf,
 }
 
@@ -106,6 +114,45 @@ fn protected(name: &str) -> bool {
             low.as_str(),
             "settings.json" | "settings.local.json" | ".gitignore"
         )
+}
+
+fn gemini_artifact(rel: &Path) -> bool {
+    let Some(path) = rel.to_str() else {
+        return false;
+    };
+    let Some((uuid, suffix)) = path.split_once("/.system_generated/") else {
+        return false;
+    };
+    if uuid.len() != 36
+        || !uuid.chars().enumerate().all(|(i, c)| {
+            if [8, 13, 18, 23].contains(&i) {
+                c == '-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
+    {
+        return false;
+    }
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match suffix.split('/').collect::<Vec<_>>().as_slice() {
+        ["steps", step, "output.txt"] => number(step),
+        ["tasks", file] => file
+            .strip_prefix("task-")
+            .and_then(|s| s.strip_suffix(".log"))
+            .is_some_and(number),
+        ["logs", "media", file] => file
+            .strip_suffix(".jpg")
+            .or_else(|| file.strip_suffix(".png"))
+            .and_then(|v| v.strip_prefix("step_"))
+            .and_then(|v| v.split_once("_media_"))
+            .is_some_and(|(step, index)| number(step) && number(index)),
+        _ => false,
+    }
+}
+
+fn held(path: &Path, holds: Option<&crate::evidence_holds::Holds>) -> bool {
+    holds.is_some_and(|map| path.ancestors().any(|p| map.contains_key(p)))
 }
 
 fn parse_pos<T: std::str::FromStr + PartialOrd>(
@@ -260,10 +307,10 @@ fn recover_interrupted_stages(
         let pfd = parent_opt
             .as_ref()
             .map_or(store_fd.as_raw_fd(), AsRawFd::as_raw_fd);
-        match fstat_matches_reg(pfd, &stage_c, intent.ino, false, ctx) {
+        match fstat_matches_reg(pfd, &stage_c, intent.ino, None, ctx) {
             Ok(None) => {
                 let orig_intact = matches!(
-                    fstat_matches_reg(pfd, &orig_c, intent.ino, false, ctx),
+                    fstat_matches_reg(pfd, &orig_c, intent.ino, None, ctx),
                     Ok(Some(true))
                 );
                 unreadable +=
@@ -332,12 +379,16 @@ fn open_dir_rel(base: &File, rel: &Path, dev: u64, uid: u32) -> io::Result<File>
 
 fn run(args: &[OsString]) -> io::Result<Value> {
     let (mut clean, mut min_days) = (false, SESSION_STORE_FLOOR_DAYS);
+    let mut explicit_min_days = false;
     let (mut budget, mut state_dir) = (EXPIRED_SWEEP_DEADLINE, None::<PathBuf>);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.to_str().ok_or_else(|| bad("non-UTF-8 arg"))? {
             "--clean" => clean = true,
-            "--min-days" => min_days = parse_pos(&mut it, "--min-days", SESSION_STORE_FLOOR_DAYS)?,
+            "--min-days" => {
+                min_days = parse_pos(&mut it, "--min-days", SESSION_STORE_FLOOR_DAYS)?;
+                explicit_min_days = true;
+            }
             "--deadline-ms" => {
                 budget = Duration::from_millis(parse_pos(&mut it, "--deadline-ms", 1)?)
             }
@@ -368,6 +419,13 @@ fn run(args: &[OsString]) -> io::Result<Value> {
     let cutoff = started
         .checked_sub(Duration::from_secs(u64::from(min_days) * 86_400))
         .ok_or_else(|| io::Error::other("cutoff underflow"))?;
+    let artifact_cutoff = (!explicit_min_days)
+        .then(|| {
+            started.checked_sub(Duration::from_secs(
+                u64::from(GEMINI_ARTIFACT_FLOOR_DAYS) * 86_400,
+            ))
+        })
+        .flatten();
     let cutoff_epoch = cutoff
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?
@@ -392,6 +450,8 @@ fn run(args: &[OsString]) -> io::Result<Value> {
         nonce: 0,
         started_ns,
         min_days,
+        artifact_cutoff,
+        holds: job_receipt::read_json_if_exists(&state.join("evidence-holds.json"), 16 << 20)?,
         intent_dir,
     };
 
@@ -524,6 +584,10 @@ fn run(args: &[OsString]) -> io::Result<Value> {
         totals.removed_files += c.removed_files;
         totals.removed_dirs += c.removed_dirs;
         totals.freed_bytes += c.freed_bytes;
+        totals.artifact_eligible_files += c.artifact_eligible_files;
+        totals.artifact_eligible_bytes += c.artifact_eligible_bytes;
+        totals.artifact_removed_files += c.artifact_removed_files;
+        totals.artifact_freed_bytes += c.artifact_freed_bytes;
         totals.protected_skipped += c.protected_skipped;
         totals.unreadable += c.unreadable;
         stores.push(StoreReport {
@@ -538,6 +602,7 @@ fn run(args: &[OsString]) -> io::Result<Value> {
         "mode": mode,
         "min_days": min_days,
         "cutoff_epoch": cutoff_epoch,
+        "artifact_min_days": artifact_cutoff.map(|_| GEMINI_ARTIFACT_FLOOR_DAYS),
         "timed_out": ctx.timed_out,
         "stores": stores,
         "totals": totals,
@@ -552,7 +617,7 @@ fn run(args: &[OsString]) -> io::Result<Value> {
         "session-prune",
         started,
         comp,
-        json!({"mode": mode, "min_days": min_days}),
+        json!({"mode": mode, "min_days": min_days, "artifact_min_days": report["artifact_min_days"]}),
         report["totals"].clone(),
         json!({"stores": STORES.len()}),
     )?;
@@ -592,7 +657,7 @@ fn fstat_matches_reg(
     parent_fd: libc::c_int,
     name: &CString,
     expected_ino: u64,
-    check_cutoff: bool,
+    cutoff: Option<SystemTime>,
     ctx: &Ctx,
 ) -> io::Result<Option<bool>> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -610,9 +675,9 @@ fn fstat_matches_reg(
         && i128::from(st.st_dev) == i128::from(ctx.home_dev)
         && st.st_uid == ctx.uid
         && st.st_ino == expected_ino;
-    if !id_ok || !check_cutoff {
+    let Some(cutoff) = cutoff.filter(|_| id_ok) else {
         return Ok(Some(id_ok));
-    }
+    };
     if st.st_mtime < 0 {
         return Ok(Some(false));
     }
@@ -621,16 +686,23 @@ fn fstat_matches_reg(
             st.st_mtime as u64,
             u32::try_from(st.st_mtime_nsec).unwrap_or(0),
         );
-    Ok(Some(mtime < ctx.cutoff))
+    Ok(Some(mtime < cutoff))
 }
 
 fn stat_matches(
     parent_fd: libc::c_int,
     name: &CString,
     expected_ino: u64,
+    artifact: bool,
     ctx: &Ctx,
 ) -> io::Result<bool> {
-    Ok(fstat_matches_reg(parent_fd, name, expected_ino, true, ctx)?.unwrap_or(false))
+    let cutoff = if artifact {
+        ctx.artifact_cutoff
+    } else {
+        Some(ctx.cutoff)
+    };
+    let Some(age) = cutoff else { return Ok(false) };
+    Ok(fstat_matches_reg(parent_fd, name, expected_ino, Some(age), ctx)?.unwrap_or(false))
 }
 
 struct Staged {
@@ -643,6 +715,7 @@ struct Staged {
     intent_path: PathBuf,
     bytes: u64,
     ino: u64,
+    artifact: bool,
 }
 
 fn restore_staged(s: &Staged, root_fd: &File, c: &mut Counts) {
@@ -674,6 +747,7 @@ fn stage_verified(
     rel: &Path,
     bytes: u64,
     expected_ino: u64,
+    artifact: bool,
     ctx: &mut Ctx,
     c: &mut Counts,
 ) -> Option<Staged> {
@@ -688,7 +762,7 @@ fn stage_verified(
     let pfd = parent
         .as_ref()
         .map_or(root_fd.as_raw_fd(), AsRawFd::as_raw_fd);
-    match stat_matches(pfd, &leaf, expected_ino, ctx) {
+    match stat_matches(pfd, &leaf, expected_ino, artifact, ctx) {
         Ok(true) => {}
         Ok(false) => {
             c.protected_skipped += 1;
@@ -719,7 +793,11 @@ fn stage_verified(
         stage_rel,
         ino: expected_ino,
         bytes,
-        min_days: ctx.min_days,
+        min_days: if artifact {
+            GEMINI_ARTIFACT_FLOOR_DAYS
+        } else {
+            ctx.min_days
+        },
     };
     let Ok(intent_bytes) = serde_json::to_vec(&intent) else {
         c.unreadable += 1;
@@ -753,12 +831,13 @@ fn stage_verified(
         intent_path,
         bytes,
         ino: expected_ino,
+        artifact,
     };
     let sfd = staged
         .parent
         .as_ref()
         .map_or(root_fd.as_raw_fd(), AsRawFd::as_raw_fd);
-    match stat_matches(sfd, &staged.stage, expected_ino, ctx) {
+    match stat_matches(sfd, &staged.stage, expected_ino, artifact, ctx) {
         Ok(true) => Some(staged),
         Ok(false) => {
             restore_staged(&staged, root_fd, c);
@@ -820,7 +899,7 @@ fn remove_closed(
     root_fd: &File,
     store_rel: &str,
     root: &Path,
-    cands: &[(PathBuf, u64, u64)],
+    cands: &[(PathBuf, u64, u64, bool)],
     del_log: Option<&Path>,
     ctx: &mut Ctx,
     c: &mut Counts,
@@ -832,13 +911,14 @@ fn remove_closed(
             return Ok(pruned_parents);
         }
         let mut staged = Vec::new();
-        for (rel, bytes, ino) in chunk {
+        for (rel, bytes, ino, artifact) in chunk {
             if Instant::now() >= ctx.deadline {
                 ctx.timed_out = true;
                 break;
             }
-            if let Some(item) = stage_verified(root_fd, store_rel, root, rel, *bytes, *ino, ctx, c)
-            {
+            if let Some(item) = stage_verified(
+                root_fd, store_rel, root, rel, *bytes, *ino, *artifact, ctx, c,
+            ) {
                 staged.push(item);
             }
         }
@@ -861,8 +941,48 @@ fn remove_closed(
             }
             continue;
         };
+        // A hold can arrive during discovery or the open-file probe. Serialize
+        // the last check with hold writers until this batch is committed.
+        let _lock = if store_rel == ".gemini/antigravity-cli/brain" {
+            let state = ctx
+                .intent_dir
+                .parent()
+                .expect("intent directory has a parent");
+            let fresh =
+                crate::evidence_holds::UpdateLock::acquire_before(state, Some(ctx.deadline))
+                    .and_then(|lock| {
+                        job_receipt::read_json_if_exists(
+                            &state.join("evidence-holds.json"),
+                            16 << 20,
+                        )
+                        .map(|holds| (lock, holds))
+                    });
+            let Ok((lock, holds)) = fresh else {
+                for s in &staged {
+                    restore_staged(s, root_fd, c);
+                }
+                if Instant::now() >= ctx.deadline {
+                    ctx.timed_out = true;
+                } else {
+                    c.unreadable += staged.len() as u64;
+                }
+                return Ok(pruned_parents);
+            };
+            if Instant::now() >= ctx.deadline {
+                ctx.timed_out = true;
+                for s in &staged {
+                    restore_staged(s, root_fd, c);
+                }
+                return Ok(pruned_parents);
+            }
+            ctx.holds = holds;
+            Some(lock)
+        } else {
+            None
+        };
         let mut chunk_intents = Vec::new();
         let mut chunk_bytes = 0u64;
+        let mut chunk_artifacts = 0u64;
         for s in &staged {
             if any_open {
                 match probe_open(&[s.stage_path.as_path(), s.orig_path.as_path()], ctx, c) {
@@ -885,8 +1005,12 @@ fn remove_closed(
             let path_bound = fs::symlink_metadata(&s.stage_path).ok().is_some_and(|m| {
                 !m.file_type().is_symlink() && m.dev() == ctx.home_dev && m.ino() == s.ino
             });
-            let still_eligible =
-                path_bound && matches!(stat_matches(pfd, &s.stage, s.ino, ctx), Ok(true));
+            let still_eligible = path_bound
+                && !(gemini_artifact(&s.orig_rel) && held(&s.orig_path, ctx.holds.as_ref()))
+                && matches!(
+                    stat_matches(pfd, &s.stage, s.ino, s.artifact, ctx),
+                    Ok(true)
+                );
             if !still_eligible {
                 restore_staged(s, root_fd, c);
                 c.protected_skipped += 1;
@@ -895,6 +1019,11 @@ fn remove_closed(
             if unsafe { libc::unlinkat(pfd, s.stage.as_ptr(), 0) } == 0 {
                 c.removed_files += 1;
                 c.freed_bytes += s.bytes;
+                if s.artifact {
+                    c.artifact_removed_files += 1;
+                    c.artifact_freed_bytes += s.bytes;
+                    chunk_artifacts += 1;
+                }
                 chunk_bytes += s.bytes;
                 chunk_intents.push(s.intent_path.clone());
                 for anc in s.orig_rel.ancestors().skip(1) {
@@ -915,9 +1044,8 @@ fn remove_closed(
         if !chunk_intents.is_empty() {
             if let Some(log) = del_log {
                 let note = format!(
-                    "min_days={} files={} dirs=0 bytes={chunk_bytes}",
-                    ctx.min_days,
-                    chunk_intents.len()
+                    "min_days={} files={} dirs=0 bytes={chunk_bytes} artifacts={chunk_artifacts} artifact_days={GEMINI_ARTIFACT_FLOOR_DAYS}",
+                    ctx.min_days, chunk_intents.len()
                 );
                 emit_audit(log, root, chunk_bytes, &note)?;
             }
@@ -938,7 +1066,7 @@ fn walk(
     rel: &Path,
     ctx: &mut Ctx,
     c: &mut Counts,
-    cands: &mut Vec<(PathBuf, u64, u64)>,
+    cands: &mut Vec<(PathBuf, u64, u64, bool)>,
     dirs: &mut Vec<PathBuf>,
 ) {
     if Instant::now() >= ctx.deadline {
@@ -1026,11 +1154,27 @@ fn walk(
                 c.unreadable += 1;
                 continue;
             };
-            if modified < ctx.cutoff {
+            let gemini_generated = root.ends_with(Path::new(".gemini/antigravity-cli/brain"))
+                && gemini_artifact(&child_rel);
+            if gemini_generated && held(&root.join(&child_rel), ctx.holds.as_ref()) {
+                c.protected_skipped += 1;
+                continue;
+            }
+            let artifact = gemini_generated && ctx.artifact_cutoff.is_some();
+            let cutoff = if artifact {
+                ctx.artifact_cutoff.unwrap_or(ctx.cutoff)
+            } else {
+                ctx.cutoff
+            };
+            if modified < cutoff {
                 let bytes = meta.blocks().saturating_mul(512);
                 c.eligible_files += 1;
                 c.eligible_bytes += bytes;
-                cands.push((child_rel, bytes, meta.ino()));
+                if artifact {
+                    c.artifact_eligible_files += 1;
+                    c.artifact_eligible_bytes += bytes;
+                }
+                cands.push((child_rel, bytes, meta.ino(), artifact));
             }
         }
     }
