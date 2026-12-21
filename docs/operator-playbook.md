@@ -309,6 +309,9 @@ is 10 MiB of allocated blocks per regular file. Age follows
 `CONTENT_FLOOR_HOURS`. A recent sibling does not reset an old file's clock.
 Use `--path ABSOLUTE_FILE` to narrow the pass and add `--clean` to apply.
 This mode runs regardless of pressure, without consuming the pressure cursor.
+Clean runs resume from their own checkpoint and recover interrupted file
+transactions. Previews start fresh, so narrow a timed-out preview with explicit
+paths.
 It excludes evidence leases, live producers, repositories, open files, shared
 links and unrecognized types. Never combine it with `--expired` or host temp.
 The pressure timer considers large outputs first during qualification and

@@ -50,29 +50,13 @@ pub fn large_output(path: &Path, allocated_bytes: u64) -> bool {
     let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
         return false;
     };
-    matches!(
-        extension.to_ascii_lowercase().as_str(),
-        "png"
-            | "jpg"
-            | "jpeg"
-            | "webp"
-            | "gif"
-            | "mp4"
-            | "mov"
-            | "webm"
-            | "mkv"
-            | "wav"
-            | "mp3"
-            | "flac"
-            | "o"
-            | "a"
-            | "dylib"
-            | "so"
-            | "class"
-            | "pyc"
-            | "log"
-            | "cache"
-    )
+    const OUTPUTS: &[&str] = &[
+        "png", "jpg", "jpeg", "webp", "gif", "mp4", "mov", "webm", "mkv", "wav", "mp3", "flac",
+        "o", "a", "dylib", "so", "class", "pyc", "log", "cache",
+    ];
+    OUTPUTS
+        .iter()
+        .any(|suffix| extension.eq_ignore_ascii_case(suffix))
 }
 
 /// Moves qualifying regular, singly-linked generated files ahead of other paths.
@@ -248,11 +232,7 @@ fn sweep(
     } else {
         operation_deadline
     };
-    let recovery = if options.clean && !options.large_files && options.paths.is_empty() {
-        scratch_target::recover_sweeps(state, &root)?
-    } else {
-        Vec::new()
-    };
+    let recovery = recover_before_sweep(state, &root, options)?;
     let recovered = recovery.iter().all(|entry| entry.get("error").is_none());
     *precondition = json!({"root":root,"min_hours":options.min_hours});
     let file_pass = options.system_tmp || options.large_files;
@@ -791,3 +771,14 @@ fn write_durable(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()
 }
+
+fn recover_before_sweep(state: &Path, root: &Path, options: &Options) -> io::Result<Vec<Value>> {
+    if options.clean && (options.large_files || options.paths.is_empty()) {
+        return scratch_target::recover_sweeps(state, root);
+    }
+    Ok(Vec::new())
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/large_file_recovery.rs"]
+mod large_file_recovery;
