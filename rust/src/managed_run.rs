@@ -110,7 +110,7 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
         .map_err(io::Error::other)?
         .as_nanos();
     let id = std::env::var("DISKM_JOB_ID").unwrap_or_else(|_| format!("run-{pid}-{nonce}"));
-    let _reservation = match run_admission::reserve(&mount, &id, budget) {
+    let mut reservation = match run_admission::reserve(&mount, &id, budget) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("diskm run: {e}");
@@ -145,6 +145,7 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
         false,
         Some(&mount),
     )?);
+    reservation.attach_root(&root)?;
     let bundle = scratch_lease::lookup_bundle(&root)?;
     if bundle.owner_process_state != scratch_lease::OwnerProcessState::Live
         || bundle.lease.owner.pid != pid
