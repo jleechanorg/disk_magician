@@ -25,6 +25,7 @@ pub struct Observation {
     owner: Option<u32>,
     trash_dirs: std::collections::HashSet<u64>,
     protected_data: bool,
+    rust_object_collision: bool,
     pub newest: i64,
     pub newest_file: i64,
     pub start: i64,  // wall clock when the walk began
@@ -131,9 +132,18 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
             }
         };
         if !found.protected_data {
+            // A rustc codegen hash can begin with "db". Only explicit build
+            // release can distinguish verified Mach-O objects from DB names.
+            let object = found.owner.is_none()
+                && info.is_file()
+                && !name.starts_with('.')
+                && name.contains(".db")
+                && name.ends_with(".rcgu.o")
+                && mach_object(&path);
+            found.rust_object_collision |= object;
             let path = PathBuf::from(path.as_os_str().to_ascii_lowercase());
             let mut stores = crate::session_prune::STORES.iter();
-            found.protected_data = protected_data(name)
+            found.protected_data = (protected_data(name) && !object)
                 || (found.owner.is_none() && name.eq_ignore_ascii_case(".git"))
                 || stores.any(|s| path.ends_with(s))
                 || path.ends_with(".codex/log")
@@ -554,6 +564,20 @@ fn collision_base(name: &str) -> &str {
     name.trim_end_matches(|c: char| c.is_ascii_digit() || ". ()".contains(c))
 }
 
+fn mach_object(path: &Path) -> bool {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut header = [0; 16];
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok()
+        && header[..4] == [0xcf, 0xfa, 0xed, 0xfe]
+        && header[12..] == 1u32.to_le_bytes()
+}
+
 fn protected_data(name: &str) -> bool {
     let base = collision_base(name).to_ascii_lowercase();
     base == "memory" || base.ends_with(".jsonl") || crate::session_prune::protected_data(&base)
@@ -616,6 +640,7 @@ fn completed_build_ready(
     let rel = original.strip_prefix(run.root.join("runs")).ok()?;
     if !seen.complete
         || seen.protected_data
+        || (seen.rust_object_collision && !run.release_build)
         || !seen.repos.is_empty()
         || rel.components().count() != 3
     {
@@ -649,6 +674,9 @@ fn completed_build_ready(
 
 /// Recheck leases and Trash entry identity at discovery and after staging.
 fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Option<&'static str> {
+    if seen.rust_object_collision && !run.release_build {
+        return Some("protected-data");
+    }
     if run.release_build && completed_build_ready(run, original, actual, seen) != Some(true) {
         return Some("not-completed-exited-build");
     }

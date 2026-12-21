@@ -334,6 +334,9 @@ Only on live operator approval for the exact paths, use
 and inspect the preview before adding `--clean`. This waives age for an
 exited producer's finished native build only. The receipt records the approval.
 It does not release evidence, active builds, archives or protected files.
+When rustc generates a filename containing `.db` in its hash, early release
+also requires a regular `.rcgu.o` file with a Mach-O object header. Without
+that approval the database-name protection stays in effect.
 
 ## Lightweight PR Workflow (/prw) — Internal Tool Contract
 

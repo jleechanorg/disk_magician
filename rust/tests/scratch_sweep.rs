@@ -631,7 +631,7 @@ fn persisted_priority_survives_a_held_head_and_resumes_at_the_tail() {
 
 #[test]
 fn outputs_queue_keeps_individual_stale_files_in_mixed_builds() {
-    let mut f = fixture("individual-outputs", 1);
+    let f = fixture("individual-outputs", 1);
     let run = f.paths[0].parent().unwrap();
     let held = run.join("held.mp4");
     let small = run.join("small.png");
