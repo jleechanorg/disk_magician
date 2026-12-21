@@ -230,6 +230,152 @@ fn preview_and_clean_only_remove_unprotected_files_older_than_90d() {
 }
 
 #[test]
+fn default_prunes_only_named_gemini_artifacts_after_7d() {
+    let home = make_temp_home("gemini-artifacts");
+    let log = home.join("deletions.log");
+    let state = home.join("state");
+    let brain = home.join(".gemini/antigravity-cli/brain/123e4567-e89b-12d3-a456-426614174000");
+
+    let held = brain.join(".system_generated/steps/24/output.txt");
+    write_aged(&held, b"held", 10);
+    fs::create_dir_all(&state).unwrap();
+    fs::write(
+        state.join("evidence-holds.json"),
+        serde_json::to_vec(&json!({
+            (held.parent().unwrap().to_str().unwrap()): "manual:active"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let old_step = brain.join(".system_generated/steps/27/output.txt");
+    let old_task = brain.join(".system_generated/tasks/task-27.log");
+    let old_media = brain.join(".system_generated/logs/media/step_27_media_0.jpg");
+    let old_transcript = brain.join(".system_generated/logs/transcript.jsonl");
+    for path in [&old_step, &old_task, &old_media] {
+        write_aged(path, b"generated artifact", 10);
+    }
+    write_aged(&old_transcript, b"conversation record", 95);
+
+    let fresh_step = brain.join(".system_generated/steps/28/output.txt");
+    let unrelated_step = brain.join(".system_generated/steps/27/notes.txt");
+    let scratch_image = brain.join("scratch/step_27_media_1.jpg");
+    let other_store = home.join(".codex/sessions/2026/12/output.txt");
+    write_aged(&fresh_step, b"recent", 2);
+    let transcript_chunk = brain.join(".system_generated/logs/chunks/transcript/00000000.jsonl");
+    for path in [
+        &transcript_chunk,
+        &unrelated_step,
+        &scratch_image,
+        &other_store,
+    ] {
+        write_aged(path, b"keep", 10);
+    }
+
+    let preview_out = diskm(
+        &home,
+        &log,
+        &["session-prune", "--state-dir", state.to_str().unwrap()],
+    );
+    assert!(preview_out.status.success(), "{:?}", preview_out);
+    let preview: Value = serde_json::from_slice(&preview_out.stdout).unwrap();
+    assert_eq!(preview["totals"]["eligible_files"], 4);
+    assert!(old_step.exists() && old_task.exists() && old_media.exists());
+    assert!(!log.exists());
+
+    let clean_out = diskm(
+        &home,
+        &log,
+        &[
+            "session-prune",
+            "--clean",
+            "--state-dir",
+            state.to_str().unwrap(),
+        ],
+    );
+    assert!(clean_out.status.success(), "{:?}", clean_out);
+    let clean: Value = serde_json::from_slice(&clean_out.stdout).unwrap();
+    assert!(held.exists() && transcript_chunk.exists());
+    assert_eq!(preview["totals"]["artifact_eligible_files"], 3);
+    assert_eq!(clean["totals"]["artifact_removed_files"], 3);
+    assert_eq!(clean["artifact_min_days"], 7);
+    assert!(fs::read_to_string(&log)
+        .unwrap()
+        .contains("artifacts=3 artifact_days=7"));
+    assert_eq!(clean["totals"]["removed_files"], 4);
+    for path in [&old_step, &old_task, &old_media, &old_transcript] {
+        assert!(!path.exists(), "expected {} to be removed", path.display());
+    }
+    for path in [&fresh_step, &unrelated_step, &scratch_image, &other_store] {
+        assert!(path.exists(), "expected {} to remain", path.display());
+    }
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn keeps_open_and_linked_gemini_artifacts_and_unrelated_paths() {
+    let home = make_temp_home("gemini-open");
+    let log = home.join("deletions.log");
+    let brain = home.join(".gemini/antigravity-cli/brain/123e4567-e89b-12d3-a456-426614174000");
+    let media = brain.join(".system_generated/logs/media");
+    let open = media.join("step_1_media_0.png");
+    let linked = media.join("step_2_media_0.jpg");
+    let sibling = media.join("step_3_media_0.png");
+    let arbitrary = media.join("step_4_media_0_user.png");
+    let external = home.join("external.png");
+    let non_uuid = brain
+        .parent()
+        .unwrap()
+        .join("personal/.system_generated/tasks/task-7.log");
+    for p in [&open, &linked, &sibling, &arbitrary, &external, &non_uuid] {
+        write_aged(p, b"sample", 10);
+    }
+    let _reader = File::open(&open).unwrap();
+    fs::hard_link(&linked, home.join("linked.jpg")).unwrap();
+    symlink(&external, media.join("step_5_media_0.png")).unwrap();
+    let result = diskm(&home, &log, &["session-prune", "--clean"]);
+    assert!(result.status.success(), "{result:?}");
+    assert!(!sibling.exists());
+    for p in [&open, &linked, &arbitrary, &external, &non_uuid] {
+        assert!(p.exists(), "unexpected removal {}", p.display());
+    }
+    assert!(media.join("step_5_media_0.png").is_symlink());
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn explicit_ninety_day_floor_keeps_seven_to_ninety_day_gemini_artifacts() {
+    let home = make_temp_home("gemini-artifacts-90d");
+    let log = home.join("deletions.log");
+    let state = home.join("state");
+    let old = home.join(
+        ".gemini/antigravity-cli/brain/123e4567-e89b-12d3-a456-426614174000/.system_generated/steps/27/output.txt",
+    );
+    write_aged(&old, b"keep at explicit 90d floor", 10);
+
+    let out = diskm(
+        &home,
+        &log,
+        &[
+            "session-prune",
+            "--clean",
+            "--min-days",
+            "90",
+            "--state-dir",
+            state.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success(), "{:?}", out);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["min_days"], 90);
+    assert!(report["artifact_min_days"].is_null());
+    assert_eq!(report["totals"]["removed_files"], 0);
+    assert!(old.exists());
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
 fn allows_stricter_min_days_and_skips_symlinked_store_root() {
     let home = make_temp_home("stricter");
     let log = home.join("deletions.log");

@@ -59,16 +59,22 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   (operator decisions 2026-11-22 and 2026-12-03) are in the next bullets. The
   never-delete list includes `~/.codex/state*.sqlite`, `~/.codex/log`,
   `~/.gemini/antigravity-cli/conversations`, Claude auto-memory (`*/memory/*`
-  and `MEMORY.md`), `*.sqlite*`/`*.db*`, and any session-store file within
+  and `MEMORY.md`), `*.sqlite*`/`*.db*`, and any conversation file within
   `SESSION_STORE_FLOOR_DAYS`. Never replace a mutable tool state root with a
   symlink to another live state root.
 - Standing session-store retention (operator decision 2026-12-03; scheduled on
   the `SESSION_PRUNE_INTERVAL` cadence, `diskm session-prune --clean`):
-  removes only regular files strictly older than `SESSION_STORE_FLOOR_DAYS`
+  normally removes only regular files strictly older than `SESSION_STORE_FLOOR_DAYS`
   inside `.codex/sessions`, `.codex/sessions_archive`, `.claude/projects`,
   `.gemini/antigravity-cli/brain`, `.hermes/sessions`, and `.pi/agent/sessions`,
   prunes empty child directories, rejects `--min-days` below
   `SESSION_STORE_FLOOR_DAYS`, and preserves all protected paths above.
+- Gemini generated artifacts (operator decision 2026-12-21) use
+  `GEMINI_ARTIFACT_FLOOR_DAYS` only in the default session prune. Under
+  `brain/<UUID>/.system_generated/` this covers numbered step outputs,
+  task logs and generated step media listed in the operator playbook.
+  Explicit `--min-days` restores the session floor for all files.
+  Keep transcripts, scratch files and other stores on their normal schedule.
 - Expired Scratch sweep (operator decision 2026-11-22, updated 2026-12-01;
   scheduled on the `EXPIRED_SWEEP_INTERVAL` cadence,
   `diskm scratch-sweep --expired --clean`):

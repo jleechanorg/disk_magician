@@ -78,6 +78,8 @@ pub const WORKTREE_HYGIENE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60)
 /// Standing retention floor for agent session-store pruning, in days
 /// (operator decision 2026-12-03: only files strictly older than this floor are eligible).
 pub const SESSION_STORE_FLOOR_DAYS: u32 = 90;
+/// Default retention for enumerated Gemini-generated text and media artifacts.
+pub const GEMINI_ARTIFACT_FLOOR_DAYS: u32 = 7;
 pub const SESSION_PRUNE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Receipts older than this are reported stale by cleanup-health.
@@ -126,6 +128,10 @@ pub fn listing() -> Vec<(&'static str, Duration)> {
         (
             "SESSION_STORE_FLOOR",
             Duration::from_secs(u64::from(SESSION_STORE_FLOOR_DAYS) * 86_400),
+        ),
+        (
+            "GEMINI_ARTIFACT_FLOOR",
+            Duration::from_secs(u64::from(GEMINI_ARTIFACT_FLOOR_DAYS) * 86_400),
         ),
         ("SESSION_PRUNE_INTERVAL", SESSION_PRUNE_INTERVAL),
         (
