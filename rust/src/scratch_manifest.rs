@@ -323,7 +323,7 @@ pub fn create_in(
     before_epoch_seconds: i64,
     system_tmp: bool,
 ) -> io::Result<Manifest> {
-    build_manifest_in(paths, before_epoch_seconds, system_tmp, true)?
+    build_manifest_in(paths, before_epoch_seconds, system_tmp, true, false)?
         .ok_or_else(|| io::Error::other("scratch-manifest produced no entries"))
 }
 
@@ -332,7 +332,16 @@ pub fn create_available_in(
     before_epoch_seconds: i64,
     system_tmp: bool,
 ) -> io::Result<Option<Manifest>> {
-    build_manifest_in(paths, before_epoch_seconds, system_tmp, false)
+    create_sweep_manifest(paths, before_epoch_seconds, system_tmp, false)
+}
+
+pub(crate) fn create_sweep_manifest(
+    paths: &[PathBuf],
+    cutoff: i64,
+    system_tmp: bool,
+    large_files: bool,
+) -> io::Result<Option<Manifest>> {
+    build_manifest_in(paths, cutoff, system_tmp, false, large_files)
 }
 
 fn build_manifest_in(
@@ -340,6 +349,7 @@ fn build_manifest_in(
     before_epoch_seconds: i64,
     system_tmp: bool,
     strict: bool,
+    large_files: bool,
 ) -> io::Result<Option<Manifest>> {
     if paths.is_empty() {
         return if strict {
@@ -376,6 +386,11 @@ fn build_manifest_in(
     )?;
     for verdict in &qualification.entries {
         let path = &verdict.path;
+        if large_files
+            && !crate::scratch_sweep::large_output(path, verdict.allocated_bytes.unwrap_or(0))
+        {
+            continue;
+        }
         let relative = path
             .strip_prefix(&root)
             .map_err(|_| io::Error::other(format!("outside manifest root: {}", path.display())))?;

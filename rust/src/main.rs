@@ -270,6 +270,7 @@ fn parse_scratch_sweep(
         match arg.to_str() {
             Some("--help" | "-h") if home_godot_cache => return Ok(Operation::Help),
             Some("--clean") => options.clean = true,
+            Some("--large-files") if !home_godot_cache => options.large_files = true,
             Some("--expired") if !home_godot_cache => options.expired = true,
             Some("--root") if !home_godot_cache => options.system_tmp = parse_temp_root(&mut args)?,
             Some("--min-hours") => {
@@ -291,6 +292,9 @@ fn parse_scratch_sweep(
             }
             _ => return Err(format!("unexpected scratch-sweep argument {arg:?}")),
         }
+    }
+    if options.large_files && (options.expired || options.system_tmp) {
+        return Err("--large-files requires registered Scratch without --expired".into());
     }
     if options.expired {
         if options.limit != 0 {

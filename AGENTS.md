@@ -100,8 +100,15 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   parent to be registered explicitly. Registered containers are traversed,
   and each one's direct children are independently judged whole: a
   fresh candidate, or one containing a protected descendant, is kept whole and
-  its stale children are never removed. This is the protection for active
-  workspaces.
+  the whole-directory sweep leaves its children alone.
+  - **Large non-code files (operator decision 2026-12-20).** Use
+    `diskm scratch-sweep --large-files` to preview individual disposable
+    outputs of at least 10 MiB allocated in managed build runs, even with
+    newer siblings. Apply through the same command with `--clean`. Use
+    `CONTENT_FLOOR_HOURS` and retain all lease, evidence, repository,
+    identity, link, open-file and working-directory checks. Preserve source,
+    unknown formats, databases and archives in this mode. The scheduled
+    pressure pass prioritizes these files, then continues its usual queue.
   - **Completed builds.** The hourly sweep may release a verified completed
     build on Linux or macOS with an exited owner, or on macOS with a live owner,
     after both completion and content activity

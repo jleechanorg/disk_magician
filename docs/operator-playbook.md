@@ -301,6 +301,20 @@ a specific installed identity when needed. Verify the new signature with
 requirement with `codesign -dr - ~/.local/bin/diskm`. Compare it with the
 previous build and verify the next scheduled receipt after any change.
 
+## Individual large outputs in mixed-age builds
+
+Run `diskm scratch-sweep --large-files` for a fresh preview of recognized media,
+compiled objects, caches and logs in registered Scratch build runs. The minimum
+is 10 MiB of allocated blocks per regular file. Age follows
+`CONTENT_FLOOR_HOURS`. A recent sibling does not reset an old file's clock.
+Use `--path ABSOLUTE_FILE` to narrow the pass and add `--clean` to apply.
+This mode runs regardless of pressure, without consuming the pressure cursor.
+It excludes evidence leases, live producers, repositories, open files, shared
+links and unrecognized types. Never combine it with `--expired` or host temp.
+The pressure timer considers large outputs first during qualification and
+apply. Remaining pressure candidates retain their existing rules. The
+directory expiration pass still evaluates each folder as a unit.
+
 ## Lightweight PR Workflow (/prw) — Internal Tool Contract
 
 Because `disk_magician` is an internal host-maintenance tool, it opts into a **lightweight `/prw` contract** (per `~/.claude/skills/pr-workflow-manager/SKILL.md` § "One operational contract"):

@@ -12,6 +12,90 @@ use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+fn test_root() -> PathBuf {
+    std::env::var_os("OUTPUT_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+#[test]
+fn large_output_requires_a_recognizable_non_protected_file_type_and_size() {
+    let threshold = scratch_sweep::LARGE_OUTPUT_MIN_BYTES;
+    assert!(scratch_sweep::large_output(
+        Path::new("renders/shot.MP4"),
+        threshold
+    ));
+    assert!(scratch_sweep::large_output(
+        Path::new("build/object.o"),
+        threshold
+    ));
+    assert!(!scratch_sweep::large_output(
+        Path::new("renders/shot.mp4"),
+        threshold - 1
+    ));
+    for path in [
+        ".cache/render.mp4",
+        "evidence/render.mp4",
+        "memory/render.mp4",
+        "renders/secret-token.mp4",
+        "renders/source.rs",
+        "renders/archive.tar.zst",
+        "objects/pack-abc.pack",
+        "data.sqlite.log",
+        "file.db-wal.png",
+        "data.sqlite",
+        "data.db",
+        "unknown",
+    ] {
+        assert!(
+            !scratch_sweep::large_output(Path::new(path), threshold),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn prioritize_outputs_orders_only_large_single_link_regular_outputs() {
+    let base = test_root().join(format!("diskm-output-order-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let large = base.join("large.mp4");
+    let small = base.join("small.png");
+    let source = base.join("source.rs");
+    let shared = base.join("shared.mp4");
+    let shared_link = base.join("shared-link.mp4");
+    fs::write(&large, vec![1u8; 12 * 1024 * 1024]).unwrap();
+    fs::write(&small, vec![1u8; 1024]).unwrap();
+    fs::write(&source, vec![1u8; 12 * 1024 * 1024]).unwrap();
+    fs::write(&shared, vec![1u8; 12 * 1024 * 1024]).unwrap();
+    fs::hard_link(&shared, &shared_link).unwrap();
+    let link = base.join("link.mp4");
+    std::os::unix::fs::symlink(&large, &link).unwrap();
+    let mut paths = vec![
+        source.clone(),
+        small.clone(),
+        link,
+        shared,
+        shared_link,
+        large.clone(),
+    ];
+
+    scratch_sweep::prioritize_outputs(&mut paths);
+
+    assert_eq!(paths[0], large);
+    assert_eq!(
+        &paths[1..],
+        &[
+            source,
+            small,
+            base.join("link.mp4"),
+            base.join("shared.mp4"),
+            base.join("shared-link.mp4"),
+        ]
+    );
+    fs::remove_dir_all(base).unwrap();
+}
+
 #[test]
 fn host_pressure_reduces_the_effective_scratch_ceiling() {
     let quota = 200 * (1 << 30);
@@ -47,7 +131,7 @@ fn fixture(name: &str, files: usize) -> Fixture {
     let guard = STATE_ENV
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let base = fs::canonicalize(std::env::temp_dir())
+    let base = fs::canonicalize(test_root())
         .unwrap()
         .join(format!("diskm-sweep-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
@@ -399,4 +483,94 @@ fn pressure_sweep_skips_vanished_files_without_crashing() {
     assert!(!auto_sweep.exists(), "{body}");
     assert_eq!(body["removed"], 1, "{body}");
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn stale_render_in_mixed_build_obeys_file_holds_and_recent_activity() {
+    let mut f = fixture("mixed-outputs", 1);
+    let run = f.paths[0].parent().unwrap();
+    let old = run.join("old.mp4");
+    let held = run.join("held.mp4");
+    let recent = run.join("recent.mp4");
+    let code = run.join("source.rs");
+    let bytes = vec![7u8; 11 * 1024 * 1024];
+    for p in [&old, &held, &code] {
+        fs::write(p, &bytes).unwrap();
+    }
+    fs::write(
+        f.base.join("state/evidence-holds.json"),
+        serde_json::to_vec(&json!({held.to_str().unwrap(): "manual:test"})).unwrap(),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    f.cutoff = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    fs::write(&recent, &bytes).unwrap();
+    let mut paths = vec![code.clone(), old.clone(), held.clone(), recent.clone()];
+    scratch_sweep::prioritize_outputs(&mut paths);
+    assert_eq!(paths.last(), Some(&code));
+    assert_eq!(
+        verdicts(&f, &paths[..3], false),
+        ["remove", "kept:pr-evidence", "kept:recent-activity"]
+    );
+}
+#[test]
+fn large_files_cannot_select_directory_expiration_or_temp() {
+    for arg in ["--expired", "--root=system-tmp"] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_diskm"));
+        cmd.args(["scratch-sweep", "--large-files"])
+            .args(arg.split('='));
+        let result = cmd.output().unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("--large-files requires"));
+    }
+}
+
+#[test]
+fn persisted_priority_survives_a_held_head_and_resumes_at_the_tail() {
+    let f = fixture("priority-resume", 1);
+    let run = f.paths[0].parent().unwrap();
+    let held = run.join("z-held.mp4");
+    let second = run.join("a-ready.log");
+    fs::write(&held, vec![9u8; 12 * 1024 * 1024]).unwrap();
+    fs::write(&second, vec![8u8; 11 * 1024 * 1024]).unwrap();
+    fs::write(
+        f.base.join("state/evidence-holds.json"),
+        serde_json::to_vec(&json!({held.to_str().unwrap(): "manual:test"})).unwrap(),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    let cutoff = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    for large in [false, true] {
+        let cp = f.base.join(format!("state/queue-{large}.json"));
+        let read = || {
+            scratch_sweep::discover(
+                &f.root,
+                fs::metadata(&f.root).unwrap().dev(),
+                cutoff,
+                scan::ScanOptions {
+                    deadline: Duration::from_secs(20),
+                    max_entries: usize::MAX,
+                },
+                &mut BTreeMap::new(),
+                Some(&cp),
+                large,
+            )
+            .unwrap()
+            .0
+        };
+        let first = read();
+        assert_eq!(first.len(), if large { 2 } else { 3 });
+        assert_eq!(first[0], held);
+        assert_eq!(first[1], second);
+        scratch_sweep::advance_queue(Some(&cp), &first, 1, std::iter::once(held.clone())).unwrap();
+        let resumed = read();
+        assert_eq!(resumed.first(), Some(&second));
+        assert_eq!(resumed.last(), Some(&held));
+    }
 }
