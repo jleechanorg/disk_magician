@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::SystemTime;
@@ -20,6 +21,51 @@ const CEILING: usize = 2000;
 const SEARCH_LIMIT: u64 = 1000;
 
 pub type Holds = BTreeMap<PathBuf, String>;
+
+/// Serializes updates to the shared hold map across refreshes and run owners.
+pub(crate) struct UpdateLock(fs::File);
+
+impl UpdateLock {
+    pub(crate) fn acquire(state: &Path) -> io::Result<Self> {
+        Self::acquire_before(state, None)
+    }
+
+    pub(crate) fn acquire_before(
+        state: &Path,
+        deadline: Option<std::time::Instant>,
+    ) -> io::Result<Self> {
+        fs::create_dir_all(state)?;
+        let file = fs::OpenOptions::new()
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW)
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .open(state.join("evidence-holds.lock"))?;
+        let flags = libc::LOCK_EX | if deadline.is_some() { libc::LOCK_NB } else { 0 };
+        while unsafe { libc::flock(file.as_raw_fd(), flags) } != 0 {
+            let err = io::Error::last_os_error();
+            let Some(end) = deadline.filter(|_| err.kind() == io::ErrorKind::WouldBlock) else {
+                return Err(err);
+            };
+            let remaining = end.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+        }
+        Ok(Self(file))
+    }
+}
+
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
 
 /// One open pull request and every text in it that may name a path.
 pub struct PullRequest {
@@ -385,7 +431,9 @@ pub fn refresh(
     else {
         return hold("fetch_failed");
     };
-    // Re-read after the slow fetch so holds written meanwhile are merged.
+    // Re-read after the slow fetch while holding the writer lock so a managed
+    // run cannot race this refresh and lose its manual hold.
+    let _lock = UpdateLock::acquire(&state)?;
     let Ok(existing) = job_receipt::read_json_if_exists::<Holds>(&path, MAX_HOLDS_BYTES) else {
         return hold("existing_holds_unreadable");
     };

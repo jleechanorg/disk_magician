@@ -822,3 +822,40 @@ fn trash_missing_legacy_identity_cannot_be_disproved_by_a_reused_name() {
         );
     }
 }
+
+#[test]
+fn explicit_completed_build_release_distinguishes_rust_objects_from_databases() {
+    let mut f = fixture("approved-compiler-objects");
+    let build = allocate(&mut f, "build", &[]);
+    let artifact = build.join("compiler.dbj4t.2.rcgu.o");
+    let mut header = [0u8; 32];
+    header[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+    header[12..16].copy_from_slice(&1u32.to_le_bytes());
+    fs::write(&artifact, header).unwrap();
+    assert!(finish(&f, &build, "completed").status.success());
+    let root = PathBuf::from(lease(&f, &build)["lease"]["root"].as_str().unwrap());
+    let mut run = Run::new(&root, fs::metadata(&root).unwrap().dev(), 0);
+    run.paths = vec![build.clone()];
+    run.build_cutoff = Some(future_cutoff_ns());
+    assert!(in_fixture_env(&f, || sweep(&run).unwrap())
+        .would_remove
+        .is_empty());
+    run.cutoff = future_cutoff_ns();
+    assert!(in_fixture_env(&f, || sweep(&run).unwrap())
+        .would_remove
+        .is_empty());
+    run.release_build = true;
+    assert_eq!(
+        in_fixture_env(&f, || sweep(&run).unwrap()).would_remove,
+        vec![build.clone()]
+    );
+    fs::write(&artifact, b"SQLite format 3").unwrap();
+    assert!(in_fixture_env(&f, || sweep(&run).unwrap())
+        .would_remove
+        .is_empty());
+    fs::write(&artifact, header).unwrap();
+    fs::write(build.join("cache.db"), b"real data").unwrap();
+    assert!(in_fixture_env(&f, || sweep(&run).unwrap())
+        .would_remove
+        .is_empty());
+}

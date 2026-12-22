@@ -46,7 +46,7 @@ fi
 mkdir -p "$CARGO_TARGET_DIR/release"
 cat > "$CARGO_TARGET_DIR/release/diskm" <<'BIN'
 #!/usr/bin/env bash
-case "$1" in --help) echo diskm ;; time-windows) cat "$DISKM_DEPLOY_TEST_ROOT/windows.json" ;; esac
+case "$1" in --help) echo "diskm scratch-sweep --outputs" ;; time-windows) cat "$DISKM_DEPLOY_TEST_ROOT/windows.json" ;; esac
 BIN
 chmod +x "$CARGO_TARGET_DIR/release/diskm"
 SH

@@ -61,16 +61,22 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   (operator decisions 2026-11-22 and 2026-12-03) are in the next bullets. The
   never-delete list includes `~/.codex/state*.sqlite`, `~/.codex/log`,
   `~/.gemini/antigravity-cli/conversations`, Claude auto-memory (`*/memory/*`
-  and `MEMORY.md`), `*.sqlite*`/`*.db*`, and any session-store file within
+  and `MEMORY.md`), `*.sqlite*`/`*.db*`, and any conversation file within
   `SESSION_STORE_FLOOR_DAYS`. Never replace a mutable tool state root with a
   symlink to another live state root.
 - Standing session-store retention (operator decision 2026-12-03; scheduled on
   the `SESSION_PRUNE_INTERVAL` cadence, `diskm session-prune --clean`):
-  removes only regular files strictly older than `SESSION_STORE_FLOOR_DAYS`
+  normally removes only regular files strictly older than `SESSION_STORE_FLOOR_DAYS`
   inside `.codex/sessions`, `.codex/sessions_archive`, `.claude/projects`,
   `.gemini/antigravity-cli/brain`, `.hermes/sessions`, and `.pi/agent/sessions`,
   prunes empty child directories, rejects `--min-days` below
   `SESSION_STORE_FLOOR_DAYS`, and preserves all protected paths above.
+- Gemini generated artifacts (operator decision 2026-12-21) use
+  `GEMINI_ARTIFACT_FLOOR_DAYS` only in the default session prune. Under
+  `brain/<UUID>/.system_generated/` this covers numbered step outputs,
+  task logs and generated step media listed in the operator playbook.
+  Explicit `--min-days` restores the session floor for all files.
+  Keep transcripts, scratch files and other stores on their normal schedule.
 - Expired Scratch sweep (operator decision 2026-11-22, updated 2026-12-01;
   scheduled on the `EXPIRED_SWEEP_INTERVAL` cadence,
   `diskm scratch-sweep --expired --clean`):
@@ -99,11 +105,23 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   plus `evidence/` and nested `evidence/worldai2d/` (operator request
   2026-12-03). The machine config key `scratch_expired_candidate_containers`
   adds relative paths to these mandatory defaults. A nested path requires its
-  parent to be registered explicitly. Registered containers are traversed,
-  and each one's direct children are independently judged whole: a
-  fresh candidate, or one containing a protected descendant, is kept whole and
-  its stale children are never removed. This is the protection for active
-  workspaces.
+  parent to be registered explicitly. A recent or protected descendant blocks
+  removal of the enclosing folder. Always check unrelated build outputs
+  independently, even when their enclosing folder must stay.
+  - **Individual disposable outputs (operator request 2026-12-20).**
+    `diskm scratch-sweep --outputs` previews recognized generated media,
+    compiled objects, caches and logs individually in managed Scratch build
+    runs. Files use their own content age under `CONTENT_FLOOR_HOURS`; fresh
+    siblings do not reset that age. Candidates are ordered by allocated size,
+    largest first. Use `--path ABSOLUTE_FILE` to focus a preview and add
+    `--clean` to apply. `--large-files` applies the same policy only to files
+    of at least 10 MiB. The unscoped scheduled `--expired` run checks these
+    files after directory expiry, even when a sibling remains fresh or held.
+    Explicit `--expired --path` remains scoped to that directory. A hold
+    protects its own subtree. A sibling-only hold does not block an unrelated
+    stale file. Keep live-owner and lease checks, Git and source files,
+    evidence, databases, archives, identity checks, hard links, open files and
+    working directories protected.
   - **Completed builds.** The hourly sweep may release a verified completed
     build on Linux or macOS with an exited owner, or on macOS with a live owner,
     after both completion and content activity
@@ -122,9 +140,18 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   - **Accepted residual risks:** (a) a repository outside Scratch or inside an
     unreadable directory that borrows objects from a Scratch clone; (b) a
     best-effort remote push that fails or is offline before deletion.
-- Allocate worktrees via `diskm worktree-new`. Use
-  `diskm scratch-new <repo> <purpose> --kind build` for disposable run output
-  and retain the returned producer lease until the run finishes. Publish
+- Allocate worktrees via `diskm worktree-new`. Launch disposable builds, tests,
+  renders and agent workers through `diskm run --repo "$PWD" --purpose
+  "$purpose" --kind build --budget-bytes "$bytes" -- COMMAND ...` when the
+  installed dispatcher supports it. Give workers and retries one explicit
+  positive shared budget, use the assigned `OUTPUT_ROOT` in every output flag,
+  and stop the launch if allocation fails. Until `diskm run` is installed,
+  check available space and retain a `diskm scratch-new <repo> <purpose>
+  --kind build` producer lease for each independent job. Verify the lease has
+  a live producer and resolves to the registered Scratch mount. Export
+  `OUTPUT_ROOT` and install an exit trap before starting. Stop owned helpers,
+  await child exit and evidence handoff, then finish the lease as completed or
+  abandoned on failure. Publish
   evidence that must survive cleanup through the durable evidence route. Pass
   each leased output path explicitly to workers and tools. Do not let them
   fall back to home-directory or OS temporary paths. For temporary evidence,
@@ -156,9 +183,9 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
 
 ## Rust migration production LOC budget
 
-The Rust migration's agreed maximum is **18,250 production lines, not counting Rust comment-only lines** (the cap was raised from 18,000 with operator approval on 2026-12-19 for verified Git temporary pack cleanup. The previous increase from 16,419 was made with operator approval on 2026-12-17 for the expiry/observation work: orphan Git temp-pack accounting, Linux holder PIDs, mirror-output per-branch qualification. The native worktree-new restoration adds 226 to the previous 16,193 ceiling for disk_magician-qab7. The recorder diagnostics and expiry reporting change increases the previous 15,978 ceiling by 215. Under the operator decision of 2026-12-08: the cap ignores docs and test code, and was re-based from the 16,280 physical-line cap for the hourly worktree archive and TemporaryItems fix, PR #462; the 16,280 cap had been raised from 15,230 for the 2026-12-03 standing `SESSION_STORE_FLOOR_DAYS` `diskm session-prune` retention rule; previously raised from 15,100 with operator approval 2026-12-03 for PR #459 after #458 verification; previously raised from 14,695 with operator approval 2026-12-03 for the combined deadline and scheduled Godot cache work; previously raised from 14,667 with operator approval 2026-12-01 for the Linux pressure-cleaner fix, PR #450; 14,667 had been raised from 14,600 with operator approval 2026-11-29 for the read-only reclaim report, PR #444; 14,600 had been raised from 14,300 with operator approval for Phase 4 native `diskm frontier` / `disk_magician-5fba`; 14,300 had been raised from 14,100 on 2026-11-26, 14,100 from 14,000 on 2026-11-25, and 14,000 from 13,500 on 2026-11-23) across tracked Rust source files anywhere under the rust directory. Unit test implementations belong under rust/tests. Other tracked production sources there count toward the existing-code net-growth budget.
+The Rust migration's agreed maximum is **25,000 production lines, not counting Rust comment-only lines** (raised by operator approval on 2026-12-20 for the native `diskm run` launcher and its enforcement, lease, and evidence handling) across tracked Rust source files anywhere under the rust directory. Unit test implementations belong under rust/tests. Other tracked production sources there count toward the existing-code net-growth budget.
 
-- Rust production may not exceed 18,250 lines, not counting comment-only lines.
+- Rust production may not exceed 25,000 lines, not counting comment-only lines.
 - Existing non-Rust non-generated production code may grow by at most 250 net lines per pull request compared with the PR base. Production source additions and deletions both count. Unit tests, test fixtures, documentation, `.github` tooling, and the generated `src/disk_magician/` package mirror are excluded.
 
 To change either limit, update the policy and the shared values in `.github/workflows/loc-budget.yml` in the same reviewed change.

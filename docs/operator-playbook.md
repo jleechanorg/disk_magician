@@ -301,6 +301,43 @@ a specific installed identity when needed. Verify the new signature with
 requirement with `codesign -dr - ~/.local/bin/diskm`. Compare it with the
 previous build and verify the next scheduled receipt after any change.
 
+## Individual generated outputs in mixed-age builds
+
+Run `diskm scratch-sweep --outputs` for a fresh preview of recognized generated
+media, compiled objects, caches and logs in managed Scratch build runs. Each
+file uses its own content age from `CONTENT_FLOOR_HOURS`, so a recent sibling
+does not renew it. Candidates are ordered by allocated size, largest first.
+Add `--clean` to apply, or use `--path ABSOLUTE_FILE` to check one file.
+`--large-files` restricts the same behavior to files at least 10 MiB allocated.
+Explicit paths identify files. Unscoped `--expired --clean` first performs the
+directory expiry pass, then runs a bounded individual-output pass over managed
+build runs even when sibling content is recent or held. An explicit
+`--expired --path DIRECTORY` retains its directory-only scope. System temp
+continues to use its existing exact-root policy.
+
+The individual pass uses the existing lease, evidence, repository, identity,
+hard-link, open-file and working-directory checks. A parent hold protects all
+files beneath it. A hold on one sibling leaves unrelated candidates
+independently eligible. Evidence, source code, databases, archives, live
+producers and unknown formats remain protected. Clean runs use a separate
+discovery checkpoint and recover interrupted file transactions. A preview
+starts fresh after timeout, so narrow it with explicit paths.
+
+The scheduled Scratch job reserves one third of its deadline, capped at
+`SCAN_DEADLINE`, for the independent file pass. Read the nested `outputs`
+result separately. Preview counts can overlap when a whole unit is eligible.
+
+### Operator-approved early build release
+
+Only on live operator approval for the exact paths, use
+`diskm scratch-sweep --expired --path "$run" --release-build "DELETION APPROVED"`
+and inspect the preview before adding `--clean`. This waives age for an
+exited producer's finished native build only. The receipt records the approval.
+It does not release evidence, active builds, archives or protected files.
+When rustc generates a filename containing `.db` in its hash, early release
+also requires a regular `.rcgu.o` file with a Mach-O object header. Without
+that approval the database-name protection stays in effect.
+
 ## Lightweight PR Workflow (/prw) — Internal Tool Contract
 
 Because `disk_magician` is an internal host-maintenance tool, it opts into a **lightweight `/prw` contract** (per `~/.claude/skills/pr-workflow-manager/SKILL.md` § "One operational contract"):
@@ -374,8 +411,9 @@ The deletion audit log is excluded. The Mac rotation job uses
 Under the 2026-12-03 standing operator rule, `diskm session-prune` manages aged transcript files inside the six explicit agent session roots under `$HOME`: `.codex/sessions`, `.codex/sessions_archive`, `.claude/projects`, `.gemini/antigravity-cli/brain`, `.hermes/sessions`, and `.pi/agent/sessions`.
 
 - Use `diskm session-prune` for a read-only preview. Scheduled Mac (`launchd`) and Linux (`systemd`) jobs call `diskm session-prune --clean` on the `SESSION_PRUNE_INTERVAL` cadence.
-- Only regular files strictly older than `SESSION_STORE_FLOOR_DAYS` (defined in `rust/src/time_windows.rs`) are eligible. `--min-days` may only raise the retention floor above `SESSION_STORE_FLOOR_DAYS`; lower values are rejected with exit code `2` so newer session stores are never deleted by the standing job.
-- Files within `SESSION_STORE_FLOOR_DAYS`, Claude auto-memory (`*/memory/*` and `MEMORY.md`), SQLite/database files (`*.sqlite*`, `*.db*`), `~/.codex/state*.sqlite`, `~/.codex/log`, `~/.gemini/antigravity-cli/conversations`, config files (`settings.json`, `settings.local.json`, `.gitignore`), symlinks, and cross-device or non-user-owned entries are always preserved.
+- For ordinary session files, only regular files strictly older than `SESSION_STORE_FLOOR_DAYS` (defined in `rust/src/time_windows.rs`) are eligible. `--min-days` may only raise the retention floor above `SESSION_STORE_FLOOR_DAYS`; lower values are rejected with exit code `2` so newer session stores are never deleted by the standing job.
+- The default run applies `GEMINI_ARTIFACT_FLOOR_DAYS` to individual generated files strictly older than that floor under `~/.gemini/antigravity-cli/brain/<UUID>/.system_generated/`. The exact formats are `steps/<n>/output.txt`, `tasks/task-<n>.log`, and `logs/media/step_<n>_media_<n>.jpg` or `.png`, with decimal indices. An explicit `--min-days` disables the shorter window. Transcripts, JSONL chunks, scratch files, arbitrary images and other stores retain the session floor.
+- Conversation files within `SESSION_STORE_FLOOR_DAYS`, Claude auto-memory (`*/memory/*` and `MEMORY.md`), SQLite/database files (`*.sqlite*`, `*.db*`), `~/.codex/state*.sqlite`, `~/.codex/log`, `~/.gemini/antigravity-cli/conversations`, config files (`settings.json`, `settings.local.json`, `.gitignore`), symlinks, and cross-device or non-user-owned entries are always preserved.
 - Removals are logged to the canonical deletion log and recorded as a terminal receipt under `receipts/session-prune/`.
 
 ## Investigation methodology — fleet, existing ledger, floor/buckets, bounded audit
@@ -559,7 +597,7 @@ approval, merge gates, `WORKTREE_APPROVED` for young worktrees.
 
 `~/.codex/state*.sqlite`, `~/.codex/log`, `~/.gemini/antigravity-cli/conversations`,
 Claude auto-memory (`*/memory/*` and `MEMORY.md`), `*.sqlite*`/`*.db*`, and any
-session-store file within `SESSION_STORE_FLOOR_DAYS`. Regular session files strictly
+conversation file within `SESSION_STORE_FLOOR_DAYS`. Only the enumerated Gemini generated artifacts above use the shorter window. Regular session files strictly
 older than `SESSION_STORE_FLOOR_DAYS` inside the six explicit roots are handled only
 by the standing `diskm session-prune --clean` rule (operator decision 2026-12-03).
 Route ALL deletions through this repo's scripts/native commands so their mtime and
@@ -583,7 +621,7 @@ Agents MUST NEVER write, execute, or substitute ad-hoc or temporary cleanup scri
 
 **The default is `CONTENT_FLOOR_HOURS` in `rust/src/time_windows.rs`, the single definition of every default time window** (operator decision 2026-11-22; it replaced the 2026-11-13 value). It applies to disposable cleanup. This applies to Scratch, temporary trees, generated build/cache artifacts, nested worktrees, dependency folders, venvs, and AO worktrees. Worktree recency uses `worktree_is_recently_active_minutes`; `.git` metadata is not content activity. `safety_worktree_floor_minutes` and `safety_disposable_recency_floor_minutes` provide the shared baseline; machine config or caller-selected larger floors may raise it.
 
-`diskm emergency` makes one pass at the default content floor. Lower ages require an explicit operator option or environment on that invocation; no automatic 24/12/6/2-hour descent. Existing explicit 12-hour worktree and 2-hour ephemeral emergency overrides remain recorded and scoped to the calling cleanup.
+`diskm emergency` makes one pass at the default content floor. Lower ages require an explicit operator option or environment on that invocation; no automatic 24/12/6/2-hour descent. The native worktree archive job inherits the shared content floor on both hosts. A longer configured floor still applies. Explicit emergency overrides remain scoped to the calling cleanup.
 
 Age is only one condition. Live cwd, open files, active/unknown leases, AO ownership, secret material, unmeasurable activity, and failed preservation checks still keep the affected content. Source files remain in the worktree when only an untracked rebuildable venv is stripped. Full worktree removal or stripping unrelated data still applies its current content/source-preservation checks.
 
@@ -808,12 +846,12 @@ Rules that follow, and that any new reclaim code must obey:
   discovered beside a fresh one, `.git` tree not descended, symlink not followed,
   ordinary directory ignored, depth bound respected.
 
-### Expired Scratch folders: the folder rule and protected descendants
+### Expired Scratch content: directory and file rules
 
 `diskm scratch-sweep --expired --clean` (job `scratch-expired`; interval and
 deadline are `EXPIRED_SWEEP_INTERVAL` and `EXPIRED_SWEEP_DEADLINE` in
-`rust/src/time_windows.rs`) is the one deliberate exception to per-file
-judgement, for direct children of the registered Scratch root, each run
+`rust/src/time_windows.rs`) applies the whole-directory rule to direct children
+of registered Scratch, each run
 under `runs/<date>/<repo>/<run>` (operator decision 2026-11-22), and direct
 children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
 (operator decision 2026-11-26; the umbrella directories themselves stay):
@@ -822,7 +860,14 @@ children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
   mtime strictly under it, excluding `.git` contents; a candidate with no
   regular file falls back to the max of mtime and ctime over every entry plus
   the root's own mtime) is past the content floor is removed **whole**, even
-  when it holds old files beside newer ones. Ctime and directory times are
+  when it holds old files beside newer ones. After the directory pass, the
+  scheduled sweep runs the individual-output pass on recognized generated
+  files in managed build runs. Those files are judged by their own content
+  age and ordered largest first, even if siblings are recent or protected.
+  Parent holds cover their subtrees. A sibling-only hold does not hide another
+  eligible file. Explicit per-path output cleanup uses
+  `diskm scratch-sweep --outputs --path ABSOLUTE_FILE [--clean]`.
+  `--large-files` limits this pass to files at least 10 MiB allocated. Ctime and directory times are
   change detection, not age: a candidate with any timestamp at or after the
   start of its walk is not eligible, staging re-walks it and defers it unless
   every entry's path, inode, mtime, ctime and size match the plan (so a
@@ -845,10 +890,9 @@ children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
   and `--kind evidence` runs expire on the same `CONTENT_FLOOR_HOURS` floor
   unless actively held in `evidence-holds.json`. Unreadable paths defer only
   their own candidate (`deferred:incomplete`) and never blind unrelated
-  candidates. Each candidate is judged **whole**: a candidate with fresh
-  content, or containing a protected descendant, is kept whole, and its stale
-  children are never removed beside it. This is the protection for active
-  workspaces.
+  candidates. A fresh or protected file keeps its enclosing directory in
+  place. The output pass evaluates other files individually and rechecks
+  each file and its ancestors for active work before staging.
 - Removal is staged (`<root>/.diskm-expired/`), rechecked on the staged tree
   (open files, holds, active lease, newest content) and restored on any doubt;
   interrupted stages are recovered at the next run. Before deleting a verified
