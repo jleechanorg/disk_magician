@@ -462,7 +462,17 @@ pub fn refresh(
         .values()
         .filter(|value| !value.starts_with(AUTO))
         .count();
-    let result = json!({"status": "refreshed", "pull_requests": active_prs, "automatic": merged.len() - manual, "manual": manual, "path": path, "partitions": partitions});
+    let active_runs: Vec<_> = merged
+        .iter()
+        .filter(|(path, value)| {
+            value.starts_with(crate::run_hold::RUN)
+                && fresh
+                    .keys()
+                    .any(|link| link.starts_with(path) || path.starts_with(link))
+        })
+        .map(|(path, _)| path)
+        .collect();
+    let result = json!({"status": "refreshed", "active_run_holds": active_runs, "pull_requests": active_prs, "automatic": merged.len() - manual, "manual": manual, "path": path, "partitions": partitions});
     let receipt = job_receipt::publish_terminal(
         &state,
         "evidence-holds",

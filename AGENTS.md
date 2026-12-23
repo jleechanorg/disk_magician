@@ -122,6 +122,13 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
     stale file. Keep live-owner and lease checks, Git and source files,
     evidence, databases, archives, identity checks, hard links, open files and
     working directories protected.
+  - **Evidence run holds (operator request 2026-12-23).** `diskm run --kind
+    evidence` leaves a `diskm-run:` hold when its child fails or its evidence is
+    not published. The hourly `diskm evidence-holds refresh` archives each such
+    run to `evidence_archive_uri`, verifies the object and then releases the
+    hold, once its owner has exited, no active open PR links to it and it has been
+    idle for `EVIDENCE_RUN_HOLD_HOURS`. The bucket must enforce public access
+    prevention. A failed archive keeps the hold. Manual holds never expire.
   - **Completed builds.** The hourly sweep may release a verified completed
     build on Linux or macOS with an exited owner, or on macOS with a live owner,
     after both completion and content activity

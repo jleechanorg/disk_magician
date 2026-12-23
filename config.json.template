@@ -977,6 +977,7 @@
   },
   "protected_tmp_roots": [],
   "scratch_expired_candidate_containers": [],
+  "evidence_archive_uri": null,
   "scratch_container_roots": [
     "agent-scratch"
   ],

@@ -57,6 +57,12 @@ pub const SCRATCH_PRESSURE_INTERVAL: Duration = Duration::from_secs(20 * 60);
 pub const TEMP_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub const STATE_COMMIT_INTERVAL: Duration = Duration::from_secs(30 * 60);
 pub const EVIDENCE_HOLDS_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// Idle time before an evidence run whose producer has exited is archived and
+/// its `diskm run` hold released (operator request 2026-12-23).
+pub const EVIDENCE_RUN_HOLD_HOURS: u32 = 24;
+/// No new archive upload starts after this much of one refresh, so an hourly
+/// refresh always terminates.
+pub const EVIDENCE_ARCHIVE_DEADLINE: Duration = Duration::from_secs(45 * 60);
 pub const SERVICE_SHUTDOWN_GRACE: Duration = Duration::from_secs(5 * 60);
 pub const SCRATCH_RECLAIM_TIMEOUT: Duration = SCAN_DEADLINE.saturating_add(SERVICE_SHUTDOWN_GRACE);
 pub const EXPIRED_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
@@ -113,6 +119,8 @@ pub fn listing() -> Vec<(&'static str, Duration)> {
         ("TEMP_SWEEP_INTERVAL", TEMP_SWEEP_INTERVAL),
         ("STATE_COMMIT_INTERVAL", STATE_COMMIT_INTERVAL),
         ("EVIDENCE_HOLDS_INTERVAL", EVIDENCE_HOLDS_INTERVAL),
+        ("EVIDENCE_RUN_HOLD", hours(EVIDENCE_RUN_HOLD_HOURS)),
+        ("EVIDENCE_ARCHIVE_DEADLINE", EVIDENCE_ARCHIVE_DEADLINE),
         ("SERVICE_SHUTDOWN_GRACE", SERVICE_SHUTDOWN_GRACE),
         ("SCRATCH_RECLAIM_TIMEOUT", SCRATCH_RECLAIM_TIMEOUT),
         ("EXPIRED_SWEEP_INTERVAL", EXPIRED_SWEEP_INTERVAL),

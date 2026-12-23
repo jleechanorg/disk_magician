@@ -35,8 +35,8 @@ pub mod reclaim_report;
 #[cfg(target_os = "linux")]
 mod recorder;
 mod run_admission;
-mod run_handoff;
-mod run_hold;
+pub mod run_handoff;
+pub mod run_hold;
 mod run_supervisor;
 pub mod scan;
 pub mod scratch_dir;

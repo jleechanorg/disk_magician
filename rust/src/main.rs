@@ -728,12 +728,19 @@ fn run(operation: Operation) -> io::Result<u8> {
         }
         Operation::EvidenceHoldsRefresh { state_dir, query } => {
             let roots = evidence_holds::default_roots();
-            let (report, code) = evidence_holds::refresh(
+            let (mut report, mut code) = evidence_holds::refresh(
                 state_dir.as_deref(),
                 &query,
                 &roots,
                 evidence_holds::fetch_github,
             )?;
+            // Expiry needs current pull-request links and the default state
+            // directory that the run leases live in.
+            if code == 0 && state_dir.is_none() {
+                let active = serde_json::from_value(report["result"]["active_run_holds"].clone())
+                    .map_err(io::Error::other)?;
+                (report["run_holds"], code) = diskm_shadow::run_hold::expire_scheduled(&active)?;
+            }
             return print_json_status(&report, code);
         }
         Operation::StatePublish(options) => {
