@@ -85,7 +85,7 @@ fn base64_md5(b: &[u8]) -> String {
 
 /// Stream one run directory as a tar.gz to `<uri>/<relative>.tar.gz` and verify
 /// the stored object. Raw runs hold logs and source, so the bucket must enforce
-/// public access prevention; the public evidence bucket is refused.
+/// public access prevention.
 pub fn archive(path: &Path, relative: &Path, uri: &str) -> io::Result<Value> {
     let bucket = uri
         .strip_prefix("gs://")

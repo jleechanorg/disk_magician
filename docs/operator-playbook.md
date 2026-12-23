@@ -894,10 +894,9 @@ children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
   expired sweep. Read `run_holds` in its output or the `evidence-run-holds`
   receipt; exit 75 means expired runs are still held, with a reason for each.
   Set `evidence_archive_uri` in the machine config to a `gs://` prefix in a
-  bucket with public access prevention enforced. Never use
-  `gs://wa-test-evidence`: `allUsers` can read it, so only sanitized single
-  files belong there (`--publish-sanitized`). Restore with
-  `gcloud storage cat URI | tar -xzf - -C DIR`.
+  bucket with public access prevention enforced, because raw runs hold logs and
+  source. The `--publish-sanitized` destination is for sanitized single files
+  only. Restore with `gcloud storage cat URI | tar -xzf - -C DIR`.
 - **Protected descendants.** A protected descendant blocks removal of every
   ancestor up to the Scratch root and is an opaque, indivisible subtree: any
   path equal to, inside or containing an `evidence-holds.json` entry (active
