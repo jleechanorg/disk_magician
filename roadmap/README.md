@@ -1,6 +1,8 @@
 # disk_magician roadmap
 
 ## Recent activity (by day)
+- [2026-12-21](activity/2026-12-21.md) — Two-host Gemini artifact cleanup.
+- [2026-12-19](activity/2026-12-19.md) — Worker output placement and temporary Git pack growth.
 - [2026-12-15](activity/2026-12-15.md) — Scratch creator attribution and lease lookup.
 - [2026-10-31](activity/2026-10-31.md) — disk_magician #286 merged (lease-lock: EXIT-trap ownership in subshells, recoverable empty-pid lock shape, registration diagnostics, `/bin/sh` fallback, size-probe propagation; suite 176/176) + #295 (`diskm scratch-prune`); quorum relaxed after codex/claude quota walls; `pull_request` CI is skipped while a PR conflicts; Ubuntu 100G is not in `/tmp` (4.4G) but in gated user data; `/tmp` FUSE mounts into the Mac confirmed unguarded on Linux.
 - [2026-10-29](activity/2026-10-29.md) — Scratch-eviction root cause + emergency /tmp reclaim (840 G used/0 free → 86 G free): /tmp 41 G → 899 M via `-xdev` + mountpoint exclusion; `has_hidden_state` fail-closes on non-git-repo scratch dirs (13/14 sampled); vendored CA-bundle exemption landed; fstrim returns ~0 to host without `--allow-discards`; v1 design NOT APPROVED by two reviewers, v2 outstanding.
