@@ -16,6 +16,10 @@ pub const MAX_BLOB_BYTES: u64 = 104_857_600;
 /// reads the original history.
 const NO_REPLACE: &str = "GIT_NO_REPLACE_OBJECTS";
 
+/// gitleaks' generic-api-key rule reads snapshot and ledger identifier fields
+/// such as `"key": "cache_uv"` as secrets; a single lowercase slug is allowed.
+const SCAN_CONFIG: &str = "[extend]\nuseDefault = true\n[allowlist]\nregexTarget = \"match\"\nregexes = ['''^key\": \"[a-z][a-z0-9]*(?:_[a-z0-9]+)+\"$''']\n";
+
 pub struct Options {
     pub repo: PathBuf,
     pub remote: String,
@@ -164,6 +168,8 @@ pub type Scanner = fn(&Path, &[String]) -> io::Result<Result<(), &'static str>>;
 /// attribute or text conversion can narrow what is scanned. Exit 0 is clean and
 /// 1 is a finding; anything else, including a missing binary, holds.
 fn secret_scan(repo: &Path, blobs: &[String]) -> io::Result<Result<(), &'static str>> {
+    let config = repo.join(git(repo, &["rev-parse", "--git-path", "diskm-gitleaks.toml"])?.trim());
+    std::fs::write(&config, SCAN_CONFIG)?;
     for blob in blobs {
         let content = Command::new("git")
             .env(NO_REPLACE, "1")
@@ -177,7 +183,15 @@ fn secret_scan(repo: &Path, blobs: &[String]) -> io::Result<Result<(), &'static 
             return Err(io::Error::other("git cat-file blob failed"));
         }
         let Ok(mut child) = Command::new("gitleaks")
-            .args(["stdin", "--no-banner", "--redact", "--exit-code", "1"])
+            .args([
+                "stdin",
+                "--no-banner",
+                "--redact",
+                "--exit-code",
+                "1",
+                "--config",
+            ])
+            .arg(&config)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

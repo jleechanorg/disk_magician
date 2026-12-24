@@ -79,9 +79,11 @@ pub const WORKTREE_HYGIENE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60)
 /// (operator decision 2026-12-24, lowered from 90: only files strictly older than this
 /// floor are eligible).
 pub const SESSION_STORE_FLOOR_DAYS: u32 = 30;
+/// macOS floor for the Claude and Codex session stores while free space is low.
+pub const SESSION_STORE_PRESSURE_FLOOR_DAYS: u32 = 10;
 /// Default retention for enumerated Gemini-generated text and media artifacts.
 pub const GEMINI_ARTIFACT_FLOOR_DAYS: u32 = 7;
-pub const SESSION_PRUNE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+pub const SESSION_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Receipts older than this are reported stale by cleanup-health.
 pub const CLEANUP_HEALTH_RECEIPT_STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
@@ -129,6 +131,10 @@ pub fn listing() -> Vec<(&'static str, Duration)> {
         (
             "SESSION_STORE_FLOOR",
             Duration::from_secs(u64::from(SESSION_STORE_FLOOR_DAYS) * 86_400),
+        ),
+        (
+            "SESSION_STORE_PRESSURE_FLOOR",
+            Duration::from_secs(u64::from(SESSION_STORE_PRESSURE_FLOOR_DAYS) * 86_400),
         ),
         (
             "GEMINI_ARTIFACT_FLOOR",

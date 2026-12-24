@@ -62,7 +62,7 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   never-delete list includes `~/.codex/state*.sqlite`, `~/.codex/log`,
   `~/.gemini/antigravity-cli/conversations`, Claude auto-memory (`*/memory/*`
   and `MEMORY.md`), `*.sqlite*`/`*.db*`, and any conversation file within
-  `SESSION_STORE_FLOOR_DAYS`. Never replace a mutable tool state root with a
+  `SESSION_STORE_FLOOR_DAYS` (except the low-space rule below). Never replace a mutable tool state root with a
   symlink to another live state root.
 - Standing session-store retention (operator decisions 2026-12-03 and 2026-12-24; scheduled on
   the `SESSION_PRUNE_INTERVAL` cadence, `diskm session-prune --clean`):
@@ -70,7 +70,10 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   inside `.codex/sessions`, `.codex/sessions_archive`, `.claude/projects`,
   `.gemini/antigravity-cli/brain`, `.hermes/sessions`, and `.pi/agent/sessions`,
   prunes empty child directories, rejects `--min-days` below
-  `SESSION_STORE_FLOOR_DAYS`, and preserves all protected paths above.
+  `SESSION_STORE_FLOOR_DAYS`, honors `evidence-holds.json` for every file, and
+  preserves all protected paths above. On macOS, while the volume holding HOME
+  is below `SESSION_PRUNE_LOW_FREE_PCT` free, `.claude/projects` and
+  `.codex/sessions` use `SESSION_STORE_PRESSURE_FLOOR_DAYS`.
 - Gemini generated artifacts (operator decision 2026-12-21) use
   `GEMINI_ARTIFACT_FLOOR_DAYS` only in the default session prune. Under
   `brain/<UUID>/.system_generated/` this covers numbered step outputs,
@@ -128,6 +131,9 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
     pass `COMPLETED_BUILD_HOURS`. Keep repositories, protected data and backup or archive runs
     on normal retention. Preserve open-file, cwd and evidence holds. Allocate
     backups as evidence.
+  On macOS a real (not symlinked) `~/scratch` on the Data volume is a temporary
+  root of the same hourly sweep, its direct children judged whole (operator
+  decision 2026-12-13).
   - **Dirty-work scope, exactly:** uncommitted working-tree edits and unpushed
     or unreferenced Git state (after best-effort push) inside a stale Scratch
     candidate that is otherwise unheld are disposable. Leased runs are governed
