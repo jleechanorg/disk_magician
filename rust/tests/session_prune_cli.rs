@@ -58,13 +58,13 @@ fn write_aged(path: &Path, content: &[u8], days_ago: u64) {
 }
 
 #[test]
-fn rejects_min_days_below_90d_floor() {
+fn rejects_min_days_below_30d_floor() {
     let home = make_temp_home("reject");
     let log = home.join("deletions.log");
     let old = home.join(".codex/sessions/2026/01/old.jsonl");
     write_aged(&old, b"old-session-data\n", 100);
 
-    for bad in ["0", "30", "89"] {
+    for bad in ["0", "15", "29"] {
         let out = diskm(
             &home,
             &log,
@@ -89,12 +89,12 @@ fn rejects_min_days_below_90d_floor() {
 }
 
 #[test]
-fn preview_and_clean_only_remove_unprotected_files_older_than_90d() {
+fn preview_and_clean_only_remove_unprotected_files_older_than_30d() {
     let home = make_temp_home("clean");
     let log = home.join("deletions.log");
     let state = home.join("state");
 
-    // Eligible (>90d regular files across all 6 stores)
+    // Eligible (>30d regular files across all 6 stores)
     let codex_old = home.join(".codex/sessions/2026/01/rollout-old.jsonl");
     let codex_arch_old = home.join(".codex/sessions_archive/2026/01/arch-old.jsonl");
     let claude_old = home.join(".claude/projects/proj-a/subagents/old.jsonl");
@@ -109,16 +109,16 @@ fn preview_and_clean_only_remove_unprotected_files_older_than_90d() {
         &hermes_old,
         &pi_old,
     ] {
-        write_aged(p, &[b'x'; 8192], 95);
+        write_aged(p, &[b'x'; 8192], 31);
     }
 
-    // Must be preserved (<90d)
-    let codex_89d = home.join(".codex/sessions/2026/09/rollout-89d.jsonl");
-    let claude_30d = home.join(".claude/projects/proj-a/recent.jsonl");
-    write_aged(&codex_89d, b"keep-89d", 89);
-    write_aged(&claude_30d, b"keep-30d", 30);
+    // Must be preserved (<30d)
+    let codex_29d = home.join(".codex/sessions/2026/09/rollout-29d.jsonl");
+    let claude_7d = home.join(".claude/projects/proj-a/recent.jsonl");
+    write_aged(&codex_29d, b"keep-29d", 29);
+    write_aged(&claude_7d, b"keep-7d", 7);
 
-    // Must be preserved even when >90d (memory, sqlite/db + backups, settings, out-of-scope roots, symlinks)
+    // Must be preserved even when >30d (memory, sqlite/db + backups, settings, out-of-scope roots, symlinks)
     let memory_file = home.join(".claude/projects/proj-a/memory/feedback.md");
     let memory_md = home.join(".claude/projects/proj-a/MEMORY.md");
     let sqlite_file = home.join(".claude/projects/proj-a/cache.sqlite");
@@ -161,13 +161,13 @@ fn preview_and_clean_only_remove_unprotected_files_older_than_90d() {
     assert!(prev_out.status.success(), "{:?}", prev_out);
     let prev: Value = serde_json::from_slice(&prev_out.stdout).unwrap();
     assert_eq!(prev["mode"], "preview");
-    assert_eq!(prev["min_days"], 90);
+    assert_eq!(prev["min_days"], 30);
     assert_eq!(prev["totals"]["eligible_files"], 6);
     assert_eq!(prev["totals"]["removed_files"], 0);
     assert!(codex_old.exists());
     assert!(!log.exists());
 
-    // Clean removes only the 6 eligible >90d files and prunes now-empty child dirs
+    // Clean removes only the 6 eligible >30d files and prunes now-empty child dirs
     let clean_out = diskm(
         &home,
         &log,
@@ -199,8 +199,8 @@ fn preview_and_clean_only_remove_unprotected_files_older_than_90d() {
     assert!(home.join(".hermes/sessions").is_dir());
 
     for p in [
-        &codex_89d,
-        &claude_30d,
+        &codex_29d,
+        &claude_7d,
         &memory_file,
         &memory_md,
         &sqlite_file,
@@ -474,7 +474,7 @@ fn allows_stricter_min_days_and_skips_symlinked_store_root() {
     symlink(&outside_anc, home.join(".hermes")).unwrap();
 
     // Aged empty child dir inside a store with no eligible files is pruned,
-    // while a fresh <90d empty dir and a live process cwd are preserved.
+    // while a fresh <30d empty dir and a live process cwd are preserved.
     let empty_only = home.join(".claude/projects/empty-proj/sub");
     let fresh_empty = home.join(".claude/projects/fresh-empty");
     let live_cwd_dir = home.join(".claude/projects/live-cwd-dir");
@@ -527,7 +527,7 @@ fn holds_open_file_and_fails_on_unwritable_audit_or_state_and_marks_unreadable_p
     let log = home.join("deletions.log");
     let state = home.join("state");
 
-    // 1. Open >90d file must be preserved while closed sibling is removed
+    // 1. Open >30d file must be preserved while closed sibling is removed
     let open_old = home.join(".codex/sessions/open-old.jsonl");
     let closed_old = home.join(".codex/sessions/closed-old.jsonl");
     write_aged(&open_old, &[b'a'; 4096], 100);
@@ -549,9 +549,9 @@ fn holds_open_file_and_fails_on_unwritable_audit_or_state_and_marks_unreadable_p
     assert_eq!(rep["totals"]["removed_files"], 1);
     assert!(
         open_old.exists(),
-        "open >90d file must be held and restored"
+        "open >30d file must be held and restored"
     );
-    assert!(!closed_old.exists(), "closed >90d sibling must be removed");
+    assert!(!closed_old.exists(), "closed >30d sibling must be removed");
     let leftovers: Vec<_> = fs::read_dir(home.join(".codex/sessions"))
         .unwrap()
         .filter_map(|e| e.ok())
@@ -672,7 +672,7 @@ fn recovers_interrupted_stage_logs_empty_dirs_and_skips_hardlinks_in_preview() {
     write_aged(&staged_fresh, b"keep-restored", 5);
     let fresh_ino = fs::symlink_metadata(&staged_fresh).unwrap().ino();
 
-    // 2. Plant an interrupted stage + StageIntent JSON for an >90d file -> restores then prunes.
+    // 2. Plant an interrupted stage + StageIntent JSON for an >30d file -> restores then prunes.
     let staged_old = home.join(".codex/sessions/sub/.diskm-prune.999.2");
     write_aged(&staged_old, &[b'o'; 4096], 120);
     let old_ino = fs::symlink_metadata(&staged_old).unwrap().ino();
@@ -746,7 +746,7 @@ fn recovers_interrupted_stage_logs_empty_dirs_and_skips_hardlinks_in_preview() {
     )
     .unwrap();
 
-    // 5. Hardlinked >90d file must NOT appear eligible in preview and must be preserved on --clean.
+    // 5. Hardlinked >30d file must NOT appear eligible in preview and must be preserved on --clean.
     let hl_a = home.join(".hermes/sessions/hardlinked-a.jsonl");
     let hl_b = home.join(".hermes/sessions/hardlinked-b.jsonl");
     write_aged(&hl_a, &[b'h'; 4096], 120);
@@ -802,12 +802,12 @@ fn recovers_interrupted_stage_logs_empty_dirs_and_skips_hardlinks_in_preview() {
     let log_text = fs::read_to_string(&log).unwrap();
     assert!(
         log_text.contains("\t0\t")
-            && log_text.contains(".claude/projects\tmin_days=90 files=0 dirs=2 bytes=0"),
+            && log_text.contains(".claude/projects\tmin_days=30 files=0 dirs=2 bytes=0"),
         "empty-dir-only prune must emit canonical audit row: {log_text}"
     );
     assert!(
         log_text.contains("\t4\t")
-            && log_text.contains(".codex/sessions\tmin_days=90 files=1 dirs=0 bytes=4096"),
+            && log_text.contains(".codex/sessions\tmin_days=30 files=1 dirs=0 bytes=4096"),
         "recovered-and-pruned file must emit KiB canonical audit row: {log_text}"
     );
     assert!(

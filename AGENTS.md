@@ -64,7 +64,7 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   and `MEMORY.md`), `*.sqlite*`/`*.db*`, and any conversation file within
   `SESSION_STORE_FLOOR_DAYS`. Never replace a mutable tool state root with a
   symlink to another live state root.
-- Standing session-store retention (operator decision 2026-12-03; scheduled on
+- Standing session-store retention (operator decisions 2026-12-03 and 2026-12-24; scheduled on
   the `SESSION_PRUNE_INTERVAL` cadence, `diskm session-prune --clean`):
   normally removes only regular files strictly older than `SESSION_STORE_FLOOR_DAYS`
   inside `.codex/sessions`, `.codex/sessions_archive`, `.claude/projects`,

@@ -1,4 +1,4 @@
-//! Standing >90d retention pruning for agent session stores.
+//! Standing `SESSION_STORE_FLOOR_DAYS` retention pruning for agent session stores.
 
 use crate::job_receipt::{self, create_once, Completion};
 use crate::scratch_file_transaction::{open_paths_any_until, rename_exclusive};
