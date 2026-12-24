@@ -58,10 +58,11 @@ pub const TEMP_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub const STATE_COMMIT_INTERVAL: Duration = Duration::from_secs(30 * 60);
 pub const EVIDENCE_HOLDS_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// Idle time before an evidence run whose producer has exited is archived and
-/// its `diskm run` hold released (operator request 2026-12-23).
+/// its `diskm run` hold released. The operator asked for expiry on 2026-12-23;
+/// this value is an implementation default.
 pub const EVIDENCE_RUN_HOLD_HOURS: u32 = 24;
-/// No new archive upload starts after this much of one refresh, so an hourly
-/// refresh always terminates.
+/// No new archive upload starts after this much of one refresh. It does not
+/// interrupt an upload that has already started.
 pub const EVIDENCE_ARCHIVE_DEADLINE: Duration = Duration::from_secs(45 * 60);
 pub const SERVICE_SHUTDOWN_GRACE: Duration = Duration::from_secs(5 * 60);
 pub const SCRATCH_RECLAIM_TIMEOUT: Duration = SCAN_DEADLINE.saturating_add(SERVICE_SHUTDOWN_GRACE);

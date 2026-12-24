@@ -122,7 +122,9 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
     stale file. Keep live-owner and lease checks, Git and source files,
     evidence, databases, archives, identity checks, hard links, open files and
     working directories protected.
-  - **Evidence run holds (operator request 2026-12-23).** `diskm run --kind
+  - **Evidence run holds.** On 2026-12-23 the operator asked for automatic offload
+    and hold expiry. The idle limit and bucket rule below are implementation
+    defaults, not operator decisions. `diskm run --kind
     evidence` leaves a `diskm-run:` hold when its child fails or its evidence is
     not published. The hourly `diskm evidence-holds refresh` archives each such
     run to `evidence_archive_uri`, verifies the object and then releases the

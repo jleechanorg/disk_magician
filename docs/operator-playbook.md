@@ -890,7 +890,7 @@ children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
   for every hold, whether or not a PR is involved. The hourly `diskm
   evidence-holds refresh` ends these holds: it streams the run to
   `<evidence_archive_uri>/runs/<date>/<repo>/<run>.tar.gz`, checks size and MD5,
-  rechecks that the run did not change, then releases the hold for the next
+  rechecks that the run did not change (`.git` contents are not compared), then releases the hold for the next
   expired sweep. Read `run_holds` in its output or the `evidence-run-holds`
   receipt; exit 75 means expired runs are still held, with a reason for each.
   Set `evidence_archive_uri` in the machine config to a `gs://` prefix in a
