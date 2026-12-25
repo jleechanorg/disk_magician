@@ -86,6 +86,44 @@ human-readable reports stay in `~/roadmap`; publish evidence that must survive
 reclaim through the established evidence path. Do not remap global `TMPDIR`,
 replace `/tmp`, move existing user data or treat Scratch as durable storage.
 
+### Retire superseded build attempts
+
+For repeated builds, give each attempt its own output directory. Keep each
+series under one parent and use a separate name per independently needed
+result. For example, give a frontend baseline and an edited export different
+series. Separate Mairon build variants and 2D render variants the same way.
+The producer decides when an output can be discarded. A successful exit code
+alone cannot release PR evidence or a build needed by another process.
+
+Run the adapter from the Disk Magician checkout with Node 22 and the matching
+`diskm` on PATH. Each call updates one host. Record attempts in completion order.
+Here `old`, `next` and `proof` are existing sibling directories in a Scratch run.
+
+```bash
+node scripts/build-attempts.js preview ios success "$old" active "$next" evidence "$proof"
+node scripts/build-attempts.js record ios success "$old" active "$next" evidence "$proof"
+# After the new build succeeds and the old output can be retired
+node scripts/build-attempts.js record ios success "$next"
+diskm scratch-sweep --expired --path "$old"
+```
+
+Only `record` and `finish` update the private registry. The adapter serializes
+writers and atomically replaces `build-attempts.json` in the Disk Magician state
+directory. A busy lock requires a retry. Never reuse an attempt path.
+The hourly sweep considers only earlier `success` and `failed` entries before
+the last `success` that must still exist with the recorded device and inode.
+A missing keeper blocks the series. The normal time floor, live handles,
+working directories, repository checks and evidence holds apply. Inside an
+evidence run only explicitly released build children qualify. Leave actual
+proof outside the released directory. Unlisted siblings stay intact and the
+pressure job skips individual files in the enrolled run.
+
+After publishing all needed outputs and retiring the entire series, run
+`node scripts/build-attempts.js finish ios "$(dirname "$next")"`. Finish each
+series before `diskm scratch-finish`. Until the last series is withdrawn, the
+whole parent stays protected. Withdrawal returns it to ordinary expiry,
+including the last success and any proof that has no independent hold.
+
 ### Find a Scratch creator
 
 Use `diskm scratch-lease PATH` to look up the original allocation after a

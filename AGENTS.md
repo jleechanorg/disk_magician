@@ -94,8 +94,11 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   parent to be registered explicitly. Registered containers are traversed,
   and each one's direct children are independently judged whole: a
   fresh candidate, or one containing a protected descendant, is kept whole and
-  its stale children are never removed. This is the protection for active
-  workspaces.
+  its stale children are never removed by default. The operator-approved
+  exception (2026-12-16) is an explicitly registered series of build attempts.
+  Only released, expired outputs superseded by a verified success may be
+  removed individually. Keep evidence, active work and the latest success.
+  See [the registration protocol](docs/operator-playbook.md#retire-superseded-build-attempts).
   - **Dirty-work scope, exactly:** uncommitted working-tree edits and unpushed
     or unreferenced Git state (after best-effort push) inside a stale Scratch
     candidate that is otherwise unheld are disposable. Leased runs are governed

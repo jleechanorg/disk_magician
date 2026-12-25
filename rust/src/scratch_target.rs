@@ -752,6 +752,11 @@ pub(crate) fn build_bundle(root: &Path, relative: &Path) -> Result<PathBuf, &'st
 }
 
 pub fn check_completed_build(root: &Path, bundle: &Path) -> Result<(), &'static str> {
+    if !scratch_lease::is_temp_root(root)
+        && crate::scratch_expired::enrolled(root, bundle).map_err(|_| "deferred:build-attempts")?
+    {
+        return Err("kept:build-attempts");
+    }
     let verified = match scratch_lease::lookup_bundle_under_root(bundle, root) {
         Ok(verified) => verified,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return check_legacy_build(bundle),

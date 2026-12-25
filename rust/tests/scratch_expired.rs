@@ -192,6 +192,37 @@ fn planned(fx: &Fx, cutoff: i64) -> diskm_shadow::scratch_expired::Plan {
     plan(&run_for(fx, cutoff)).unwrap()
 }
 
+fn isolated_run_for(fx: &Fx, cutoff: i64) -> Run {
+    let mut run = run_for(fx, cutoff);
+    let state = fx.root.join(".test-state");
+    fs::create_dir_all(&state).unwrap();
+    run.holds = state.join("evidence-holds.json");
+    run
+}
+
+fn build_attempts(run: &Run, groups: &[&[(&Path, &str)]]) {
+    let manifest = run.holds.with_file_name("build-attempts.json");
+    let groups = groups
+        .iter()
+        .map(|group| {
+            group
+                .iter()
+                .map(|(path, outcome)| {
+                    let metadata = fs::symlink_metadata(path).unwrap();
+                    serde_json::json!({
+                        "path": path,
+                        "dev": metadata.dev(),
+                        "ino": metadata.ino(),
+                        "outcome": outcome
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    fs::write(&manifest, serde_json::to_vec(&groups).unwrap()).unwrap();
+    fs::set_permissions(manifest, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
 fn kept<'a>(plan: &'a diskm_shadow::scratch_expired::Plan, path: &Path) -> Option<&'a str> {
     plan.kept
         .iter()
@@ -216,6 +247,218 @@ fn fresh_file_does_not_shelter_stale_sibling_folder() {
     let plan = planned(&fx, cutoff);
     assert_eq!(plan.removals, vec![fx.root.join("old")]);
     assert_eq!(kept(&plan, &fx.root.join("fresh")), Some("kept:fresh"));
+}
+
+#[test]
+fn build_attempt_manifest_removes_only_older_completed_attempts() {
+    let fx = Fx::new("build-attempts");
+    let old = fx.root.join("job/old-success");
+    let prior_failure = fx.root.join("job/prior-failure");
+    let failed = fx.root.join("job/open-failure");
+    let latest = fx.root.join("job/latest-success");
+    let later_failure = fx.root.join("job/later-failure");
+    let evidence = fx.root.join("job/evidence");
+    let active = fx.root.join("job/active");
+    for path in [
+        &old,
+        &prior_failure,
+        &failed,
+        &latest,
+        &later_failure,
+        &evidence,
+        &active,
+    ] {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join("output"), b"old build output").unwrap();
+    }
+    let cutoff = age();
+    // The ordinary parent remains active while the manifest opts specific
+    // completed children into cleanup.
+    fx.file("job/unregistered-sibling/fresh");
+    let mut run = isolated_run_for(&fx, cutoff);
+    run.log = log_of(&fx);
+    run.hooks.open =
+        Box::new(|paths, _timeout| Ok(paths.iter().any(|path| path.ends_with("open-failure"))));
+    build_attempts(
+        &run,
+        &[
+            &[
+                (&old, "success"),
+                (&prior_failure, "failed"),
+                (&failed, "failed"),
+                (&latest, "success"),
+                (&later_failure, "failed"),
+            ],
+            &[(&evidence, "evidence"), (&active, "active")],
+        ],
+    );
+
+    let preview = sweep(&run).unwrap();
+    assert_eq!(
+        preview.would_remove,
+        vec![old.clone(), prior_failure.clone()]
+    );
+    assert!(fx.root.join("job").is_dir());
+    assert!(prior_failure.exists() && failed.exists() && latest.exists() && later_failure.exists());
+    assert!(evidence.exists() && active.exists());
+    assert!(fx.root.join("job/unregistered-sibling/fresh").exists());
+
+    run.clean = true;
+    let report = sweep(&run).unwrap();
+    assert!(!old.exists());
+    assert!(!prior_failure.exists());
+    assert!(failed.exists() && latest.exists() && later_failure.exists());
+    assert!(evidence.exists() && active.exists());
+    assert!(fx.root.join("job/unregistered-sibling/fresh").exists());
+    assert_eq!(report.removed.len(), 2);
+}
+
+#[test]
+fn build_attempt_manifest_ignores_changed_directory_identity() {
+    let fx = Fx::new("build-attempt-identity");
+    let old = fx.root.join("job/old-success");
+    let latest = fx.root.join("job/latest-success");
+    for path in [&old, &latest] {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join("output"), b"old build output").unwrap();
+    }
+    let cutoff = age();
+    fx.file("job/unregistered-sibling/fresh");
+    let run = isolated_run_for(&fx, cutoff);
+    build_attempts(&run, &[&[(&old, "success"), (&latest, "success")]]);
+
+    let manifest = run.holds.with_file_name("build-attempts.json");
+    let mut groups: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    groups[0][0]["ino"] = serde_json::json!(fs::symlink_metadata(&old).unwrap().ino() + 1);
+    fs::write(&manifest, serde_json::to_vec(&groups).unwrap()).unwrap();
+
+    let preview = sweep(&run).unwrap();
+    assert!(preview.would_remove.is_empty());
+    assert!(old.exists() && latest.exists());
+    assert!(fx.root.join("job/unregistered-sibling/fresh").exists());
+}
+
+#[test]
+fn build_attempt_manifest_keeps_old_output_when_successful_keeper_is_missing() {
+    let fx = Fx::new("build-attempt-missing-keeper");
+    let old = fx.root.join("job/old-success");
+    let keeper = fx.root.join("job/latest-success");
+    for path in [&old, &keeper] {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join("output"), b"old build output").unwrap();
+    }
+    let cutoff = age();
+    fx.file("job/unregistered-sibling/fresh");
+    let run = isolated_run_for(&fx, cutoff);
+    build_attempts(&run, &[&[(&old, "success"), (&keeper, "success")]]);
+    fs::remove_dir_all(&keeper).unwrap();
+
+    let preview = sweep(&run).unwrap();
+    assert!(preview.would_remove.is_empty());
+    assert!(old.exists());
+    assert!(fx.root.join("job/unregistered-sibling/fresh").exists());
+}
+
+#[test]
+fn build_attempt_manifest_respects_evidence_hold() {
+    let fx = Fx::new("build-attempt-hold");
+    let old = fx.root.join("job/old-success");
+    let keeper = fx.root.join("job/latest-success");
+    for path in [&old, &keeper] {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join("output"), b"old build output").unwrap();
+    }
+    let cutoff = age();
+    fx.file("job/unregistered-sibling/fresh");
+    let run = isolated_run_for(&fx, cutoff);
+    build_attempts(&run, &[&[(&old, "success"), (&keeper, "success")]]);
+    let holds = serde_json::json!({ old.to_str().unwrap(): "auto:https://pr/1" });
+    fs::write(&run.holds, holds.to_string()).unwrap();
+    fs::set_permissions(&run.holds, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let preview = sweep(&run).unwrap();
+    assert!(preview.would_remove.is_empty());
+    assert!(old.exists() && keeper.exists());
+}
+
+#[test]
+fn build_attempt_manifest_keeps_fresh_child_output() {
+    let fx = Fx::new("build-attempt-fresh-child");
+    let old = fx.root.join("job/old-success");
+    let keeper = fx.root.join("job/latest-success");
+    for path in [&old, &keeper] {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join("output"), b"old build output").unwrap();
+    }
+    let cutoff = age();
+    fs::write(old.join("output"), b"fresh output").unwrap();
+    fx.file("job/unregistered-sibling/fresh");
+    let run = isolated_run_for(&fx, cutoff);
+    build_attempts(&run, &[&[(&old, "success"), (&keeper, "success")]]);
+
+    let preview = sweep(&run).unwrap();
+    assert!(preview.would_remove.is_empty());
+    assert_eq!(fs::read(old.join("output")).unwrap(), b"fresh output");
+    assert!(keeper.exists());
+}
+
+#[test]
+fn build_attempt_manifest_with_an_outside_path_is_rejected() {
+    let fx = Fx::new("build-attempt-malformed");
+    fx.file("job/old-success/output");
+    let cutoff = age();
+    fx.file("job/unregistered-sibling/fresh");
+    let run = isolated_run_for(&fx, cutoff);
+    let outside = fx.root.parent().unwrap().join("outside-attempt");
+    let metadata = fs::symlink_metadata(&fx.root.join("job/old-success")).unwrap();
+    let manifest = run.holds.with_file_name("build-attempts.json");
+    fs::write(
+        &manifest,
+        serde_json::json!([[{
+            "path": outside,
+            "dev": metadata.dev(),
+            "ino": metadata.ino(),
+            "outcome": "success"
+        }]])
+        .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert!(sweep(&run).is_err());
+    assert!(fx.root.join("job/old-success/output").exists());
+}
+
+#[test]
+fn build_attempt_is_restored_if_keeper_withdraws_while_staged() {
+    let fx = Fx::new("build-attempt-withdrawn");
+    let old = fx.root.join("job/old-success");
+    let keeper = fx.root.join("job/latest-success");
+    for path in [&old, &keeper] {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join("output"), b"old build output").unwrap();
+    }
+    let cutoff = age();
+    fx.file("job/unregistered-sibling/fresh");
+    let mut run = clean_run(&fx, cutoff);
+    let state = fx.root.join(".test-state");
+    fs::create_dir_all(&state).unwrap();
+    run.holds = state.join("evidence-holds.json");
+    let manifest = run.holds.with_file_name("build-attempts.json");
+    build_attempts(&run, &[&[(&old, "success"), (&keeper, "success")]]);
+    run.hooks.after_stage = Box::new(move |_, _| {
+        fs::write(&manifest, b"[]").unwrap();
+    });
+
+    let report = sweep(&run).unwrap();
+    assert!(old.join("output").exists());
+    assert!(keeper.exists());
+    assert!(fx.root.join("job/unregistered-sibling/fresh").exists());
+    assert!(report
+        .deferred
+        .iter()
+        .any(|(_, reason)| reason.contains("attempt-withdrawn")));
 }
 
 #[test]

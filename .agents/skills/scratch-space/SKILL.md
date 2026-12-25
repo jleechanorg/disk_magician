@@ -5,6 +5,12 @@ description: Single source of truth for agent scratch, temporary files, disposab
 
 # Scratch Space (`/scratch-space`) — Single Source of Truth
 
+For repeated builds in one active run, allocate a separate child directory
+per attempt. Follow [the producer protocol](../../../docs/operator-playbook.md#retire-superseded-build-attempts)
+to record outcomes in completion order. Keep Mairon build variants, frontend
+base/candidate exports, and 2D render variants in separate series. Record
+review evidence separately. Never release a directory still needed by a job.
+
 ## Purpose (Ponytail / DRY / ZFC Invariant)
 
 Do **not** hardcode `/tmp/...`, `/private/tmp/...`, `/Volumes/diskm-scratch`, or `/home/jleechan/Scratch` across individual skills, prompts, or agent instruction files.

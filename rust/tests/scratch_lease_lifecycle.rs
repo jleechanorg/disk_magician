@@ -284,6 +284,73 @@ fn completed_build_still_qualifies() {
 }
 
 #[test]
+fn released_attempts_preserve_real_build_and_evidence_bundles() {
+    let mut f = fixture("registered-attempts");
+    for kind in ["build", "evidence"] {
+        let parent = allocate(&mut f, kind, &[]);
+        let adjacent_evidence = allocate(&mut f, "evidence", &[]);
+        let old = parent.join("old-attempt");
+        let latest = parent.join("latest-attempt");
+        for path in [&old, &latest, &adjacent_evidence] {
+            fs::create_dir_all(path).unwrap();
+            fs::write(path.join("output"), b"attempt output").unwrap();
+        }
+        if kind == "build" {
+            assert!(finish(&f, &parent, "completed").status.success());
+        }
+
+        let attempt = |path: &Path, outcome: &str| {
+            let metadata = fs::symlink_metadata(path).unwrap();
+            serde_json::json!({
+                "path": path,
+                "dev": metadata.dev(),
+                "ino": metadata.ino(),
+                "outcome": outcome
+            })
+        };
+        let registry = f.state.join("build-attempts.json");
+        fs::write(
+            &registry,
+            serde_json::to_vec(&serde_json::json!([[
+                attempt(&old, "success"),
+                attempt(&latest, "success")
+            ]]))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&registry, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let root = PathBuf::from(lease(&f, &parent)["lease"]["root"].as_str().unwrap());
+        assert_eq!(verdict(&f, &parent), Err("kept:build-attempts"));
+        let mut run = Run::new(
+            &root,
+            fs::symlink_metadata(&root).unwrap().dev(),
+            future_cutoff_ns(),
+        );
+        run.holds = f.state.join("evidence-holds.json");
+        run.log = f.state.join("deletions.log");
+        run.paths = vec![old.clone()];
+        run.hooks.open = Box::new(|_, _timeout| Ok(false));
+
+        let preview = in_fixture_env(&f, || sweep(&run).unwrap());
+        assert_eq!(preview.would_remove, vec![old.clone()]);
+        run.clean = true;
+        let report = in_fixture_env(&f, || sweep(&run).unwrap());
+        assert_eq!(report.removed.len(), 1);
+        assert!(!old.exists());
+        assert!(latest.exists());
+        assert!(adjacent_evidence.exists());
+
+        fs::remove_file(registry).unwrap();
+        if kind == "build" {
+            assert_eq!(verdict(&f, &parent), Ok(()));
+        } else {
+            assert_eq!(verdict(&f, &parent), Err("kept:protected-bundle-kind"));
+        }
+    }
+}
+
+#[test]
 fn unfinished_temp_file_is_kept() {
     let f = fixture("tempfile");
     let output = Command::new("sh")

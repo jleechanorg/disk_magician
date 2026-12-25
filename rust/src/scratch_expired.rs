@@ -1,5 +1,16 @@
 //! Hourly removal of Scratch folders whose newest content is past the floor.
 
+mod attempts;
+use attempts::Groups;
+
+// Enrollment opts a build into directory-level retirement. The pressure
+// cleaner must not reclaim individual files behind that protocol.
+pub(crate) fn enrolled(root: &Path, bundle: &Path) -> io::Result<bool> {
+    let mut run = Run::new(root, 0, 0);
+    run.holds = crate::job_receipt::state_dir(None)?.join("evidence-holds.json");
+    Ok(Groups::load(&run)?.protects(bundle))
+}
+
 use crate::scan::{created_epoch_nanos as born, time_epoch_nanos as epoch_ns};
 use crate::scratch_file_transaction::rename_noreplace;
 pub use crate::scratch_file_transaction::{
@@ -20,6 +31,7 @@ use std::{collections::BTreeMap, fs, process::Command};
 /// What one complete walk of a unit saw.
 #[derive(Default)]
 pub struct Observation {
+    has_git: bool,
     pub newest: i64,
     pub newest_file: i64,
     pub start: i64,  // wall clock when the walk began
@@ -115,6 +127,7 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
         };
         match name {
             ".git" => {
+                found.has_git = true;
                 if info.is_dir() {
                     found.repos.push(path);
                 }
@@ -324,7 +337,12 @@ impl Run {
 
 fn home_restore_parent_matches(run: &Run, original: &Path, identity: Option<(u64, u64)>) -> bool {
     if run.home_cache_candidates.is_none() {
-        return true;
+        return identity.is_none_or(|id| {
+            original.parent().is_some_and(|p| {
+                crate::preview::check_path(&run.root, p, run.device).is_none()
+                    && fs::symlink_metadata(p).is_ok_and(|m| (m.dev(), m.ino()) == id)
+            })
+        });
     }
     if crate::home_godot_cache::wyrm_root(original, &run.root).is_none() {
         return false;
@@ -360,6 +378,7 @@ fn probe_open(run: &Run, paths: &[&Path]) -> io::Result<bool> {
 
 #[derive(Default)]
 pub struct Plan {
+    attempts: std::collections::BTreeSet<PathBuf>,
     pub removals: Vec<PathBuf>,
     pub metadata: BTreeMap<PathBuf, u64>, // digest as planned; any later change defers
     pub kept: Vec<(PathBuf, String)>,
@@ -665,6 +684,8 @@ fn judge(
 /// Judge every candidate under the Scratch root. Nothing is changed.
 pub fn plan(run: &Run) -> io::Result<Plan> {
     let (mut found, incomplete_containers) = candidates(run)?;
+    let mut plan = Plan::default();
+    Groups::load(run)?.expand(run, &mut found, &mut plan);
     if !run.paths.is_empty() {
         if run.paths.iter().any(|path| {
             !found.contains(path)
@@ -698,7 +719,6 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
     let observe_timed_out = Instant::now() >= observe_deadline;
     let holds = read_holds(&run.holds)?;
     let mut unreadable_sources = Vec::new();
-    let mut plan = Plan::default();
     let mut removal_bytes = BTreeMap::new();
     for path in incomplete_containers {
         plan.kept.push((path.clone(), "deferred:incomplete".into()));
@@ -721,7 +741,9 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
             "newest_metadata_ns": seen.newest.max(seen.newest_file), "files": t.files[0],
             "old_files": t.files[1], "bytes": bytes, "old_bytes": t.bytes[1],
             "gaps": seen.gaps.iter().take(3).collect::<Vec<_>>()});
-        if Instant::now() >= run.deadline {
+        if plan.attempts.contains(&path) && (seen.has_git || !seen.repos.is_empty()) {
+            plan.kept.push((path, "kept:attempt-repository".into()));
+        } else if Instant::now() >= run.deadline {
             plan.kept.push((path, "deferred:incomplete".into()));
         } else {
             judge(run, &holds, &mut plan, path, seen)?;
@@ -940,10 +962,28 @@ fn staged_observation(
     expected_digest: Option<u64>,
 ) -> io::Result<Result<Observation, String>> {
     let info = fs::symlink_metadata(item)?;
+    let Ok(groups) = Groups::load(run) else {
+        return Ok(Err("attempt-manifest".into()));
+    };
+    if run.home_cache_candidates.is_none() && intent.parent_identity.is_some() {
+        if !home_restore_parent_matches(run, original, intent.parent_identity)
+            || !groups.released(run, original, item)
+        {
+            return Ok(Err("attempt-withdrawn".into()));
+        }
+    } else if groups.protects(original) {
+        return Ok(Err("attempt-parent".into()));
+    }
     if (info.dev(), info.ino()) != (intent.device, intent.inode) {
         return Ok(Err("identity".into()));
     }
     let seen = observe(item, run.device, run.deadline, run.cutoff);
+    if intent.parent_identity.is_some()
+        && run.home_cache_candidates.is_none()
+        && (seen.has_git || !seen.repos.is_empty())
+    {
+        return Ok(Err("attempt-repository".into()));
+    }
     if !seen.complete {
         return Ok(Err(format!(
             "incomplete:{}",
@@ -1092,6 +1132,16 @@ fn stage_unit(
     report: &mut Report,
 ) -> io::Result<Option<Staged>> {
     let seen = observe(path, run.device, run.deadline, run.cutoff);
+    let attempt = plan.attempts.contains(path);
+    let groups = Groups::load(run)?;
+    if (attempt && (seen.has_git || !seen.repos.is_empty() || !groups.released(run, path, path)))
+        || (!attempt && groups.protects(path))
+    {
+        report
+            .deferred
+            .push((path.to_owned(), "deferred:attempt-changed".into()));
+        return Ok(None);
+    }
     let holds = read_holds(&run.holds)?;
     let stale = seen.complete && plan.metadata.get(path) == Some(&seen.digest);
     let prot = protection(run, &holds, path, true)?;
@@ -1136,7 +1186,7 @@ fn stage_unit(
         original,
         device: info.dev(),
         inode: info.ino(),
-        parent_identity: if run.home_cache_candidates.is_some() {
+        parent_identity: if attempt || run.home_cache_candidates.is_some() {
             let parent = path
                 .parent()
                 .ok_or_else(|| io::Error::other("missing cache parent"))?;
@@ -1335,7 +1385,11 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
 }
 
 pub fn sweep(run: &Run) -> io::Result<Report> {
-    let mut report = apply(run, &plan(run)?)?;
+    let planned = plan(run);
+    if planned.is_err() && run.clean && run.paths.is_empty() {
+        recover(run, &mut Report::default())?;
+    }
+    let mut report = apply(run, &planned?)?;
     report.timed_out |= Instant::now() >= run.deadline;
     Ok(report)
 }
