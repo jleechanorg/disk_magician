@@ -225,10 +225,7 @@ fn git_env(d: &Path, a: &[&str], env: &[(&str, &OsStr)], deadline: Instant) -> O
         return None;
     }
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(d).args(a);
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
+    cmd.arg("-C").arg(d).args(a).envs(env.iter().copied());
     let (st, out, _) = run_capture(&mut cmd, None, timeout).ok()?;
     st.success()
         .then(|| String::from_utf8_lossy(&out).into_owned())
@@ -442,14 +439,12 @@ fn archive_one(
             rref = format!("refs/heads/archive/{tgt}-wip-{}", &sha[..sha.len().min(7)]);
         }
         sha
+    } else if remote_exists && git(wt, &["merge-base", "--is-ancestor", "HEAD", &tref]).is_some() {
+        push = false;
+        "HEAD".to_owned()
+    } else if remote_exists && git(wt, &["merge-base", "--is-ancestor", &tref, "HEAD"]).is_none() {
+        return Err("ref_collision");
     } else {
-        if remote_exists {
-            if git(wt, &["merge-base", "--is-ancestor", "HEAD", &tref]).is_some() {
-                push = false;
-            } else if git(wt, &["merge-base", "--is-ancestor", &tref, "HEAD"]).is_none() {
-                return Err("ref_collision");
-            }
-        }
         "HEAD".to_owned()
     };
     if push {
@@ -459,12 +454,11 @@ fn archive_one(
         return Ok(json!({"path": wt, "status": "pushed", "reason": null, "ref": rref}));
     }
     let m = main.ok_or("remove_failed")?;
-    let rm_args: &[&str] = if dirty {
-        &["worktree", "remove", "--force", "--", &s]
-    } else {
-        &["worktree", "remove", "--", &s]
-    };
-    git(&m, rm_args).ok_or("remove_failed")?;
+    let mut rm = vec!["worktree", "remove", "--", &s];
+    if dirty {
+        rm.insert(2, "--force");
+    }
+    git(&m, &rm).ok_or("remove_failed")?;
     if let (Ok(log), Ok(ts)) = (
         deletion_log_path(),
         job_receipt::timestamp(SystemTime::now()),
@@ -481,45 +475,33 @@ fn archive_one(
     Ok(json!({"path": wt, "status": "archived", "reason": null, "ref": rref}))
 }
 
-struct TempDirGuard(PathBuf);
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 fn is_secret_name(rel: &str) -> bool {
     let l = Path::new(rel)
         .file_name()
         .and_then(OsStr::to_str)
         .unwrap_or(rel)
         .to_ascii_lowercase();
-    let exts = [".pem", ".key", ".p12", ".pfx"];
-    let exact = ["credentials.json", "id_rsa", "id_ed25519"];
     l == ".env"
         || l.starts_with(".env.")
-        || exts.iter().any(|e| l.ends_with(e))
-        || exact.contains(&l.as_str())
-}
-
-fn has_gitlink(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
-    let out = git_out(wt, &["ls-files", "--stage"], deadline).ok_or("dirty")?;
-    Ok(out.lines().any(|l| l.starts_with("160000 ")))
+        || [".pem", ".key", ".p12", ".pfx"]
+            .iter()
+            .any(|e| l.ends_with(e))
+        || ["credentials.json", "id_rsa", "id_ed25519"].contains(&l.as_str())
 }
 
 fn dirty_status(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
-    if has_gitlink(wt, deadline)? {
+    if git_out(wt, &["ls-files", "--stage"], deadline)
+        .ok_or("dirty")?
+        .lines()
+        .any(|l| l.starts_with("160000 "))
+    {
         return Err("nested_repo");
     }
     let out = git_out(wt, &["status", "--porcelain", "-uall", "-z"], deadline).ok_or("dirty")?;
-    let mut parts = out.split('\0').filter(|e| !e.is_empty());
-    let mut dirty = false;
+    let (mut parts, mut dirty) = (out.split('\0').filter(|e| !e.is_empty()), false);
     while let Some(entry) = parts.next() {
         dirty = true;
-        if entry.len() < 4 {
-            return Err("dirty");
-        }
-        let path = &entry[3..];
+        let path = entry.get(3..).filter(|_| entry.len() >= 4).ok_or("dirty")?;
         if path.ends_with('/') {
             return Err("nested_repo");
         }
@@ -532,6 +514,7 @@ fn dirty_status(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
 }
 
 fn wip_snapshot(wt: &Path, deadline: Instant) -> Result<String, &'static str> {
+    use std::os::unix::fs::DirBuilderExt;
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -542,44 +525,41 @@ fn wip_snapshot(wt: &Path, deadline: Instant) -> Result<String, &'static str> {
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .map_err(|_| "snapshot_failed")?;
-    }
-    #[cfg(not(unix))]
-    fs::create_dir(&dir).map_err(|_| "snapshot_failed")?;
-    let _guard = TempDirGuard(dir.clone());
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|_| "snapshot_failed")?;
     let idx = dir.join("index");
-    let env = [("GIT_INDEX_FILE", idx.as_os_str())];
-    git_env(wt, &["read-tree", "HEAD"], &env, deadline).ok_or("snapshot_failed")?;
-    git_env(wt, &["add", "-A", "--", "."], &env, deadline).ok_or("snapshot_failed")?;
-    let tree = git_env(wt, &["write-tree"], &env, deadline).ok_or("snapshot_failed")?;
-    git_env(
-        wt,
-        &[
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "user.name=diskm-archive",
-            "-c",
-            "user.email=diskm-archive@localhost",
-            "commit-tree",
-            tree.trim(),
-            "-p",
-            "HEAD",
-            "-m",
-            "diskm-archive WIP snapshot",
-        ],
-        &env,
-        deadline,
-    )
-    .map(|s| s.trim().to_owned())
-    .filter(|s| !s.is_empty())
-    .ok_or("snapshot_failed")
+    let env = [
+        ("GIT_INDEX_FILE", idx.as_os_str()),
+        ("GIT_AUTHOR_NAME", OsStr::new("diskm-archive")),
+        ("GIT_AUTHOR_EMAIL", OsStr::new("diskm-archive@localhost")),
+        ("GIT_COMMITTER_NAME", OsStr::new("diskm-archive")),
+        ("GIT_COMMITTER_EMAIL", OsStr::new("diskm-archive@localhost")),
+    ];
+    let run = |a: &[&str]| git_env(wt, a, &env, deadline).ok_or("snapshot_failed");
+    let res = run(&["read-tree", "HEAD"])
+        .and_then(|_| run(&["add", "-A", "--", "."]))
+        .and_then(|_| run(&["write-tree"]))
+        .and_then(|t| {
+            run(&[
+                "-c",
+                "commit.gpgsign=false",
+                "commit-tree",
+                t.trim(),
+                "-p",
+                "HEAD",
+                "-m",
+                "diskm-archive WIP snapshot",
+            ])
+        })
+        .and_then(|s| {
+            (!s.trim().is_empty())
+                .then(|| s.trim().to_owned())
+                .ok_or("snapshot_failed")
+        });
+    let _ = fs::remove_dir_all(&dir);
+    res
 }
 
 fn scan_tree(wt: &Path, cut: SystemTime, deadline: Instant) -> Result<(), &'static str> {
