@@ -101,131 +101,329 @@ pub(crate) fn remove_exact(
     operation_deadline: Option<Instant>,
     bind_stage: impl FnOnce((u64, u64)) -> io::Result<()>,
 ) -> io::Result<Outcome> {
-    validate_basename(stage_name)?;
-    if expected.device != root_identity.0 || expected.link_count != 1 {
-        return Ok(Outcome::Unsupported {
-            reason: "only nominated single-link files on the Scratch device are supported".into(),
-        });
-    }
-    let (anchor, parent, source) =
-        match open_parent(root, root_identity.0, root_identity.1, relative) {
-            Ok(result) => result,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(Outcome::AlreadyAbsent);
-            }
-            Err(error) => return Err(error),
-        };
-    if !protected_anchor(&anchor)? {
-        return Ok(Outcome::Unsupported {
-            reason: "unsafe-staging-root".into(),
-        });
-    }
-    remove_from_parent(
-        (&anchor, &parent),
-        &source,
-        (root, relative),
+    let item = BatchItem {
+        relative,
         expected,
         stage_name,
+    };
+    let mut outcomes = remove_batch(root, root_identity, &[item], operation_deadline, |b| {
+        if let Some(&(_, id)) = b.first() {
+            bind_stage(id)?;
+        }
+        Ok(())
+    })?;
+    Ok(outcomes
+        .pop()
+        .unwrap_or_else(|| recovery("missing transaction outcome")))
+}
+
+pub(crate) struct BatchItem<'a> {
+    pub(crate) relative: &'a Path,
+    pub(crate) expected: FileIdentity,
+    pub(crate) stage_name: &'a OsStr,
+}
+
+struct Staged<'a> {
+    index: usize,
+    item: &'a BatchItem<'a>,
+    parent: File,
+    private: File,
+    original: CString,
+    stage: CString,
+    parent_id: (u64, u64),
+    stage_id: (u64, u64),
+    captured: bool,
+}
+
+/// Remove nominated single-link regular files using one open-file scan per batch.
+pub(crate) fn remove_batch(
+    root: &Path,
+    root_identity: (u64, u64),
+    items: &[BatchItem<'_>],
+    operation_deadline: Option<Instant>,
+    bind_batch: impl FnOnce(&[(usize, (u64, u64))]) -> io::Result<()>,
+) -> io::Result<Vec<Outcome>> {
+    remove_batch_with_probe(
+        root,
+        root_identity,
+        items,
         operation_deadline,
-        bind_stage,
+        bind_batch,
+        open_file_processes_batch_until,
     )
 }
 
-fn remove_from_parent(
-    directories: (&File, &File),
-    original: &CString,
-    root_and_relative: (&Path, &Path),
-    expected: FileIdentity,
-    stage_name: &OsStr,
-    operation_deadline: Option<Instant>,
-    bind_stage: impl FnOnce((u64, u64)) -> io::Result<()>,
-) -> io::Result<Outcome> {
-    let (root, relative) = root_and_relative;
-    let (anchor, parent) = directories;
-    let parent_fd = parent.as_raw_fd();
-    let source = match open_regular(parent_fd, original) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Outcome::AlreadyAbsent),
-        Err(error) => return Err(error),
+fn stage_one<'a>(
+    anchor: &File,
+    root: &Path,
+    root_dev: u64,
+    index: usize,
+    item: &'a BatchItem<'a>,
+    deadline: Option<Instant>,
+) -> io::Result<Result<Staged<'a>, Outcome>> {
+    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+        return Ok(Err(Outcome::DeferredCheck {
+            reason: "deadline".into(),
+        }));
+    }
+    validate_basename(item.stage_name)?;
+    if item.expected.device != root_dev || item.expected.link_count != 1 {
+        let reason = "only nominated single-link files on the Scratch device are supported".into();
+        return Ok(Err(Outcome::Unsupported { reason }));
+    }
+    let nf = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    let (parent, original) = match open_parent_from(anchor, item.relative) {
+        Ok(res) => res,
+        Err(e) if nf(&e) => return Ok(Err(Outcome::AlreadyAbsent)),
+        Err(e) => return Err(e),
     };
-    if !expected.matches(FileIdentity::read(&source.metadata()?)) {
-        return Ok(Outcome::Changed);
+    let source = match open_regular(parent.as_raw_fd(), &original) {
+        Ok(f) => f,
+        Err(e) if nf(&e) => return Ok(Err(Outcome::AlreadyAbsent)),
+        Err(e) => return Err(e),
+    };
+    let source_id = FileIdentity::read(&source.metadata()?);
+    drop(source);
+    if !item.expected.matches(source_id) {
+        return Ok(Err(Outcome::Changed));
     }
-    let stage = CString::new(stage_name.as_bytes())?;
-    match verify_parent(root, relative, parent) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Outcome::AlreadyAbsent),
-        Err(error) => return Err(error),
+    if let Err(e) = verify_parent(root, item.relative, &parent) {
+        return if nf(&e) {
+            Ok(Err(Outcome::AlreadyAbsent))
+        } else {
+            Err(e)
+        };
     }
+    let stage = CString::new(item.stage_name.as_bytes())?;
     if unsafe { libc::mkdirat(anchor.as_raw_fd(), stage.as_ptr(), 0o700) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    let private = open_private(anchor.as_raw_fd(), stage_name)?;
-    let private_fd = private.as_raw_fd();
-    anchor.sync_all()?;
-    let metadata = private.metadata()?;
-    bind_stage((metadata.dev(), metadata.ino()))?;
-    if let Err(error) = rename_exclusive(parent_fd, original, private_fd, c"item") {
-        remove_stage_dir(anchor, &stage)?;
-        return match error.kind() {
-            io::ErrorKind::NotFound => Ok(Outcome::AlreadyAbsent),
-            io::ErrorKind::PermissionDenied => Ok(Outcome::PermissionDenied),
-            _ => Err(error),
-        };
+    let private = open_private(anchor.as_raw_fd(), item.stage_name).inspect_err(|_| {
+        unsafe { libc::unlinkat(anchor.as_raw_fd(), stage.as_ptr(), libc::AT_REMOVEDIR) };
+    })?;
+    let (pm, sm) = (parent.metadata()?, private.metadata()?);
+    Ok(Ok(Staged {
+        index,
+        item,
+        parent,
+        private,
+        original,
+        stage,
+        parent_id: (pm.dev(), pm.ino()),
+        stage_id: (sm.dev(), sm.ino()),
+        captured: false,
+    }))
+}
+
+fn restore_or_recover(anchor: &File, e: &Staged<'_>, out: Outcome) -> Outcome {
+    restore_private(anchor, &e.parent, &e.private, &e.stage, &e.original).map_or_else(
+        |err| recovery(&format!("cannot restore captured entry: {err}")),
+        |()| out,
+    )
+}
+
+fn staged_meta_matches(private: &File, expected: FileIdentity) -> Option<fs::Metadata> {
+    open_regular(private.as_raw_fd(), c"item")
+        .and_then(|f| f.metadata())
+        .ok()
+        .filter(|m| expected.matches_after_rename(FileIdentity::read(m)))
+}
+
+pub(crate) fn remove_batch_with_probe(
+    root: &Path,
+    root_identity: (u64, u64),
+    items: &[BatchItem<'_>],
+    operation_deadline: Option<Instant>,
+    bind_batch: impl FnOnce(&[(usize, (u64, u64))]) -> io::Result<()>,
+    probe: impl FnOnce(&[&Path], Instant) -> io::Result<Vec<Vec<u32>>>,
+) -> io::Result<Vec<Outcome>> {
+    if items.is_empty() {
+        return Ok(Vec::new());
     }
-    parent.sync_all()?;
-    private.sync_all()?;
-    let restore = |outcome| match restore_private(anchor, parent, &private, &stage, original) {
-        Ok(()) => Ok(outcome),
-        Err(error) => Ok(recovery(&format!("cannot restore captured entry: {error}"))),
-    };
-    let captured = match open_regular(private_fd, c"item") {
-        Ok(file) => file,
-        Err(_) => return restore(Outcome::RestoredMismatch),
-    };
-    if !expected.matches_after_rename(FileIdentity::read(&captured.metadata()?)) {
-        return restore(Outcome::RestoredMismatch);
+    let anchor = open_directory(root)
+        .map_err(|e| io::Error::other(format!("registered Scratch root unavailable: {e}")))?;
+    let am = anchor.metadata()?;
+    if !am.is_dir() || (am.dev(), am.ino()) != root_identity {
+        return Err(io::Error::other("registered Scratch root identity changed"));
     }
-    let stage_path = root.join(stage_name);
-    verify_parent(root, relative, parent)?;
-    verify_parent(root, &Path::new(stage_name).join("item"), &private)?;
-    let probe_deadline = bounded_probe_deadline(operation_deadline);
-    let pids = match open_file_processes_until(&stage_path.join("item"), probe_deadline) {
-        Ok(pids) => pids
+    if !protected_anchor(&anchor)? {
+        return Ok(vec![
+            Outcome::Unsupported {
+                reason: "unsafe-staging-root".into()
+            };
+            items.len()
+        ]);
+    }
+    let unlink_stage =
+        |s: &CString| unsafe { libc::unlinkat(anchor.as_raw_fd(), s.as_ptr(), libc::AT_REMOVEDIR) };
+    let cleanup = |entries: &[Staged<'_>]| {
+        for e in entries {
+            unlink_stage(&e.stage);
+        }
+        let _ = anchor.sync_all();
+    };
+    let mut outcomes: Vec<Option<Outcome>> = vec![None; items.len()];
+    let mut staged: Vec<Staged<'_>> = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        match stage_one(
+            &anchor,
+            root,
+            root_identity.0,
+            index,
+            item,
+            operation_deadline,
+        ) {
+            Ok(Ok(s)) => staged.push(s),
+            Ok(Err(o)) => outcomes[index] = Some(o),
+            Err(e) => {
+                cleanup(&staged);
+                return Err(e);
+            }
+        }
+    }
+    if staged.is_empty() {
+        return Ok(outcomes
             .into_iter()
-            .filter(|pid| *pid != std::process::id())
-            .collect::<Vec<_>>(),
-        Err(error) => {
-            return restore(Outcome::DeferredCheck {
-                reason: error.to_string(),
+            .map(|o| o.unwrap_or(Outcome::AlreadyAbsent))
+            .collect());
+    }
+    anchor.sync_all()?;
+    let bindings: Vec<_> = staged.iter().map(|e| (e.index, e.stage_id)).collect();
+    if let Err(err) = bind_batch(&bindings) {
+        cleanup(&staged);
+        return Err(err);
+    }
+    let mut renamed = Vec::with_capacity(staged.len());
+    for (pos, e) in staged.iter_mut().enumerate() {
+        if let Err(err) = rename_exclusive(
+            e.parent.as_raw_fd(),
+            &e.original,
+            e.private.as_raw_fd(),
+            c"item",
+        ) {
+            unlink_stage(&e.stage);
+            outcomes[e.index] = Some(match err.kind() {
+                io::ErrorKind::NotFound => Outcome::AlreadyAbsent,
+                io::ErrorKind::PermissionDenied => Outcome::PermissionDenied,
+                _ => recovery(&format!("cannot stage entry: {err}")),
             });
+            continue;
         }
-    };
-    if !pids.is_empty() {
-        return restore(Outcome::DeferredOpen { open_pids: pids });
+        renamed.push(pos);
     }
-    verify_parent(root, relative, parent)?;
-    verify_parent(root, &Path::new(stage_name).join("item"), &private)?;
-    let staged = open_regular(private_fd, c"item")?;
-    if !expected.matches_after_rename(FileIdentity::read(&staged.metadata()?)) {
-        return restore(Outcome::RestoredMismatch);
-    }
-    let allocated_bytes = staged.metadata()?.blocks().saturating_mul(512);
-    if unsafe { libc::unlinkat(private_fd, c"item".as_ptr(), 0) } != 0 {
-        let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::NotFound {
-            let _ = remove_stage_dir(anchor, &stage);
-            return Ok(Outcome::AlreadyAbsent);
+    let mut parent_sync: std::collections::HashMap<(u64, u64), Option<String>> =
+        std::collections::HashMap::new();
+    for pos in renamed {
+        let e = &mut staged[pos];
+        let parent_err = parent_sync
+            .entry(e.parent_id)
+            .or_insert_with(|| e.parent.sync_all().err().map(|err| err.to_string()));
+        if let Some(err) = parent_err.clone() {
+            outcomes[e.index] = Some(restore_or_recover(
+                &anchor,
+                e,
+                Outcome::DeferredCheck {
+                    reason: format!("cannot sync parent directory: {err}"),
+                },
+            ));
+            continue;
         }
-        return Err(error);
+        if let Err(err) = e.private.sync_all() {
+            outcomes[e.index] = Some(restore_or_recover(
+                &anchor,
+                e,
+                Outcome::DeferredCheck {
+                    reason: format!("cannot sync staging directory: {err}"),
+                },
+            ));
+            continue;
+        }
+        if staged_meta_matches(&e.private, e.item.expected).is_some() {
+            e.captured = true;
+        } else {
+            outcomes[e.index] = Some(restore_or_recover(&anchor, e, Outcome::RestoredMismatch));
+        }
     }
-    Ok(Outcome::Removed {
-        allocated_bytes,
-        parent_synced: private
-            .sync_all()
-            .and_then(|()| remove_stage_dir(anchor, &stage))
-            .is_ok(),
-    })
+    let captured: Vec<_> = staged.iter().filter(|e| e.captured).collect();
+    if captured.is_empty() {
+        let _ = anchor.sync_all();
+        return Ok(outcomes
+            .into_iter()
+            .map(|o| o.unwrap_or_else(|| recovery("missing batch outcome")))
+            .collect());
+    }
+    let paths: Vec<_> = captured
+        .iter()
+        .map(|e| root.join(e.item.stage_name).join("item"))
+        .collect();
+    let refs: Vec<&Path> = paths.iter().map(Path::new).collect();
+    let probe_res = probe(&refs, bounded_probe_deadline(operation_deadline)).and_then(|lists| {
+        if lists.len() != captured.len() {
+            return Err(io::Error::other(format!(
+                "open-file probe returned {} entries for {} paths",
+                lists.len(),
+                captured.len()
+            )));
+        }
+        Ok(lists)
+    });
+    let (self_pid, mut removed) = (std::process::id(), Vec::new());
+    for (i, e) in captured.into_iter().enumerate() {
+        let defer = match &probe_res {
+            Err(err) => Some(Outcome::DeferredCheck {
+                reason: err.to_string(),
+            }),
+            Ok(lists) => {
+                let pids: Vec<u32> = lists
+                    .get(i)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&p| p != self_pid)
+                    .collect();
+                (!pids.is_empty()).then_some(Outcome::DeferredOpen { open_pids: pids })
+            }
+        };
+        if let Some(out) = defer {
+            outcomes[e.index] = Some(restore_or_recover(&anchor, e, out));
+            continue;
+        }
+        let stage_item = Path::new(e.item.stage_name).join("item");
+        let meta = (verify_parent(root, e.item.relative, &e.parent).is_ok()
+            && verify_parent(root, &stage_item, &e.private).is_ok())
+        .then(|| staged_meta_matches(&e.private, e.item.expected))
+        .flatten();
+        let Some(meta) = meta else {
+            outcomes[e.index] = Some(restore_or_recover(&anchor, e, Outcome::RestoredMismatch));
+            continue;
+        };
+        let allocated_bytes = meta.blocks().saturating_mul(512);
+        if unsafe { libc::unlinkat(e.private.as_raw_fd(), c"item".as_ptr(), 0) } != 0 {
+            let err = io::Error::last_os_error();
+            outcomes[e.index] = Some(if err.kind() == io::ErrorKind::NotFound {
+                unlink_stage(&e.stage);
+                Outcome::AlreadyAbsent
+            } else {
+                recovery(&format!("unlink failed: {err}"))
+            });
+            continue;
+        }
+        let dir_ok = e.private.sync_all().is_ok()
+            && (unlink_stage(&e.stage) == 0
+                || io::Error::last_os_error().kind() == io::ErrorKind::NotFound);
+        removed.push((e.index, allocated_bytes, dir_ok));
+    }
+    let anchor_synced = anchor.sync_all().is_ok();
+    for (index, allocated_bytes, dir_ok) in removed {
+        outcomes[index] = Some(Outcome::Removed {
+            allocated_bytes,
+            parent_synced: dir_ok && anchor_synced,
+        });
+    }
+    Ok(outcomes
+        .into_iter()
+        .map(|o| o.unwrap_or_else(|| recovery("missing batch outcome")))
+        .collect())
 }
 
 fn remove_stage_dir(parent: &File, stage: &CString) -> io::Result<()> {
@@ -323,6 +521,21 @@ pub fn restore_exact(
     Ok(Some(expected))
 }
 
+fn open_parent_from(anchor: &File, relative: &Path) -> io::Result<(File, CString)> {
+    let mut parent = anchor.try_clone()?;
+    let mut components = relative.components().peekable();
+    while let Some(Component::Normal(name)) = components.next() {
+        if components.peek().is_none() {
+            return Ok((parent, CString::new(name.as_bytes())?));
+        }
+        parent = open_child(parent.as_raw_fd(), name)?;
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "selected path has no filename",
+    ))
+}
+
 fn open_parent(
     root: &Path,
     root_device: u64,
@@ -336,18 +549,8 @@ fn open_parent(
     if !metadata.is_dir() || metadata.dev() != root_device || metadata.ino() != root_inode {
         return Err(io::Error::other("registered Scratch root identity changed"));
     }
-    let mut parent = root_fd.try_clone()?;
-    let mut components = relative.components().peekable();
-    while let Some(Component::Normal(name)) = components.next() {
-        if components.peek().is_none() {
-            return Ok((root_fd, parent, CString::new(name.as_bytes())?));
-        }
-        parent = open_child(parent.as_raw_fd(), name)?;
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "selected path has no filename",
-    ))
+    let (parent, name) = open_parent_from(&root_fd, relative)?;
+    Ok((root_fd, parent, name))
 }
 
 pub(crate) fn root_stage(name: &OsStr) -> bool {
@@ -518,6 +721,23 @@ pub(crate) fn open_file_processes_until(path: &Path, deadline: Instant) -> io::R
     }
 }
 
+pub(crate) fn open_file_processes_batch_until(
+    paths: &[&Path],
+    deadline: Instant,
+) -> io::Result<Vec<Vec<u32>>> {
+    #[cfg(target_os = "linux")]
+    {
+        open_pids_in_proc_batch_until(Path::new("/proc"), paths, Some(deadline))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        paths
+            .iter()
+            .map(|path| open_file_processes_until(path, deadline))
+            .collect()
+    }
+}
+
 pub(crate) fn bounded_probe_deadline(operation_deadline: Option<Instant>) -> Instant {
     let probe_deadline = Instant::now() + crate::time_windows::OPEN_FILE_PROBE_TIMEOUT;
     operation_deadline.map_or(probe_deadline, |deadline| deadline.min(probe_deadline))
@@ -556,20 +776,43 @@ fn proc_match(entry: &[u8], prefix: &[u8]) -> bool {
             .is_some_and(|r| r.is_empty() || r.starts_with(b"/") || r == b" (deleted)")
 }
 
-fn inspect_proc_pid(
+fn common_prefix<'a>(slices: &[&'a [u8]]) -> &'a [u8] {
+    let Some(&first) = slices.first() else {
+        return b"";
+    };
+    slices[1..].iter().fold(first, |acc, s| {
+        let n = acc.iter().zip(*s).take_while(|(a, b)| a == b).count();
+        &acc[..n]
+    })
+}
+
+fn inspect_proc_pid_batch(
     dir: &Path,
-    matches: &impl Fn(&[u8]) -> bool,
+    targets: &[(&[u8], Option<&[u8]>)],
+    lcp: &[u8],
+    hits: &mut [bool],
     deadline: Option<Instant>,
-) -> io::Result<(bool, bool)> {
+) -> io::Result<bool> {
     check_proc_deadline(deadline)?;
-    let mut seen = false;
-    let hit_link = |p: std::path::PathBuf| matches(p.as_os_str().as_bytes());
+    let (mut seen, mut hit_count) = (false, 0usize);
+    let mut check = |entry: &[u8]| {
+        if !lcp.is_empty() && !entry.starts_with(lcp) {
+            return false;
+        }
+        for (i, (raw, canon)) in targets.iter().enumerate() {
+            if !hits[i] && (proc_match(entry, raw) || canon.is_some_and(|c| proc_match(entry, c))) {
+                hits[i] = true;
+                hit_count += 1;
+            }
+        }
+        hit_count == targets.len()
+    };
     for link in ["cwd", "root", "exe"] {
         check_proc_deadline(deadline)?;
-        if let Some(target) = proc_opt(fs::read_link(dir.join(link)))? {
+        if let Some(t) = proc_opt(fs::read_link(dir.join(link)))? {
             seen = true;
-            if hit_link(target) {
-                return Ok((true, true));
+            if check(t.as_os_str().as_bytes()) {
+                return Ok(true);
             }
         }
     }
@@ -578,9 +821,12 @@ fn inspect_proc_pid(
         seen = true;
         for entry in fds {
             check_proc_deadline(deadline)?;
-            let Some(e) = proc_opt(entry)? else { continue };
-            if proc_opt(fs::read_link(e.path()))?.is_some_and(hit_link) {
-                return Ok((true, true));
+            if let Some(e) = proc_opt(entry)? {
+                if let Some(t) = proc_opt(fs::read_link(e.path()))? {
+                    if check(t.as_os_str().as_bytes()) {
+                        return Ok(true);
+                    }
+                }
             }
         }
     }
@@ -589,18 +835,17 @@ fn inspect_proc_pid(
         seen = true;
         for line in bytes.split(|&b| b == b'\n') {
             check_proc_deadline(deadline)?;
-            if line
+            let p = line
                 .splitn(6, |&b| b == b' ')
                 .nth(5)
-                .map(<[u8]>::trim_ascii_start)
-                .is_some_and(|p| p.starts_with(b"/") && matches(p))
-            {
-                return Ok((true, true));
+                .map(<[u8]>::trim_ascii_start);
+            if p.is_some_and(|p| p.starts_with(b"/") && check(p)) {
+                return Ok(true);
             }
         }
     }
     check_proc_deadline(deadline)?;
-    Ok((false, seen))
+    Ok(seen)
 }
 
 /// Scan a Linux `/proc`-shaped tree for processes referencing `path` via
@@ -609,39 +854,75 @@ pub fn open_pids_in_proc(proc_root: &Path, path: &Path) -> io::Result<Vec<u32>> 
     open_pids_in_proc_until(proc_root, path, None)
 }
 
+/// Scan a Linux `/proc`-shaped tree once for all `paths`, returning matching PIDs per target.
+pub fn open_pids_in_proc_batch(proc_root: &Path, paths: &[&Path]) -> io::Result<Vec<Vec<u32>>> {
+    open_pids_in_proc_batch_until(proc_root, paths, None)
+}
+
 pub(crate) fn open_pids_in_proc_until(
     proc_root: &Path,
     path: &Path,
     deadline: Option<std::time::Instant>,
 ) -> io::Result<Vec<u32>> {
+    Ok(open_pids_in_proc_batch_until(proc_root, &[path], deadline)?
+        .pop()
+        .unwrap_or_default())
+}
+
+pub(crate) fn open_pids_in_proc_batch_until(
+    proc_root: &Path,
+    paths: &[&Path],
+    deadline: Option<std::time::Instant>,
+) -> io::Result<Vec<Vec<u32>>> {
     check_proc_deadline(deadline)?;
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
     fn trim(b: &[u8]) -> &[u8] {
         b.strip_suffix(b"/")
             .filter(|s| !s.is_empty())
             .map_or(b, trim)
     }
-    let raw = trim(path.as_os_str().as_bytes());
-    if raw.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path"));
+    let mut pairs = Vec::with_capacity(paths.len());
+    for path in paths {
+        let raw = trim(path.as_os_str().as_bytes());
+        if raw.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path"));
+        }
+        let canon = fs::canonicalize(path).ok();
+        check_proc_deadline(deadline)?;
+        pairs.push((raw, canon));
     }
-    let canon = fs::canonicalize(path).ok();
-    check_proc_deadline(deadline)?;
-    let canon = canon
-        .as_deref()
-        .map(|p| trim(p.as_os_str().as_bytes()))
-        .filter(|b| *b != raw);
-    let matches = |e: &[u8]| proc_match(e, raw) || canon.is_some_and(|c| proc_match(e, c));
+    let targets: Vec<_> = pairs
+        .iter()
+        .map(|(raw, canon)| {
+            let c = canon
+                .as_deref()
+                .map(|p| trim(p.as_os_str().as_bytes()))
+                .filter(|b| *b != *raw);
+            (*raw, c)
+        })
+        .collect();
+    let prefixes: Vec<_> = targets
+        .iter()
+        .flat_map(|(r, c)| std::iter::once(*r).chain(*c))
+        .collect();
+    let lcp = common_prefix(&prefixes);
     let (require_self, self_pid) = (proc_root == Path::new("/proc"), std::process::id());
-    let (mut pids, mut readable, mut saw_self) = (Vec::new(), 0usize, false);
+    let (mut pid_lists, mut hits) = (vec![Vec::new(); targets.len()], vec![false; targets.len()]);
+    let (mut readable, mut saw_self) = (0usize, false);
     for entry in fs::read_dir(proc_root)? {
         check_proc_deadline(deadline)?;
         let entry = entry?;
         let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
             continue;
         };
-        let (matched, seen) = inspect_proc_pid(&entry.path(), &matches, deadline)?;
-        if matched {
-            pids.push(pid);
+        hits.fill(false);
+        let seen = inspect_proc_pid_batch(&entry.path(), &targets, lcp, &mut hits, deadline)?;
+        for (list, hit) in pid_lists.iter_mut().zip(&hits) {
+            if *hit {
+                list.push(pid);
+            }
         }
         readable += usize::from(seen);
         saw_self |= seen && pid == self_pid;
@@ -650,7 +931,7 @@ pub(crate) fn open_pids_in_proc_until(
     if readable == 0 || (require_self && !saw_self) {
         return Err(io::Error::other("proc scan read no process"));
     }
-    Ok(pids)
+    Ok(pid_lists)
 }
 
 #[cfg(target_os = "macos")]
@@ -709,15 +990,8 @@ pub fn open_paths_any_with_timeout(paths: &[&Path], timeout: Duration) -> io::Re
 pub(crate) fn open_paths_any_until(paths: &[&Path], deadline: Instant) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
-        let mut seen = Vec::new();
-        for path in paths {
-            seen.extend(open_pids_in_proc_until(
-                Path::new("/proc"),
-                path,
-                Some(deadline),
-            )?);
-        }
-        Ok(!seen.is_empty())
+        let lists = open_pids_in_proc_batch_until(Path::new("/proc"), paths, Some(deadline))?;
+        Ok(lists.iter().any(|pids| !pids.is_empty()))
     }
     #[cfg(not(target_os = "linux"))]
     {
