@@ -202,7 +202,14 @@ fn collect_uploadable(
         if meta.file_type().is_symlink() {
             continue;
         }
-        if meta.is_dir() && name != ".git" {
+        if meta.is_dir() {
+            if name.eq_ignore_ascii_case(".git") {
+                continue;
+            }
+            if excluded_secret(name) {
+                *skipped = true;
+                continue;
+            }
             collect_uploadable(base, &path, out, skipped)?;
         } else if meta.is_file() {
             if excluded_secret(name) {
@@ -241,17 +248,30 @@ pub fn offload_evidence_dir_with(root: &Path, unit: &str, gcloud: &Path) -> io::
     let ts = crate::job_receipt::timestamp(std::time::SystemTime::now())?.replace(':', "-");
     let prefix = format!("gs://{BUCKET}/{PREFIX}/expired-evidence/{slug}-{ts}/");
     let (mut files, mut skipped, meta) = (Vec::new(), false, fs::symlink_metadata(root)?);
-    if meta.is_dir() {
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::other(
+            "refusing to offload symlink evidence root",
+        ));
+    } else if meta.is_dir() {
         collect_uploadable(root, root, &mut files, &mut skipped)?;
-    } else if meta.is_file() && !meta.file_type().is_symlink() {
+    } else if meta.is_file() {
         let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("file");
         if excluded_secret(name) {
             return Err(io::Error::other("refusing to offload excluded secret file"));
         }
         files.push((root.to_path_buf(), PathBuf::from(name)));
+    } else {
+        return Err(io::Error::other(
+            "refusing to offload non-regular evidence root",
+        ));
     }
-    if files.is_empty() && skipped {
-        return Err(io::Error::other("only secret/excluded files present"));
+    if files.is_empty() {
+        let msg = if skipped {
+            "only secret/excluded files present"
+        } else {
+            "no uploadable regular files present"
+        };
+        return Err(io::Error::other(msg));
     }
     for (local, rel) in files {
         let dest = format!(

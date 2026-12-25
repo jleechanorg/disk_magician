@@ -4934,6 +4934,9 @@ fn offload_evidence_dir_verifies_lifecycle_excludes_secrets_and_fails_closed() {
         "cert.pem",
         "my_secret.txt",
         "sub/credentials.json",
+        "secrets/token.txt",
+        ".envdir/config.txt",
+        ".GIT/HEAD",
     ] {
         let p = unit.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -4982,10 +4985,27 @@ fn offload_evidence_dir_verifies_lifecycle_excludes_secrets_and_fails_closed() {
         "cert.pem",
         "my_secret.txt",
         "credentials.json",
+        "secrets/token.txt",
+        ".envdir/config.txt",
+        ".GIT/HEAD",
     ] {
         assert!(
             !calls.contains(secret),
             "secret leaked into upload: {secret}\n{calls}"
         );
     }
+
+    // 4. Symlink evidence root and empty/symlink-only dir fail closed.
+    let link_root = fx.root.join("evidence/link-root");
+    std::os::unix::fs::symlink(&unit, &link_root).unwrap();
+    assert!(
+        diskm_shadow::run_handoff::offload_evidence_dir_with(&link_root, "link-root", &stub)
+            .is_err()
+    );
+    let empty_dir = fx.root.join("evidence/empty-dir");
+    fs::create_dir_all(&empty_dir).unwrap();
+    assert!(
+        diskm_shadow::run_handoff::offload_evidence_dir_with(&empty_dir, "empty-dir", &stub)
+            .is_err()
+    );
 }
