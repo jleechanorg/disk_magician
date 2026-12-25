@@ -6,7 +6,7 @@ pub use crate::scratch_file_transaction::owner_clear;
 use crate::scratch_file_transaction::rename_noreplace;
 pub use crate::scratch_file_transaction::{
     open_paths, open_paths_any, open_paths_any_with, open_paths_any_with_timeout,
-    open_pids_in_proc, run_capture,
+    open_pids_in_proc, open_pids_in_proc_batch, run_capture,
 };
 use crate::scratch_lease::{self, BundleKind, LegacyLease, OwnerProcessState};
 use crate::time_windows::GIT_REMOTE_PROBE_TIMEOUT;

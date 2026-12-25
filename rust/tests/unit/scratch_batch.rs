@@ -1,0 +1,414 @@
+use super::*;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+impl EnvGuard {
+    fn set(key: &'static str, value: &Path) -> Self {
+        let prev = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self(key, prev)
+    }
+}
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match &self.1 {
+            Some(v) => std::env::set_var(self.0, v),
+            None => std::env::remove_var(self.0),
+        }
+    }
+}
+
+fn temp_base(tag: &str) -> PathBuf {
+    let base = std::env::var_os("OUTPUT_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .canonicalize()
+        .unwrap()
+        .join(format!(
+            "diskm-batch-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    base
+}
+
+fn setup_temp_manifest(
+    base: &Path,
+    count: usize,
+) -> (PathBuf, PathBuf, String, PathBuf, Vec<PathBuf>) {
+    let user_tmp = base.join("user-tmp");
+    let state = base.join("state");
+    fs::create_dir_all(&user_tmp).unwrap();
+    fs::create_dir_all(state.join("worktree_leases")).unwrap();
+    fs::set_permissions(&user_tmp, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let user_tmp = fs::canonicalize(&user_tmp).unwrap();
+    let mut child = Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    let mut files = Vec::new();
+    let mut entries = Vec::new();
+    for i in 0..count {
+        let name = format!("diskm-temp-batch-{i:03}");
+        let path = user_tmp.join(&name);
+        fs::write(&path, format!("payload-{i}")).unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        let owner = json!({"pid": pid, "start_epoch": 1, "comm": "codex"});
+        let record = json!({
+            "schema_version": 1,
+            "path": path,
+            "creator": "scratch-new",
+            "kind": "build",
+            "owner": owner,
+            "owners": [owner],
+            "checkout_dev": meta.dev(),
+            "checkout_ino": meta.ino(),
+            "released_at": null
+        });
+        fs::write(
+            state.join(format!("worktree_leases/{name}.json")),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+        let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+        entries.push(json!({
+            "path": name,
+            "kind": "regular_file",
+            "dev": meta.dev(),
+            "ino": meta.ino(),
+            "size": meta.size(),
+            "mtime_ns": mtime_ns as i64,
+            "ctime_ns": ctime_ns as i64
+        }));
+        files.push(path);
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    let cutoff = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        - 1;
+    let root_meta = fs::metadata(&user_tmp).unwrap();
+    let manifest = json!({
+        "version": 1,
+        "root": {"path": user_tmp, "dev": root_meta.dev(), "ino": root_meta.ino()},
+        "before_epoch_seconds": cutoff,
+        "entries": entries
+    });
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let manifest_path = base.join("manifest.json");
+    let resume_path = base.join("resume.json");
+    fs::write(&manifest_path, &bytes).unwrap();
+    (manifest_path, resume_path, digest, state, files)
+}
+
+#[test]
+fn apply_batches_resume_writes_and_audit_flushes() {
+    let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let base = temp_base("apply-writes");
+    let file_count = 16;
+    let (manifest_path, resume_path, digest, state, files) = setup_temp_manifest(&base, file_count);
+    let log = base.join("deletions.log");
+    let _e1 = EnvGuard::set("DISK_MAGICIAN_STATE_DIR", &state);
+    let _e2 = EnvGuard::set("DISK_MAGICIAN_DELETION_LOG", &log);
+    let _e3 = EnvGuard::set(
+        "DISK_MAGICIAN_DARWIN_USER_TEMP_DIR_OVERRIDE",
+        files[0].parent().unwrap(),
+    );
+
+    reset_io_counters();
+    let report = apply(&manifest_path, &digest, &resume_path, 1, &[], true, None).unwrap();
+    let (state_writes, audit_flushes, usage_probes) = io_counters();
+
+    assert!(report.complete, "{}", report.status);
+    assert_eq!(
+        report
+            .receipts
+            .iter()
+            .filter(|r| r.result == "removed")
+            .count(),
+        file_count
+    );
+    for f in &files {
+        assert!(!f.exists(), "expected removed: {}", f.display());
+    }
+    let lines: Vec<_> = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        lines.len(),
+        file_count,
+        "every removed file must be audited once"
+    );
+    assert_eq!(lines.iter().collect::<HashSet<_>>().len(), file_count);
+    assert!(
+        state_writes <= 6,
+        "expected batched resume.json writes (<=6 for {file_count} files), got {state_writes}"
+    );
+    assert!(
+        audit_flushes <= 2,
+        "expected batched audit flushes (<=2 for {file_count} files), got {audit_flushes}"
+    );
+    assert!(
+        usage_probes <= 3,
+        "expected batched mounted_usage probes (<=3 for {file_count} files), got {usage_probes}"
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn remove_batch_with_probe_scans_once_and_restores_held_files() {
+    use crate::scratch_file_transaction::{self, BatchItem, FileIdentity, Outcome};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    let base = temp_base("probe-once");
+    let root = base.join("scratch");
+    fs::create_dir_all(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    let root = fs::canonicalize(&root).unwrap();
+    let root_meta = fs::metadata(&root).unwrap();
+    let root_id = (root_meta.dev(), root_meta.ino());
+
+    let mut names = Vec::new();
+    let mut ids = Vec::new();
+    let mut stages = Vec::new();
+    for i in 0..4 {
+        let name = format!("f-{i}.tmp");
+        let p = root.join(&name);
+        fs::write(&p, format!("data-{i}")).unwrap();
+        ids.push(FileIdentity::read(&fs::metadata(&p).unwrap()));
+        names.push(name);
+        stages.push(format!(
+            ".diskm-remove-{}-root-batch-{i}",
+            std::process::id()
+        ));
+    }
+    let items: Vec<BatchItem<'_>> = (0..4)
+        .map(|i| BatchItem {
+            relative: Path::new(&names[i]),
+            expected: ids[i],
+            stage_name: OsStr::new(&stages[i]),
+        })
+        .collect();
+
+    let probe_calls = AtomicUsize::new(0);
+    let mut seen_len = 0usize;
+    let mut bound_count = 0usize;
+    let outcomes = scratch_file_transaction::remove_batch_with_probe(
+        &root,
+        root_id,
+        &items,
+        Some(Instant::now() + Duration::from_secs(30)),
+        |bindings| {
+            bound_count = bindings.len();
+            Ok(())
+        },
+        |paths, _deadline| {
+            probe_calls.fetch_add(1, Ordering::SeqCst);
+            seen_len = paths.len();
+            let mut pids = vec![Vec::new(); paths.len()];
+            // Report index 1 as held by an external PID.
+            pids[1].push(99999);
+            Ok(pids)
+        },
+    )
+    .unwrap();
+
+    assert_eq!(bound_count, 4);
+    assert_eq!(
+        probe_calls.load(Ordering::SeqCst),
+        1,
+        "expected exactly one batched probe call"
+    );
+    assert_eq!(
+        seen_len, 4,
+        "expected all 4 staged paths in the single probe call"
+    );
+    assert!(matches!(
+        outcomes[0],
+        Outcome::Removed {
+            parent_synced: true,
+            ..
+        }
+    ));
+    assert!(
+        matches!(outcomes[1], Outcome::DeferredOpen { ref open_pids } if open_pids == &[99999])
+    );
+    assert!(matches!(
+        outcomes[2],
+        Outcome::Removed {
+            parent_synced: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        outcomes[3],
+        Outcome::Removed {
+            parent_synced: true,
+            ..
+        }
+    ));
+    assert!(!root.join("f-0.tmp").exists());
+    assert!(root.join("f-1.tmp").exists(), "held file must be restored");
+    assert!(!root.join("f-2.tmp").exists());
+    assert!(!root.join("f-3.tmp").exists());
+
+    // Now verify that a probe error restores EVERY staged file in the batch.
+    let mut err_names = Vec::new();
+    let mut err_ids = Vec::new();
+    let mut err_stages = Vec::new();
+    for i in 0..2 {
+        let name = format!("e-{i}.tmp");
+        let p = root.join(&name);
+        fs::write(&p, format!("err-{i}")).unwrap();
+        err_ids.push(FileIdentity::read(&fs::metadata(&p).unwrap()));
+        err_names.push(name);
+        err_stages.push(format!(".diskm-remove-{}-root-err-{i}", std::process::id()));
+    }
+    let err_items: Vec<BatchItem<'_>> = (0..2)
+        .map(|i| BatchItem {
+            relative: Path::new(&err_names[i]),
+            expected: err_ids[i],
+            stage_name: OsStr::new(&err_stages[i]),
+        })
+        .collect();
+    let err_outcomes = scratch_file_transaction::remove_batch_with_probe(
+        &root,
+        root_id,
+        &err_items,
+        Some(Instant::now() + Duration::from_secs(30)),
+        |_| Ok(()),
+        |_paths, _deadline| Err(io::Error::new(io::ErrorKind::TimedOut, "probe timeout")),
+    )
+    .unwrap();
+    for (i, outcome) in err_outcomes.iter().enumerate() {
+        assert!(
+            matches!(outcome, Outcome::DeferredCheck { .. }),
+            "{outcome:?}"
+        );
+        assert!(
+            root.join(&err_names[i]).exists(),
+            "file {i} must be restored on probe error"
+        );
+    }
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn recover_sweeps_restores_interrupted_native_batch_and_replays_audits() {
+    let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let base = temp_base("recover-batch");
+    let user_tmp = base.join("user-tmp");
+    let state = base.join("state");
+    let attempt = state.join("sweeps/crash-batch");
+    fs::create_dir_all(&user_tmp).unwrap();
+    fs::create_dir_all(&attempt).unwrap();
+    fs::set_permissions(&user_tmp, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let user_tmp = fs::canonicalize(&user_tmp).unwrap();
+    let _e1 = EnvGuard::set("DISK_MAGICIAN_STATE_DIR", &state);
+    let _e2 = EnvGuard::set("DISK_MAGICIAN_DARWIN_USER_TEMP_DIR_OVERRIDE", &user_tmp);
+
+    let mut child = Command::new("true").spawn().unwrap();
+    let dead_pid = child.id();
+    child.wait().unwrap();
+
+    let mut manifest_entries = Vec::new();
+    let mut staged_entries = Vec::new();
+    let mut pending_paths = Vec::new();
+    for i in 0..2 {
+        let name = format!("diskm-temp-crash-{i}");
+        let orig = user_tmp.join(&name);
+        fs::write(&orig, format!("keep-{i}")).unwrap();
+        let meta = fs::metadata(&orig).unwrap();
+        let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+        let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+        manifest_entries.push(json!({
+            "path": name,
+            "kind": "regular_file",
+            "dev": meta.dev(),
+            "ino": meta.ino(),
+            "size": meta.size(),
+            "mtime_ns": mtime_ns as i64,
+            "ctime_ns": ctime_ns as i64
+        }));
+        let stage = format!(".diskm-remove-{dead_pid}-root-crash-{i}");
+        let stage_dir = user_tmp.join(&stage);
+        fs::create_dir(&stage_dir).unwrap();
+        fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let sm = fs::metadata(&stage_dir).unwrap();
+        fs::rename(&orig, stage_dir.join("item")).unwrap();
+        staged_entries.push(json!({
+            "path": name,
+            "stage": stage,
+            "stage_identity": [sm.dev(), sm.ino()]
+        }));
+        pending_paths.push(name);
+    }
+
+    let root_meta = fs::metadata(&user_tmp).unwrap();
+    let manifest = json!({
+        "version": 1,
+        "root": {"path": user_tmp, "dev": root_meta.dev(), "ino": root_meta.ino()},
+        "before_epoch_seconds": 1,
+        "entries": manifest_entries
+    });
+    let mbytes = serde_json::to_vec(&manifest).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&mbytes));
+    fs::write(attempt.join("manifest.json"), &mbytes).unwrap();
+
+    let log = base.join("deletions.log");
+    let audit_row = format!(
+        "1\tdiskm\tremove\t1\t{}/gone\t.diskm-remove-{dead_pid}-root-gone\n",
+        user_tmp.display()
+    );
+    let resume = json!({
+        "version": 1,
+        "manifest_sha256": digest,
+        "target_used_bytes": 1,
+        "root": {"path": user_tmp, "dev": root_meta.dev(), "ino": root_meta.ino()},
+        "filesystem_id": format!("system-tmp:{}:{}", root_meta.dev(), root_meta.ino()),
+        "pending_paths": pending_paths,
+        "receipts": [],
+        "status": format!("applying:{}", pending_paths[0]),
+        "native_batch": staged_entries,
+        "pending_audits": [[log, audit_row]],
+        "used_before_bytes": 100,
+        "used_after_bytes": 100
+    });
+    fs::write(
+        attempt.join("resume.json"),
+        serde_json::to_vec(&resume).unwrap(),
+    )
+    .unwrap();
+
+    let recovered = recover_sweeps(&state, &user_tmp).unwrap();
+    assert_eq!(recovered.len(), 1, "{recovered:?}");
+    let restored = recovered[0]["restored_batch"].as_array().unwrap();
+    assert_eq!(restored.len(), 2, "{recovered:?}");
+    assert!(user_tmp.join("diskm-temp-crash-0").exists());
+    assert!(user_tmp.join("diskm-temp-crash-1").exists());
+    assert_eq!(fs::read_to_string(&log).unwrap(), audit_row);
+    // Second recovery call is a clean no-op and does not duplicate audit rows.
+    assert!(recover_sweeps(&state, &user_tmp).unwrap().is_empty());
+    assert_eq!(fs::read_to_string(&log).unwrap(), audit_row);
+    let _ = fs::remove_dir_all(&base);
+}
