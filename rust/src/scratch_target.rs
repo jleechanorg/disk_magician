@@ -233,10 +233,79 @@ fn stage_present(root: &Path, rel: &Path, stage: &str) -> io::Result<bool> {
     }
 }
 
+fn verified_same_fs_dev(root: &Root, filesystem_id: &str) -> io::Result<Option<u64>> {
+    if scratch_lease::is_temp_root(&root.path) {
+        return Ok(None);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::volume_linux::verified_mount_dev(&root.path, root.ino, filesystem_id)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::volume_macos::verified_mount_dev(&root.path, root.ino, filesystem_id)
+    }
+}
+
+fn orphaned_root_stage(
+    root: &Path,
+    current_dev: u64,
+    rel: &Path,
+    stage: &str,
+    identity: Option<(u64, u64)>,
+) -> io::Result<Option<PathBuf>> {
+    let Some((_, expected_ino)) = identity else {
+        return Ok(None);
+    };
+    if !scratch_file_transaction::root_stage(OsStr::new(stage))
+        || rel.as_os_str().is_empty()
+        || !rel.components().all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Ok(None);
+    }
+    let Some(parent) = rel.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(None);
+    };
+    match fs::symlink_metadata(root.join(parent)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        _ => return Ok(None),
+    }
+    let stage_path = root.join(stage);
+    let meta = fs::symlink_metadata(&stage_path)?;
+    if meta.file_type().is_symlink()
+        || !meta.is_dir()
+        || (meta.dev(), meta.ino()) != (current_dev, expected_ino)
+    {
+        return Ok(None);
+    }
+    for entry in fs::read_dir(&stage_path)? {
+        let entry = entry?;
+        let em = fs::symlink_metadata(entry.path())?;
+        if entry.file_name() != OsStr::new("item") || em.file_type().is_symlink() || !em.is_file() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(stage_path))
+}
+
 fn retired_if_stale(resume: &Path, s: &mut ResumeState) -> io::Result<Option<String>> {
     let Err(err) = mounted_usage(&s.root, Some(&s.filesystem_id)) else {
         return Ok(None);
     };
+    let same_dev = if err.to_string() == "Scratch root or filesystem identity changed" {
+        verified_same_fs_dev(&s.root, &s.filesystem_id)?
+    } else {
+        None
+    };
+    retire_if_stale_with_dev(resume, s, err, same_dev)
+}
+
+fn retire_if_stale_with_dev(
+    resume: &Path,
+    s: &mut ResumeState,
+    err: io::Error,
+    same_dev: Option<u64>,
+) -> io::Result<Option<String>> {
     let msg = err.to_string();
     let changed = matches!(
         msg.as_str(),
@@ -245,9 +314,23 @@ fn retired_if_stale(resume: &Path, s: &mut ResumeState) -> io::Result<Option<Str
     if !changed || s.in_flight_quarantine_id.is_some() {
         return Err(err);
     }
+    let mut to_remove = Vec::new();
     for b in &s.native_batch {
         if stage_present(&s.root.path, Path::new(&b.path), &b.stage)? {
-            return Err(err);
+            let Some(dev) = same_dev else {
+                return Err(err);
+            };
+            let Some(p) = orphaned_root_stage(
+                &s.root.path,
+                dev,
+                Path::new(&b.path),
+                &b.stage,
+                b.stage_identity,
+            )?
+            else {
+                return Err(err);
+            };
+            to_remove.push((p, b.stage.clone()));
         }
     }
     if let Some(st) = s.native_stage.as_deref() {
@@ -256,10 +339,46 @@ fn retired_if_stale(resume: &Path, s: &mut ResumeState) -> io::Result<Option<Str
             .strip_prefix("applying:")
             .ok_or_else(|| io::Error::other(msg.clone()))?;
         if stage_present(&s.root.path, Path::new(rel), st)? {
-            return Err(err);
+            let Some(dev) = same_dev else {
+                return Err(err);
+            };
+            let Some(p) = orphaned_root_stage(
+                &s.root.path,
+                dev,
+                Path::new(rel),
+                st,
+                s.native_stage_identity,
+            )?
+            else {
+                return Err(err);
+            };
+            to_remove.push((p, st.to_owned()));
         }
     }
     flush_state_audits(s, true)?;
+    for (stage_path, stage_name) in to_remove {
+        match fs::remove_file(stage_path.join("item")) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        fs::remove_dir(&stage_path)?;
+        if let (Ok(log), Ok(ts)) = (
+            deletion_log_path(),
+            crate::job_receipt::timestamp(std::time::SystemTime::now()),
+        ) {
+            let clean = stage_path
+                .to_string_lossy()
+                .replace(['\t', '\r', '\n'], " ");
+            let _ = flush_audit(
+                &mut Some((
+                    log,
+                    format!("{ts}\tdiskm\torphaned_root_stage_retire\t0\t{clean}\t{stage_name}\n"),
+                )),
+                false,
+            );
+        }
+    }
     s.native_batch.clear();
     s.native_stage = None;
     s.native_stage_identity = None;

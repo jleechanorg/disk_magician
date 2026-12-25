@@ -701,3 +701,96 @@ fn recover_sweeps_fails_closed_when_payload_or_quarantine_remains_on_identity_ch
     }
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn retire_cleans_orphaned_root_stage_after_same_uuid_dev_change_and_fails_closed_otherwise() {
+    let base = temp_base("orphaned-root-stage-remount");
+    let root = base.join("scratch");
+    let state = base.join("state");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let root_meta = fs::metadata(&root).unwrap();
+    let current_dev = root_meta.dev();
+    let stale_dev = current_dev.wrapping_add(7);
+    let pid = dead_pid();
+
+    let stage_name = format!(".diskm-remove-{pid}-root-1797807021491996939");
+    let stage_dir = root.join(&stage_name);
+    fs::create_dir(&stage_dir).unwrap();
+    fs::write(stage_dir.join("item"), b"old staged bytes").unwrap();
+    let stage_ino = fs::symlink_metadata(&stage_dir).unwrap().ino();
+
+    let make_state = |rel: &str, id: Option<(u64, u64)>| ResumeState {
+        version: 1,
+        manifest_sha256: "deadbeef".into(),
+        target_used_bytes: 1,
+        root: Root {
+            path: root.clone(),
+            dev: stale_dev,
+            ino: root_meta.ino(),
+        },
+        filesystem_id: "133d7f25-2b59-463c-897e-97d8c07a0d6d".into(),
+        pending_paths: VecDeque::from([rel.to_owned()]),
+        receipts: Vec::new(),
+        status: format!("applying:{rel}"),
+        in_flight_quarantine_id: None,
+        native_stage: Some(stage_name.clone()),
+        native_stage_identity: id,
+        native_batch: Vec::new(),
+        pending_audit: None,
+        pending_audits: Vec::new(),
+        used_before_bytes: Some(100),
+        used_after_bytes: Some(100),
+    };
+    let err = || io::Error::other("Scratch root or filesystem identity changed");
+    let resume = state.join("resume.json");
+
+    // 1. Different UUID (same_dev == None) fails closed and keeps stage dir.
+    let mut s_diff_uuid = make_state("runs/20261220/gone/map.rs", Some((stale_dev, stage_ino)));
+    assert!(retire_if_stale_with_dev(&resume, &mut s_diff_uuid, err(), None).is_err());
+    assert!(stage_dir.join("item").exists());
+
+    // 2. Mismatched stage inode fails closed and keeps stage dir.
+    let mut s_bad_ino = make_state(
+        "runs/20261220/gone/map.rs",
+        Some((stale_dev, stage_ino.wrapping_add(1))),
+    );
+    assert!(retire_if_stale_with_dev(&resume, &mut s_bad_ino, err(), Some(current_dev)).is_err());
+    assert!(stage_dir.join("item").exists());
+
+    // 3. Original parent directory still exists -> fails closed and keeps stage dir.
+    fs::create_dir_all(root.join("runs/20261220/still-here")).unwrap();
+    let mut s_parent_present = make_state(
+        "runs/20261220/still-here/map.rs",
+        Some((stale_dev, stage_ino)),
+    );
+    assert!(
+        retire_if_stale_with_dev(&resume, &mut s_parent_present, err(), Some(current_dev)).is_err()
+    );
+    assert!(stage_dir.join("item").exists());
+
+    // 4. Unexpected extra file inside stage dir -> fails closed.
+    fs::write(stage_dir.join("unexpected"), b"extra").unwrap();
+    let mut s_extra = make_state("runs/20261220/gone/map.rs", Some((stale_dev, stage_ino)));
+    assert!(retire_if_stale_with_dev(&resume, &mut s_extra, err(), Some(current_dev)).is_err());
+    assert!(stage_dir.join("item").exists());
+    fs::remove_file(stage_dir.join("unexpected")).unwrap();
+
+    // 5. Same verified UUID (Some(current_dev)), matching stage inode, missing parent, only regular `item`
+    //    -> removes orphaned stage dir and retires stale metadata.
+    let mut s_ok = make_state("runs/20261220/gone/map.rs", Some((stale_dev, stage_ino)));
+    let retired = retire_if_stale_with_dev(&resume, &mut s_ok, err(), Some(current_dev)).unwrap();
+    assert_eq!(
+        retired.as_deref(),
+        Some("Scratch root or filesystem identity changed")
+    );
+    assert!(!stage_dir.exists());
+    assert!(s_ok.native_stage.is_none());
+    assert!(s_ok.native_stage_identity.is_none());
+    assert_eq!(
+        s_ok.status,
+        "retired:Scratch root or filesystem identity changed"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
