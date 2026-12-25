@@ -14,7 +14,8 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
     let cmd = args
@@ -214,13 +215,18 @@ fn discover(roots: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
 }
 
 fn git_out(d: &Path, a: &[&str], deadline: Instant) -> Option<String> {
+    git_env(d, a, &[], deadline)
+}
+
+fn git_env(d: &Path, a: &[&str], env: &[(&str, &OsStr)], deadline: Instant) -> Option<String> {
     let timeout = time_windows::GIT_REMOTE_PROBE_TIMEOUT
         .min(deadline.saturating_duration_since(Instant::now()));
     if timeout.is_zero() {
         return None;
     }
     let mut cmd = Command::new("git");
-    let (st, out, _) = run_capture(cmd.arg("-C").arg(d).args(a), None, timeout).ok()?;
+    cmd.arg("-C").arg(d).args(a).envs(env.iter().copied());
+    let (st, out, _) = run_capture(&mut cmd, None, timeout).ok()?;
     st.success()
         .then(|| String::from_utf8_lossy(&out).into_owned())
 }
@@ -384,9 +390,7 @@ fn archive_one(
     if !found || lock {
         return Err("locked");
     }
-    if !git(wt, &["status", "--porcelain"]).is_some_and(|o| o.trim().is_empty()) {
-        return Err("dirty");
-    }
+    let dirty = dirty_status(wt, deadline)?;
     scan_tree(wt, cut, deadline)?;
     if !matches!(live_cwd_in(&canon), Ok(false)) {
         return Err("open_files");
@@ -416,30 +420,45 @@ fn archive_one(
         .and_then(OsStr::to_str)
         .ok_or("invalid_name")?;
     let tgt = sfx.map_or_else(|| name.to_owned(), |x| format!("{name}-{x}"));
-    let rref = format!("refs/heads/archive/{tgt}");
+    let mut rref = format!("refs/heads/archive/{tgt}");
     let tref = format!("refs/remotes/origin/archive/{tgt}");
-    let ls = git(wt, &["ls-remote", "--heads", "origin", &rref]).ok_or("remote_error")?;
-    let mut push = true;
-    if !ls.trim().is_empty() {
+    let remote_err = if dirty { "push_failed" } else { "remote_error" };
+    let ls = git(wt, &["ls-remote", "--heads", "origin", &rref]).ok_or(remote_err)?;
+    let remote_exists = !ls.trim().is_empty();
+    if remote_exists {
         git(
             wt,
             &["fetch", "--no-tags", "origin", &format!("{rref}:{tref}")],
         )
-        .ok_or("remote_error")?;
-        if git(wt, &["merge-base", "--is-ancestor", "HEAD", &tref]).is_some() {
-            push = false;
-        } else if git(wt, &["merge-base", "--is-ancestor", &tref, "HEAD"]).is_none() {
-            return Err("ref_collision");
-        }
+        .ok_or(remote_err)?;
     }
+    let mut push = true;
+    let target_obj = if dirty {
+        let sha = wip_snapshot(wt, deadline)?;
+        if remote_exists && git(wt, &["merge-base", "--is-ancestor", &tref, &sha]).is_none() {
+            rref = format!("refs/heads/archive/{tgt}-wip-{}", &sha[..sha.len().min(7)]);
+        }
+        sha
+    } else if remote_exists && git(wt, &["merge-base", "--is-ancestor", "HEAD", &tref]).is_some() {
+        push = false;
+        "HEAD".to_owned()
+    } else if remote_exists && git(wt, &["merge-base", "--is-ancestor", &tref, "HEAD"]).is_none() {
+        return Err("ref_collision");
+    } else {
+        "HEAD".to_owned()
+    };
     if push {
-        git(wt, &["push", "origin", &format!("HEAD:{rref}")]).ok_or("push_failed")?;
+        git(wt, &["push", "origin", &format!("{target_obj}:{rref}")]).ok_or("push_failed")?;
     }
     if mode == 1 {
         return Ok(json!({"path": wt, "status": "pushed", "reason": null, "ref": rref}));
     }
     let m = main.ok_or("remove_failed")?;
-    git(&m, &["worktree", "remove", "--", &s]).ok_or("remove_failed")?;
+    let mut rm = vec!["worktree", "remove", "--", &s];
+    if dirty {
+        rm.insert(2, "--force");
+    }
+    git(&m, &rm).ok_or("remove_failed")?;
     if let (Ok(log), Ok(ts)) = (
         deletion_log_path(),
         job_receipt::timestamp(SystemTime::now()),
@@ -456,6 +475,93 @@ fn archive_one(
     Ok(json!({"path": wt, "status": "archived", "reason": null, "ref": rref}))
 }
 
+fn is_secret_name(rel: &str) -> bool {
+    let l = Path::new(rel)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or(rel)
+        .to_ascii_lowercase();
+    l == ".env"
+        || l.starts_with(".env.")
+        || [".pem", ".key", ".p12", ".pfx"]
+            .iter()
+            .any(|e| l.ends_with(e))
+        || ["credentials.json", "id_rsa", "id_ed25519"].contains(&l.as_str())
+}
+
+fn dirty_status(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
+    if git_out(wt, &["ls-files", "--stage"], deadline)
+        .ok_or("dirty")?
+        .lines()
+        .any(|l| l.starts_with("160000 "))
+    {
+        return Err("nested_repo");
+    }
+    let out = git_out(wt, &["status", "--porcelain", "-uall", "-z"], deadline).ok_or("dirty")?;
+    let (mut parts, mut dirty) = (out.split('\0').filter(|e| !e.is_empty()), false);
+    while let Some(entry) = parts.next() {
+        dirty = true;
+        let path = entry.get(3..).filter(|_| entry.len() >= 4).ok_or("dirty")?;
+        if path.ends_with('/') {
+            return Err("nested_repo");
+        }
+        let rename = matches!(entry.as_bytes().first(), Some(b'R' | b'C'));
+        if is_secret_name(path) || (rename && parts.next().is_some_and(is_secret_name)) {
+            return Err("dirty_secret");
+        }
+    }
+    Ok(dirty)
+}
+
+fn wip_snapshot(wt: &Path, deadline: Instant) -> Result<String, &'static str> {
+    use std::os::unix::fs::DirBuilderExt;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "diskm-wip-{}-{nanos}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|_| "snapshot_failed")?;
+    let idx = dir.join("index");
+    let env = [
+        ("GIT_INDEX_FILE", idx.as_os_str()),
+        ("GIT_AUTHOR_NAME", OsStr::new("diskm-archive")),
+        ("GIT_AUTHOR_EMAIL", OsStr::new("diskm-archive@localhost")),
+        ("GIT_COMMITTER_NAME", OsStr::new("diskm-archive")),
+        ("GIT_COMMITTER_EMAIL", OsStr::new("diskm-archive@localhost")),
+    ];
+    let run = |a: &[&str]| git_env(wt, a, &env, deadline).ok_or("snapshot_failed");
+    let res = run(&["read-tree", "HEAD"])
+        .and_then(|_| run(&["add", "-A", "--", "."]))
+        .and_then(|_| run(&["write-tree"]))
+        .and_then(|t| {
+            run(&[
+                "-c",
+                "commit.gpgsign=false",
+                "commit-tree",
+                t.trim(),
+                "-p",
+                "HEAD",
+                "-m",
+                "diskm-archive WIP snapshot",
+            ])
+        })
+        .and_then(|s| {
+            (!s.trim().is_empty())
+                .then(|| s.trim().to_owned())
+                .ok_or("snapshot_failed")
+        });
+    let _ = fs::remove_dir_all(&dir);
+    res
+}
+
 fn scan_tree(wt: &Path, cut: SystemTime, deadline: Instant) -> Result<(), &'static str> {
     let (mut st, mut seen, mut rec) = (vec![wt.to_path_buf()], false, false);
     while let Some(d) = st.pop() {
@@ -468,11 +574,14 @@ fn scan_tree(wt: &Path, cut: SystemTime, deadline: Instant) -> Result<(), &'stat
             }
             let e = e.map_err(|_| "too_recent")?;
             let nm = e.file_name();
-            if d == wt && nm == ".git" {
-                continue;
+            let n = nm.to_string_lossy();
+            if n.eq_ignore_ascii_case(".git") {
+                if d == wt {
+                    continue;
+                }
+                return Err("nested_repo");
             }
             let p = e.path();
-            let n = nm.to_string_lossy();
             let safe_tpl = [
                 ".env.test",
                 ".env.schema",
