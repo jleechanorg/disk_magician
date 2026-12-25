@@ -267,7 +267,7 @@ fn retire_if_stale_with_dev(
     if !changed || s.in_flight_quarantine_id.is_some() {
         return Err(err);
     }
-    let mut staged: Vec<(&str, &str, Option<(u64, u64)>)> = s
+    let mut staged: Vec<_> = s
         .native_batch
         .iter()
         .map(|b| (b.path.as_str(), b.stage.as_str(), b.stage_identity))
