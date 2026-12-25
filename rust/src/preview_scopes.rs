@@ -137,7 +137,9 @@ pub(crate) fn home_scratch_root() -> Option<PathBuf> {
         return existing_canonical(&PathBuf::from(root));
     }
     let path = PathBuf::from(std::env::var_os("HOME")?).join("scratch");
-    let real_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+    // A volume mounted here is not the Data-volume directory this root means.
+    let home_dev = fs::metadata(path.parent()?).ok()?.dev();
+    let real_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && m.dev() == home_dev);
     (cfg!(target_os = "macos") && real_dir).then(|| existing_canonical(&path))?
 }
 

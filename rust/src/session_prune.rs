@@ -152,7 +152,10 @@ fn gemini_artifact(rel: &Path) -> bool {
 }
 
 fn held(path: &Path, holds: Option<&crate::evidence_holds::Holds>) -> bool {
-    holds.is_some_and(|map| path.ancestors().any(|p| map.contains_key(p)))
+    holds.is_some_and(|map| {
+        map.keys()
+            .any(|held| crate::scratch_expired::held_under(path, held))
+    })
 }
 
 fn parse_pos<T: std::str::FromStr + PartialOrd>(
