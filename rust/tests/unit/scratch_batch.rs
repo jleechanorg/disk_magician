@@ -704,7 +704,10 @@ fn recover_sweeps_fails_closed_when_payload_or_quarantine_remains_on_identity_ch
 
 #[test]
 fn retire_cleans_orphaned_root_stage_after_same_uuid_dev_change_and_fails_closed_otherwise() {
+    let _env_lock = TEST_ENV_LOCK.lock().unwrap();
     let base = temp_base("orphaned-root-stage-remount");
+    let log_path = base.join("deletions.log");
+    let _log_guard = EnvGuard::set("DISK_MAGICIAN_DELETION_LOG", &log_path);
     let root = base.join("scratch");
     let state = base.join("state");
     fs::create_dir_all(&root).unwrap();
@@ -717,6 +720,7 @@ fn retire_cleans_orphaned_root_stage_after_same_uuid_dev_change_and_fails_closed
     let stage_name = format!(".diskm-remove-{pid}-root-1797807021491996939");
     let stage_dir = root.join(&stage_name);
     fs::create_dir(&stage_dir).unwrap();
+    fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(stage_dir.join("item"), b"old staged bytes").unwrap();
     let stage_ino = fs::symlink_metadata(&stage_dir).unwrap().ino();
 

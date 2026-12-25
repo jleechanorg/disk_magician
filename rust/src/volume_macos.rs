@@ -377,15 +377,10 @@ pub(crate) fn mounted_capacity(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn verified_mount_dev(
-    path: &Path,
-    ino: u64,
-    expected_uuid: &str,
-) -> io::Result<Option<u64>> {
-    let Some(mount) = verified_mount(Some(path), Purpose::Usage)? else {
-        return Ok(None);
-    };
-    Ok((mount.identity.1 == ino && mount.uuid == expected_uuid).then_some(mount.identity.0))
+pub(crate) fn verified_mount_dev(path: &Path, ino: u64, uuid: &str) -> io::Result<Option<u64>> {
+    Ok(verified_mount(Some(path), Purpose::Usage)?
+        .filter(|m| m.identity.1 == ino && m.uuid == uuid)
+        .map(|m| m.identity.0))
 }
 
 #[cfg(target_os = "macos")]
