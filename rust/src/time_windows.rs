@@ -81,7 +81,7 @@ pub const WORKTREE_HYGIENE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60)
 pub const SESSION_STORE_FLOOR_DAYS: u32 = 30;
 /// Default retention for enumerated Gemini-generated text and media artifacts.
 pub const GEMINI_ARTIFACT_FLOOR_DAYS: u32 = 7;
-pub const SESSION_PRUNE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+pub const SESSION_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Receipts older than this are reported stale by cleanup-health.
 pub const CLEANUP_HEALTH_RECEIPT_STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);

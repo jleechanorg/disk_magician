@@ -822,3 +822,33 @@ fn recovers_interrupted_stage_logs_empty_dirs_and_skips_hardlinks_in_preview() {
 
     let _ = fs::remove_dir_all(&home);
 }
+
+#[test]
+fn holds_keep_claude_and_codex_sessions() {
+    let home = make_temp_home("held");
+    let log = home.join("deletions.log");
+    let state = home.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let claude = home.join(".claude/projects/p/old.jsonl");
+    let codex = home.join(".codex/sessions/old.jsonl");
+    write_aged(&claude, b"x", 31);
+    write_aged(&codex, b"x", 31);
+    let holds = serde_json::json!({
+        (home.join(".claude/projects/p").to_str().unwrap()): "manual:dir",
+        (codex.to_str().unwrap()): "manual:file",
+    });
+    fs::write(state.join("evidence-holds.json"), holds.to_string()).unwrap();
+    let out = diskm(
+        &home,
+        &log,
+        &[
+            "session-prune",
+            "--clean",
+            "--state-dir",
+            state.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(claude.exists() && codex.exists());
+    let _ = fs::remove_dir_all(&home);
+}

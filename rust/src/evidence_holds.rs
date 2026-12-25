@@ -380,6 +380,11 @@ pub fn default_roots() -> Vec<Root> {
         add(&scratch);
     }
     add(Path::new("/tmp"));
+    if let Some(home) = crate::preview_scopes::home_scratch_root() {
+        add(&home);
+        // PR text usually writes this root with a tilde.
+        roots.push(("~/scratch".into(), home.to_string_lossy().into_owned()));
+    }
     roots.sort();
     roots.dedup();
     roots

@@ -152,7 +152,10 @@ fn gemini_artifact(rel: &Path) -> bool {
 }
 
 fn held(path: &Path, holds: Option<&crate::evidence_holds::Holds>) -> bool {
-    holds.is_some_and(|map| path.ancestors().any(|p| map.contains_key(p)))
+    holds.is_some_and(|map| {
+        map.keys()
+            .any(|held| crate::scratch_expired::held_under(path, held))
+    })
 }
 
 fn parse_pos<T: std::str::FromStr + PartialOrd>(
@@ -943,7 +946,7 @@ fn remove_closed(
         };
         // A hold can arrive during discovery or the open-file probe. Serialize
         // the last check with hold writers until this batch is committed.
-        let _lock = if store_rel == ".gemini/antigravity-cli/brain" {
+        let _lock = {
             let state = ctx
                 .intent_dir
                 .parent()
@@ -976,9 +979,7 @@ fn remove_closed(
                 return Ok(pruned_parents);
             }
             ctx.holds = holds;
-            Some(lock)
-        } else {
-            None
+            lock
         };
         let mut chunk_intents = Vec::new();
         let mut chunk_bytes = 0u64;
@@ -1006,7 +1007,7 @@ fn remove_closed(
                 !m.file_type().is_symlink() && m.dev() == ctx.home_dev && m.ino() == s.ino
             });
             let still_eligible = path_bound
-                && !(gemini_artifact(&s.orig_rel) && held(&s.orig_path, ctx.holds.as_ref()))
+                && !held(&s.orig_path, ctx.holds.as_ref())
                 && matches!(
                     stat_matches(pfd, &s.stage, s.ino, s.artifact, ctx),
                     Ok(true)
@@ -1156,7 +1157,7 @@ fn walk(
             };
             let gemini_generated = root.ends_with(Path::new(".gemini/antigravity-cli/brain"))
                 && gemini_artifact(&child_rel);
-            if gemini_generated && held(&root.join(&child_rel), ctx.holds.as_ref()) {
+            if held(&root.join(&child_rel), ctx.holds.as_ref()) {
                 c.protected_skipped += 1;
                 continue;
             }
