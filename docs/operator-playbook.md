@@ -884,6 +884,21 @@ children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
   evidence holds. Linux requires an exited owner. An explicit stricter `--min-hours` wins. Allocate backups
   as evidence. Runs with Git metadata, protected files, or `backup` or `archive` in their bundle ID retain
   ordinary protection, as do evidence and abandoned runs.
+- **Evidence run holds.** `diskm run --kind evidence` takes a `diskm-run:<id>`
+  hold at launch. It releases the hold itself only when the child succeeds and
+  the evidence was published or is under 10 MB; `producer_failed`,
+  `handoff_required`, `handoff_failed` and killed runs leave it behind. The
+  sweep reports such a run as `kept:protected-subtree:pr-evidence`, the label
+  for every hold, whether or not a PR is involved. The hourly `diskm
+  evidence-holds refresh` ends these holds: it streams the run to
+  `<evidence_archive_uri>/runs/<date>/<repo>/<run>.tar.gz`, checks size and MD5,
+  rechecks that the run did not change (`.git` contents are not compared), then releases the hold for the next
+  expired sweep. Read `run_holds` in its output or the `evidence-run-holds`
+  receipt; exit 75 means expired runs are still held, with a reason for each.
+  Set `evidence_archive_uri` in the machine config to a `gs://` prefix in a
+  bucket with public access prevention enforced, because raw runs hold logs and
+  source. The `--publish-sanitized` destination is for sanitized single files
+  only. Restore with `gcloud storage cat URI | tar -xzf - -C DIR`.
 - **Protected descendants.** A protected descendant blocks removal of every
   ancestor up to the Scratch root and is an opaque, indivisible subtree: any
   path equal to, inside or containing an `evidence-holds.json` entry (active

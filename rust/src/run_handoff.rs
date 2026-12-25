@@ -1,10 +1,10 @@
 //! Explicit, single-file publication of sanitized run evidence.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Component, Path};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const BUCKET: &str = "wa-test-evidence";
 const PREFIX: &str = "agent-evidence-7d";
@@ -57,8 +57,11 @@ fn md5_base64(path: &Path) -> io::Result<String> {
     if !output.status.success() || output.stdout.len() != 16 {
         return Err(io::Error::other("could not calculate local MD5"));
     }
+    Ok(base64_md5(&output.stdout))
+}
+
+fn base64_md5(b: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let b = &output.stdout;
     let mut encoded = String::with_capacity(24);
     for chunk in b.chunks(3) {
         let n = ((chunk[0] as u32) << 16)
@@ -77,7 +80,99 @@ fn md5_base64(path: &Path) -> io::Result<String> {
             '='
         });
     }
-    Ok(encoded)
+    encoded
+}
+
+/// Stream one run directory as a tar.gz to `<uri>/<relative>.tar.gz` and verify
+/// the stored object. Raw runs hold logs and source, so the bucket must enforce
+/// public access prevention.
+pub fn archive(path: &Path, relative: &Path, uri: &str) -> io::Result<Value> {
+    let bucket = uri
+        .strip_prefix("gs://")
+        .and_then(|rest| rest.split('/').next())
+        .filter(|bucket| !bucket.is_empty())
+        .ok_or_else(|| invalid("evidence_archive_uri must be a gs:// URI"))?;
+    let described = command_json(&[
+        "storage",
+        "buckets",
+        "describe",
+        &format!("gs://{bucket}"),
+        "--format=json(public_access_prevention)",
+    ])?;
+    if described["public_access_prevention"] != "enforced" {
+        return Err(io::Error::other(
+            "archive bucket does not enforce public access prevention",
+        ));
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(invalid("archive source must be a run directory"));
+    };
+    let object = format!(
+        "{}/{}.tar.gz",
+        uri.trim_end_matches('/'),
+        relative.display()
+    );
+    let mut tar = Command::new("tar")
+        .env("COPYFILE_DISABLE", "1")
+        .arg("-czf")
+        .arg("-")
+        .arg("-C")
+        .arg(parent)
+        .arg(Path::new(".").join(name))
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut digest = Command::new("openssl")
+        .args(["dgst", "-md5", "-binary"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut upload = Command::new("gcloud")
+        .args(["storage", "cp", "-", &object])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    let copied: io::Result<u64> = (|| {
+        let mut source = tar.stdout.take().ok_or_else(|| invalid("no tar output"))?;
+        let mut hash = digest.stdin.take().ok_or_else(|| invalid("no digest"))?;
+        let mut remote = upload.stdin.take().ok_or_else(|| invalid("no upload"))?;
+        let (mut buffer, mut bytes) = (vec![0; 1 << 20], 0u64);
+        loop {
+            let n = source.read(&mut buffer)?;
+            if n == 0 {
+                return Ok(bytes);
+            }
+            hash.write_all(&buffer[..n])?;
+            remote.write_all(&buffer[..n])?;
+            bytes += n as u64;
+        }
+    })();
+    // Reap every child before reporting any failure.
+    let (tar, digest, upload) = (tar.wait(), digest.wait_with_output(), upload.wait());
+    let bytes = copied?;
+    let digest = digest?;
+    if !tar?.success() || !digest.status.success() || !upload?.success() {
+        return Err(io::Error::other("archive stream failed"));
+    }
+    let md5 = base64_md5(&digest.stdout);
+    let stored = command_json(&["storage", "objects", "describe", &object, "--format=json"])?;
+    if !object_matches(&stored, bytes, &md5) {
+        return Err(io::Error::other(
+            "archived object does not match the stream",
+        ));
+    }
+    Ok(json!({"uri": object, "generation": stored["generation"], "bytes": bytes, "md5": md5}))
+}
+
+fn object_matches(object: &Value, bytes: u64, md5: &str) -> bool {
+    let size = object["size"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .or_else(|| object["size"].as_u64());
+    size == Some(bytes)
+        && object["md5Hash"]
+            .as_str()
+            .or_else(|| object["md5_hash"].as_str())
+            == Some(md5)
 }
 
 /// Publish exactly one caller-selected sanitized file. The bucket lifecycle is
@@ -145,17 +240,7 @@ pub(crate) fn publish(root: &Path, repo: &str, id: &str, relative: &Path) -> io:
         .ok_or_else(|| io::Error::other("uploaded object has no generation"))?;
     let pinned = format!("{object}#{generation}");
     let verified = command_json(&["storage", "objects", "describe", &pinned, "--format=json"])?;
-    let remote_size = verified["size"]
-        .as_str()
-        .and_then(|s| s.parse().ok())
-        .or_else(|| verified["size"].as_u64())
-        .unwrap_or(u64::MAX);
-    if remote_size != bytes
-        || verified["md5Hash"]
-            .as_str()
-            .or_else(|| verified["md5_hash"].as_str())
-            != Some(&digest)
-    {
+    if !object_matches(&verified, bytes, &digest) {
         return Err(io::Error::other(
             "uploaded generation checksum or size mismatch; local evidence retained",
         ));
