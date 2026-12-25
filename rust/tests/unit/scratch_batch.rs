@@ -465,3 +465,239 @@ fn recover_sweeps_restores_interrupted_native_batch_and_replays_audits() {
     assert_eq!(fs::read_to_string(&log).unwrap(), audit_row);
     let _ = fs::remove_dir_all(&base);
 }
+
+fn dead_pid() -> u32 {
+    let mut child = Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    pid
+}
+
+fn setup_identity_change_env(
+    label: &str,
+) -> (PathBuf, PathBuf, PathBuf, u64, u64, EnvGuard, EnvGuard) {
+    let base = temp_base(label);
+    let user_tmp = base.join("user-tmp");
+    let state = base.join("state");
+    fs::create_dir_all(&user_tmp).unwrap();
+    fs::create_dir_all(state.join("sweeps")).unwrap();
+    fs::set_permissions(&user_tmp, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let user_tmp = fs::canonicalize(&user_tmp).unwrap();
+    let meta = fs::metadata(&user_tmp).unwrap();
+    let e1 = EnvGuard::set("DISK_MAGICIAN_STATE_DIR", &state);
+    let e2 = EnvGuard::set("DISK_MAGICIAN_DARWIN_USER_TEMP_DIR_OVERRIDE", &user_tmp);
+    (base, user_tmp, state, meta.dev(), meta.ino(), e1, e2)
+}
+
+fn write_attempt_manifest(attempt: &Path, root: &Path, dev: u64, ino: u64, name: &str) -> String {
+    fs::create_dir_all(attempt).unwrap();
+    let manifest = json!({
+        "version": 1,
+        "root": {"path": root, "dev": dev, "ino": ino},
+        "before_epoch_seconds": 1,
+        "entries": [{
+            "path": name,
+            "kind": "regular_file",
+            "dev": dev,
+            "ino": 42,
+            "size": 4,
+            "mtime_ns": 1_000_000_000i64,
+            "ctime_ns": 1_000_000_000i64
+        }]
+    });
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    fs::write(attempt.join("manifest.json"), &bytes).unwrap();
+    digest
+}
+
+#[test]
+fn recover_sweeps_retires_stale_metadata_on_identity_change_without_payload() {
+    let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (base, user_tmp, state, dev, ino, _e1, _e2) =
+        setup_identity_change_env("retire-identity-change");
+    let pid = dead_pid();
+    let stale_dev = dev + 1;
+    let log = base.join("deletions.log");
+    let audit_row = format!(
+        "1\tdiskm\tremove\t1\t{}/gone\t.diskm-remove-{pid}-root-gone\n",
+        user_tmp.display()
+    );
+
+    let batch_dir = state.join("sweeps/stale-batch");
+    let batch_digest = write_attempt_manifest(&batch_dir, &user_tmp, stale_dev, ino, "batch.tmp");
+    let batch_stage = format!(".diskm-remove-{pid}-root-batch");
+    fs::write(
+        batch_dir.join("resume.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "manifest_sha256": batch_digest,
+            "target_used_bytes": 1,
+            "root": {"path": user_tmp, "dev": stale_dev, "ino": ino},
+            "filesystem_id": format!("system-tmp:{stale_dev}:{ino}"),
+            "pending_paths": ["batch.tmp"],
+            "receipts": [],
+            "status": "applying:batch.tmp",
+            "native_batch": [{"path": "batch.tmp", "stage": batch_stage, "stage_identity": [stale_dev, 99]}],
+            "pending_audits": [[log, audit_row]],
+            "used_before_bytes": 100,
+            "used_after_bytes": 100
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let single_dir = state.join("sweeps/stale-single");
+    let single_digest =
+        write_attempt_manifest(&single_dir, &user_tmp, stale_dev, ino, "single.tmp");
+    let single_stage = format!(".diskm-remove-{pid}-root-single");
+    fs::write(
+        single_dir.join("resume.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "manifest_sha256": single_digest,
+            "target_used_bytes": 1,
+            "root": {"path": user_tmp, "dev": stale_dev, "ino": ino},
+            "filesystem_id": format!("system-tmp:{stale_dev}:{ino}"),
+            "pending_paths": ["single.tmp"],
+            "receipts": [],
+            "status": "applying:single.tmp",
+            "native_stage": single_stage,
+            "native_stage_identity": [stale_dev, 100],
+            "used_before_bytes": 100,
+            "used_after_bytes": 100
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let recovery = recover_sweeps(&state, &user_tmp).unwrap();
+    assert_eq!(recovery.len(), 2, "{recovery:?}");
+    assert!(
+        recovery.iter().all(|entry| entry.get("error").is_none()),
+        "stale metadata without payload must not fail recovery: {recovery:?}"
+    );
+    assert!(
+        recovery
+            .iter()
+            .all(|entry| entry.get("retired_stale_metadata").is_some()),
+        "{recovery:?}"
+    );
+    assert_eq!(fs::read_to_string(&log).unwrap(), audit_row);
+    for dir in [&batch_dir, &single_dir] {
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("resume.json")).unwrap()).unwrap();
+        assert!(
+            saved["status"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("retired:"),
+            "{saved:?}"
+        );
+        assert!(saved.get("native_batch").is_none());
+        assert!(saved.get("native_stage").is_none());
+    }
+    assert!(recover_sweeps(&state, &user_tmp).unwrap().is_empty());
+    assert_eq!(fs::read_to_string(&log).unwrap(), audit_row);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn recover_sweeps_fails_closed_when_payload_or_quarantine_remains_on_identity_change() {
+    let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (base, user_tmp, state, dev, ino, _e1, _e2) =
+        setup_identity_change_env("keep-identity-change");
+    let pid = dead_pid();
+    let stale_dev = dev + 1;
+
+    let batch_stage = format!(".diskm-remove-{pid}-root-batch");
+    fs::create_dir(user_tmp.join(&batch_stage)).unwrap();
+    let batch_dir = state.join("sweeps/live-payload-batch");
+    let batch_digest = write_attempt_manifest(&batch_dir, &user_tmp, stale_dev, ino, "batch.tmp");
+    fs::write(
+        batch_dir.join("resume.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "manifest_sha256": batch_digest,
+            "target_used_bytes": 1,
+            "root": {"path": user_tmp, "dev": stale_dev, "ino": ino},
+            "filesystem_id": format!("system-tmp:{stale_dev}:{ino}"),
+            "pending_paths": ["batch.tmp"],
+            "receipts": [],
+            "status": "applying:batch.tmp",
+            "native_batch": [{"path": "batch.tmp", "stage": batch_stage, "stage_identity": [stale_dev, 99]}],
+            "used_before_bytes": 100,
+            "used_after_bytes": 100
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let single_stage = format!(".diskm-remove-{pid}-root-single");
+    fs::create_dir(user_tmp.join(&single_stage)).unwrap();
+    let single_dir = state.join("sweeps/live-payload-single");
+    let single_digest =
+        write_attempt_manifest(&single_dir, &user_tmp, stale_dev, ino, "single.tmp");
+    fs::write(
+        single_dir.join("resume.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "manifest_sha256": single_digest,
+            "target_used_bytes": 1,
+            "root": {"path": user_tmp, "dev": stale_dev, "ino": ino},
+            "filesystem_id": format!("system-tmp:{stale_dev}:{ino}"),
+            "pending_paths": ["single.tmp"],
+            "receipts": [],
+            "status": "applying:single.tmp",
+            "native_stage": single_stage,
+            "native_stage_identity": [stale_dev, 100],
+            "used_before_bytes": 100,
+            "used_after_bytes": 100
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let quar_dir = state.join("sweeps/live-quarantine");
+    let quar_digest = write_attempt_manifest(&quar_dir, &user_tmp, stale_dev, ino, "quar.tmp");
+    let quar_stage = format!(".diskm-remove-{pid}-root-quar");
+    fs::write(
+        quar_dir.join("resume.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "manifest_sha256": quar_digest,
+            "target_used_bytes": 1,
+            "root": {"path": user_tmp, "dev": stale_dev, "ino": ino},
+            "filesystem_id": format!("system-tmp:{stale_dev}:{ino}"),
+            "pending_paths": ["quar.tmp"],
+            "receipts": [],
+            "status": "applying:quar.tmp",
+            "in_flight_quarantine_id": "0123456789abcdef",
+            "native_batch": [{"path": "quar.tmp", "stage": quar_stage, "stage_identity": [stale_dev, 101]}],
+            "used_before_bytes": 100,
+            "used_after_bytes": 100
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let recovery = recover_sweeps(&state, &user_tmp).unwrap();
+    assert_eq!(recovery.len(), 3, "{recovery:?}");
+    assert!(
+        recovery.iter().all(|entry| entry.get("error").is_some()),
+        "existing staged payload or quarantine id must fail closed: {recovery:?}"
+    );
+    for dir in [&batch_dir, &single_dir, &quar_dir] {
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("resume.json")).unwrap()).unwrap();
+        assert!(
+            saved["status"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("applying:"),
+            "{saved:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(&base);
+}
