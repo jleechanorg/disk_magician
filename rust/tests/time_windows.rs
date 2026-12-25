@@ -96,9 +96,7 @@ fn expired_sweep_windows_are_listed() {
     assert_eq!(secs("EXPIRED_SWEEP_SERVICE_TIMEOUT"), 3900);
     assert_eq!(secs("SCRATCH_RECLAIM_TIMEOUT"), 2100);
     assert_eq!(secs("SESSION_STORE_FLOOR"), 30 * 86_400);
-    assert_eq!(secs("SESSION_PRUNE_INTERVAL"), 3600);
-    assert_eq!(secs("SESSION_STORE_PRESSURE_FLOOR"), 10 * 86_400);
-}
+    assert_eq!(secs("SESSION_PRUNE_INTERVAL"), 3600);}
 
 #[test]
 fn expired_templates_run_the_expired_sweep() {

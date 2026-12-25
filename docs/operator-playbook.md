@@ -412,7 +412,7 @@ Under the 2026-12-03 standing operator rule (floor lowered on 2026-12-24), `disk
 
 - Use `diskm session-prune` for a read-only preview. Scheduled Mac (`launchd`) and Linux (`systemd`) jobs call `diskm session-prune --clean` on the `SESSION_PRUNE_INTERVAL` cadence.
 - For ordinary session files, only regular files strictly older than `SESSION_STORE_FLOOR_DAYS` (defined in `rust/src/time_windows.rs`) are eligible. `--min-days` may only raise the retention floor above `SESSION_STORE_FLOOR_DAYS`; lower values are rejected with exit code `2`.
-- On macOS, while the volume holding `$HOME` is below `SESSION_PRUNE_LOW_FREE_PCT` free, `.claude/projects` and `.codex/sessions` use `SESSION_STORE_PRESSURE_FLOOR_DAYS`; `--low-free-pct 0` disables this and an explicit `--min-days` overrides it. `evidence-holds.json` keeps any file it covers.
+- `evidence-holds.json` keeps any file it covers.
 - The default run applies `GEMINI_ARTIFACT_FLOOR_DAYS` to individual generated files strictly older than that floor under `~/.gemini/antigravity-cli/brain/<UUID>/.system_generated/`. The exact formats are `steps/<n>/output.txt`, `tasks/task-<n>.log`, and `logs/media/step_<n>_media_<n>.jpg` or `.png`, with decimal indices. An explicit `--min-days` disables the shorter window. Transcripts, JSONL chunks, scratch files, arbitrary images and other stores retain the session floor.
 - Conversation files within `SESSION_STORE_FLOOR_DAYS`, Claude auto-memory (`*/memory/*` and `MEMORY.md`), SQLite/database files (`*.sqlite*`, `*.db*`), `~/.codex/state*.sqlite`, `~/.codex/log`, `~/.gemini/antigravity-cli/conversations`, config files (`settings.json`, `settings.local.json`, `.gitignore`), symlinks, and cross-device or non-user-owned entries are always preserved.
 - Removals are logged to the canonical deletion log and recorded as a terminal receipt under `receipts/session-prune/`.
@@ -601,7 +601,7 @@ Claude auto-memory (`*/memory/*` and `MEMORY.md`), `*.sqlite*`/`*.db*`, and any
 conversation file within `SESSION_STORE_FLOOR_DAYS`. Only the enumerated Gemini generated artifacts above use the shorter window. Regular session files strictly
 older than `SESSION_STORE_FLOOR_DAYS` inside the six explicit roots are handled only
 by the standing `diskm session-prune --clean` rule (operator decision 2026-12-03).
-On macOS, while the volume holding `$HOME` is below `SESSION_PRUNE_LOW_FREE_PCT` free, `.claude/projects` and `.codex/sessions` use `SESSION_STORE_PRESSURE_FLOOR_DAYS`; `--low-free-pct 0` disables this and an explicit `--min-days` overrides it. `evidence-holds.json` keeps any file it covers.
+`evidence-holds.json` keeps any file it covers.
 Route ALL deletions through this repo's scripts/native commands so their mtime and
 safety filters apply — no hand-`rm` of session/worktree state.
 

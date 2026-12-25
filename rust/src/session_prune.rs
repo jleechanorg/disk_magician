@@ -5,7 +5,6 @@ use crate::scratch_file_transaction::{open_paths_any_until, rename_exclusive};
 use crate::scratch_target::{deletion_log_path, flush_audit};
 use crate::time_windows::{
     EXPIRED_SWEEP_DEADLINE, GEMINI_ARTIFACT_FLOOR_DAYS, SESSION_STORE_FLOOR_DAYS,
-    SESSION_STORE_PRESSURE_FLOOR_DAYS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -29,21 +28,6 @@ pub(crate) const STORES: &[&str] = &[
     ".pi/agent/sessions",
 ];
 
-/// Free-space percentage of the volume holding HOME below which the macOS
-/// Claude and Codex stores use the low-space floor.
-const SESSION_PRUNE_LOW_FREE_PCT: u64 = 15;
-const PRESSURE_STORES: &[&str] = &[".claude/projects", ".codex/sessions"];
-
-fn free_percent(dir: &File) -> io::Result<u64> {
-    let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    if unsafe { libc::fstatvfs(dir.as_raw_fd(), st.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let st = unsafe { st.assume_init() };
-    #[allow(clippy::unnecessary_cast)] // Field widths vary by platform.
-    Ok((st.f_bavail as u64).saturating_mul(100) / (st.f_blocks as u64).max(1))
-}
-
 #[derive(Default, Serialize)]
 struct Counts {
     eligible_files: u64,
@@ -63,7 +47,6 @@ struct Counts {
 struct StoreReport {
     root: PathBuf,
     exists: bool,
-    min_days: u32,
     #[serde(flatten)]
     counts: Counts,
 }
@@ -397,7 +380,6 @@ fn open_dir_rel(base: &File, rel: &Path, dev: u64, uid: u32) -> io::Result<File>
 fn run(args: &[OsString]) -> io::Result<Value> {
     let (mut clean, mut min_days) = (false, SESSION_STORE_FLOOR_DAYS);
     let mut explicit_min_days = false;
-    let mut low_free_pct = SESSION_PRUNE_LOW_FREE_PCT;
     let (mut budget, mut state_dir) = (EXPIRED_SWEEP_DEADLINE, None::<PathBuf>);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -406,12 +388,6 @@ fn run(args: &[OsString]) -> io::Result<Value> {
             "--min-days" => {
                 min_days = parse_pos(&mut it, "--min-days", SESSION_STORE_FLOOR_DAYS)?;
                 explicit_min_days = true;
-            }
-            "--low-free-pct" => {
-                low_free_pct = parse_pos(&mut it, "--low-free-pct", 0u64)?;
-                if low_free_pct > 100 {
-                    return Err(bad("--low-free-pct"));
-                }
             }
             "--deadline-ms" => {
                 budget = Duration::from_millis(parse_pos(&mut it, "--deadline-ms", 1)?)
@@ -461,13 +437,6 @@ fn run(args: &[OsString]) -> io::Result<Value> {
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&home)?;
     let home_dev = home_fd.metadata()?.dev();
-    let free_pct = free_percent(&home_fd)?;
-    let pressure = cfg!(target_os = "macos") && !explicit_min_days && free_pct < low_free_pct;
-    let pressure_cutoff = started
-        .checked_sub(Duration::from_secs(
-            u64::from(SESSION_STORE_PRESSURE_FLOOR_DAYS) * 86_400,
-        ))
-        .ok_or_else(|| io::Error::other("cutoff underflow"))?;
     let started_ns = started
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?
@@ -492,11 +461,6 @@ fn run(args: &[OsString]) -> io::Result<Value> {
             recover_interrupted_stages(&home_fd, &home, del_log.as_deref(), &mut ctx)?;
     }
     for rel in STORES {
-        (ctx.min_days, ctx.cutoff) = if pressure && PRESSURE_STORES.contains(rel) {
-            (SESSION_STORE_PRESSURE_FLOOR_DAYS, pressure_cutoff)
-        } else {
-            (min_days, cutoff)
-        };
         let root = home.join(rel);
         let (mut c, mut cands, mut dirs) = (Counts::default(), Vec::new(), Vec::new());
         let exists = match open_dir_rel(&home_fd, Path::new(rel), ctx.home_dev, ctx.uid) {
@@ -606,8 +570,8 @@ fn run(args: &[OsString]) -> io::Result<Value> {
                     }
                     if let Some(log) = del_log.as_deref().filter(|_| c.removed_dirs > 0) {
                         let note = format!(
-                            "min_days={} files=0 dirs={} bytes=0",
-                            ctx.min_days, c.removed_dirs
+                            "min_days={min_days} files=0 dirs={} bytes=0",
+                            c.removed_dirs
                         );
                         emit_audit(log, &root, 0, &note)?;
                     }
@@ -629,7 +593,6 @@ fn run(args: &[OsString]) -> io::Result<Value> {
         stores.push(StoreReport {
             root,
             exists,
-            min_days: ctx.min_days,
             counts: c,
         });
     }
@@ -638,8 +601,6 @@ fn run(args: &[OsString]) -> io::Result<Value> {
         "command": "session-prune",
         "mode": mode,
         "min_days": min_days,
-        "pressure": pressure,
-        "free_pct": free_pct,
         "cutoff_epoch": cutoff_epoch,
         "artifact_min_days": artifact_cutoff.map(|_| GEMINI_ARTIFACT_FLOOR_DAYS),
         "timed_out": ctx.timed_out,
@@ -656,7 +617,7 @@ fn run(args: &[OsString]) -> io::Result<Value> {
         "session-prune",
         started,
         comp,
-        json!({"mode": mode, "min_days": min_days, "artifact_min_days": report["artifact_min_days"], "pressure": pressure, "free_pct": free_pct}),
+        json!({"mode": mode, "min_days": min_days, "artifact_min_days": report["artifact_min_days"]}),
         report["totals"].clone(),
         json!({"stores": STORES.len()}),
     )?;

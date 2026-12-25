@@ -6,11 +6,6 @@ use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn diskm(home: &Path, log: &Path, args: &[&str]) -> Output {
-    let mut args = args.to_vec();
-    // Keep results independent of the test machine's free space.
-    if args.first() == Some(&"session-prune") && !args.contains(&"--low-free-pct") {
-        args.extend(["--low-free-pct", "0"]);
-    }
     Command::new(env!("CARGO_BIN_EXE_diskm"))
         .args(args)
         .env("HOME", home)
@@ -368,7 +363,6 @@ fn late_hold(days: u64, args: &[&str]) {
         .args(["session-prune", "--clean", "--state-dir"])
         .arg(&state)
         .args(args)
-        .args(["--low-free-pct", "0"])
         .env("HOME", &home)
         .env("DISK_MAGICIAN_DELETION_LOG", home.join("deletions.log"))
         .stdout(std::process::Stdio::piped())
@@ -856,74 +850,5 @@ fn holds_keep_claude_and_codex_sessions() {
     );
     assert_eq!(out.status.code(), Some(0));
     assert!(claude.exists() && codex.exists());
-    let _ = fs::remove_dir_all(&home);
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn low_space_lowers_only_claude_and_codex_to_10d() {
-    let home = make_temp_home("pressure");
-    let log = home.join("deletions.log");
-    let claude = home.join(".claude/projects/p/old.jsonl");
-    let claude_new = home.join(".claude/projects/p/new.jsonl");
-    let codex = home.join(".codex/sessions/old.jsonl");
-    let hermes = home.join(".hermes/sessions/old.jsonl");
-    for p in [&claude, &codex, &hermes] {
-        write_aged(p, b"x", 11);
-    }
-    write_aged(&claude_new, b"x", 9);
-
-    let off = diskm(&home, &log, &["session-prune", "--clean"]);
-    assert_eq!(off.status.code(), Some(0));
-    assert!(claude.exists() && codex.exists() && hermes.exists());
-
-    let explicit = diskm(
-        &home,
-        &log,
-        &[
-            "session-prune",
-            "--clean",
-            "--min-days",
-            "30",
-            "--low-free-pct",
-            "100",
-        ],
-    );
-    assert_eq!(explicit.status.code(), Some(0));
-    assert!(claude.exists() && codex.exists());
-
-    let on = diskm(
-        &home,
-        &log,
-        &["session-prune", "--clean", "--low-free-pct", "100"],
-    );
-    assert_eq!(on.status.code(), Some(0));
-    let report: Value = serde_json::from_slice(&on.stdout).unwrap();
-    assert_eq!(report["pressure"], true);
-    assert!(!claude.exists() && !codex.exists());
-    assert!(claude_new.exists() && hermes.exists());
-    assert!(fs::read_to_string(&log).unwrap().contains("min_days=10 "));
-
-    let bad = diskm(&home, &log, &["session-prune", "--low-free-pct", "101"]);
-    assert_eq!(bad.status.code(), Some(2));
-    let _ = fs::remove_dir_all(&home);
-}
-
-#[cfg(not(target_os = "macos"))]
-#[test]
-fn low_space_floor_is_macos_only() {
-    let home = make_temp_home("pressure-linux");
-    let log = home.join("deletions.log");
-    let claude = home.join(".claude/projects/p/old.jsonl");
-    write_aged(&claude, b"x", 11);
-    let out = diskm(
-        &home,
-        &log,
-        &["session-prune", "--clean", "--low-free-pct", "100"],
-    );
-    assert_eq!(out.status.code(), Some(0));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["pressure"], false);
-    assert!(claude.exists());
     let _ = fs::remove_dir_all(&home);
 }
