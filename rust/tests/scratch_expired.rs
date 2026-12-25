@@ -1072,7 +1072,7 @@ fn why(plan: &diskm_shadow::scratch_expired::Plan, reason: &str) -> bool {
 }
 
 #[test]
-fn best_effort_push_pushes_feature_branch_then_deletes() {
+fn require_archive_push_pushes_feature_branch_then_deletes() {
     let fx = Fx::new("push-feature");
     let repo = fx.root.join("u/repo");
     init(&repo);
@@ -1096,7 +1096,7 @@ fn best_effort_push_pushes_feature_branch_then_deletes() {
 }
 
 #[test]
-fn best_effort_push_archives_main_and_detached_head_before_delete() {
+fn require_archive_push_archives_main_and_detached_head_before_delete() {
     let fx = Fx::new("push-archive");
     let repo_main = fx.root.join("u-main/repo");
     init(&repo_main);
@@ -1165,7 +1165,7 @@ fn best_effort_push_archives_main_and_detached_head_before_delete() {
 }
 
 #[test]
-fn best_effort_push_failure_or_missing_remote_still_deletes() {
+fn require_archive_push_failure_or_missing_remote_restores_and_defers() {
     let fx = Fx::new("push-fail");
     init(&fx.root.join("no-remote/repo"));
     let bad = fx.root.join("bad-remote/repo");
@@ -1174,16 +1174,42 @@ fn best_effort_push_failure_or_missing_remote_still_deletes() {
         &bad,
         &["remote", "add", "origin", "/nonexistent/nowhere.git"],
     );
+    let good = fx.root.join("good-remote/repo");
+    init(&good);
+    let bare = hosted(&fx, &good);
+    git(&good, &["checkout", "-qb", "feat/ok"]);
+    fs::write(good.join("g"), b"ok").unwrap();
+    git(&good, &["add", "g"]);
+    git(&good, &["commit", "-qm", "ok"]);
+    let head = git(&good, &["rev-parse", "HEAD"]).trim().to_owned();
 
     let cutoff = age();
     let report = sweep(&clean_run(&fx, cutoff)).unwrap();
-    assert_eq!(report.removed.len(), 2, "{:?}", report.deferred);
-    assert!(!fx.root.join("no-remote").exists());
-    assert!(!fx.root.join("bad-remote").exists());
+    let remote_head = git(&bare, &["rev-parse", "refs/heads/feat/ok"])
+        .trim()
+        .to_owned();
+    let _ = fs::remove_dir_all(&bare);
+
+    assert_eq!(report.removed.len(), 1, "{:?}", report.deferred);
+    assert_eq!(report.removed[0].0, fx.root.join("good-remote"));
+    assert!(!fx.root.join("good-remote").exists());
+    assert_eq!(remote_head, head);
+    assert!(fx.root.join("no-remote").exists());
+    assert!(fx.root.join("bad-remote").exists());
+    assert_eq!(report.deferred.len(), 2, "{:?}", report.deferred);
+    for unit in ["no-remote", "bad-remote"] {
+        assert!(
+            report.deferred.iter().any(|(path, why)| {
+                path == &fx.root.join(unit) && why == "deferred:restored:push-failed"
+            }),
+            "expected deferred:restored:push-failed for {unit}: {:?}",
+            report.deferred
+        );
+    }
 }
 
 #[test]
-fn best_effort_push_skips_clean_repo_with_zero_unpushed_commits() {
+fn require_archive_push_skips_clean_repo_with_zero_unpushed_commits() {
     let fx = Fx::new("push-clean");
     let repo = fx.root.join("u-clean/repo");
     init(&repo);
@@ -1763,7 +1789,7 @@ fn clean_with_the_real_open_file_probe_removes_a_stale_folder() {
 }
 
 #[test]
-fn best_effort_push_ignores_external_gitfile() {
+fn require_archive_push_ignores_external_gitfile() {
     let fx = Fx::new("external-gitfile");
     let main = fx
         .root
@@ -2616,9 +2642,12 @@ fn unreadable_dir_is_deferred_and_does_not_blind_unrelated_candidates() {
     fx.file("locked/secret");
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
     let _guard = RestorePerms(vec![hidden, locked.clone()]);
-    init(&fx.root.join("stale-repo/repo"));
+    let stale_repo = fx.root.join("stale-repo/repo");
+    init(&stale_repo);
+    let bare = hosted(&fx, &stale_repo);
 
     let report = sweep(&clean_run(&fx, age())).unwrap();
+    let _ = fs::remove_dir_all(&bare);
 
     assert!(
         report
@@ -3602,6 +3631,7 @@ fn unreadable_candidate_keeps_self_and_reports_source_without_blocking_lender() 
     let fx = Fx::new("unreadable-candidate");
     let lender = fx.root.join("lender/repo");
     init(&lender);
+    let bare = hosted(&fx, &lender);
     let hidden = fx.root.join("hidden");
     fx.file("hidden/secret");
     chmod(&hidden, 0o000);
@@ -3630,6 +3660,7 @@ fn unreadable_candidate_keeps_self_and_reports_source_without_blocking_lender() 
 
     let clean = clean_run(&fx, cutoff);
     let swept = apply(&clean, &plan(&clean).unwrap()).unwrap();
+    let _ = fs::remove_dir_all(&bare);
     assert!(
         swept
             .removed

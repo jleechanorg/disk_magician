@@ -56,12 +56,15 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   itself grants neither deletion authority nor proof of safe removal.
 - Preserve live or unknown owners, active leases, open files, live working
   directories, AO-owned worktrees, secrets, unmeasurable paths, dirty or
-  unpushed work, and evidence still referenced by an open PR. Honor machine
-  safety rules, mount identity, and preservation checks. Scoped amendments
-  (operator decisions 2026-11-22 and 2026-12-03) are in the next bullets. The
-  never-delete list includes `~/.codex/state*.sqlite`, `~/.codex/log`,
+  unpushed work, and evidence still referenced by an open PR. Never delete
+  code repositories or worktrees without pushing unpushed commits to `origin`
+  first; push failures block deletion. Prefer `diskm worktree-archive
+  --push-only` or a verified remote push before removing any worktree. Honor
+  machine safety rules, mount identity, and preservation checks. Scoped
+  amendments (2026-11-22, 2026-12-03, 2026-12-24) are below. Never delete
+  `~/.codex/state*.sqlite`, `~/.codex/log`,
   `~/.gemini/antigravity-cli/conversations`, Claude auto-memory (`*/memory/*`
-  and `MEMORY.md`), `*.sqlite*`/`*.db*`, and any conversation file within
+  and `MEMORY.md`), `*.sqlite*`/`*.db*`, or any conversation file within
   `SESSION_STORE_FLOOR_DAYS`. Never replace a mutable tool state root with a
   symlink to another live state root.
 - Standing session-store retention (operator decisions 2026-12-03 and 2026-12-24; scheduled on
@@ -91,9 +94,10 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   observation of that candidate itself). An unreadable candidate is kept as
   `deferred:incomplete` and never blinds unrelated candidates. During
   `--clean`, any repository inside the staged unit with unpushed commits on
-  `HEAD` receives a best-effort push (existing non-`main`/`master` branch, else
-  `refs/heads/diskm-archive/<unit>-<short-sha>`) before removal; push failures
-  never block deletion.
+  `HEAD` must push first (existing non-`main`/`master` branch, else
+  `refs/heads/diskm-archive/<unit>-<short-sha>`) before removal; a missing
+  remote or push failure blocks deletion and restores the unit as
+  `deferred:restored:push-failed` (or `deferred:restore-blocked` on failure).
   Candidates are direct children of the Scratch root, run directories
   under `runs/<date>/<repo>/<run>`, direct children of registered shared
   containers and per-user Scratch Trash items (operator request 2026-12-16).
@@ -132,18 +136,17 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   On macOS a real (not symlinked) `~/scratch` on the Data volume is a temporary
   root of the same hourly sweep, its direct children judged whole (operator
   decision 2026-12-13).
-  - **Dirty-work scope, exactly:** uncommitted working-tree edits and unpushed
-    or unreferenced Git state (after best-effort push) inside a stale Scratch
-    candidate that is otherwise unheld are disposable. Leased runs are governed
-    by their live-owner lease verdicts.
+  - **Dirty-work scope, exactly:** uncommitted working-tree edits inside a
+    stale Scratch candidate that is otherwise unheld are disposable, and
+    committed Git state is disposable only after a verified remote push
+    succeeds (2026-12-24). Leased runs follow their live-owner lease verdicts.
   - **Secrets:** the secrets rule covers credential stores outside Scratch's
     disposable namespace. Scratch is declared disposable; the job does no
     keyword or pattern routing for secrets.
   - **Machine-local safety rules:** the native cleaner reads none; protection
     is the verified registered-Scratch-root scope plus the holds above.
   - **Accepted residual risks:** (a) a repository outside Scratch or inside an
-    unreadable directory that borrows objects from a Scratch clone; (b) a
-    best-effort remote push that fails or is offline before deletion.
+    unreadable directory that borrows objects from a Scratch clone.
 - Allocate worktrees via `diskm worktree-new`. Launch disposable builds, tests,
   renders and agent workers through `diskm run --repo "$PWD" --purpose
   "$purpose" --kind build --budget-bytes "$bytes" -- COMMAND ...` when the

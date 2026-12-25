@@ -898,18 +898,20 @@ children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
 - Removal is staged (`<root>/.diskm-expired/`), rechecked on the staged tree
   (open files, holds, active lease, newest content) and restored on any doubt;
   interrupted stages are recovered at the next run. Before deleting a verified
-  staged unit, any repository inside it with unpushed commits on `HEAD` gets a
-  best-effort push (existing non-`main`/`master` branch, else
-  `refs/heads/diskm-archive/<unit>-<short-sha>`) whose failure never aborts
-  deletion. Dirty working-tree edits in an otherwise unheld candidate are
-  disposable (see `AGENTS.md`).
+  staged unit, any repository inside it with unpushed commits on `HEAD` must
+  push first (existing non-`main`/`master` branch, else
+  `refs/heads/diskm-archive/<unit>-<short-sha>`); a missing remote or push
+  failure blocks deletion and restores the unit as
+  `deferred:restored:push-failed` (or `deferred:restore-blocked` if restore
+  fails). Uncommitted working-tree edits in an otherwise unheld candidate are
+  disposable; committed Git state is disposable only after a verified remote
+  push succeeds (operator decision 2026-12-24; see `AGENTS.md`).
 - The native cleaner reads no machine-local safety config; protection is the
   verified registered-root scope plus the holds above.
-- **Accepted residual risks** (operator, 2026-11-22, updated 2026-12-01):
+- **Accepted residual risks** (operator, 2026-11-22, updated 2026-12-24):
   (a) a repository outside Scratch or inside an unreadable directory that
   borrows objects from a Scratch clone (`git clone --shared` or manual
-  alternates); (b) a best-effort remote push that fails or is offline before
-  deletion.
+  alternates).
 
 ### The measurement rule — measure every file, 100 MiB stop floor (hard)
 

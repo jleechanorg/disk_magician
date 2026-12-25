@@ -285,6 +285,7 @@ fn real_linux_expired_sweep_parity_with_controls_and_terminal_receipt() {
     fs::create_dir_all(ev_dir.join("evidence")).unwrap();
     fs::write(ev_dir.join("evidence/proof.txt"), b"keep").unwrap();
 
+    let bare = state.root.join("origin.git");
     for args in [
         &["init", "-q"][..],
         &["config", "user.email", "test@example.com"],
@@ -299,6 +300,17 @@ fn real_linux_expired_sweep_parity_with_controls_and_terminal_receipt() {
             .unwrap()
             .success());
     }
+    assert!(Command::new("git")
+        .args(["init", "-q", "--bare", bare.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["remote", "add", "origin", bare.to_str().unwrap()])
+        .current_dir(&git_dir)
+        .status()
+        .unwrap()
+        .success());
 
     let mut fd_child = Command::new("sh")
         .args([
@@ -355,7 +367,7 @@ fn real_linux_expired_sweep_parity_with_controls_and_terminal_receipt() {
     );
     assert!(
         !git_dir.exists(),
-        "unpushed git dir must be removed after best-effort push"
+        "unpushed git dir must be removed after required archive push"
     );
     assert_eq!(report.removed.len(), 2);
     let mut removed: Vec<_> = report.removed.iter().map(|(p, _)| p.clone()).collect();
