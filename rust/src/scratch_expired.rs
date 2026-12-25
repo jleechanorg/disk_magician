@@ -331,6 +331,11 @@ impl Run {
 }
 
 fn home_restore_parent_matches(run: &Run, original: &Path, identity: Option<(u64, u64)>) -> bool {
+    if let Some(parent) = run_parent(&run.root, original) {
+        return identity.is_some()
+            && registered_run(run, &parent)
+            && identity == parent_identity(run, original);
+    }
     let trash = in_trash(run, original);
     if !trash && run.home_cache_candidates.is_none() {
         return true;
@@ -364,7 +369,7 @@ fn probe_open(run: &Run, paths: &[&Path]) -> io::Result<bool> {
 #[derive(Default)]
 pub struct Plan {
     pub removals: Vec<PathBuf>,
-    pub metadata: BTreeMap<PathBuf, u64>, // digest as planned; any later change defers
+    pub metadata: BTreeMap<PathBuf, (u64, Option<(u64, u64)>)>, // digest and parent identity
     pub kept: Vec<(PathBuf, String)>,
     pub timed_out: bool,
     pub units: Vec<Value>,
@@ -488,7 +493,12 @@ fn candidates(run: &Run) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
                 let Some(m) = existing(&path)? else { continue };
                 if m.is_dir() && dir == run.root && name == "runs" {
                     pending.push((path, 3));
-                } else if m.is_dir() && (depth > 1 || (depth == 0 && containers.contains(&path))) {
+                } else if depth == 0 && containers.contains(&dir) && run_container(&run.root, &dir)
+                {
+                    if m.is_dir() {
+                        found.push(path);
+                    }
+                } else if m.is_dir() && (depth > 1 || containers.contains(&path)) {
                     pending.push((path, depth.saturating_sub(1)));
                 } else {
                     found.push(path)
@@ -499,6 +509,22 @@ fn candidates(run: &Run) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
         found.sort();
     }
     Ok((found, gaps))
+}
+
+fn run_container(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root)
+        .is_ok_and(|p| p.starts_with("runs") && p.components().count() == 4)
+}
+
+fn run_parent(root: &Path, path: &Path) -> Option<PathBuf> {
+    path.parent()
+        .filter(|parent| run_container(root, parent))
+        .map(Path::to_path_buf)
+}
+fn registered_run(run: &Run, parent: &Path) -> bool {
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    candidate_containers(Path::new(&home), &run.root)
+        .is_ok_and(|containers| containers.contains(&parent.to_path_buf()))
 }
 
 fn valid_relative(path: &Path) -> bool {
@@ -517,7 +543,11 @@ fn candidate_containers(home: &Path, root: &Path) -> io::Result<Vec<PathBuf>> {
         if !valid_relative(&path) {
             return Err(io::Error::other("unsafe Scratch candidate container path"));
         }
-        containers.push(root.join(path));
+        let candidate = root.join(&path);
+        if path.starts_with("runs") && path.components().count() > 4 {
+            return Err(io::Error::other("Scratch subruns cannot be registered"));
+        }
+        containers.push(candidate);
     }
     for parent in containers.iter().filter_map(|path| path.parent()) {
         if parent != root && !containers.iter().any(|path| path == parent) {
@@ -577,6 +607,14 @@ fn disposable_origin(run: &Run, parent: &Path, entry: &str, content: i64) -> Opt
 /// Recheck leases and Trash entry identity at discovery and after staging.
 fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Option<&'static str> {
     let rel = original.strip_prefix(&run.root).ok()?;
+    if let Some(parent) = run_parent(&run.root, original) {
+        if !registered_run(run, &parent) {
+            return Some("deferred:lease-unavailable");
+        }
+        if let Some(reason) = (run.hooks.lease)(&run.root, &parent, &parent) {
+            return Some(reason);
+        }
+    }
     if in_trash(run, original) {
         let parent = original.parent()?;
         let entry = original.file_name()?.to_str()?;
@@ -668,6 +706,12 @@ fn judge(
         plan.kept.push((path, "deferred:vanished".into()));
         return Ok(());
     }
+    let parent = run_parent(&run.root, &path);
+    let run_parent_id = parent.as_ref().and_then(|_| parent_identity(run, &path));
+    if parent.is_some() && run_parent_id.is_none() {
+        plan.kept.push((path, "deferred:incomplete".into()));
+        return Ok(());
+    }
     let (t, m) = (&obs.tally, obs.newest.max(obs.newest_file)); // age: file mtime
     let stale =
         obs.complete && m < obs.start && [m, t.content][usize::from(t.files[0] > 0)] < run.cutoff;
@@ -688,7 +732,8 @@ fn judge(
             Some(Ok(true)) => "deferred:open-file".into(),
             Some(Err(error)) => format!("deferred:probe-error:{error}"),
             _ => {
-                plan.metadata.insert(path.clone(), obs.digest);
+                plan.metadata
+                    .insert(path.clone(), (obs.digest, run_parent_id));
                 plan.removals.push(path);
                 return Ok(());
             }
@@ -1089,7 +1134,17 @@ fn stage_unit(
     let owner = trash_owner(run, path);
     let seen = inspect(path, run.device, run.deadline, run.cutoff, owner);
     let holds = read_holds(&run.holds)?;
-    let stale = seen.complete && plan.metadata.get(path) == Some(&seen.digest);
+    let metadata = plan.metadata.get(path);
+    let stale = seen.complete && metadata.map(|m| m.0) == Some(seen.digest);
+    if let Some(parent) = run_parent(&run.root, path) {
+        if !registered_run(run, &parent) || metadata.and_then(|m| m.1) != parent_identity(run, path)
+        {
+            report
+                .deferred
+                .push((path.into(), "deferred:changed".into()));
+            return Ok(None);
+        }
+    }
     let prot = protection(run, &holds, path, true, &seen);
     let gone = || existing(path).map(|found| found.is_none());
     let vanished = || (path.into(), "deferred:vanished".into());
@@ -1120,8 +1175,12 @@ fn stage_unit(
     let name = format!("{}-{now}", std::process::id());
     let dir = safe_stages(run, true)?.ok_or_else(|| io::Error::other("missing staging root"))?;
     let (stage, intent_path) = (dir.join(&name), dir.join(format!("{name}.intent")));
-    let guarded = run.home_cache_candidates.is_some() || owner.is_some();
-    let identity = guarded.then(|| parent_identity(run, path)).flatten();
+    let guarded = run.home_cache_candidates.is_some()
+        || owner.is_some()
+        || run_parent(&run.root, path).is_some();
+    let identity = metadata
+        .and_then(|m| m.1)
+        .or_else(|| guarded.then(|| parent_identity(run, path)).flatten());
     if guarded && identity.is_none() {
         let why = "deferred:incomplete".into();
         report.deferred.push((path.into(), why));
@@ -1244,7 +1303,10 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
                 restore(run, &stage, &intent_path, &intent, "unenrolled", report)?;
                 continue;
             }
-        } else if intent.parent_identity.is_some() && !in_trash(run, &original) {
+        } else if intent.parent_identity.is_some()
+            && !in_trash(run, &original)
+            && run_parent(&run.root, &original).is_none()
+        {
             return Err(io::Error::other("foreign Trash transaction"));
         }
         let cause = if present && intent.state == "deleting" {

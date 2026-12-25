@@ -663,6 +663,15 @@ children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
   content, or containing a protected descendant, is kept whole, and its stale
   children are never removed beside it. This is the protection for active
   workspaces.
+- **Opt-in mixed-age runs.** A host may register the exact
+  `runs/<date>/<repo>/<run>` path in `scratch_expired_candidate_containers`,
+  with each parent container registered first. The cleaner then evaluates only
+  that run's direct child directories independently; loose run files remain
+  with the run, and deeper subruns cannot be registered. A live or unknown
+  parent lease keeps those child directories. PR holds, open files and complete
+  observation checks still apply to each child. The parent directory identity
+  is checked during planning, staging and recovery, and removing registration
+  prevents a staged child from being deleted.
 - Removal is staged (`<root>/.diskm-expired/`), rechecked on the staged tree
   (open files, holds, active lease, newest content) and restored on any doubt;
   interrupted stages are recovered at the next run. Before deleting a verified

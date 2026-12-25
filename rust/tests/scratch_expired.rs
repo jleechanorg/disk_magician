@@ -902,6 +902,237 @@ fn runs_descend_to_run_level_and_leases_protect() {
 }
 
 #[test]
+fn registered_run_expires_children_and_keeps_parent_protections() {
+    const CHILD: &str = "DISKM_RUN_CHILD_TEST";
+    if std::env::var_os(CHILD).is_some() {
+        let root = PathBuf::from(std::env::var_os("DISKM_RUN_TEST_ROOT").unwrap());
+        let scratch = root.join("scratch");
+        let cutoff = age();
+        fs::create_dir_all(scratch.join("runs/2026/repo/completed/fresh-child")).unwrap();
+        fs::write(
+            scratch.join("runs/2026/repo/completed/fresh-child/recent"),
+            b"fresh",
+        )
+        .unwrap();
+        let mut run = Run::new(
+            &scratch,
+            fs::symlink_metadata(&scratch).unwrap().dev(),
+            cutoff,
+        );
+        run.deadline = far();
+        run.clean = true;
+        run.holds = root.join("holds.json");
+        run.log = root.join("deletions.log");
+        run.hooks.lease = Box::new(|_, path, _| {
+            path.ends_with("active")
+                .then_some("kept:live-or-unknown-owner")
+        });
+        run.hooks.open =
+            Box::new(|paths, _| Ok(paths.iter().any(|path| path.ends_with("open-child"))));
+
+        let completed = scratch.join("runs/2026/repo/completed");
+        let old = completed.join("old-child");
+        let held = completed.join("held-child");
+        let open = completed.join("open-child");
+        let active = scratch.join("runs/2026/repo/active/old-child");
+        let ordinary = scratch.join("runs/2026/repo/ordinary");
+        let planned = plan(&run).unwrap();
+        assert!(planned.removals.contains(&old));
+        assert!(planned.removals.contains(&ordinary));
+        assert!(!planned
+            .removals
+            .iter()
+            .any(|path| path.starts_with(&active)));
+        assert_eq!(
+            kept(&planned, &held),
+            Some("kept:protected-descendant:pr-evidence")
+        );
+        assert_eq!(
+            kept(&planned, &active),
+            Some("kept:protected-subtree:kept:live-or-unknown-owner")
+        );
+        let report = apply(&run, &planned).unwrap();
+        assert!(report
+            .deferred
+            .iter()
+            .any(|(path, reason)| { path == &open && reason == "deferred:open-file" }));
+        assert!(!old.exists() && !ordinary.exists());
+        assert!(held.join("output").exists());
+        assert!(open.join("output").exists());
+        assert!(active.join("output").exists());
+        assert!(completed.join("fresh-child/recent").exists());
+        assert!(completed.join("metadata.json").exists());
+        assert!(completed.exists());
+
+        let swap = completed.join("swap-child");
+        fs::create_dir_all(&swap).unwrap();
+        fs::write(swap.join("output"), b"old").unwrap();
+        run.cutoff = age();
+        run.paths = vec![swap.clone()];
+        let planned = plan(&run).unwrap();
+        let moved = completed.with_file_name("completed-old");
+        fs::rename(&completed, &moved).unwrap();
+        fs::create_dir_all(&completed).unwrap();
+        fs::rename(moved.join("swap-child"), &swap).unwrap();
+        let report = apply(&run, &planned).unwrap();
+        assert!(swap.join("output").exists());
+        assert!(
+            report
+                .deferred
+                .iter()
+                .any(|(path, why)| path == &swap && why == "deferred:changed"),
+            "deferred={:?} kept={:?} removed={:?}",
+            report.deferred,
+            report.kept,
+            report.removed
+        );
+
+        let withdrawn = completed.join("withdrawn-child");
+        fs::create_dir_all(&withdrawn).unwrap();
+        fs::write(withdrawn.join("output"), b"old").unwrap();
+        run.cutoff = age();
+        run.paths = vec![withdrawn.clone()];
+        let planned = plan(&run).unwrap();
+        let config_path = root.join("candidate-config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        config["scratch_expired_candidate_containers"] = serde_json::json!([
+            "runs",
+            "runs/2026",
+            "runs/2026/repo",
+            "runs/2026/repo/active"
+        ]);
+        fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let report = apply(&run, &planned).unwrap();
+        assert!(withdrawn.join("output").exists());
+        assert!(
+            report.deferred.iter().any(|(path, _)| path == &withdrawn),
+            "deferred={:?} kept={:?} removed={:?}",
+            report.deferred,
+            report.kept,
+            report.removed
+        );
+
+        // The interrupted transaction lives under the registered Scratch root.
+        // Without registration, preserve both the staged child and its recovery record.
+        let recovery = completed.join("recovery-child");
+        let relative = recovery.strip_prefix(&scratch).unwrap().to_str().unwrap();
+        let test_fx = Fx {
+            root: scratch.clone(),
+        };
+        let (item, nonce) = stage(&test_fx, dead_pid(), "deleting", relative, true);
+        let intent_path = scratch.join(format!(".diskm-expired/{nonce}.intent"));
+        let mut intent: Intent = serde_json::from_slice(&fs::read(&intent_path).unwrap()).unwrap();
+        let parent = fs::symlink_metadata(&completed).unwrap();
+        intent.parent_identity = Some((parent.dev(), parent.ino()));
+        fs::write(&intent_path, serde_json::to_vec(&intent).unwrap()).unwrap();
+        run.paths.clear();
+        let report = apply(&run, &Default::default()).unwrap();
+        assert_eq!(fs::read(item.join("f")).unwrap(), b"x");
+        assert!(intent_path.exists() && !recovery.exists());
+        assert!(
+            report
+                .deferred
+                .iter()
+                .any(|(path, reason)| path == &recovery
+                    && reason == "deferred:restore-parent-identity"),
+            "{:?}",
+            report.deferred
+        );
+        return;
+    }
+
+    let fx = Fx::new("registered-run");
+    for path in [
+        "scratch/runs/2026/repo/completed/old-child/output",
+        "scratch/runs/2026/repo/completed/held-child/output",
+        "scratch/runs/2026/repo/completed/open-child/output",
+        "scratch/runs/2026/repo/completed/metadata.json",
+        "scratch/runs/2026/repo/active/old-child/output",
+        "scratch/runs/2026/repo/ordinary/output",
+    ] {
+        fx.file(path);
+    }
+    let holds = fx.root.join("holds.json");
+    fs::write(
+        &holds,
+        serde_json::json!({
+            fx.root.join("scratch/runs/2026/repo/completed/held-child/output").to_str().unwrap():
+                "pr:https://example.test/held",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut containers = vec![
+        "runs",
+        "runs/2026",
+        "runs/2026/repo",
+        "runs/2026/repo/completed",
+        "runs/2026/repo/active",
+    ];
+    containers.push("runs/2026/repo/completed/old-child/subrun");
+    fs::write(
+        fx.root.join("candidate-config.json"),
+        serde_json::json!({"scratch_expired_candidate_containers": containers}).to_string(),
+    )
+    .unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "registered_run_expires_children_and_keeps_parent_protections",
+        ])
+        .env(CHILD, "1")
+        .env("DISKM_RUN_TEST_ROOT", &fx.root)
+        .env(
+            "DISK_MAGICIAN_CONFIG",
+            fx.root.join("candidate-config.json"),
+        )
+        .env("HOME", &fx.root)
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "a nested subrun registration must fail closed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&fs::read(fx.root.join("candidate-config.json")).unwrap()).unwrap();
+    config["scratch_expired_candidate_containers"] = serde_json::json!([
+        "runs",
+        "runs/2026",
+        "runs/2026/repo",
+        "runs/2026/repo/completed",
+        "runs/2026/repo/active"
+    ]);
+    fs::write(
+        fx.root.join("candidate-config.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "registered_run_expires_children_and_keeps_parent_protections",
+        ])
+        .env(CHILD, "1")
+        .env("DISKM_RUN_TEST_ROOT", &fx.root)
+        .env(
+            "DISK_MAGICIAN_CONFIG",
+            fx.root.join("candidate-config.json"),
+        )
+        .env("HOME", &fx.root)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn split_lifetimes_preserve_held_evidence() {
     let fx = Fx::new("split-lifetimes");
     // The delivery artifacts share a run with an unrelated stale sibling.
