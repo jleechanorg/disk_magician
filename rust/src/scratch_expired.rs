@@ -208,9 +208,10 @@ fn git_cap(dir: &Path, args: &[&str], deadline: Instant) -> Option<(bool, String
     ))
 }
 
-/// Best-effort push of any unpushed commits inside `repos` before removing the
-/// staged unit. Never aborts deletion on failure or missing/offline remotes.
-fn best_effort_push(repos: &[PathBuf], original: &Path, deadline: Instant) {
+/// Push any unpushed commits inside `repos` before removing the staged unit.
+/// Returns `false` if any repo with unpushed commits has no remote or fails to
+/// push (or its commit state cannot be verified), blocking deletion.
+fn require_archive_push(repos: &[PathBuf], original: &Path, deadline: Instant) -> bool {
     let leaf = original.file_name().unwrap_or_default();
     let name = leaf.to_str().unwrap_or("unit");
     let invalid = |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '_' | '-');
@@ -219,17 +220,22 @@ fn best_effort_push(repos: &[PathBuf], original: &Path, deadline: Instant) {
     let unit = if clean.is_empty() { "unit" } else { clean };
     for dir in repos {
         let pending = ["rev-list", "--count", "HEAD", "--not", "--remotes"];
-        if !matches!(git_cap(dir,&pending,deadline),Some((true,n)) if n!="0") {
-            continue;
+        match git_cap(dir, &pending, deadline) {
+            Some((true, n)) if n == "0" => continue,
+            Some((true, _)) => {}
+            _ => match git_cap(dir, &["rev-list", "--all", "--count"], deadline) {
+                Some((true, n)) if n == "0" => continue,
+                _ => return false,
+            },
         }
         let Some((true, remotes)) = git_cap(dir, &["remote"], deadline) else {
-            continue;
+            return false;
         };
         let origin = remotes.lines().find(|r| *r == "origin");
         let Some(remote) = origin.or_else(|| remotes.lines().find(|r| !r.is_empty())) else {
-            continue;
+            return false;
         };
-        let pushed = match git_cap(dir, &["symbolic-ref", "--short", "HEAD"], deadline) {
+        let mut pushed = match git_cap(dir, &["symbolic-ref", "--short", "HEAD"], deadline) {
             Some((true, b)) if !b.is_empty() && b != "main" && b != "master" => {
                 let refspec = format!("HEAD:refs/heads/{b}");
                 git_cap(dir, &["push", "--no-verify", remote, &refspec], deadline)
@@ -238,14 +244,20 @@ fn best_effort_push(repos: &[PathBuf], original: &Path, deadline: Instant) {
             _ => false,
         };
         if !pushed {
-            if let Some((true, sha)) = git_cap(dir, &["rev-parse", "--short", "HEAD"], deadline) {
-                if !sha.is_empty() {
+            pushed = match git_cap(dir, &["rev-parse", "--short", "HEAD"], deadline) {
+                Some((true, sha)) if !sha.is_empty() => {
                     let refspec = format!("HEAD:refs/heads/diskm-archive/{unit}-{sha}");
-                    let _ = git_cap(dir, &["push", "--no-verify", remote, &refspec], deadline);
+                    git_cap(dir, &["push", "--no-verify", remote, &refspec], deadline)
+                        .is_some_and(|(ok, _)| ok)
                 }
-            }
+                _ => false,
+            };
+        }
+        if !pushed {
+            return false;
         }
     }
+    true
 }
 
 /// Default protection outside the verified completed-build exception.
@@ -1449,10 +1461,14 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
                 restore(run, s, p, &u.intent, "deadline", &mut report)?;
             }
             Ok(repos) => {
-                if run.home_cache_candidates.is_none() && !in_trash(run, path) {
-                    best_effort_push(&repos, &u.intent.original, run.deadline);
+                if run.home_cache_candidates.is_none()
+                    && !in_trash(run, path)
+                    && !require_archive_push(&repos, &u.intent.original, run.deadline)
+                {
+                    restore(run, s, p, &u.intent, "push-failed", &mut report)?;
+                } else {
+                    finish(run, s, p, &mut u.intent, &mut report)?;
                 }
-                finish(run, s, p, &mut u.intent, &mut report)?;
             }
             Err(c) => restore(run, s, p, &u.intent, &c, &mut report)?,
         }
