@@ -223,8 +223,8 @@ fn require_archive_push(repos: &[PathBuf], original: &Path, deadline: Instant) -
         match git_cap(dir, &pending, deadline) {
             Some((true, n)) if n == "0" => continue,
             Some((true, _)) => {}
-            _ => match git_cap(dir, &["rev-parse", "--verify", "HEAD"], deadline) {
-                Some((false, _)) => continue,
+            _ => match git_cap(dir, &["rev-list", "--all", "--count"], deadline) {
+                Some((true, n)) if n == "0" => continue,
                 _ => return false,
             },
         }

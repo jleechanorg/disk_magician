@@ -1228,6 +1228,39 @@ fn require_archive_push_skips_clean_repo_with_zero_unpushed_commits() {
     assert_eq!(refs.trim(), "refs/heads/main");
 }
 
+#[test]
+fn require_archive_push_skips_unborn_repo_and_fails_closed_on_corrupt_git() {
+    let fx = Fx::new("push-unborn-corrupt");
+    let empty = fx.root.join("u-empty/repo");
+    fs::create_dir_all(&empty).unwrap();
+    git(&empty, &["init", "-q", "-b", "main"]);
+
+    let corrupt_head = fx.root.join("u-corrupt-head/repo");
+    init(&corrupt_head);
+    fs::write(corrupt_head.join(".git/HEAD"), b"not a valid ref\n").unwrap();
+
+    let corrupt_config = fx.root.join("u-corrupt-config/repo");
+    init(&corrupt_config);
+    fs::write(corrupt_config.join(".git/config"), b"[core\n").unwrap();
+
+    let cutoff = age();
+    let report = sweep(&clean_run(&fx, cutoff)).unwrap();
+
+    assert_eq!(report.removed.len(), 1, "{:?}", report.deferred);
+    assert_eq!(report.removed[0].0, fx.root.join("u-empty"));
+    assert!(!fx.root.join("u-empty").exists());
+    for unit in ["u-corrupt-head", "u-corrupt-config"] {
+        assert!(fx.root.join(unit).exists(), "{unit} must not be deleted");
+        assert!(
+            report.deferred.iter().any(|(path, why)| {
+                path == &fx.root.join(unit) && why == "deferred:restored:push-failed"
+            }),
+            "expected deferred:restored:push-failed for {unit}: {:?}",
+            report.deferred
+        );
+    }
+}
+
 // ---- transaction, recovery and command line ----
 
 fn log_of(fx: &Fx) -> PathBuf {
