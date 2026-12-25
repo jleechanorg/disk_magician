@@ -633,6 +633,10 @@ pub(crate) fn apply_with_deadline(
         for (p, _, _) in batch.iter().rev() {
             state.pending_paths.push_front(p.clone());
         }
+        if deadline_expired || deadline.is_some_and(|limit| std::time::Instant::now() >= limit) {
+            deadline_expired = true;
+            break;
+        }
         let log = deletion_log_path()?;
         let timestamp = crate::job_receipt::timestamp(std::time::SystemTime::now())?;
         let root = state.root.clone();

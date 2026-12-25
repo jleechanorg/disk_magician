@@ -293,8 +293,8 @@ pub(crate) fn remove_batch_with_probe(
         cleanup(&staged);
         return Err(err);
     }
-    let mut synced_parents = std::collections::HashSet::new();
-    for e in &mut staged {
+    let mut renamed = Vec::with_capacity(staged.len());
+    for (pos, e) in staged.iter_mut().enumerate() {
         if let Err(err) = rename_exclusive(
             e.parent.as_raw_fd(),
             &e.original,
@@ -309,10 +309,35 @@ pub(crate) fn remove_batch_with_probe(
             });
             continue;
         }
-        if synced_parents.insert(e.parent_id) {
-            let _ = e.parent.sync_all();
+        renamed.push(pos);
+    }
+    let mut parent_sync: std::collections::HashMap<(u64, u64), Option<String>> =
+        std::collections::HashMap::new();
+    for pos in renamed {
+        let e = &mut staged[pos];
+        let parent_err = parent_sync
+            .entry(e.parent_id)
+            .or_insert_with(|| e.parent.sync_all().err().map(|err| err.to_string()));
+        if let Some(err) = parent_err.clone() {
+            outcomes[e.index] = Some(restore_or_recover(
+                &anchor,
+                e,
+                Outcome::DeferredCheck {
+                    reason: format!("cannot sync parent directory: {err}"),
+                },
+            ));
+            continue;
         }
-        let _ = e.private.sync_all();
+        if let Err(err) = e.private.sync_all() {
+            outcomes[e.index] = Some(restore_or_recover(
+                &anchor,
+                e,
+                Outcome::DeferredCheck {
+                    reason: format!("cannot sync staging directory: {err}"),
+                },
+            ));
+            continue;
+        }
         if staged_meta_matches(&e.private, e.item.expected).is_some() {
             e.captured = true;
         } else {
@@ -332,7 +357,16 @@ pub(crate) fn remove_batch_with_probe(
         .map(|e| root.join(e.item.stage_name).join("item"))
         .collect();
     let refs: Vec<&Path> = paths.iter().map(Path::new).collect();
-    let probe_res = probe(&refs, bounded_probe_deadline(operation_deadline));
+    let probe_res = probe(&refs, bounded_probe_deadline(operation_deadline)).and_then(|lists| {
+        if lists.len() != captured.len() {
+            return Err(io::Error::other(format!(
+                "open-file probe returned {} entries for {} paths",
+                lists.len(),
+                captured.len()
+            )));
+        }
+        Ok(lists)
+    });
     let (self_pid, mut removed) = (std::process::id(), Vec::new());
     for (i, e) in captured.into_iter().enumerate() {
         let defer = match &probe_res {

@@ -323,6 +323,45 @@ fn remove_batch_with_probe_scans_once_and_restores_held_files() {
             "file {i} must be restored on probe error"
         );
     }
+    // Short probe output must fail closed and restore every staged file.
+    let (mut short_names, mut short_ids, mut short_stages) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..2 {
+        let name = format!("s-{i}.tmp");
+        let p = root.join(&name);
+        fs::write(&p, format!("short-{i}")).unwrap();
+        short_ids.push(FileIdentity::read(&fs::metadata(&p).unwrap()));
+        short_names.push(name);
+        short_stages.push(format!(
+            ".diskm-remove-{}-root-short-{i}",
+            std::process::id()
+        ));
+    }
+    let short_items: Vec<BatchItem<'_>> = (0..2)
+        .map(|i| BatchItem {
+            relative: Path::new(&short_names[i]),
+            expected: short_ids[i],
+            stage_name: OsStr::new(&short_stages[i]),
+        })
+        .collect();
+    let short_outcomes = scratch_file_transaction::remove_batch_with_probe(
+        &root,
+        root_id,
+        &short_items,
+        Some(Instant::now() + Duration::from_secs(30)),
+        |_| Ok(()),
+        |_paths, _deadline| Ok(vec![Vec::new()]),
+    )
+    .unwrap();
+    for (i, outcome) in short_outcomes.iter().enumerate() {
+        assert!(
+            matches!(outcome, Outcome::DeferredCheck { .. }),
+            "{outcome:?}"
+        );
+        assert!(
+            root.join(&short_names[i]).exists(),
+            "file {i} must be restored on short probe output"
+        );
+    }
     let _ = fs::remove_dir_all(&base);
 }
 
