@@ -3,7 +3,7 @@
 use serde_json::Value;
 use std::fs;
 use std::io;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 const BUCKET: &str = "wa-test-evidence";
@@ -20,8 +20,8 @@ fn valid_slug(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
 }
 
-fn command_json(args: &[&str]) -> io::Result<Value> {
-    let output = Command::new("gcloud").args(args).output()?;
+fn command_json(gcloud: &Path, args: &[&str]) -> io::Result<Value> {
+    let output = Command::new(gcloud).args(args).output()?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
             "gcloud command failed: {}",
@@ -29,6 +29,23 @@ fn command_json(args: &[&str]) -> io::Result<Value> {
         )));
     }
     serde_json::from_slice(&output.stdout).map_err(io::Error::other)
+}
+
+fn verify_lifecycle(gcloud: &Path) -> io::Result<()> {
+    let bucket = format!("gs://{BUCKET}");
+    let args = [
+        "storage",
+        "buckets",
+        "describe",
+        &bucket,
+        "--format=json(lifecycle_config)",
+    ];
+    if !has_seven_day_delete_rule(&command_json(gcloud, &args)?) {
+        return Err(io::Error::other(
+            "required age-7 Delete rule does not cover evidence prefix",
+        ));
+    }
+    Ok(())
 }
 
 fn has_seven_day_delete_rule(v: &Value) -> bool {
@@ -112,18 +129,7 @@ pub(crate) fn publish(root: &Path, repo: &str, id: &str, relative: &Path) -> io:
     }
     let bytes = metadata.len();
     let digest = md5_base64(&canonical)?;
-    let lifecycle = command_json(&[
-        "storage",
-        "buckets",
-        "describe",
-        &format!("gs://{BUCKET}"),
-        "--format=json(lifecycle_config)",
-    ])?;
-    if !has_seven_day_delete_rule(&lifecycle) {
-        return Err(io::Error::other(
-            "required age-7 Delete rule does not cover evidence prefix",
-        ));
-    }
+    verify_lifecycle(Path::new("gcloud"))?;
 
     let object = format!("gs://{BUCKET}/{PREFIX}/{repo}/{id}/{}", relative.display());
     let upload = Command::new("gcloud")
@@ -137,14 +143,20 @@ pub(crate) fn publish(root: &Path, repo: &str, id: &str, relative: &Path) -> io:
             String::from_utf8_lossy(&upload.stderr).trim()
         )));
     }
-    let described = command_json(&["storage", "objects", "describe", &object, "--format=json"])?;
+    let described = command_json(
+        Path::new("gcloud"),
+        &["storage", "objects", "describe", &object, "--format=json"],
+    )?;
     let generation = described["generation"]
         .as_str()
         .map(str::to_owned)
         .or_else(|| described["generation"].as_u64().map(|n| n.to_string()))
         .ok_or_else(|| io::Error::other("uploaded object has no generation"))?;
     let pinned = format!("{object}#{generation}");
-    let verified = command_json(&["storage", "objects", "describe", &pinned, "--format=json"])?;
+    let verified = command_json(
+        Path::new("gcloud"),
+        &["storage", "objects", "describe", &pinned, "--format=json"],
+    )?;
     let remote_size = verified["size"]
         .as_str()
         .and_then(|s| s.parse().ok())
@@ -164,4 +176,100 @@ pub(crate) fn publish(root: &Path, repo: &str, id: &str, relative: &Path) -> io:
         "event":"handoff", "id":id, "bytes":bytes, "uri":pinned,
         "generation":generation, "md5":digest
     }))
+}
+
+fn excluded_secret(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    let exts = [".key", ".pem", ".p12", ".pfx"];
+    let exact = ["credentials.json", "id_rsa", "id_ed25519"];
+    l.starts_with(".env")
+        || l.contains("secret")
+        || exts.iter().any(|e| l.ends_with(e))
+        || exact.contains(&l.as_str())
+}
+
+fn collect_uploadable(
+    base: &Path,
+    dir: &Path,
+    out: &mut Vec<(PathBuf, PathBuf)>,
+    skipped: &mut bool,
+) -> io::Result<()> {
+    let mut entries = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let (path, meta) = (entry.path(), fs::symlink_metadata(entry.path())?);
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() && name != ".git" {
+            collect_uploadable(base, &path, out, skipped)?;
+        } else if meta.is_file() {
+            if excluded_secret(name) {
+                *skipped = true;
+            } else {
+                let rel = path
+                    .strip_prefix(base)
+                    .map_err(io::Error::other)?
+                    .to_path_buf();
+                out.push((path, rel));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Offload regular non-secret files under `root` to the 7-day GCS evidence prefix.
+pub fn offload_evidence_dir_with(root: &Path, unit: &str, gcloud: &Path) -> io::Result<String> {
+    verify_lifecycle(gcloud)?;
+    let raw: String = unit
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let slug: String = Some(raw.trim_matches(['.', '-']))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unit")
+        .chars()
+        .take(80)
+        .collect();
+    let ts = crate::job_receipt::timestamp(std::time::SystemTime::now())?.replace(':', "-");
+    let prefix = format!("gs://{BUCKET}/{PREFIX}/expired-evidence/{slug}-{ts}/");
+    let (mut files, mut skipped, meta) = (Vec::new(), false, fs::symlink_metadata(root)?);
+    if meta.is_dir() {
+        collect_uploadable(root, root, &mut files, &mut skipped)?;
+    } else if meta.is_file() && !meta.file_type().is_symlink() {
+        let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+        if excluded_secret(name) {
+            return Err(io::Error::other("refusing to offload excluded secret file"));
+        }
+        files.push((root.to_path_buf(), PathBuf::from(name)));
+    }
+    if files.is_empty() && skipped {
+        return Err(io::Error::other("only secret/excluded files present"));
+    }
+    for (local, rel) in files {
+        let dest = format!(
+            "{prefix}{}",
+            rel.to_str()
+                .ok_or_else(|| invalid("non-UTF-8 evidence filename"))?
+        );
+        let out = Command::new(gcloud)
+            .args(["storage", "cp", "--if-generation-match=0"])
+            .arg(&local)
+            .arg(&dest)
+            .output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "evidence offload failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+    }
+    Ok(prefix)
 }
