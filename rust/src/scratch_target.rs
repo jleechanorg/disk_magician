@@ -19,38 +19,15 @@ use std::path::{Component, Path, PathBuf};
 mod scratch_batch;
 
 #[cfg(test)]
-mod test_counters {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    pub static STATE_WRITES: AtomicUsize = AtomicUsize::new(0);
-    pub static AUDIT_FLUSHES: AtomicUsize = AtomicUsize::new(0);
-    pub static USAGE_PROBES: AtomicUsize = AtomicUsize::new(0);
-    pub fn reset() {
-        STATE_WRITES.store(0, Ordering::SeqCst);
-        AUDIT_FLUSHES.store(0, Ordering::SeqCst);
-        USAGE_PROBES.store(0, Ordering::SeqCst);
-    }
-    pub fn get() -> (usize, usize, usize) {
-        (
-            STATE_WRITES.load(Ordering::SeqCst),
-            AUDIT_FLUSHES.load(Ordering::SeqCst),
-            USAGE_PROBES.load(Ordering::SeqCst),
-        )
-    }
-}
-
-#[cfg(test)]
-fn reset_io_counters() {
-    test_counters::reset();
-}
-
-#[cfg(test)]
-fn io_counters() -> (usize, usize, usize) {
-    test_counters::get()
-}
+static IO_COUNTERS: [std::sync::atomic::AtomicUsize; 3] = [
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+];
 
 // Match the existing quarantine actuator's 256 MiB manifest limit.
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024 * 1024;
-const REMOVE_BATCH_SIZE: usize = 64;
+const REMOVE_BATCH_SIZE: usize = 32;
 const STATE_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Debug, Deserialize)]
@@ -180,7 +157,7 @@ fn read_manifest(path: &Path, digest: &str) -> io::Result<Manifest> {
 
 fn mounted_usage(root: &Root, filesystem_id: Option<&str>) -> io::Result<(String, u64)> {
     #[cfg(test)]
-    test_counters::USAGE_PROBES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    IO_COUNTERS[2].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if scratch_lease::is_temp_root(&root.path) {
         let directory = OpenOptions::new()
             .read(true)
@@ -272,18 +249,20 @@ pub(crate) fn recover_sweeps(state: &Path, root: &Path) -> io::Result<Vec<serde_
                 }
                 let manifest = read_manifest(&path.join("manifest.json"), &saved.manifest_sha256)?;
                 mounted_usage(&saved.root, Some(&saved.filesystem_id))?;
+                let used = saved
+                    .used_after_bytes
+                    .or(saved.used_before_bytes)
+                    .unwrap_or(0);
                 let mut restored = Vec::new();
                 for staged in std::mem::take(&mut saved.native_batch) {
-                    let Some(entry) = manifest
+                    let entry = manifest
                         .entries
                         .iter()
-                        .find(|entry| entry.path == staged.path && entry.kind == "regular_file")
-                    else {
-                        return Err(io::Error::other(
-                            "native batch recovery requires an exact file entry",
-                        ));
-                    };
-                    let captured = scratch_file_transaction::restore_exact(
+                        .find(|e| e.path == staged.path && e.kind == "regular_file")
+                        .ok_or_else(|| {
+                            io::Error::other("native batch recovery requires an exact file entry")
+                        })?;
+                    if scratch_file_transaction::restore_exact(
                         &saved.root.path,
                         saved.root.dev,
                         saved.root.ino,
@@ -291,13 +270,10 @@ pub(crate) fn recover_sweeps(state: &Path, root: &Path) -> io::Result<Vec<serde_
                         entry.file_identity()?,
                         OsStr::new(&staged.stage),
                         staged.stage_identity,
-                    )?;
-                    if captured.is_some() {
+                    )?
+                    .is_some()
+                    {
                         saved.pending_paths.retain(|p| p != &staged.path);
-                        let used = saved
-                            .used_after_bytes
-                            .or(saved.used_before_bytes)
-                            .unwrap_or(0);
                         saved.receipts.push(Receipt {
                             path: staged.path.clone(),
                             result: "kept:restored".into(),
@@ -307,34 +283,24 @@ pub(crate) fn recover_sweeps(state: &Path, root: &Path) -> io::Result<Vec<serde_
                         restored.push(staged.path);
                     }
                 }
-                flush_audit(&mut saved.pending_audit, true)?;
-                flush_audits(&mut saved.pending_audits, true)?;
-                let used = saved
-                    .used_after_bytes
-                    .or(saved.used_before_bytes)
-                    .unwrap_or(0);
+                flush_state_audits(&mut saved, true)?;
                 saved.status = settled_status(&saved, used, "in_progress");
                 write_state(&resume, &saved, false)?;
                 return Ok(Some(json!({"attempt":path,"restored_batch":restored})));
             }
-            let single_audit_stage = saved
+            let audit_stage = saved
                 .pending_audit
                 .as_ref()
+                .or_else(|| saved.pending_audits.first())
                 .and_then(|(_, row)| audit_stage(row));
-            let batch_audit_stage = saved
-                .pending_audits
-                .first()
-                .and_then(|(_, row)| audit_stage(row));
-            let pending_audit_stage = single_audit_stage.or(batch_audit_stage);
-            let Some(stage) = saved.native_stage.as_deref().or(pending_audit_stage) else {
+            let Some(stage) = saved.native_stage.as_deref().or(audit_stage) else {
                 return Ok(None);
             };
             if !stage_pid_dead(stage)? {
                 return Ok(None);
             }
-            if pending_audit_stage.is_some() {
-                flush_audit(&mut saved.pending_audit, true)?;
-                flush_audits(&mut saved.pending_audits, true)?;
+            if audit_stage.is_some() {
+                flush_state_audits(&mut saved, true)?;
                 write_state(&resume, &saved, false)?;
                 return Ok(Some(json!({"attempt":path,"audit_replayed":true})));
             }
@@ -363,7 +329,7 @@ pub(crate) fn recover_sweeps(state: &Path, root: &Path) -> io::Result<Vec<serde_
 
 fn write_state(path: &Path, state: &ResumeState, create: bool) -> io::Result<()> {
     #[cfg(test)]
-    test_counters::STATE_WRITES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    IO_COUNTERS[0].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     if fs::canonicalize(parent)? != parent {
         return Err(io::Error::other("resume-state parent must be canonical"));
@@ -553,8 +519,7 @@ pub(crate) fn apply_with_deadline(
         used_before_bytes: None,
         used_after_bytes: None,
     });
-    flush_audit(&mut state.pending_audit, true)?;
-    flush_audits(&mut state.pending_audits, true)?;
+    flush_state_audits(&mut state, true)?;
     let (filesystem_id, start_used) = match measured {
         Ok(usage) => usage,
         Err(error) => {
@@ -592,24 +557,25 @@ pub(crate) fn apply_with_deadline(
         .iter()
         .map(|entry| (entry.path.as_str(), entry))
         .collect();
-    let mut deadline_expired = false;
-    let max_checks = state.pending_paths.len();
-    let mut checked = 0usize;
-    let mut since_flush = 0usize;
+    let (mut deadline_expired, max_checks, mut checked, mut since_flush) =
+        (false, state.pending_paths.len(), 0usize, 0usize);
     let mut last_flush = std::time::Instant::now();
-    struct PendingRemoval {
-        path: String,
-        expected: FileIdentity,
-        stage: String,
-    }
+    let flush_state = |s: &mut ResumeState, status: String, used: u64, create: &mut bool| {
+        s.used_after_bytes = Some(used);
+        s.status = status;
+        let res = write_state(resume_path, s, *create);
+        if res.is_ok() {
+            *create = false;
+        }
+        res
+    };
     while checked < max_checks && used > state.target_used_bytes {
         if deadline.is_some_and(|limit| std::time::Instant::now() >= limit) {
             deadline_expired = true;
             break;
         }
         let target_gap = used.saturating_sub(state.target_used_bytes);
-        let mut est_bytes = 0u64;
-        let mut batch: Vec<PendingRemoval> = Vec::new();
+        let (mut est_bytes, mut batch) = (0u64, Vec::new());
         while batch.len() < REMOVE_BATCH_SIZE && checked < max_checks {
             if !batch.is_empty() && est_bytes >= target_gap {
                 break;
@@ -641,10 +607,7 @@ pub(crate) fn apply_with_deadline(
                         && (since_flush >= REMOVE_BATCH_SIZE
                             || last_flush.elapsed() >= STATE_FLUSH_INTERVAL)
                     {
-                        state.used_after_bytes = Some(used);
-                        state.status = "in_progress".into();
-                        write_state(resume_path, &state, create)?;
-                        create = false;
+                        flush_state(&mut state, "in_progress".into(), used, &mut create)?;
                         since_flush = 0;
                         last_flush = std::time::Instant::now();
                     }
@@ -660,91 +623,70 @@ pub(crate) fn apply_with_deadline(
                         batch.len()
                     );
                     est_bytes = est_bytes.saturating_add(entry.size.unwrap_or(0));
-                    batch.push(PendingRemoval {
-                        path,
-                        expected,
-                        stage,
-                    });
+                    batch.push((path, expected, stage));
                 }
             }
         }
         if batch.is_empty() {
             continue;
         }
-        for item in batch.iter().rev() {
-            state.pending_paths.push_front(item.path.clone());
+        for (p, _, _) in batch.iter().rev() {
+            state.pending_paths.push_front(p.clone());
         }
         let log = deletion_log_path()?;
         let timestamp = crate::job_receipt::timestamp(std::time::SystemTime::now())?;
         let root = state.root.clone();
-        let batch_items: Vec<scratch_file_transaction::BatchItem<'_>> = batch
+        let batch_items: Vec<_> = batch
             .iter()
-            .map(|item| scratch_file_transaction::BatchItem {
-                relative: Path::new(&item.path),
-                expected: item.expected,
-                stage_name: OsStr::new(&item.stage),
+            .map(|(p, e, s)| scratch_file_transaction::BatchItem {
+                relative: Path::new(p),
+                expected: *e,
+                stage_name: OsStr::new(s),
             })
             .collect();
-        let mut bound_stages: Vec<StagedEntry> = Vec::new();
-        let mut bind_err = None;
+        let (mut bound, mut bind_failed) = (vec![None; batch.len()], false);
         let outcomes = scratch_file_transaction::remove_batch(
             &root.path,
             (root.dev, root.ino),
             &batch_items,
             deadline,
             |bindings| {
-                bound_stages = bindings
+                let staged: Vec<_> = bindings
                     .iter()
-                    .map(|&(idx, stage_identity)| StagedEntry {
-                        path: batch[idx].path.clone(),
-                        stage: batch[idx].stage.clone(),
-                        stage_identity: Some(stage_identity),
+                    .map(|&(idx, id)| {
+                        bound[idx] = Some(id);
+                        StagedEntry {
+                            path: batch[idx].0.clone(),
+                            stage: batch[idx].2.clone(),
+                            stage_identity: Some(id),
+                        }
                     })
                     .collect();
-                if let Some(first) = bound_stages.first() {
-                    state.status = format!("applying:{}", first.path);
-                    state.native_batch = bound_stages.clone();
-                    state.used_after_bytes = Some(used);
-                    if let Err(err) = write_state(resume_path, &state, create) {
-                        bind_err = Some(err.to_string());
-                        return Err(err);
-                    }
-                    create = false;
-                    since_flush = 0;
-                    last_flush = std::time::Instant::now();
-                }
-                Ok(())
+                let status = format!("applying:{}", staged[0].path);
+                state.native_batch = staged;
+                flush_state(&mut state, status, used, &mut create)
+                    .inspect_err(|_| bind_failed = true)
             },
         );
-        let outcomes = match outcomes {
-            Ok(outcomes) => outcomes,
-            Err(_) => {
-                if bind_err.is_some() {
-                    state.native_batch.clear();
-                    state.status = "in_progress".into();
-                }
-                return Ok(report_recovery_required(state, &manifest.entries));
+        let Ok(outcomes) = outcomes else {
+            if bind_failed {
+                state.native_batch.clear();
+                state.status = "in_progress".into();
             }
+            return Ok(report_recovery_required(state, &manifest.entries));
         };
-        for _ in 0..batch.len() {
-            state.pending_paths.pop_front();
-        }
-        let mut any_removed = false;
-        let mut unresolved_paths: Vec<String> = Vec::new();
-        let mut unresolved_stages: Vec<StagedEntry> = Vec::new();
-        let bound_map: std::collections::HashMap<&str, &StagedEntry> =
-            bound_stages.iter().map(|s| (s.path.as_str(), s)).collect();
-        for (item, outcome) in batch.into_iter().zip(outcomes) {
-            let mut needs_recovery = false;
+        state.pending_paths.drain(..batch.len());
+        let (mut any_removed, mut unresolved) = (false, Vec::new());
+        for (idx, ((path, _, stage), outcome)) in batch.into_iter().zip(outcomes).enumerate() {
             let result = match outcome {
                 Outcome::Removed {
                     parent_synced: true,
                     allocated_bytes,
                 } => {
                     any_removed = true;
-                    let path_field = root
+                    let field = root
                         .path
-                        .join(&item.path)
+                        .join(&path)
                         .to_string_lossy()
                         .replace('\t', "\\t")
                         .replace('\r', "\\r")
@@ -752,9 +694,8 @@ pub(crate) fn apply_with_deadline(
                     state.pending_audits.push((
                         log.clone(),
                         format!(
-                            "{timestamp}\tdiskm\tremove\t{}\t{path_field}\t{}\n",
-                            allocated_bytes.div_ceil(1024),
-                            item.stage
+                            "{timestamp}\tdiskm\tremove\t{}\t{field}\t{stage}\n",
+                            allocated_bytes.div_ceil(1024)
                         ),
                     ));
                     "removed"
@@ -773,58 +714,42 @@ pub(crate) fn apply_with_deadline(
                     ..
                 }
                 | Outcome::RecoveryRequired { .. } => {
-                    needs_recovery = true;
-                    "recovery_required"
+                    unresolved.push(StagedEntry {
+                        path,
+                        stage,
+                        stage_identity: bound[idx],
+                    });
+                    continue;
                 }
             };
-            if needs_recovery {
-                unresolved_paths.push(item.path.clone());
-                if let Some(staged) = bound_map.get(item.path.as_str()) {
-                    unresolved_stages.push((*staged).clone());
-                } else {
-                    unresolved_stages.push(StagedEntry {
-                        path: item.path,
-                        stage: item.stage,
-                        stage_identity: None,
-                    });
-                }
-                continue;
-            }
             if result.starts_with("deferred:") {
-                state.pending_paths.push_back(item.path.clone());
+                state.pending_paths.push_back(path.clone());
             }
             state.receipts.push(Receipt {
-                path: item.path,
+                path,
                 result: result.into(),
                 used_before_bytes: used,
-                used_after_bytes: if result == "removed" {
-                    None
-                } else {
-                    Some(used)
-                },
+                used_after_bytes: (result != "removed").then_some(used),
             });
         }
         deadline_expired |= deadline.is_some_and(|limit| std::time::Instant::now() >= limit);
-        if !unresolved_stages.is_empty() {
-            for p in unresolved_paths.into_iter().rev() {
-                state.pending_paths.push_front(p);
+        if !unresolved.is_empty() {
+            for s in unresolved.iter().rev() {
+                state.pending_paths.push_front(s.path.clone());
             }
-            state.status = format!("applying:{}", unresolved_stages[0].path);
-            state.native_batch = unresolved_stages;
-            let _ = write_state(resume_path, &state, create);
+            let status = format!("applying:{}", unresolved[0].path);
+            state.native_batch = unresolved;
+            let _ = flush_state(&mut state, status, used, &mut create);
             let _ = flush_audits(&mut state.pending_audits, false);
             return Ok(report_recovery_required(state, &manifest.entries));
         }
         state.native_batch.clear();
-        state.status = if any_removed {
+        let next = if any_removed {
             "receipt_pending_usage"
         } else {
             "in_progress"
-        }
-        .into();
-        state.used_after_bytes = Some(used);
-        write_state(resume_path, &state, create)?;
-        create = false;
+        };
+        flush_state(&mut state, next.into(), used, &mut create)?;
         since_flush = 0;
         last_flush = std::time::Instant::now();
         flush_audits(&mut state.pending_audits, false)?;
@@ -880,25 +805,31 @@ pub(crate) fn flush_audit(pending: &mut Option<(PathBuf, String)>, replay: bool)
     result
 }
 
+fn flush_state_audits(state: &mut ResumeState, replay: bool) -> io::Result<()> {
+    let mut all: Vec<_> = state
+        .pending_audit
+        .iter()
+        .chain(state.pending_audits.iter())
+        .cloned()
+        .collect();
+    flush_audits(&mut all, replay)?;
+    state.pending_audit = None;
+    state.pending_audits.clear();
+    Ok(())
+}
+
 pub(crate) fn flush_audits(pending: &mut Vec<(PathBuf, String)>, replay: bool) -> io::Result<()> {
     if pending.is_empty() {
         return Ok(());
     }
-    let mut grouped: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    let mut grouped = std::collections::BTreeMap::<PathBuf, Vec<&str>>::new();
     for (path, row) in pending.iter() {
-        if let Some((_, rows)) = grouped.iter_mut().find(|(p, _)| p == path) {
-            rows.push(row.clone());
-        } else {
-            grouped.push((path.clone(), vec![row.clone()]));
-        }
+        grouped.entry(path.clone()).or_default().push(row.as_str());
     }
     for (path, rows) in grouped {
         #[cfg(test)]
-        test_counters::AUDIT_FLUSHES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
+        IO_COUNTERS[1].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
         let mut log = OpenOptions::new()
@@ -911,40 +842,34 @@ pub(crate) fn flush_audits(pending: &mut Vec<(PathBuf, String)>, replay: bool) -
         if !log.metadata()?.is_file() {
             return Err(io::Error::other("deletion log must be a regular file"));
         }
-        let existing: Option<std::collections::HashSet<Vec<u8>>> = if replay {
-            let mut set = std::collections::HashSet::new();
+        let mut existing = std::collections::HashSet::new();
+        if replay {
             let mut reader = io::BufReader::new(&log);
-            let mut line = Vec::new();
-            let mut partial: Option<Vec<u8>> = None;
+            let (mut line, mut partial) = (Vec::new(), None);
             while reader.read_until(b'\n', &mut line)? > 0 {
-                if !line.ends_with(b"\n") {
-                    partial = Some(line.clone());
+                if line.ends_with(b"\n") {
+                    existing.insert(std::mem::take(&mut line));
                 } else {
-                    set.insert(line.clone());
+                    partial = Some(std::mem::take(&mut line));
                 }
-                line.clear();
             }
             if let Some(prev) = partial {
-                if let Some(first) = rows.first() {
-                    if let Some(suffix) = first.as_bytes().strip_prefix(prev.as_slice()) {
-                        log.write_all(suffix)?;
-                        set.insert(first.as_bytes().to_vec());
-                    } else {
-                        log.write_all(b"\n")?;
-                    }
+                if let Some((row, suffix)) = rows
+                    .iter()
+                    .find_map(|r| r.as_bytes().strip_prefix(prev.as_slice()).map(|s| (*r, s)))
+                {
+                    log.write_all(suffix)?;
+                    existing.insert(row.as_bytes().to_vec());
+                } else {
+                    log.write_all(b"\n")?;
                 }
             }
-            Some(set)
-        } else {
-            None
-        };
+        }
         let mut buf = Vec::new();
-        for row in &rows {
-            let bytes = row.as_bytes();
-            if existing.as_ref().is_some_and(|set| set.contains(bytes)) {
-                continue;
+        for row in rows {
+            if !existing.contains(row.as_bytes()) {
+                buf.extend_from_slice(row.as_bytes());
             }
-            buf.extend_from_slice(bytes);
         }
         if !buf.is_empty() {
             log.write_all(&buf)?;
@@ -1263,7 +1188,9 @@ fn report(state: ResumeState) -> Report {
         pending_paths: state.pending_paths.into_iter().collect(),
         receipts: state.receipts,
         recovery: None,
-        native_recovery_stage: state.native_stage,
+        native_recovery_stage: state
+            .native_stage
+            .or_else(|| state.native_batch.first().map(|s| s.stage.clone())),
     }
 }
 
@@ -1285,7 +1212,7 @@ fn report_recovery_required(state: ResumeState, entries: &[Entry]) -> Report {
             )
         });
     let mut report = report(state);
-    report.status = if report.native_recovery_stage.is_some() || report.recovery.is_none() {
+    report.status = if report.native_recovery_stage.is_some() {
         "recovery_required:check the recorded native stage before resume"
     } else {
         "recovery_required:check exact in-flight quarantine before resume"

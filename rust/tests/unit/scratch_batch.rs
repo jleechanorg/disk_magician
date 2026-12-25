@@ -9,6 +9,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
 
+fn reset_io_counters() {
+    for c in &IO_COUNTERS {
+        c.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn io_counters() -> (usize, usize, usize) {
+    (
+        IO_COUNTERS[0].load(std::sync::atomic::Ordering::SeqCst),
+        IO_COUNTERS[1].load(std::sync::atomic::Ordering::SeqCst),
+        IO_COUNTERS[2].load(std::sync::atomic::Ordering::SeqCst),
+    )
+}
+
 struct EnvGuard(&'static str, Option<std::ffi::OsString>);
 impl EnvGuard {
     fn set(key: &'static str, value: &Path) -> Self {
