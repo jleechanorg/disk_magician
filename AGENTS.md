@@ -90,8 +90,7 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   runs) is removed whole unless a hold applies (live or unknown lease owner
   subject to the completed-build exception below,
   `evidence-holds.json` for active open PRs updated within `CONTENT_FLOOR_HOURS`
-  plus manual holds, open files or working directories, or incomplete
-  observation of that candidate itself). An unreadable candidate is kept as
+  plus manual holds, open files or working directories, or incomplete observation of that candidate itself). Past `CONTENT_FLOOR_HOURS`, a unit held only by automatic PR-evidence holds is offloaded to GCS (`gs://wa-test-evidence/agent-evidence-7d/expired-evidence/`, excluding secrets, after age-7 `Delete` check) and removed on exit 0; failures fail closed as `kept:protected-subtree:pr-evidence`. An unreadable candidate is kept as
   `deferred:incomplete` and never blinds unrelated candidates. During
   `--clean`, any repository inside the staged unit with unpushed commits on
   `HEAD` must push first (existing non-`main`/`master` branch, else
