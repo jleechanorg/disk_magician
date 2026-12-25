@@ -52,5 +52,9 @@ pub mod worktree_hygiene;
 #[cfg(target_os = "linux")]
 pub mod volume_linux;
 
+pub mod git_packs;
+pub mod growth;
+pub mod offload;
+pub mod scratch_run;
 #[cfg(any(target_os = "macos", test))]
 mod volume_macos;

@@ -20,6 +20,19 @@ All temporary, disposable build, test scratch, and evidence paths resolve dynami
 
    In a producer script that needs both runs, allocate both before writing output.
 
+   For a single build or render command, prefer the per-invocation wrapper. It
+   creates a unique leased run, sets `DISKM_OUTPUT_DIR`, changes the command's
+   working directory to that run, and records completion or failure when the
+   command exits:
+
+   ```bash
+   diskm scratch-run "$PWD" render --kind render -- ./render.sh --quality high
+   ```
+
+   Render is an alias for the existing build lease kind. Commands that write
+   to multiple locations should use `DISKM_OUTPUT_DIR` explicitly for each
+   disposable output, or allocate separate runs with `scratch-new`.
+
    ```bash
    OUT_DIR="$(diskm scratch-new "$PWD" render --kind build)" || exit 1
    if ! EVIDENCE_DIR="$(diskm scratch-new "$PWD" delivery --kind evidence)"; then

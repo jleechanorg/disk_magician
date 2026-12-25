@@ -856,6 +856,15 @@ fn main() -> ExitCode {
         return status;
     }
     let command = args.first().and_then(|arg| arg.to_str());
+    if command == Some("scratch-run") {
+        return match diskm_shadow::scratch_run::run(args[1..].to_vec()) {
+            Ok(status) => ExitCode::from(status),
+            Err(e) => {
+                eprintln!("diskm: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if command == Some("scratch-artifact-validate") {
         return match args.as_slice() {
             [_, batch] => artifact_batch::validate(

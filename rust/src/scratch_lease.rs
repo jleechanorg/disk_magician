@@ -162,6 +162,23 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
     })
 }
 
+pub(crate) fn create_producer_bundle(repository: &Path, purpose: &str) -> io::Result<PathBuf> {
+    let path = create_bundle(
+        &[
+            repository.as_os_str().to_owned(),
+            OsString::from(purpose),
+            OsString::from("--kind"),
+            OsString::from("build"),
+        ],
+        false,
+    )?;
+    Ok(PathBuf::from(path))
+}
+
+pub(crate) fn finish_producer_bundle(path: &Path, outcome: &str) -> io::Result<()> {
+    finish_bundle(&[path.as_os_str().to_owned(), OsString::from(outcome)]).map(|_| ())
+}
+
 fn now_ns() -> io::Result<i64> {
     to_ns(SystemTime::now()).ok_or_else(|| io::Error::other("invalid system time"))
 }

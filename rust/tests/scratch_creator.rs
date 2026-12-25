@@ -85,6 +85,69 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn scratch_run_owns_each_command_and_records_success_or_failure() {
+    let mut fx = Fixture::new();
+    let repo = fx.state.join("repo");
+    let output = fx.command(&[
+        "scratch-run",
+        repo.to_str().unwrap(),
+        "producer-test",
+        "--kind",
+        "render",
+        "--",
+        "/bin/sh",
+        "-c",
+        "printf '%s\\n' \"$DISKM_OUTPUT_DIR\"; test \"$PWD\" = \"$DISKM_OUTPUT_DIR\" && printf ok > result",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let first = PathBuf::from(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    );
+    assert!(first.starts_with(fx.root.join("runs")));
+    assert_eq!(fs::read(first.join("result")).unwrap(), b"ok");
+    let lease = fx.command(&["scratch-lease", first.to_str().unwrap()]);
+    assert!(lease.status.success());
+    let lease: serde_json::Value = serde_json::from_slice(&lease.stdout).unwrap();
+    assert_eq!(lease["lease"]["kind"], "build");
+    assert_eq!(lease["finish"]["outcome"], "completed");
+    fx.created.push(first);
+
+    let failed = fx.command(&[
+        "scratch-run",
+        repo.to_str().unwrap(),
+        "producer-test",
+        "--kind",
+        "build",
+        "--",
+        "/bin/sh",
+        "-c",
+        "printf '%s\\n' \"$DISKM_OUTPUT_DIR\"; printf failed > result; exit 7",
+    ]);
+    assert_eq!(failed.status.code(), Some(7));
+    let second = PathBuf::from(
+        String::from_utf8(failed.stdout)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    );
+    assert_ne!(second, fx.created[0]);
+    assert_eq!(fs::read(second.join("result")).unwrap(), b"failed");
+    let lease = fx.command(&["scratch-lease", second.to_str().unwrap()]);
+    let lease: serde_json::Value = serde_json::from_slice(&lease.stdout).unwrap();
+    assert_eq!(lease["finish"]["outcome"], "abandoned");
+    fx.created.push(second);
+}
+
+#[test]
 fn scratch_dir_creator_can_be_looked_up_without_a_lease() {
     let mut fixture = Fixture::new();
     let unique = unique("test");
