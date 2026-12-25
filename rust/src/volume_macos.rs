@@ -377,6 +377,13 @@ pub(crate) fn mounted_capacity(
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn verified_mount_dev(path: &Path, ino: u64, uuid: &str) -> io::Result<Option<u64>> {
+    Ok(verified_mount(Some(path), Purpose::Usage)?
+        .filter(|m| m.identity.1 == ino && m.uuid == uuid)
+        .map(|m| m.identity.0))
+}
+
+#[cfg(target_os = "macos")]
 fn diskutil_document(args: &[&str]) -> io::Result<Value> {
     use std::io::Read;
     use std::process::{Command, Stdio};

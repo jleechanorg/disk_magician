@@ -588,6 +588,77 @@ pub(crate) fn staging_root_protected(root: &Path) -> io::Result<bool> {
     protected_anchor(&open_directory(root)?)
 }
 
+pub(crate) struct PinnedOrphan(File, File, CString);
+
+impl PinnedOrphan {
+    pub(crate) fn remove(self) -> io::Result<()> {
+        if unsafe { libc::unlinkat(self.1.as_raw_fd(), c"item".as_ptr(), 0) } != 0
+            && io::Error::last_os_error().kind() != io::ErrorKind::NotFound
+        {
+            return Err(io::Error::last_os_error());
+        }
+        remove_stage_dir(&self.0, &self.2)
+    }
+}
+
+pub(crate) fn pin_orphaned_root_stage(
+    root_path: &Path,
+    id: (u64, u64),
+    rel: &Path,
+    stage_name: &OsStr,
+    stage_ino: u64,
+) -> io::Result<Option<PinnedOrphan>> {
+    validate_basename(stage_name)?;
+    if !root_stage(stage_name)
+        || rel.as_os_str().is_empty()
+        || !rel.components().all(|c| matches!(c, Component::Normal(_)))
+        || rel.parent().is_none_or(|p| p.as_os_str().is_empty())
+    {
+        return Ok(None);
+    }
+    let root = open_directory(root_path)?;
+    let rm = root.metadata()?;
+    if !rm.is_dir() || (rm.dev(), rm.ino()) != id || !protected_anchor(&root)? {
+        return Ok(None);
+    }
+    if !matches!(open_parent_from(&root, rel), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+        return Ok(None);
+    }
+    let stage = open_private(root.as_raw_fd(), stage_name)?;
+    let sm = stage.metadata()?;
+    if !sm.is_dir() || (sm.dev(), sm.ino()) != (id.0, stage_ino) {
+        return Ok(None);
+    }
+    let dup = unsafe { libc::dup(stage.as_raw_fd()) };
+    if dup < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let dir = unsafe { libc::fdopendir(dup) };
+    if dir.is_null() {
+        unsafe { libc::close(dup) };
+        return Err(io::Error::last_os_error());
+    }
+    let mut only_item = true;
+    while let Some(ent) = std::ptr::NonNull::new(unsafe { libc::readdir(dir) }) {
+        let name = unsafe { std::ffi::CStr::from_ptr((*ent.as_ptr()).d_name.as_ptr()) }.to_bytes();
+        if name != b"." && name != b".." && name != b"item" {
+            only_item = false;
+            break;
+        }
+    }
+    unsafe { libc::closedir(dir) };
+    if !only_item
+        || matches!(open_regular(stage.as_raw_fd(), c"item"), Err(e) if e.kind() != io::ErrorKind::NotFound)
+    {
+        return Ok(None);
+    }
+    Ok(Some(PinnedOrphan(
+        root,
+        stage,
+        CString::new(stage_name.as_bytes())?,
+    )))
+}
+
 fn verify_parent(root: &Path, relative: &Path, descriptor: &File) -> io::Result<()> {
     let parent = root.join(relative.parent().unwrap_or_else(|| Path::new("")));
     let path_metadata = fs::symlink_metadata(parent)?;

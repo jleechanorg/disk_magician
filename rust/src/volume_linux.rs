@@ -391,3 +391,11 @@ pub(crate) fn mounted_usage(
     )?;
     Ok((mount.uuid, used))
 }
+
+pub(crate) fn verified_mount_dev(path: &Path, ino: u64, uuid: &str) -> io::Result<Option<u64>> {
+    let Some(m) = verified_mount(Some(path))? else {
+        return Ok(None);
+    };
+    let meta = m.directory.metadata()?;
+    Ok((meta.ino() == ino && m.uuid == uuid).then_some(meta.dev()))
+}
