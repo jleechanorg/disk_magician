@@ -489,14 +489,28 @@ impl Drop for TempDirGuard {
 }
 
 fn is_secret_name(rel: &str) -> bool {
-    let n = Path::new(rel)
+    let l = Path::new(rel)
         .file_name()
         .and_then(OsStr::to_str)
-        .unwrap_or(rel);
-    n == ".env" || n.starts_with(".env.") || n.ends_with(".pem") || n.ends_with(".key")
+        .unwrap_or(rel)
+        .to_ascii_lowercase();
+    let exts = [".pem", ".key", ".p12", ".pfx"];
+    let exact = ["credentials.json", "id_rsa", "id_ed25519"];
+    l == ".env"
+        || l.starts_with(".env.")
+        || exts.iter().any(|e| l.ends_with(e))
+        || exact.contains(&l.as_str())
+}
+
+fn has_gitlink(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
+    let out = git_out(wt, &["ls-files", "--stage"], deadline).ok_or("dirty")?;
+    Ok(out.lines().any(|l| l.starts_with("160000 ")))
 }
 
 fn dirty_status(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
+    if has_gitlink(wt, deadline)? {
+        return Err("nested_repo");
+    }
     let out = git_out(wt, &["status", "--porcelain", "-uall", "-z"], deadline).ok_or("dirty")?;
     let mut parts = out.split('\0').filter(|e| !e.is_empty());
     let mut dirty = false;
@@ -505,8 +519,12 @@ fn dirty_status(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
         if entry.len() < 4 {
             return Err("dirty");
         }
+        let path = &entry[3..];
+        if path.ends_with('/') {
+            return Err("nested_repo");
+        }
         let rename = matches!(entry.as_bytes().first(), Some(b'R' | b'C'));
-        if is_secret_name(&entry[3..]) || (rename && parts.next().is_some_and(is_secret_name)) {
+        if is_secret_name(path) || (rename && parts.next().is_some_and(is_secret_name)) {
             return Err("dirty_secret");
         }
     }
@@ -524,6 +542,15 @@ fn wip_snapshot(wt: &Path, deadline: Instant) -> Result<String, &'static str> {
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|_| "snapshot_failed")?;
+    }
+    #[cfg(not(unix))]
     fs::create_dir(&dir).map_err(|_| "snapshot_failed")?;
     let _guard = TempDirGuard(dir.clone());
     let idx = dir.join("index");
@@ -567,11 +594,14 @@ fn scan_tree(wt: &Path, cut: SystemTime, deadline: Instant) -> Result<(), &'stat
             }
             let e = e.map_err(|_| "too_recent")?;
             let nm = e.file_name();
-            if d == wt && nm == ".git" {
-                continue;
+            let n = nm.to_string_lossy();
+            if n.eq_ignore_ascii_case(".git") {
+                if d == wt {
+                    continue;
+                }
+                return Err("nested_repo");
             }
             let p = e.path();
-            let n = nm.to_string_lossy();
             let safe_tpl = [
                 ".env.test",
                 ".env.schema",

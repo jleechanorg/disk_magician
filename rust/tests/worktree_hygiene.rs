@@ -1151,9 +1151,11 @@ fn archive_dirty_fails_closed_on_secret_files() {
     let (origin, repo) = init_origin_and_repo(&root.0, "secretproj");
     let cases = [
         ("wt-env", ".env", "API_KEY=1\n"),
+        ("wt-env-upper", ".ENV", "API_KEY=1\n"),
         ("wt-env-local", ".env.local", "SECRET=2\n"),
         ("wt-pem", "certs/server.pem", "PEM\n"),
         ("wt-key", "private.key", "KEY\n"),
+        ("wt-creds", "credentials.json", "{}\n"),
     ];
     let mut wts = Vec::new();
     for (name, rel, body) in cases {
@@ -1196,4 +1198,77 @@ fn archive_dirty_fails_closed_on_secret_files() {
             .is_empty());
         }
     }
+}
+
+#[test]
+fn archive_dirty_fails_closed_on_nested_repo_and_submodule() {
+    let root = temp_root("archive-nested-repo");
+    let wt_root = root.0.join("worktrees");
+    let state = root.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (origin, repo) = init_origin_and_repo(&root.0, "nestproj");
+    let wt_embedded = wt_root.join("nestproj/wt-embedded");
+    add_worktree(&repo, &wt_embedded, "b-embedded");
+    let nested = wt_embedded.join("sub");
+    fs::create_dir_all(&nested).unwrap();
+    git(&nested, &["init", "-q"]);
+    git(&nested, &["config", "user.email", "t@example.com"]);
+    git(&nested, &["config", "user.name", "t"]);
+    fs::write(nested.join("inner.txt"), "precious\n").unwrap();
+    git(&nested, &["add", "inner.txt"]);
+    git(&nested, &["commit", "-q", "-m", "inner"]);
+    age_files(&wt_embedded, 10);
+
+    let wt_submod = wt_root.join("nestproj/wt-submod");
+    add_worktree(&repo, &wt_submod, "b-submod");
+    let (sub_origin, _) = init_origin_and_repo(&root.0, "suborigin");
+    git(
+        &wt_submod,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            sub_origin.to_str().unwrap(),
+            "deps/sub",
+        ],
+    );
+    git(&wt_submod, &["commit", "-q", "-m", "add submodule"]);
+    fs::write(wt_submod.join("deps/sub/local.txt"), "dirty-sub\n").unwrap();
+    age_files(&wt_submod, 10);
+
+    for flag in [None, Some("--push-only"), Some("--clean")] {
+        let mut args = vec![
+            "worktree-archive",
+            "--root",
+            wt_root.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+        ];
+        if let Some(f) = flag {
+            args.push(f);
+        }
+        let rep = run_diskm(
+            &args,
+            &[
+                ("WORKTREE_APPROVED", "1"),
+                ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
+            ],
+            None,
+        );
+        for (name, wt) in [("b-embedded", &wt_embedded), ("b-submod", &wt_submod)] {
+            assert_eq!(find_wt(&rep, wt)["reason"], "nested_repo");
+            assert!(wt.exists());
+            assert!(git(
+                &origin,
+                &["ls-remote", ".", &format!("refs/heads/archive/{name}")]
+            )
+            .trim()
+            .is_empty());
+        }
+    }
+    assert!(wt_embedded.join("sub/inner.txt").exists());
+    assert!(wt_submod.join("deps/sub/local.txt").exists());
 }
