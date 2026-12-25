@@ -213,6 +213,61 @@ fn audit_stage(row: &str) -> Option<&str> {
     row.trim_end_matches('\n').rsplit('\t').next()
 }
 
+fn stage_present(root: &Path, rel: &Path, stage: &str) -> io::Result<bool> {
+    if !stage.starts_with(".diskm-remove-") || Path::new(stage).components().count() != 1 {
+        return Err(io::Error::other("invalid native recovery stage name"));
+    }
+    let p = if scratch_file_transaction::root_stage(OsStr::new(stage)) {
+        root.join(stage)
+    } else if !rel.as_os_str().is_empty()
+        && rel.components().all(|c| matches!(c, Component::Normal(_)))
+    {
+        root.join(rel).with_file_name(stage)
+    } else {
+        return Err(io::Error::other("invalid recovery relative path"));
+    };
+    match fs::symlink_metadata(p) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn retired_if_stale(resume: &Path, s: &mut ResumeState) -> io::Result<Option<String>> {
+    let Err(err) = mounted_usage(&s.root, Some(&s.filesystem_id)) else {
+        return Ok(None);
+    };
+    let msg = err.to_string();
+    let changed = matches!(
+        msg.as_str(),
+        "Scratch root or filesystem identity changed" | "managed temp root identity changed"
+    );
+    if !changed || s.in_flight_quarantine_id.is_some() {
+        return Err(err);
+    }
+    for b in &s.native_batch {
+        if stage_present(&s.root.path, Path::new(&b.path), &b.stage)? {
+            return Err(err);
+        }
+    }
+    if let Some(st) = s.native_stage.as_deref() {
+        let rel = s
+            .status
+            .strip_prefix("applying:")
+            .ok_or_else(|| io::Error::other(msg.clone()))?;
+        if stage_present(&s.root.path, Path::new(rel), st)? {
+            return Err(err);
+        }
+    }
+    flush_state_audits(s, true)?;
+    s.native_batch.clear();
+    s.native_stage = None;
+    s.native_stage_identity = None;
+    s.status = format!("retired:{msg}");
+    write_state(resume, s, false)?;
+    Ok(Some(msg))
+}
+
 pub(crate) fn recover_sweeps(state: &Path, root: &Path) -> io::Result<Vec<serde_json::Value>> {
     use serde_json::json;
     let attempts = match fs::read_dir(state.join("sweeps")) {
@@ -248,7 +303,9 @@ pub(crate) fn recover_sweeps(state: &Path, root: &Path) -> io::Result<Vec<serde_
                     return Ok(None);
                 }
                 let manifest = read_manifest(&path.join("manifest.json"), &saved.manifest_sha256)?;
-                mounted_usage(&saved.root, Some(&saved.filesystem_id))?;
+                if let Some(msg) = retired_if_stale(&resume, &mut saved)? {
+                    return Ok(Some(json!({"attempt":path,"retired_stale_metadata":msg})));
+                }
                 let used = saved
                     .used_after_bytes
                     .or(saved.used_before_bytes)
@@ -304,9 +361,12 @@ pub(crate) fn recover_sweeps(state: &Path, root: &Path) -> io::Result<Vec<serde_
                 write_state(&resume, &saved, false)?;
                 return Ok(Some(json!({"attempt":path,"audit_replayed":true})));
             }
-            let Some(relative) = saved.status.strip_prefix("applying:") else {
+            let Some(relative) = saved.status.strip_prefix("applying:").map(str::to_owned) else {
                 return Ok(None);
             };
+            if let Some(msg) = retired_if_stale(&resume, &mut saved)? {
+                return Ok(Some(json!({"attempt":path,"retired_stale_metadata":msg})));
+            }
             apply(
                 &path.join("manifest.json"),
                 &saved.manifest_sha256,
@@ -314,7 +374,7 @@ pub(crate) fn recover_sweeps(state: &Path, root: &Path) -> io::Result<Vec<serde_
                 saved.target_used_bytes,
                 &[],
                 false,
-                Some(&RecoveryAction::Restore(relative.into())),
+                Some(&RecoveryAction::Restore(relative.clone())),
             )?;
             Ok(Some(json!({"attempt":path,"restored":relative})))
         };
@@ -1106,18 +1166,8 @@ fn acknowledge_restored(
     let (filesystem_id, used) = mounted_usage(&state.root, Some(state.filesystem_id.as_str()))?;
     let path = state.root.path.join(relative_path);
     if let Some(stage) = state.native_stage.as_ref() {
-        if !stage.starts_with(".diskm-remove-") || Path::new(stage).components().count() != 1 {
-            return Err(io::Error::other("invalid native recovery stage name"));
-        }
-        let stage_path = if scratch_file_transaction::root_stage(OsStr::new(stage)) {
-            state.root.path.join(stage)
-        } else {
-            path.with_file_name(stage)
-        };
-        match fs::symlink_metadata(stage_path) {
-            Ok(_) => return Err(io::Error::other("native recovery stage is still present")),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+        if stage_present(&state.root.path, relative_path, stage)? {
+            return Err(io::Error::other("native recovery stage is still present"));
         }
     } else if !scratch_recovery::restore_is_settled(&path, identity)? {
         return Err(io::Error::other("quarantine recovery is still unresolved"));
