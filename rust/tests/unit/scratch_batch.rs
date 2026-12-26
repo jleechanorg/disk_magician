@@ -220,6 +220,7 @@ fn remove_batch_with_probe_scans_once_and_restores_held_files() {
             relative: Path::new(&names[i]),
             expected: ids[i],
             stage_name: OsStr::new(&stages[i]),
+            expected_sha256: None,
         })
         .collect();
 
@@ -302,6 +303,7 @@ fn remove_batch_with_probe_scans_once_and_restores_held_files() {
             relative: Path::new(&err_names[i]),
             expected: err_ids[i],
             stage_name: OsStr::new(&err_stages[i]),
+            expected_sha256: None,
         })
         .collect();
     let err_outcomes = scratch_file_transaction::remove_batch_with_probe(
@@ -341,6 +343,7 @@ fn remove_batch_with_probe_scans_once_and_restores_held_files() {
             relative: Path::new(&short_names[i]),
             expected: short_ids[i],
             stage_name: OsStr::new(&short_stages[i]),
+            expected_sha256: None,
         })
         .collect();
     let short_outcomes = scratch_file_transaction::remove_batch_with_probe(
@@ -795,6 +798,74 @@ fn retire_cleans_orphaned_root_stage_after_same_uuid_dev_change_and_fails_closed
         s_ok.status,
         "retired:Scratch root or filesystem identity changed"
     );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn remove_batch_verifies_staged_sha256_before_unlink() {
+    use crate::scratch_file_transaction::{self, BatchItem, FileIdentity, Outcome};
+    use sha2::{Digest, Sha256};
+
+    let base = temp_base("sha256-check");
+    let root = base.join("scratch");
+    fs::create_dir_all(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    let root = fs::canonicalize(&root).unwrap();
+    let root_meta = fs::metadata(&root).unwrap();
+    let root_id = (root_meta.dev(), root_meta.ino());
+
+    let bad_path = root.join("mismatch.tmp");
+    fs::write(&bad_path, b"mutated payload").unwrap();
+    let bad_id = FileIdentity::read(&fs::metadata(&bad_path).unwrap());
+    let wrong_digest = format!("{:x}", Sha256::digest(b"original payload"));
+    let bad_stage = format!(".diskm-remove-{}-root-sha-bad", std::process::id());
+
+    let good_path = root.join("match.tmp");
+    fs::write(&good_path, b"verified payload").unwrap();
+    let good_id = FileIdentity::read(&fs::metadata(&good_path).unwrap());
+    let good_digest = format!("{:x}", Sha256::digest(b"verified payload"));
+    let good_stage = format!(".diskm-remove-{}-root-sha-ok", std::process::id());
+
+    let items = [
+        BatchItem {
+            relative: Path::new("mismatch.tmp"),
+            expected: bad_id,
+            stage_name: OsStr::new(&bad_stage),
+            expected_sha256: Some(&wrong_digest),
+        },
+        BatchItem {
+            relative: Path::new("match.tmp"),
+            expected: good_id,
+            stage_name: OsStr::new(&good_stage),
+            expected_sha256: Some(&good_digest),
+        },
+    ];
+
+    let outcomes = scratch_file_transaction::remove_batch_with_probe(
+        &root,
+        root_id,
+        &items,
+        None,
+        |_| Ok(()),
+        |paths, _| Ok(vec![Vec::new(); paths.len()]),
+    )
+    .unwrap();
+
+    assert!(
+        matches!(outcomes[0], Outcome::RestoredMismatch),
+        "{:?}",
+        outcomes[0]
+    );
+    assert_eq!(fs::read(&bad_path).unwrap(), b"mutated payload");
+    assert!(!root.join(&bad_stage).exists());
+    assert!(
+        matches!(outcomes[1], Outcome::Removed { .. }),
+        "{:?}",
+        outcomes[1]
+    );
+    assert!(!good_path.exists());
+    assert!(!root.join(&good_stage).exists());
 
     let _ = fs::remove_dir_all(&base);
 }

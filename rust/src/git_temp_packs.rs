@@ -147,9 +147,12 @@ fn sweep(root: &Path, manifest: Option<&Path>) -> io::Result<Value> {
             let outcome = tx::remove_exact(
                 &pack,
                 identity,
-                Path::new(name),
-                id,
-                stage.as_ref(),
+                tx::BatchItem {
+                    relative: Path::new(name),
+                    expected: id,
+                    stage_name: stage.as_ref(),
+                    expected_sha256: Some(&digest),
+                },
                 None,
                 |_| Ok(()),
             )?;

@@ -90,7 +90,10 @@ def main():
         if not entries:
             print(json.dumps({"repo": str(repo), "eligible": 0}))
             return
-        root = Path(run(diskm, "scratch-dir")).resolve(strict=True)
+        root_raw = run(diskm, "volume", "path", "scratch")
+        if not root_raw:
+            raise RuntimeError("no registered Scratch volume")
+        root = Path(root_raw).resolve(strict=True)
         scratch = Path(run(diskm, "scratch-new", repo, "git-pack-backup", "--kind", "evidence"))
         if not scratch.is_relative_to(root / "runs") or scratch.resolve(strict=True) != scratch:
             raise RuntimeError("disallowed Scratch allocation")
@@ -106,7 +109,35 @@ def main():
             print(json.dumps({"verified": len(entries), "manifest": str(manifest)}), flush=True)
             if args.clean:
                 result = json.loads(run(*cmd, "--clean", "--backup-manifest", manifest))
-                print(json.dumps({"repo": str(repo), "removed_bytes": result["removed_bytes"]}))
+                result_entries = result.get("entries")
+                if not isinstance(result_entries, list):
+                    raise RuntimeError("invalid clean result: missing entries")
+                non_removed = []
+                recovery = []
+                for row in result_entries:
+                    if not isinstance(row, dict):
+                        raise RuntimeError("invalid clean result: malformed entry")
+                    outcome = row.get("outcome")
+                    kind = outcome.get("result") if isinstance(outcome, dict) else None
+                    if not isinstance(kind, str):
+                        raise RuntimeError(f"missing removal outcome for {row.get('path')}")
+                    if kind != "removed" or outcome.get("parent_synced") is False:
+                        item = {"path": row.get("path"), "outcome": outcome}
+                        non_removed.append(item)
+                        if kind == "recovery_required":
+                            recovery.append(item)
+                summary = {
+                    "repo": str(repo),
+                    "removed_bytes": result["removed_bytes"],
+                }
+                if non_removed:
+                    summary["non_removed"] = non_removed
+                print(json.dumps(summary), flush=True)
+                if recovery:
+                    raise RuntimeError(
+                        "recovery required for staged pack(s): "
+                        + json.dumps(recovery, sort_keys=True)
+                    )
             status = "completed"
         finally:
             run(diskm, "scratch-finish", scratch, status)

@@ -2,6 +2,7 @@
 //! The caller persists the unique stage name in its intent before invoking us.
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -95,17 +96,10 @@ pub enum Outcome {
 pub(crate) fn remove_exact(
     root: &Path,
     root_identity: (u64, u64),
-    relative: &Path,
-    expected: FileIdentity,
-    stage_name: &OsStr,
+    item: BatchItem<'_>,
     operation_deadline: Option<Instant>,
     bind_stage: impl FnOnce((u64, u64)) -> io::Result<()>,
 ) -> io::Result<Outcome> {
-    let item = BatchItem {
-        relative,
-        expected,
-        stage_name,
-    };
     let mut outcomes = remove_batch(root, root_identity, &[item], operation_deadline, |b| {
         if let Some(&(_, id)) = b.first() {
             bind_stage(id)?;
@@ -121,6 +115,7 @@ pub(crate) struct BatchItem<'a> {
     pub(crate) relative: &'a Path,
     pub(crate) expected: FileIdentity,
     pub(crate) stage_name: &'a OsStr,
+    pub(crate) expected_sha256: Option<&'a str>,
 }
 
 struct Staged<'a> {
@@ -223,10 +218,38 @@ fn restore_or_recover(anchor: &File, e: &Staged<'_>, out: Outcome) -> Outcome {
 }
 
 fn staged_meta_matches(private: &File, expected: FileIdentity) -> Option<fs::Metadata> {
-    open_regular(private.as_raw_fd(), c"item")
-        .and_then(|f| f.metadata())
-        .ok()
-        .filter(|m| expected.matches_after_rename(FileIdentity::read(m)))
+    staged_matches(private, expected, None)
+}
+
+fn staged_matches(
+    private: &File,
+    expected: FileIdentity,
+    expected_sha256: Option<&str>,
+) -> Option<fs::Metadata> {
+    let mut file = open_regular(private.as_raw_fd(), c"item").ok()?;
+    let meta = file.metadata().ok()?;
+    if !expected.matches_after_rename(FileIdentity::read(&meta)) {
+        return None;
+    }
+    if let Some(expected_digest) = expected_sha256 {
+        let mut hasher = Sha256::new();
+        io::copy(&mut file, &mut hasher).ok()?;
+        let after = file.metadata().ok()?;
+        let path_after = open_regular(private.as_raw_fd(), c"item")
+            .and_then(|f| f.metadata())
+            .ok()?;
+        if !expected.matches_after_rename(FileIdentity::read(&after))
+            || after.ctime() != meta.ctime()
+            || after.ctime_nsec() != meta.ctime_nsec()
+            || FileIdentity::read(&path_after) != FileIdentity::read(&after)
+        {
+            return None;
+        }
+        if format!("{:x}", hasher.finalize()) != expected_digest {
+            return None;
+        }
+    }
+    Some(meta)
 }
 
 pub(crate) fn remove_batch_with_probe(
@@ -391,7 +414,7 @@ pub(crate) fn remove_batch_with_probe(
         let stage_item = Path::new(e.item.stage_name).join("item");
         let meta = (verify_parent(root, e.item.relative, &e.parent).is_ok()
             && verify_parent(root, &stage_item, &e.private).is_ok())
-        .then(|| staged_meta_matches(&e.private, e.item.expected))
+        .then(|| staged_matches(&e.private, e.item.expected, e.item.expected_sha256))
         .flatten();
         let Some(meta) = meta else {
             outcomes[e.index] = Some(restore_or_recover(&anchor, e, Outcome::RestoredMismatch));

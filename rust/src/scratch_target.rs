@@ -757,6 +757,7 @@ pub(crate) fn apply_with_deadline(
                 relative: Path::new(p),
                 expected: *e,
                 stage_name: OsStr::new(s),
+                expected_sha256: None,
             })
             .collect();
         let (mut bound, mut bind_failed) = (vec![None; batch.len()], false);

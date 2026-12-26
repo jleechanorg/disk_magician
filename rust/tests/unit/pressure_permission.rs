@@ -22,9 +22,12 @@ fn denied_rename_leaves_no_stage_or_recovery_work() {
     let result = remove_exact(
         &root,
         (metadata.dev(), metadata.ino()),
-        relative,
-        FileIdentity::read(&fs::metadata(&file).unwrap()),
-        stage,
+        BatchItem {
+            relative,
+            expected: FileIdentity::read(&fs::metadata(&file).unwrap()),
+            stage_name: stage,
+            expected_sha256: None,
+        },
         None,
         |_| Ok(()),
     );

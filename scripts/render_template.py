@@ -12,9 +12,11 @@ override a time window.
 """
 import json
 import os
+import plistlib
 import re
 import subprocess
 import sys
+from xml.sax.saxutils import escape as xml_escape
 
 
 def main(argv):
@@ -38,10 +40,18 @@ def main(argv):
     values = {**extra, **{name: str(seconds) for name, seconds in windows.items()}}
     values["HOME"] = os.path.expanduser("~")
     text = open(template, encoding="utf-8").read()
+    is_xml = text.lstrip().startswith("<?xml")
+    if is_xml:
+        values = {
+            name: xml_escape(value, {'"': "&quot;", "'": "&apos;"})
+            for name, value in values.items()
+        }
     rendered = re.sub(r"@([A-Z_]+)@", lambda match: values.get(match.group(1), match.group(0)), text)
     left = sorted(set(re.findall(r"@[A-Z_]+@", rendered)))
     if left:
         sys.exit(f"unfilled placeholders in {template}: {', '.join(left)}")
+    if is_xml and "<plist" in rendered:
+        plistlib.loads(rendered.encode("utf-8"))
     temporary = f"{output}.tmp.{os.getpid()}"
     with open(temporary, "w", encoding="utf-8") as handle:
         handle.write(rendered)

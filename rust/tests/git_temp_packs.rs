@@ -2,6 +2,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, FileTimes};
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -50,7 +51,8 @@ impl Fixture {
     }
 
     fn preview(&self) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_diskm"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_diskm"));
+        isolate_git(&mut command)
             .env("DISK_MAGICIAN_DELETION_LOG", self.base.join("audit.log"))
             .args(["git-temp-packs", "--repo", self.repo.to_str().unwrap()])
             .output()
@@ -58,7 +60,8 @@ impl Fixture {
     }
 
     fn clean(&self, manifest: &Path) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_diskm"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_diskm"));
+        isolate_git(&mut command)
             .env("DISK_MAGICIAN_DELETION_LOG", self.base.join("audit.log"))
             .args([
                 "git-temp-packs",
@@ -79,8 +82,21 @@ impl Drop for Fixture {
     }
 }
 
+fn isolate_git(command: &mut Command) -> &mut Command {
+    for (key, _) in std::env::vars_os() {
+        if key.as_bytes().starts_with(b"GIT_") {
+            command.env_remove(key);
+        }
+    }
+    command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("LC_ALL", "C")
+}
+
 fn git(repo: &Path, args: &[&str]) {
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    let output = isolate_git(&mut command)
         .arg("-C")
         .arg(repo)
         .args(args)
@@ -231,7 +247,8 @@ fn open_temp_pack_is_preserved() {
 }
 
 fn git_output(repo: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    let output = isolate_git(&mut command)
         .arg("-C")
         .arg(repo)
         .args(args)
