@@ -3,15 +3,17 @@
 //! Authority: AGENTS.md workspace and method fidelity requires each job to
 //! have a positive byte budget and says concurrent writers share capacity.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 const SAFETY_RESERVE: u64 = 1024 * 1024 * 1024;
 
 pub(crate) struct Reservation {
+    dir: PathBuf,
     path: PathBuf,
     lock: File,
 }
@@ -20,12 +22,12 @@ impl Reservation {
     /// Record the leased output root so later admissions count only the bytes
     /// this run may still write; written bytes already show up as used space.
     pub(crate) fn attach_root(&mut self, root: &Path) -> io::Result<()> {
+        let _ledger = lock_ledger(&self.dir)?;
         let budget = self.budget()?;
-        // The new record extends the old one in place, so a concurrent reader
-        // never sees an empty file.
+        let record = format!("{budget}\n{}\n", root.display());
         self.lock.seek(SeekFrom::Start(0))?;
-        self.lock
-            .write_all(format!("{budget}\n{}\n", root.display()).as_bytes())?;
+        self.lock.write_all(record.as_bytes())?;
+        self.lock.set_len(record.len() as u64)?;
         self.lock.sync_all()
     }
 
@@ -40,22 +42,69 @@ impl Reservation {
     }
 }
 
-/// Budget a live record can still consume. A record with a leased root under
-/// `runs` counts budget minus bytes already written there (those are already
-/// excluded from free space); anything else counts in full.
-fn outstanding(contents: &str, runs: &Path) -> io::Result<u64> {
+/// Physical bytes allocated under `root` on `expected_dev`, deduplicating
+/// hardlinks and ignoring symlinks and sparse-file apparent lengths.
+fn physical_tree_bytes(root: &Path, expected_dev: u64) -> io::Result<u64> {
+    let mut total = 0u64;
+    let mut seen = HashSet::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if meta.file_type().is_symlink() || meta.dev() != expected_dev {
+            continue;
+        }
+        if meta.is_dir() {
+            for entry in fs::read_dir(&path)? {
+                pending.push(entry?.path());
+            }
+        } else if meta.is_file() && seen.insert((meta.dev(), meta.ino())) {
+            total = total.saturating_add(meta.blocks().saturating_mul(512));
+        }
+    }
+    Ok(total)
+}
+
+/// Budget a live record can still consume. A complete record with a validated
+/// run root (`runs/<date>/<repo>/<run>`) counts budget minus physical bytes
+/// already allocated there; anything else counts in full.
+fn outstanding(contents: &str, runs: &Path, expected_dev: u64) -> io::Result<u64> {
     let mut lines = contents.lines();
     let budget = lines
         .next()
         .and_then(|l| l.trim().parse::<u64>().ok())
         .ok_or_else(|| io::Error::other("corrupt active admission record"))?;
-    let used = lines
-        .next()
+    let used = contents
+        .ends_with('\n')
+        .then(|| lines.next())
+        .flatten()
         .map(Path::new)
-        .filter(|p| p.starts_with(runs) && p.is_absolute())
-        .and_then(|p| crate::run_supervisor::allocated_tree(p).ok())
+        .filter(|p| {
+            p.is_absolute()
+                && !p.components().any(|c| matches!(c, Component::ParentDir))
+                && p.strip_prefix(runs)
+                    .is_ok_and(|rel| rel.components().count() >= 3)
+        })
+        .and_then(|p| physical_tree_bytes(p, expected_dev).ok())
         .unwrap_or(0);
     Ok(budget.saturating_sub(used))
+}
+
+fn lock_ledger(dir: &Path) -> io::Result<File> {
+    let ledger_lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join("ledger.lock"))?;
+    validate_file(&ledger_lock)?;
+    lock(ledger_lock.as_raw_fd(), libc::LOCK_EX)?;
+    Ok(ledger_lock)
 }
 
 impl Drop for Reservation {
@@ -77,9 +126,11 @@ pub(crate) fn reserve(root: &Path, id: &str, budget: u64) -> io::Result<Reservat
         return Err(io::Error::other("invalid run admission id or budget"));
     }
     let root = fs::canonicalize(root)?;
-    if !root.is_dir() {
+    let root_meta = fs::symlink_metadata(&root)?;
+    if !root_meta.is_dir() {
         return Err(io::Error::other("invalid Scratch root"));
     }
+    let root_dev = root_meta.dev();
     if crate::verified_scratch_volume(Some(&root), false)?.as_deref() != Some(root.as_path()) {
         return Err(io::Error::other(
             "run admission requires the registered Scratch mount",
@@ -102,16 +153,10 @@ pub(crate) fn reserve(root: &Path, id: &str, budget: u64) -> io::Result<Reservat
         }
         Err(error) => return Err(error),
     }
-    let ledger_lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(dir.join("ledger.lock"))?;
-    validate_file(&ledger_lock)?;
-    lock(ledger_lock.as_raw_fd(), libc::LOCK_EX)?;
+    let ledger_lock = lock_ledger(&dir)?;
+    // Sample free space before AND after scanning live trees and take the min,
+    // so neither a concurrent delete nor a concurrent write can overcommit.
+    let free_before = available_bytes(&root)?;
     let mut reserved = 0u64;
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
@@ -150,13 +195,13 @@ pub(crate) fn reserve(root: &Path, id: &str, budget: u64) -> io::Result<Reservat
         let mut reader = file;
         reader.seek(SeekFrom::Start(0))?;
         reader.read_to_string(&mut contents)?;
-        let amount = outstanding(&contents, &root.join("runs"))?;
+        let amount = outstanding(&contents, &root.join("runs"), root_dev)?;
         reserved = reserved
             .checked_add(amount)
             .ok_or_else(|| io::Error::other("admission overflow"))?;
     }
-    let free = available_bytes(&root)?;
-    let available = free.min(available_bytes(&dir)?);
+    let free_after = available_bytes(&root)?;
+    let available = free_before.min(free_after).min(available_bytes(&dir)?);
     let remaining = available
         .saturating_sub(SAFETY_RESERVE)
         .saturating_sub(reserved);
@@ -179,6 +224,7 @@ pub(crate) fn reserve(root: &Path, id: &str, budget: u64) -> io::Result<Reservat
     lock_file.sync_all()?;
     drop(ledger_lock);
     Ok(Reservation {
+        dir,
         path,
         lock: lock_file,
     })
@@ -217,27 +263,8 @@ fn lock(fd: i32, operation: i32) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::outstanding;
-    use std::path::Path;
-
-    #[test]
-    fn written_bytes_stop_counting_against_a_live_run_budget() {
-        let base = std::env::temp_dir().join(format!("diskm-adm-{}", std::process::id()));
-        let runs = base.join("runs");
-        let root = runs.join("job");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("out"), vec![7u8; 1 << 20]).unwrap();
-        let full = outstanding("5000000\n", &runs).unwrap();
-        let attached = outstanding(&format!("5000000\n{}\n", root.display()), &runs).unwrap();
-        let outside = outstanding("5000000\n/etc\n", &runs).unwrap();
-        let _ = std::fs::remove_dir_all(&base);
-        assert_eq!(full, 5_000_000);
-        assert_eq!(outside, 5_000_000);
-        assert!(attached <= 5_000_000 - (1 << 20), "attached={attached}");
-        assert!(outstanding("junk", Path::new("/x")).is_err());
-    }
-}
+#[path = "../tests/unit/run_admission.rs"]
+mod tests;
 
 fn available_bytes(path: &Path) -> io::Result<u64> {
     let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;

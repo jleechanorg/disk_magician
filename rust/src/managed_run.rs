@@ -145,7 +145,6 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
         false,
         Some(&mount),
     )?);
-    reservation.attach_root(&root)?;
     let bundle = scratch_lease::lookup_bundle(&root)?;
     if bundle.owner_process_state != scratch_lease::OwnerProcessState::Live
         || bundle.lease.owner.pid != pid
@@ -155,6 +154,7 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
     {
         return Err(io::Error::other("invalid producer lease"));
     }
+    reservation.attach_root(&root)?;
     let evidence = kind == "evidence";
     if evidence {
         run_hold::hold(&root, &id)?;
