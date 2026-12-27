@@ -859,3 +859,124 @@ fn explicit_completed_build_release_distinguishes_rust_objects_from_databases() 
         .would_remove
         .is_empty());
 }
+
+#[test]
+fn finished_builds_expire_after_one_hour_while_protected_and_other_kinds_stay() {
+    use diskm_shadow::time_windows::{COMPLETED_BUILD_HOURS, CONTENT_FLOOR_HOURS};
+    let mut f = fixture("finished-build-1h");
+    let pid = std::process::id().to_string();
+    let completed = allocate(&mut f, "build", &[]);
+    let abandoned = allocate(&mut f, "build", &[]);
+    let abandoned_live = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    let active_build = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    let unfinished_exited = allocate(&mut f, "build", &[]);
+    let evidence = allocate(&mut f, "evidence", &[]);
+    let build_db = allocate(&mut f, "build", &[]);
+    let build_hold = allocate(&mut f, "build", &[]);
+    fs::write(build_db.join("state.db"), b"sqlite").unwrap();
+    for path in [&completed, &evidence, &build_db, &build_hold] {
+        assert!(finish(&f, path, "completed").status.success());
+    }
+    assert!(finish(&f, &abandoned, "abandoned").status.success());
+    assert!(finish(&f, &abandoned_live, "abandoned").status.success());
+    for path in [
+        &completed,
+        &abandoned,
+        &unfinished_exited,
+        &evidence,
+        &build_db,
+        &build_hold,
+    ] {
+        assert_eq!(lease(&f, path)["owner_process_state"], "exited");
+    }
+
+    let now_ns = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    )
+    .unwrap();
+    let hour_ns = 3600 * 1_000_000_000_i64;
+    let sim_cutoff = |age_min: i64, hours: u32| {
+        now_ns + age_min * 60 * 1_000_000_000 - i64::from(hours) * hour_ns
+    };
+
+    let root = PathBuf::from(lease(&f, &completed)["lease"]["root"].as_str().unwrap());
+    let device = fs::symlink_metadata(&root).unwrap().dev();
+    let holds = f.state.join("evidence-holds.json");
+    let hold_map = serde_json::json!({ build_hold.to_string_lossy().into_owned(): "manual:keep" });
+    fs::write(&holds, hold_map.to_string()).unwrap();
+
+    let all = vec![
+        completed.clone(),
+        abandoned.clone(),
+        abandoned_live.clone(),
+        active_build.clone(),
+        unfinished_exited.clone(),
+        evidence.clone(),
+        build_db.clone(),
+        build_hold.clone(),
+    ];
+    let make_run = |age_min: i64| {
+        let mut r = Run::new(&root, device, sim_cutoff(age_min, CONTENT_FLOOR_HOURS));
+        r.build_cutoff = Some(sim_cutoff(age_min, COMPLETED_BUILD_HOURS));
+        r.holds = holds.clone();
+        r.log = f.state.join("deletions.log");
+        r.paths = all.clone();
+        r.hooks = Hooks {
+            open: Box::new(|_, _| Ok(false)),
+            ..Hooks::default()
+        };
+        r
+    };
+
+    // At 30m (< 1h), every unit is held.
+    let young = in_fixture_env(&f, || sweep(&make_run(30)).unwrap());
+    assert!(
+        young.would_remove.is_empty(),
+        "30m builds should be held: {:?}",
+        young.would_remove
+    );
+
+    // At 90m (> 1h, < 2h, < 12h), finished exited builds (completed & abandoned) qualify.
+    let report = in_fixture_env(&f, || sweep(&make_run(90)).unwrap());
+    let mut got = report.would_remove.clone();
+    let mut expected = vec![completed.clone(), abandoned.clone()];
+    got.sort();
+    expected.sort();
+    assert_eq!(got, expected, "kept={:?}", report.kept);
+    assert!(report.kept.keys().any(|k| k.contains("pr-evidence")));
+    assert!(report
+        .kept
+        .keys()
+        .any(|k| k.contains("live-or-unknown-owner")));
+
+    // --release-build stays completed-only and rejects exited abandoned builds.
+    let mut rel = make_run(90);
+    rel.release_build = true;
+    rel.paths = vec![abandoned.clone()];
+    let rel_report = in_fixture_env(&f, || sweep(&rel).unwrap());
+    assert!(rel_report.would_remove.is_empty());
+    assert!(rel_report
+        .kept
+        .keys()
+        .any(|k| k.contains("not-completed-exited-build")));
+
+    // Clean sweep at 2h removes only completed + abandoned exited builds.
+    let mut clean = make_run(120);
+    clean.clean = true;
+    let removed = in_fixture_env(&f, || sweep(&clean).unwrap());
+    assert_eq!(removed.removed.len(), 2, "deferred={:?}", removed.deferred);
+    assert!(!completed.exists() && !abandoned.exists());
+    for kept in [
+        &abandoned_live,
+        &active_build,
+        &unfinished_exited,
+        &evidence,
+        &build_db,
+        &build_hold,
+    ] {
+        assert!(kept.exists(), "{} must remain", kept.display());
+    }
+}

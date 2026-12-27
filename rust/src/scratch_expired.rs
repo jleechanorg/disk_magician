@@ -686,8 +686,11 @@ fn completed_build_ready(
     let bundle = scratch_lease::lookup_bundle_at(original, &run.root, staged).ok()?;
     let finish = bundle.finish.as_ref()?;
     let id = bundle.lease.bundle_id.to_ascii_lowercase();
+    let abandoned_ok = finish.outcome == scratch_lease::FinishOutcome::Abandoned
+        && !run.release_build
+        && bundle.owner_process_state == OwnerProcessState::Exited;
     if !matches!(bundle.lease.kind, BundleKind::Build)
-        || finish.outcome != scratch_lease::FinishOutcome::Completed
+        || (finish.outcome != scratch_lease::FinishOutcome::Completed && !abandoned_ok)
         || id.contains("backup")
         || id.contains("archive")
     {

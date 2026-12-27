@@ -878,12 +878,13 @@ children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
   unreadable path, device crossing or deadline defers the candidate and all its
   ancestors.
 - **Completed builds.** For registered build runs, the hourly sweep uses
-  `COMPLETED_BUILD_HOURS` after both verified completion and the last content
-  change. Only a live or exited owner qualifies. The cleaner rechecks the
+  `COMPLETED_BUILD_HOURS` after both verified completion (or `abandoned` finish
+  with an exited owner outside `--release-build`, operator decision 2026-12-26)
+  and the last content change. Only a live (completed-only, macOS) or exited owner qualifies. The cleaner rechecks the
   receipt at staging, checks open files and working directories, and honors
   evidence holds. Linux requires an exited owner. An explicit stricter `--min-hours` wins. Allocate backups
   as evidence. Runs with Git metadata, protected files, or `backup` or `archive` in their bundle ID retain
-  ordinary protection, as do evidence and abandoned runs.
+  ordinary protection, as do evidence runs and live abandoned runs.
 - **Protected descendants.** A protected descendant blocks removal of every
   ancestor up to the Scratch root and is an opaque, indivisible subtree: any
   path equal to, inside or containing an `evidence-holds.json` entry (active

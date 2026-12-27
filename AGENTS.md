@@ -127,11 +127,11 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
     evidence, databases, archives, identity checks, hard links, open files and
     working directories protected.
   - **Completed builds.** The hourly sweep may release a verified completed
-    build on Linux or macOS with an exited owner, or on macOS with a live owner,
-    after both completion and content activity
-    pass `COMPLETED_BUILD_HOURS`. Keep repositories, protected data and backup or archive runs
-    on normal retention. Preserve open-file, cwd and evidence holds. Allocate
-    backups as evidence.
+    build on Linux or macOS with an exited owner (or an abandoned build with an
+    exited owner outside `--release-build`), or on macOS with a live owner on a
+    completed build, after both finish and content activity pass `COMPLETED_BUILD_HOURS`
+    (2026-12-26). Keep repositories, protected data, backup/archive runs, and
+    evidence on normal retention. Preserve open-file, cwd, and evidence holds.
   On macOS a real (not symlinked) `~/scratch` on the Data volume is a temporary
   root of the same hourly sweep, its direct children judged whole (operator
   decision 2026-12-13).

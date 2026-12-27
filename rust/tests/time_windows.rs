@@ -6,6 +6,11 @@ use std::process::Command;
 fn sweep_defaults_come_from_time_windows() {
     let options = Options::default();
     assert_eq!(options.min_hours, CONTENT_FLOOR_HOURS);
+    assert_eq!(options.build_hours, 1);
+    assert_eq!(
+        options.build_hours,
+        diskm_shadow::time_windows::COMPLETED_BUILD_HOURS
+    );
     assert_eq!(options.deadline, SCAN_DEADLINE);
     assert_eq!(options.limit, 1000);
 }
@@ -95,6 +100,7 @@ fn expired_sweep_windows_are_listed() {
     assert_eq!(secs("SERVICE_SHUTDOWN_GRACE"), 300);
     assert_eq!(secs("EXPIRED_SWEEP_SERVICE_TIMEOUT"), 3900);
     assert_eq!(secs("SCRATCH_RECLAIM_TIMEOUT"), 2100);
+    assert_eq!(secs("COMPLETED_BUILD_FLOOR"), 3600);
     assert_eq!(secs("SESSION_STORE_FLOOR"), 30 * 86_400);
     assert_eq!(secs("SESSION_PRUNE_INTERVAL"), 3600);
 }
