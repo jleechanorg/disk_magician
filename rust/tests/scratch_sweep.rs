@@ -763,3 +763,26 @@ fn directory_timeout_reserves_time_for_independent_file_expiry() {
     opts.system_tmp = true;
     assert_eq!(scratch_sweep::directory_budget(&opts), opts.deadline);
 }
+
+#[test]
+fn qualification_checks_every_member_of_a_mixed_open_batch() {
+    let f = fixture("mixed-open", 4);
+    let held = fs::File::open(&f.paths[1]).unwrap();
+    assert_eq!(
+        verdicts(&f, &f.paths, false),
+        ["remove", "deferred:open-file", "remove", "remove"]
+    );
+    drop(held);
+    assert_eq!(verdicts(&f, &f.paths, false), ["remove"; 4]);
+}
+
+#[test]
+fn clear_batch_does_not_override_a_hardlink_or_recent_file() {
+    let f = fixture("mixed-protection", 4);
+    fs::hard_link(&f.paths[1], f.base.join("held-link")).unwrap();
+    fs::write(&f.paths[3], b"fresh").unwrap();
+    assert_eq!(
+        verdicts(&f, &f.paths, false),
+        ["remove", "kept:hardlink", "remove", "kept:recent-activity"]
+    );
+}

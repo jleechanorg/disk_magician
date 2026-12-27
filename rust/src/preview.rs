@@ -224,22 +224,15 @@ fn checked_verdict(root: &Path, path: &Path, device: u64, cutoff: i64) -> String
     if age.kind != "regular_file" {
         return "kept:native-file-only".into();
     }
-    managed_file_verdict(root, path, device, cutoff).into()
-}
-
-pub(crate) fn managed_file_verdict(
-    root: &Path,
-    path: &Path,
-    device: u64,
-    cutoff: i64,
-) -> &'static str {
     managed_file_verdict_until(
         root,
         path,
         device,
         cutoff,
         Instant::now() + crate::time_windows::OPEN_FILE_PROBE_TIMEOUT,
+        None,
     )
+    .into()
 }
 
 pub(crate) fn managed_file_verdict_until(
@@ -248,6 +241,7 @@ pub(crate) fn managed_file_verdict_until(
     device: u64,
     cutoff: i64,
     deadline: Instant,
+    batch_clear: Option<scratch_file_transaction::FileIdentity>,
 ) -> &'static str {
     let Ok(relative) = path.strip_prefix(root) else {
         return "kept:outside-scratch";
@@ -272,10 +266,16 @@ pub(crate) fn managed_file_verdict_until(
     if Instant::now() >= deadline {
         return "deferred:open-file-check-deadline";
     }
-    match scratch_file_transaction::open_file_processes_until(path, deadline) {
-        Ok(pids) if pids.is_empty() => {}
-        Ok(_) => return "deferred:open-file",
-        Err(_) => return "deferred:open-file-check-unavailable",
+    if let Some(identity) = batch_clear {
+        if identity != file_identity(&before) {
+            return "deferred:identity-changed";
+        }
+    } else {
+        match scratch_file_transaction::open_file_processes_until(path, deadline) {
+            Ok(pids) if pids.is_empty() => {}
+            Ok(_) => return "deferred:open-file",
+            Err(_) => return "deferred:open-file-check-unavailable",
+        }
     }
     if let Some(reason) = check_verdict_path(root, path, device) {
         return reason;
@@ -869,16 +869,8 @@ pub fn recheck_checkpoint_files(
     })
 }
 
-fn file_identity(metadata: &fs::Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
-    (
-        metadata.dev(),
-        metadata.ino(),
-        metadata.size(),
-        metadata.mtime(),
-        metadata.mtime_nsec(),
-        metadata.ctime(),
-        metadata.ctime_nsec(),
-    )
+fn file_identity(metadata: &fs::Metadata) -> scratch_file_transaction::FileIdentity {
+    scratch_file_transaction::FileIdentity::read(metadata)
 }
 
 fn recheck_file(candidate: &mut Candidate, root: &Path, device: u64, cutoff: i64) {

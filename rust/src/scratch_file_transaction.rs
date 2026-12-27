@@ -761,6 +761,15 @@ pub(crate) fn rename_exclusive(
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn scoped_lsof(paths: &[&Path], deadline: Instant) -> io::Result<Option<String>> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "probe timeout"));
+    }
+    run_lsof(default_lsof(), &["-nP", "-t", "--"], paths, true, remaining)
+}
+
 pub(crate) fn open_file_processes_until(path: &Path, deadline: Instant) -> io::Result<Vec<u32>> {
     #[cfg(target_os = "linux")]
     {
@@ -768,18 +777,7 @@ pub(crate) fn open_file_processes_until(path: &Path, deadline: Instant) -> io::R
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "probe timeout"));
-        }
-        let Some(stdout) = run_lsof(
-            default_lsof(),
-            &["-nP", "-t", "--"],
-            &[path],
-            true,
-            remaining,
-        )?
-        else {
+        let Some(stdout) = scoped_lsof(&[path], deadline)? else {
             return Ok(Vec::new());
         };
         let pids: Vec<u32> = stdout
@@ -802,6 +800,11 @@ pub(crate) fn open_file_processes_batch_until(
     }
     #[cfg(not(target_os = "linux"))]
     {
+        // Only an unambiguous no-match clears the batch. Mixed listings and
+        // failed probes still require individual checks within the same deadline.
+        if paths.len() > 1 && matches!(scoped_lsof(paths, deadline), Ok(None)) {
+            return Ok(vec![Vec::new(); paths.len()]);
+        }
         paths
             .iter()
             .map(|path| open_file_processes_until(path, deadline))
@@ -1216,8 +1219,7 @@ fn run_lsof(
     timeout: Duration,
 ) -> io::Result<Option<String>> {
     let mut cmd = Command::new(lsof);
-    cmd.args(args)
-        .args(targets.iter().take(usize::from(scoped)));
+    cmd.args(args).args(if scoped { targets } else { &[] });
     let (status, stdout, stderr) = run_capture(&mut cmd, None, timeout)?;
     let stdout = String::from_utf8_lossy(&stdout).into_owned();
     if status.success() && !stdout.is_empty() && lsof_stderr_ok(&stderr, targets) {
