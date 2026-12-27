@@ -7,7 +7,9 @@ use std::time::Duration;
 /// Content-inactivity floor for disposable cleanup, in hours
 /// (operator decision 2026-11-22). `--min-hours` overrides it per invocation.
 pub const CONTENT_FLOOR_HOURS: u32 = 12;
-pub const COMPLETED_BUILD_HOURS: u32 = 2;
+/// Inactivity floor after finish for verified `--kind build` runs (operator
+/// decision 2026-12-26, lowered from 2h).
+pub const COMPLETED_BUILD_HOURS: u32 = 1;
 
 /// The floor for one run: `DISK_MAGICIAN_CONTENT_FLOOR_HOURS` when it parses to a
 /// sane hour count, otherwise `CONTENT_FLOOR_HOURS`. `--min-hours` still wins
@@ -94,6 +96,7 @@ pub fn listing() -> Vec<(&'static str, Duration)> {
     let hours = |h: u32| Duration::from_secs(u64::from(h) * 3600);
     vec![
         ("CONTENT_FLOOR", hours(CONTENT_FLOOR_HOURS)),
+        ("COMPLETED_BUILD_FLOOR", hours(COMPLETED_BUILD_HOURS)),
         ("SCAN_DEADLINE", SCAN_DEADLINE),
         ("INDEX_REFRESH_DEADLINE", INDEX_REFRESH_DEADLINE),
         ("PREVIEW_CHECK_WINDOW", PREVIEW_CHECK_WINDOW),
