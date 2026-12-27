@@ -852,3 +852,66 @@ fn holds_keep_claude_and_codex_sessions() {
     assert!(claude.exists() && codex.exists());
     let _ = fs::remove_dir_all(&home);
 }
+
+#[test]
+fn db_hash_artifacts_are_pruned_while_real_db_extensions_stay_protected() {
+    let home = make_temp_home("db-hash");
+    let log = home.join("deletions.log");
+    let state = home.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let dir = home.join(".claude/projects/p");
+
+    let disposable = [
+        "rules_movement-5afee9c3db039173.dbcfe30a3q98woolk8pez98z4.1wcvwnu.rcgu.o",
+        "foo.dbm0e5j5.rcgu.o",
+        "foo.db123.o",
+        "foo.dbcfe.d",
+        "foo.dbcfe.rmeta",
+        "foo.db3abc.rcgu.o",
+    ];
+    let protected = [
+        "app.db",
+        "app.db-wal",
+        "app.db-shm",
+        "app.db-journal",
+        "app.db.bak",
+        "app.db3",
+        "app.db3-wal",
+        "app.db3.bak",
+        "state.sqlite",
+        "state.sqlite3",
+        "state.sqlite-wal",
+        "state.sqlite-shm",
+        "state.sqlite-journal",
+        "state.sqlite.bak",
+        "MEMORY.md",
+        "foo.dbx.db-wal",
+    ];
+    for name in disposable {
+        write_aged(&dir.join(name), b"cargo-artifact", 31);
+    }
+    for name in protected {
+        write_aged(&dir.join(name), b"protected-db", 31);
+    }
+
+    let out = diskm(
+        &home,
+        &log,
+        &[
+            "session-prune",
+            "--clean",
+            "--state-dir",
+            state.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rep["totals"]["removed_files"], disposable.len() as u64);
+    for name in disposable {
+        assert!(!dir.join(name).exists(), "expected {name} to be pruned");
+    }
+    for name in protected {
+        assert!(dir.join(name).exists(), "expected {name} to stay protected");
+    }
+    let _ = fs::remove_dir_all(&home);
+}

@@ -63,6 +63,13 @@ fn disposable_output_uses_the_same_types_without_a_size_floor() {
         "build/object.o"
     )));
     for path in [
+        "target/deps/rules_movement-5afee9c3db039173.dbcfe30a3q98woolk8pez98z4.1wcvwnu.rcgu.o",
+        "target/deps/foo.dbm0e5j5.rcgu.o",
+        "target/deps/foo.db123.o",
+    ] {
+        assert!(scratch_sweep::disposable_output(Path::new(path)), "{path}");
+    }
+    for path in [
         ".cache/render.mp4",
         "evidence/render.mp4",
         "memory/render.mp4",
@@ -74,6 +81,9 @@ fn disposable_output_uses_the_same_types_without_a_size_floor() {
         "file.db-wal.png",
         "data.sqlite",
         "data.db",
+        "data.db3",
+        "data.db3-wal.o",
+        "data.db.bak.o",
         "unknown",
     ] {
         assert!(!scratch_sweep::disposable_output(Path::new(path)), "{path}");

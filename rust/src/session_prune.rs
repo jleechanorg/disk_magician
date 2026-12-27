@@ -101,9 +101,25 @@ fn bad(m: &str) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, m)
 }
 
+pub(crate) fn has_db_ext(low: &str) -> bool {
+    let bytes = low.as_bytes();
+    let mut i = 0;
+    while let Some(off) = low[i..].find(".db") {
+        let mut after = i + off + 3;
+        if bytes.get(after) == Some(&b'3') {
+            after += 1;
+        }
+        if bytes.get(after).is_none_or(|b| !b.is_ascii_alphanumeric()) {
+            return true;
+        }
+        i = i + off + 3;
+    }
+    false
+}
+
 pub(crate) fn protected_data(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
-    low == "memory.md" || low.contains(".sqlite") || low.contains(".db")
+    low == "memory.md" || low.contains(".sqlite") || has_db_ext(&low)
 }
 
 fn protected(name: &str) -> bool {

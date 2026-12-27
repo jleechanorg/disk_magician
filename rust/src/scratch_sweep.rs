@@ -37,9 +37,9 @@ pub fn disposable_output(path: &Path) -> bool {
         let name = part.as_os_str().to_string_lossy().to_ascii_lowercase();
         name.starts_with('.')
             || matches!(name.as_str(), "evidence" | "memory" | "memories")
+            || crate::session_prune::has_db_ext(&name)
             || [
                 ".sqlite",
-                ".db",
                 ".env",
                 "secret",
                 "credential",
