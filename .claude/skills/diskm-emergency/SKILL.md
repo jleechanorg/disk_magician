@@ -1,6 +1,6 @@
 ---
 name: diskm-emergency
-description: Run emergency cleanup in parallel with ongoing work on Mac and jeff-ubuntu. Check cmux owners and remove eligible temp and Scratch directories oldest first until each filesystem has 25% free or candidates run out.
+description: Run emergency cleanup in parallel with ongoing work on Mac and jeff-ubuntu. Check cmux owners and run the capacity pass, then remove the oldest quarter of remaining eligible files and inspect outside roots.
 ---
 
 # Emergency disk cleanup
@@ -30,7 +30,7 @@ scope and any applicable approval for the same action, targets and outcome.
 | `ssh jeff-ubuntu` | `/tmp` | `/home/jleechan/Scratch` |
 
 Verify the registered path with `diskm scratch-dir` on each host. Verify root
-identity and mount before every apply. Skip mismatches. Exclude the Mac user
+identity and mount before every apply. Skip mismatches. For removal exclude the Mac user
 temp directory, home caches, session stores and every other root.
 
 Run `df -kP "$root"` for each root. Use the capacity and available columns
@@ -102,7 +102,7 @@ source in place and report it as held.
   directory, a checkout, or an evidence bundle whose contents have not each
   been reviewed.
 - Verify the uploaded object's size and checksum against the local file, then
-  obtain its generation and verify the same `object#generation`. Record the
+  read back that exact `object#generation` and match SHA-256 and size. Record the
   object URI with generation, byte size, and checksum in the durable run
   receipt before any local cleanup. If upload or verification fails, keep the
   local source and its hold. Do not claim a verified handoff.
@@ -126,7 +126,6 @@ source in place and report it as held.
   one verified file as proof of a multi-file transfer.
 
 ## Qualify and apply one target at a time
-
 Use the configured content floor. Compare `diskm time-windows` with
 [time_windows.rs](../../../rust/src/time_windows.rs). Report discrepancies and
 keep the installed floor unless a per-run override is authorized.
@@ -140,12 +139,31 @@ keep the installed floor unless a per-run override is authorized.
 - Check descendants for databases, memory, sessions, secrets, PR evidence,
   dirty or unpushed repositories and dependent worktrees. Keep any match or
   incomplete check. An expired sweep alone does not enforce these exclusions.
-- Order directory units by oldest newest regular-file modification time,
+- Verify GitHub archive refs by remote readback and HEAD ancestry. Keep any
+  unverified worktree. Report missing backups separately from successful pushes.
+- After the requested free-space pass, freeze one complete inventory of eligible,
+  unused individual disposable files per host across its registered temp and
+  Scratch roots. For each host, select exactly `floor(N/4)` from that snapshot,
+  where `N` is its eligible-file count. Sort by file modification time, oldest
+  first, then normalized absolute path for ties. Do not substitute a directory
+  candidate or another item if a selected file fails its immediate exact-path
+  recheck. Report selected, removed, and withheld counts separately. If either
+  host's inventory is incomplete, the quota is unverified and no quarter-pass
+  deletion starts on that host. A complete snapshot requires fresh diskm
+  output and system-temp previews with no gaps, truncation or unchecked paths.
+  Count only individually addressable regular files, once per device and inode.
+  Withhold changed identities. Never fall back to whole-directory deletion.
+  Run this extra pass even when the capacity target was met.
+- For the capacity pass only, order directory units by oldest newest regular-file modification time,
   ignoring Git metadata only for ranking. Order individual output files by
   allocated size, largest first. Do not use parent mtime as file age. Record
   incomplete or truncated coverage.
+- In addition, use `diskm` read-only scans to inventory relevant reclaimable
+  files and directories outside the four cleanup roots, including configured
+  home and repository roots. Report them with age, apparent and allocated size,
+  and holds. This discovery does not authorize removal outside the four roots.
 - For each remaining unit, refresh use, age, holds, path identity, concurrent
-  cleaner state and free space. Stop on that root as soon as it meets the goal.
+  cleaner state and free space. Stop the capacity pass on roots meeting the goal.
   Never run overlapping cleaners. Set `kind` to `scratch` or `system-tmp`.
   Require a nonempty validated absolute path in `candidate`. Preview the
   **single path** and require it to be the sole eligible file (or sole would-remove unit), with
@@ -154,7 +172,7 @@ keep the installed floor unless a per-run override is authorized.
   ```bash
   # Individual managed build output
   diskm scratch-sweep --outputs --path "${candidate:?}"
-  # For an exact expired unit instead, use --expired --root "$kind" --path "$candidate".
+  # For a single system-temp file or an expired unit use --expired --root "$kind" --path "$candidate".
   ```
 
 - Recheck the same conditions and approval immediately before applying.
