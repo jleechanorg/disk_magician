@@ -1,4 +1,4 @@
-use diskm_shadow::scratch_expired::{open_pids_in_proc, sweep, Run};
+use diskm_shadow::scratch_expired::{open_pids_in_proc, open_pids_in_proc_batch, sweep, Run};
 use std::fs;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -115,6 +115,41 @@ fn proc_scan_detects_cwd_root_exe_and_maps() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn proc_scan_batch_detects_multiple_targets_in_single_pass() {
+    let proc = TempTree::new("batch");
+    let p_multi = proc.pid_dir(10);
+    symlink("/scratch/cand/a", p_multi.join("fd/3")).unwrap();
+    symlink("/scratch/cand/b (deleted)", p_multi.join("fd/4")).unwrap();
+    let p_cwd = proc.pid_dir(20);
+    symlink("/scratch/cand/c/sub", p_cwd.join("cwd")).unwrap();
+    let p_map = proc.pid_dir(30);
+    fs::write(
+        p_map.join("maps"),
+        "7f0000-7f1000 r--p 00000000 08:01 1234 /scratch/cand/d\n",
+    )
+    .unwrap();
+    let p_noise = proc.pid_dir(40);
+    symlink("/scratch/cand/a2", p_noise.join("fd/3")).unwrap();
+    symlink("/elsewhere", p_noise.join("cwd")).unwrap();
+
+    let targets = [
+        Path::new("/scratch/cand/a"),
+        Path::new("/scratch/cand/b"),
+        Path::new("/scratch/cand/c"),
+        Path::new("/scratch/cand/d"),
+        Path::new("/scratch/cand/free"),
+    ];
+    let got = open_pids_in_proc_batch(&proc.root, &targets).unwrap();
+    assert_eq!(got, vec![vec![10], vec![10], vec![20], vec![30], vec![]]);
+    assert!(open_pids_in_proc_batch(&proc.root, &[]).unwrap().is_empty());
+    assert!(
+        open_pids_in_proc_batch(&proc.root, &[Path::new("/scratch/cand/a"), Path::new("")])
+            .is_err()
+    );
+    assert!(open_pids_in_proc_batch(Path::new("/nonexistent/diskm-proc"), &targets).is_err());
 }
 
 #[test]
@@ -285,6 +320,7 @@ fn real_linux_expired_sweep_parity_with_controls_and_terminal_receipt() {
     fs::create_dir_all(ev_dir.join("evidence")).unwrap();
     fs::write(ev_dir.join("evidence/proof.txt"), b"keep").unwrap();
 
+    let bare = state.root.join("origin.git");
     for args in [
         &["init", "-q"][..],
         &["config", "user.email", "test@example.com"],
@@ -299,6 +335,17 @@ fn real_linux_expired_sweep_parity_with_controls_and_terminal_receipt() {
             .unwrap()
             .success());
     }
+    assert!(Command::new("git")
+        .args(["init", "-q", "--bare", bare.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["remote", "add", "origin", bare.to_str().unwrap()])
+        .current_dir(&git_dir)
+        .status()
+        .unwrap()
+        .success());
 
     let mut fd_child = Command::new("sh")
         .args([
@@ -355,7 +402,7 @@ fn real_linux_expired_sweep_parity_with_controls_and_terminal_receipt() {
     );
     assert!(
         !git_dir.exists(),
-        "unpushed git dir must be removed after best-effort push"
+        "unpushed git dir must be removed after required archive push"
     );
     assert_eq!(report.removed.len(), 2);
     let mut removed: Vec<_> = report.removed.iter().map(|(p, _)| p.clone()).collect();
@@ -400,4 +447,104 @@ fn real_linux_expired_sweep_parity_with_controls_and_terminal_receipt() {
         report.kept.len(),
         doc["id"]
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mirror_holder_identity() {
+    use diskm_shadow::scratch_expired::{plan, Run};
+    use std::process::Command;
+
+    let fx = TempTree::new("holder-identity");
+    let root = fs::canonicalize(&fx.root).unwrap();
+    let held_a = root.join("held-a");
+    let held_ab = root.join("held-ab");
+    let idle = root.join("idle");
+    for d in [&held_a, &held_ab, &idle] {
+        fs::create_dir_all(d).unwrap();
+        fs::write(d.join("f.txt"), b"fixture").unwrap();
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut cwd_child = Command::new("sh")
+        .args(["-c", &format!("cd '{}' && exec sleep 60", held_a.display())])
+        .spawn()
+        .unwrap();
+    let mut fd_child = Command::new("sh")
+        .args([
+            "-c",
+            &format!(
+                "exec 3< '{}'; exec sleep 60",
+                held_ab.join("f.txt").display()
+            ),
+        ])
+        .spawn()
+        .unwrap();
+    let ready = |path: &Path, pid: u32| -> bool {
+        diskm_shadow::scratch_expired::open_paths(path).unwrap_or(false)
+            && open_pids_in_proc(std::path::Path::new("/proc"), path)
+                .map(|pids| pids.contains(&pid))
+                .unwrap_or(false)
+    };
+    let ready_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < ready_deadline {
+        if ready(&held_a, cwd_child.id()) && ready(&held_ab, fd_child.id()) {
+            break;
+        }
+        assert!(
+            cwd_child.try_wait().unwrap().is_none() && fd_child.try_wait().unwrap().is_none(),
+            "holder child exited before setup"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        ready(&held_a, cwd_child.id()) && ready(&held_ab, fd_child.id()),
+        "holder children not ready before deadline"
+    );
+
+    let cutoff = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64
+        + Duration::from_secs(60).as_nanos() as i64;
+    let dev = fs::symlink_metadata(&root).unwrap().dev();
+    let mut run = Run::new(&root, dev, cutoff);
+    run.deadline = deadline;
+    let planned = plan(&run).unwrap();
+    let report = diskm_shadow::scratch_expired::apply(&run, &planned).unwrap();
+    let json = report.summary();
+    let holders = json
+        .get("holder_pids")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let expect_a = serde_json::json!([cwd_child.id()]);
+    let got_a = holders
+        .get(held_a.to_string_lossy().as_ref())
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    assert_eq!(got_a, expect_a, "HOLDER_MISSING");
+    let expect_ab = serde_json::json!([fd_child.id()]);
+    let got_ab = holders
+        .get(held_ab.to_string_lossy().as_ref())
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    assert_eq!(got_ab, expect_ab, "HOLDER_MISSING");
+    assert!(
+        holders.get(idle.to_string_lossy().as_ref()).is_none(),
+        "idle must not appear in holder_pids"
+    );
+
+    let _ = cwd_child.kill();
+    let _ = cwd_child.wait();
+    let _ = fd_child.kill();
+    let _ = fd_child.wait();
+    let mut run2 = Run::new(&root, dev, cutoff);
+    run2.deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let report2 = diskm_shadow::scratch_expired::sweep(&run2).unwrap();
+    let json2 = report2.summary();
+    let holders2 = json2
+        .get("holder_pids")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    assert_eq!(holders2, serde_json::json!({}), "HOLDER_MISSING");
+    assert!(held_a.join("f.txt").exists() && held_ab.join("f.txt").exists());
 }

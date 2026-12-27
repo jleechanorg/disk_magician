@@ -1,6 +1,6 @@
 # Disk Magician operator playbook
 
-Start with the [repository instructions](../AGENTS.md). Use this playbook for the operating procedure and historical context.
+Start with the [repository instructions](../AGENTS.md). Use this playbook for the operating procedure and historical context. See [Find a Scratch creator](#find-a-scratch-creator) for attribution.
 
 **Measurement invariant (hard):** For a complete size, age, or reclaimability claim, recurse every real directory at or above 100 MiB until the measured directories are strictly under 100 MiB or each remaining leaf is a file. Exactly 100 MiB descends. If descent cannot finish, report incomplete coverage. Details: the measurement rule below.
 
@@ -86,6 +86,258 @@ human-readable reports stay in `~/roadmap`; publish evidence that must survive
 reclaim through the established evidence path. Do not remap global `TMPDIR`,
 replace `/tmp`, move existing user data or treat Scratch as durable storage.
 
+### Find a Scratch creator
+
+Use `diskm scratch-lease PATH` to look up the original allocation after a
+terminal closes. For example, in a repository on a host with registered Scratch,
+run these commands from a long-lived shell.
+
+```bash
+run=$(DISKM_CREATOR=build-worker diskm scratch-new "$PWD" compile --kind build --owner-pid "$$")
+diskm scratch-lease "$run"
+shared=$(DISKM_CREATOR=review-worker diskm scratch-dir "review-$$/notes")
+diskm scratch-lease "$shared"
+```
+
+The first lookup shows `lease.creator`. The owner PID still governs lease
+liveness. The second shows `creator`, `attribution: unverified` and `lease: null`.
+A swap between creating and opening a directory can associate the caller
+with a replacement. Check that field before
+assuming a successful lookup means the directory has a lease. Reopening a
+shared directory keeps the original creator. Direct `mkdir` bypasses this
+recording. Older leases can lack a creator.
+
+Use a short descriptive `DISKM_CREATOR` label. The default comes from the
+calling process. The working directory and available session hints help locate
+the conversation. `DISKM_SESSION_ID`, `CODEX_THREAD_ID`, `CODEX_SESSION_ID`,
+`CLAUDE_CODE_SESSION_ID`, `CMUX_WORKSPACE_ID` and `CMUX_SURFACE_ID` can be
+inherited from another process. Keep secrets out of these fields. Treat them
+as leads and verify current use independently before cleanup.
+
+### Optional worker growth pilot
+
+For one explicitly opted-in build, observe output placement and shared Git
+temporary-pack allocation independently. Sampling has its own short timeout
+budget. It runs before and after the worker without reducing the worker's
+configured timeout. Sampling errors are recorded as unknown. The worker's
+result and lease finish callback are preserved. The summary describes
+co-occurring pack changes and does not identify the writer.
+
+The supervisor supplies `sample_growth` by running the native command with
+captured output bounded to 64 KiB, a supervisor-supplied deadline and strict JSON field
+validation. It accepts exit 0 or 75 only when stdout is one complete v1 JSON
+object and stderr is empty. For exit 75, valid placement may be retained while
+the pack fields are unknown. Malformed, oversized, timed-out or failed samples
+are unknown. Use only the checkout's verified primary object store, after
+checking `objects/info/alternates`; skip alternate stores and protected roots.
+Never log command output or supplied paths.
+
+This standard-library helper pairs samples returned by that callback. Integrate
+it only into a supervisor that already owns the build's output setting,
+deadline and lease finish callback. Its observation budget is independently
+bounded and cannot take time from the worker or its finish handler.
+
+```python
+def sample_growth(diskm, run, output, pack, timeout):
+    """Return one bounded CLI sample, or None when it is incomplete."""
+    import json
+    import os
+    import selectors
+    import subprocess
+    import time
+
+    if not 0 < timeout < float("inf"):
+        return None
+    try:
+        process = subprocess.Popen(
+            [diskm, "growth", "--run", run, "--output", output,
+             "--pack", pack],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+    except OSError:
+        return None
+    selector = selectors.DefaultSelector()
+    selector.register(process.stdout, selectors.EVENT_READ)
+    selector.register(process.stderr, selectors.EVENT_READ)
+    output, errors = bytearray(), bytearray()
+    deadline = time.monotonic() + timeout
+    try:
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                process.kill()
+                process.wait()
+                return None
+            for key, _ in selector.select(remaining):
+                chunk = os.read(key.fileobj.fileno(), 4096)
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    key.fileobj.close()
+                    continue
+                target = output if key.fileobj is process.stdout else errors
+                target.extend(chunk)
+                if len(target) > 65536:
+                    process.kill()
+                    process.wait()
+                    return None
+        return_code = process.wait(timeout=max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        return None
+    finally:
+        selector.close()
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    if errors:
+        return None
+    if return_code not in (0, 75) or output.count(b"\n") != 1:
+        return None
+    try:
+        value = json.loads(output)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(value, dict) or type(value.get("v")) is not int or value["v"] != 1:
+        return None
+    if return_code == 0 and value.get("gap") is not None:
+        return None
+    if return_code == 75 and not isinstance(value.get("gap"), str):
+        return None
+    return value
+
+
+def run_growth_pilot(diskm, run, output_at_start, output_at_finish, pack,
+                     worker, finish, emit, sample_timeout):
+    """Run one opted-in job; each sample has its own fixed time budget."""
+    import time
+
+    def sample(output):
+        if output is None:
+            return None
+        try:
+            started = time.monotonic()
+            v = sample_growth(diskm, run, output, pack, sample_timeout)
+            if time.monotonic() - started > sample_timeout:
+                return None
+            if not isinstance(v, dict) or set(v) != {
+                "v", "run", "pack", "placement", "gap", "temp_files", "allocated_bytes"
+            } or type(v["v"]) is not int or v["v"] != 1:
+                return None
+
+            def unsigned(n):
+                return type(n) is int and 0 <= n < 2**64
+
+            def identity(pair):
+                return isinstance(pair, list) and len(pair) == 2 and all(map(unsigned, pair))
+
+            if not identity(v["run"]) or v["placement"] not in ("in_run", "outside_run"):
+                return None
+            if v["gap"] == "pack":
+                return v if all(v[k] is None for k in ("pack", "allocated_bytes", "temp_files")) else None
+            if v["gap"] is not None or not identity(v["pack"]):
+                return None
+            return v if unsigned(v["temp_files"]) and unsigned(v["allocated_bytes"]) else None
+        except Exception:
+            return None
+
+    before = sample(output_at_start)
+    try:
+        result = worker()
+        return_code = result if type(result) is int else 0
+        return result
+    except BaseException:
+        return_code = 1
+        raise
+    finally:
+        try:
+            after_output = output_at_finish()
+        except Exception:
+            after_output = None
+        after = sample(after_output) if after_output is not None else None
+        delta = None
+        if before is not None and after is not None:
+            same_run = before["run"] == after["run"]
+            same_pack = before["pack"] == after["pack"]
+            complete = before["gap"] is None and after["gap"] is None
+            if same_run and same_pack and complete:
+                delta = after["allocated_bytes"] - before["allocated_bytes"]
+        try:
+            emit({
+                "placement_before": before["placement"] if before else None,
+                "placement_after": after["placement"] if after else None,
+                "shared_temp_delta_bytes": delta,
+            })
+        except Exception:
+            pass
+        finally:
+            finish(return_code)
+```
+
+The parent test extracts and exercises this exact example. Do not activate it
+fleet-wide until ten opted-in jobs have at least nine independently validated
+pairs, no false classifications, unchanged producer and lease results, and
+measured sampling overhead. Missing observations count as gaps.
+
+Shared attribution needs writable private state and a filesystem that reports
+directory birth time. A missing record leaves the creator unknown. It does
+not change whether the folder can be used or reclaimed.
+
+## Mac scheduled access
+
+The launch agents use the signed executable at `~/.local/bin/diskm`.
+`disk-magician` links to that same file. The versioned copies under
+`~/.local/libexec/diskm-native` are for rollback. Granting access to a
+versioned copy can leave a subsequent deployment without permission.
+
+If the scheduled job reports a gap for the current user’s Scratch Trash,
+check the launch agent’s program path and the macOS privacy log. For an
+access denial, the operator can add `~/.local/bin/diskm` in System Settings
+→ Privacy & Security → Full Disk Access. This is a broad permission. A
+successful terminal scan alone does not verify access from launchd.
+
+Use the same signing identity for updates. `scripts/deploy_native.sh`
+uses Apple Development by default. Set `DISKM_CODESIGN_IDENTITY` to select
+a specific installed identity when needed. Verify the new signature with
+`codesign --verify --strict ~/.local/bin/diskm` and inspect the designated
+requirement with `codesign -dr - ~/.local/bin/diskm`. Compare it with the
+previous build and verify the next scheduled receipt after any change.
+
+## Individual generated outputs in mixed-age builds
+
+Run `diskm scratch-sweep --outputs` for a fresh preview of recognized generated
+media, compiled objects, caches and logs in managed Scratch build runs. Each
+file uses its own content age from `CONTENT_FLOOR_HOURS`, so a recent sibling
+does not renew it. Candidates are ordered by allocated size, largest first.
+Add `--clean` to apply, or use `--path ABSOLUTE_FILE` to check one file.
+`--large-files` restricts the same behavior to files at least 10 MiB allocated.
+Explicit paths identify files. Unscoped `--expired --clean` first performs the
+directory expiry pass, then runs a bounded individual-output pass over managed
+build runs even when sibling content is recent or held. An explicit
+`--expired --path DIRECTORY` retains its directory-only scope. System temp
+continues to use its existing exact-root policy.
+
+The individual pass uses the existing lease, evidence, repository, identity,
+hard-link, open-file and working-directory checks. A parent hold protects all
+files beneath it. A hold on one sibling leaves unrelated candidates
+independently eligible. Evidence, source code, databases, archives, live
+producers and unknown formats remain protected. Clean runs use a separate
+discovery checkpoint and recover interrupted file transactions. A preview
+starts fresh after timeout, so narrow it with explicit paths.
+
+The scheduled Scratch job reserves one third of its deadline, capped at
+`SCAN_DEADLINE`, for the independent file pass. Read the nested `outputs`
+result separately. Preview counts can overlap when a whole unit is eligible.
+
+### Operator-approved early build release
+
+Only on live operator approval for the exact paths, use
+`diskm scratch-sweep --expired --path "$run" --release-build "DELETION APPROVED"`
+and inspect the preview before adding `--clean`. This waives age for an
+exited producer's finished native build only. The receipt records the approval.
+It does not release evidence, active builds, archives or protected files.
+When rustc generates a filename containing `.db` in its hash, early release
+also requires a regular `.rcgu.o` file with a Mach-O object header. Without
+that approval the database-name protection stays in effect.
+
 ## Lightweight PR Workflow (/prw) — Internal Tool Contract
 
 Because `disk_magician` is an internal host-maintenance tool, it opts into a **lightweight `/prw` contract** (per `~/.claude/skills/pr-workflow-manager/SKILL.md` § "One operational contract"):
@@ -96,19 +348,73 @@ Because `disk_magician` is an internal host-maintenance tool, it opts into a **l
   3. **Evidence Gate** — Publish a complete evidence section for the exact claim. Validate it with `node .github/scripts/validate_evidence.js`, supplying the real PR head in `PR_HEAD_SHA` for a production claim.
   4. **Code Standards (`/cs`)**: Run the 4-lane `/cs` check (`Ponytail`, `ZFC`, `ZFC leveling`, `Root-cause-first`) only when a PR adds `>150` production lines.
 
+## Reading hourly expiry holds
+
+The same hourly sweep includes the current user's Trash on the registered
+Scratch volume. It checks each item directly under `.Trashes/<uid>` and
+`.Trash-<uid>/files`, including hidden payloads. It leaves personal Trash on
+other volumes, the Trash containers and other users' files alone. A link is
+removed as a link, without traversing its target. Trashed repositories are
+never pushed. Both the item's status change time and newest file content must
+precede the cutoff. Moving old content to Trash therefore starts a new grace
+period. Open files, live working directories and evidence holds still apply.
+
+When the original path is lost, a plain text file can be a session record.
+For macOS Trash and Linux payloads without a restore record, the newest
+regular file must also predate `SESSION_STORE_FLOOR_DAYS`. Empty directories
+and links still use the ordinary floor. Ambiguous Linux records stay held.
+
+On Linux the sweep retains `.Trash-<uid>/info/*.trashinfo` while a matching
+payload exists. A later pass can reclaim old orphan metadata. If another
+transaction is still staged the cleaner defers metadata removal, so restoring
+an interrupted payload retains its original location. Look for
+`trash-changed` and `trash-metadata` in the expired-sweep report.
+
+In `diskm scratch-sweep --expired` previews and apply receipts, read
+`report.blocked_gib_by_reason` for the observed regular-file allocation in held units
+grouped by final reason. `blocked_bytes_by_reason` gives the underlying bytes.
+Totals include units omitted from capped detail lists. An open file found
+during apply replaces the initial eligibility decision. Incomplete scans
+can undercount. This excludes directory and symlink allocation. Shared blocks can reduce actual recovery.
+
+On Linux, `suspected_orphan_recorders` lists matching cast paths and PIDs
+for observed units, including fresh ones, when the recording terminal disappeared and its tmux server confirms the pane
+is gone. Missing or inaccessible process evidence can leave the list empty.
+Check `recorder_probe` for best-effort Linux results, a partial tmux query, deadline, unavailable procfs or an unsupported platform. No result proves that every process was visible. A hint does not establish abandonment.
+Verify the producer and live processes before acting. Disk Magician never
+signals a recorder or releases a hold on the strength of this diagnostic.
+
 ## Mac home Godot import caches
 
 For legacy Wyrm QA outputs on the Data volume, the optional `home_godot_cache_candidates` array in the active Disk Magician config enrolls exact import directories. Each entry has a `path` ending in the project's `.godot/imported` under `~/scratch/wyrm-*` and a `source_head` containing the full reviewed Git commit. An absent array enrolls no caches. Keep nested `.godot/.godot/imported`, checkout roots, historical replay evidence, recordings, and loose media outside the registry.
 
 Use `diskm home-godot-cache` for a preview. The Mac job calls `diskm home-godot-cache --clean` at `EXPIRED_SWEEP_INTERVAL`. It applies the configured content floor, verifies source and generated files and checks process use before removal. A missing cache may simply mean that the checkout has not been imported again. New disposable QA runs should allocate their output using `diskm scratch-new` on the execution host.
 
+## Reading cleanup health
+
+`diskm cleanup-health [--state-dir DIR] [--root PATH] [--log-dir DIR]` summarizes
+the last terminal receipt for every job under `receipts/`, consecutive
+non-success streaks, unreadable or truncated receipt counts, stale valid
+receipts, freed bytes, blocked GiB by reason and holder PIDs. Three consecutive
+non-success runs, a valid receipt older than the staleness window, or an owned
+`disk-magician-*.log` over the default 64 MiB limit sets `status: alert` and
+exits 75. Unreadable receipts, missing or empty receipt directories, stale or
+partial snapshot/ledger coverage, and unreadable log directories appear as
+`status: degraded` (or `coverage_warnings` / `log_dir_error`) and exit 0 without
+an alert. `diskm rotate-logs --dir DIR --clean` truncates over-limit owned
+single-link job logs in place, preserving the inode for open append writers.
+The deletion audit log is excluded. The Mac rotation job uses
+`CLEANUP_HEALTH_INTERVAL`. Linux health output goes to journald.
+
 ## Standing agent session-store retention
 
-Under the 2026-12-03 standing operator rule, `diskm session-prune` manages aged transcript files inside the six explicit agent session roots under `$HOME`: `.codex/sessions`, `.codex/sessions_archive`, `.claude/projects`, `.gemini/antigravity-cli/brain`, `.hermes/sessions`, and `.pi/agent/sessions`.
+Under the 2026-12-03 standing operator rule (floor lowered on 2026-12-24), `diskm session-prune` manages aged transcript files inside the six explicit agent session roots under `$HOME`: `.codex/sessions`, `.codex/sessions_archive`, `.claude/projects`, `.gemini/antigravity-cli/brain`, `.hermes/sessions`, and `.pi/agent/sessions`.
 
 - Use `diskm session-prune` for a read-only preview. Scheduled Mac (`launchd`) and Linux (`systemd`) jobs call `diskm session-prune --clean` on the `SESSION_PRUNE_INTERVAL` cadence.
-- Only regular files strictly older than `SESSION_STORE_FLOOR_DAYS` (defined in `rust/src/time_windows.rs`) are eligible. `--min-days` may only raise the retention floor above `SESSION_STORE_FLOOR_DAYS`; lower values are rejected with exit code `2` so newer session stores are never deleted by the standing job.
-- Files within `SESSION_STORE_FLOOR_DAYS`, Claude auto-memory (`*/memory/*` and `MEMORY.md`), SQLite/database files (`*.sqlite*`, `*.db*`), `~/.codex/state*.sqlite`, `~/.codex/log`, `~/.gemini/antigravity-cli/conversations`, config files (`settings.json`, `settings.local.json`, `.gitignore`), symlinks, and cross-device or non-user-owned entries are always preserved.
+- For ordinary session files, only regular files strictly older than `SESSION_STORE_FLOOR_DAYS` (defined in `rust/src/time_windows.rs`) are eligible. `--min-days` may only raise the retention floor above `SESSION_STORE_FLOOR_DAYS`; lower values are rejected with exit code `2`.
+- `evidence-holds.json` keeps any file it covers.
+- The default run applies `GEMINI_ARTIFACT_FLOOR_DAYS` to individual generated files strictly older than that floor under `~/.gemini/antigravity-cli/brain/<UUID>/.system_generated/`. The exact formats are `steps/<n>/output.txt`, `tasks/task-<n>.log`, and `logs/media/step_<n>_media_<n>.jpg` or `.png`, with decimal indices. An explicit `--min-days` disables the shorter window. Transcripts, JSONL chunks, scratch files, arbitrary images and other stores retain the session floor.
+- Conversation files within `SESSION_STORE_FLOOR_DAYS`, Claude auto-memory (`*/memory/*` and `MEMORY.md`), SQLite/database files (`*.sqlite*`, `*.db*`), `~/.codex/state*.sqlite`, `~/.codex/log`, `~/.gemini/antigravity-cli/conversations`, config files (`settings.json`, `settings.local.json`, `.gitignore`), symlinks, and cross-device or non-user-owned entries are always preserved.
 - Removals are logged to the canonical deletion log and recorded as a terminal receipt under `receipts/session-prune/`.
 
 ## Investigation methodology — fleet, existing ledger, floor/buckets, bounded audit
@@ -246,7 +552,7 @@ free-space alert, an investigation), do this **without being asked**, then act:
 
 > The jobs in this section belong to the retired Python runtime and are not installed. Their windows are historical; current defaults come only from `rust/src/time_windows.rs`, and the active native templates are rendered with `scripts/render_template.py`.
 
-**Emergency reclaim order:** Use the repo’s [diskm skill](../.agents/skills/diskm/SKILL.md) and the user-scope `disk-reclaim-playbook` skill. The first steps find the producer, apply per-worktree sparse exclusion where appropriate, and reclaim then trim Linux Scratch. Those steps accounted for ~108 of ~250 GiB recovered on 2026-11-13. The six tiers below cover routine maintenance.
+**Emergency reclaim order:** Use the repo’s [diskm skill](../.agents/skills/diskm/SKILL.md) and the user-scope `disk-reclaim-playbook` skill. The first steps find the producer, apply per-worktree sparse exclusion where appropriate, and reclaim then trim Linux Scratch. Those steps accounted for ~108 of ~250 GiB recovered on 2026-11-13. For a parallel fleet cleanup, use [diskm-emergency](../.claude/skills/diskm-emergency/SKILL.md). It checks active cmux paths and removes eligible temp and Scratch directories oldest first until each volume has 25% free or candidates run out. The six tiers below cover routine maintenance.
 
 When cleaning or recommending disk cleanups on this workstation, execute the canonical 6-tier stack via `./disk_magician.sh clean` (or `--routine`), or fan out the tiers in parallel across `flash` subagents for large reclaims. Do not guess, write ad-hoc scripts, or require user steering to identify the primary high-yield cleanup targets:
 
@@ -292,9 +598,10 @@ approval, merge gates, `WORKTREE_APPROVED` for young worktrees.
 
 `~/.codex/state*.sqlite`, `~/.codex/log`, `~/.gemini/antigravity-cli/conversations`,
 Claude auto-memory (`*/memory/*` and `MEMORY.md`), `*.sqlite*`/`*.db*`, and any
-session-store file within `SESSION_STORE_FLOOR_DAYS`. Regular session files strictly
+conversation file within `SESSION_STORE_FLOOR_DAYS`. Only the enumerated Gemini generated artifacts above use the shorter window. Regular session files strictly
 older than `SESSION_STORE_FLOOR_DAYS` inside the six explicit roots are handled only
 by the standing `diskm session-prune --clean` rule (operator decision 2026-12-03).
+`evidence-holds.json` keeps any file it covers.
 Route ALL deletions through this repo's scripts/native commands so their mtime and
 safety filters apply — no hand-`rm` of session/worktree state.
 
@@ -316,7 +623,7 @@ Agents MUST NEVER write, execute, or substitute ad-hoc or temporary cleanup scri
 
 **The default is `CONTENT_FLOOR_HOURS` in `rust/src/time_windows.rs`, the single definition of every default time window** (operator decision 2026-11-22; it replaced the 2026-11-13 value). It applies to disposable cleanup. This applies to Scratch, temporary trees, generated build/cache artifacts, nested worktrees, dependency folders, venvs, and AO worktrees. Worktree recency uses `worktree_is_recently_active_minutes`; `.git` metadata is not content activity. `safety_worktree_floor_minutes` and `safety_disposable_recency_floor_minutes` provide the shared baseline; machine config or caller-selected larger floors may raise it.
 
-`diskm emergency` makes one pass at the default content floor. Lower ages require an explicit operator option or environment on that invocation; no automatic 24/12/6/2-hour descent. Existing explicit 12-hour worktree and 2-hour ephemeral emergency overrides remain recorded and scoped to the calling cleanup.
+`diskm emergency` makes one pass at the default content floor. Lower ages require an explicit operator option or environment on that invocation; no automatic 24/12/6/2-hour descent. The native worktree archive job inherits the shared content floor on both hosts. A longer configured floor still applies. Explicit emergency overrides remain scoped to the calling cleanup.
 
 Age is only one condition. Live cwd, open files, active/unknown leases, AO ownership, secret material, unmeasurable activity, and failed preservation checks still keep the affected content. Source files remain in the worktree when only an untracked rebuildable venv is stripped. Full worktree removal or stripping unrelated data still applies its current content/source-preservation checks.
 
@@ -541,12 +848,12 @@ Rules that follow, and that any new reclaim code must obey:
   discovered beside a fresh one, `.git` tree not descended, symlink not followed,
   ordinary directory ignored, depth bound respected.
 
-### Expired Scratch folders: the folder rule and protected descendants
+### Expired Scratch content: directory and file rules
 
 `diskm scratch-sweep --expired --clean` (job `scratch-expired`; interval and
 deadline are `EXPIRED_SWEEP_INTERVAL` and `EXPIRED_SWEEP_DEADLINE` in
-`rust/src/time_windows.rs`) is the one deliberate exception to per-file
-judgement, for direct children of the registered Scratch root, each run
+`rust/src/time_windows.rs`) applies the whole-directory rule to direct children
+of registered Scratch, each run
 under `runs/<date>/<repo>/<run>` (operator decision 2026-11-22), and direct
 children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
 (operator decision 2026-11-26; the umbrella directories themselves stay):
@@ -555,7 +862,14 @@ children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
   mtime strictly under it, excluding `.git` contents; a candidate with no
   regular file falls back to the max of mtime and ctime over every entry plus
   the root's own mtime) is past the content floor is removed **whole**, even
-  when it holds old files beside newer ones. Ctime and directory times are
+  when it holds old files beside newer ones. After the directory pass, the
+  scheduled sweep runs the individual-output pass on recognized generated
+  files in managed build runs. Those files are judged by their own content
+  age and ordered largest first, even if siblings are recent or protected.
+  Parent holds cover their subtrees. A sibling-only hold does not hide another
+  eligible file. Explicit per-path output cleanup uses
+  `diskm scratch-sweep --outputs --path ABSOLUTE_FILE [--clean]`.
+  `--large-files` limits this pass to files at least 10 MiB allocated. Ctime and directory times are
   change detection, not age: a candidate with any timestamp at or after the
   start of its walk is not eligible, staging re-walks it and defers it unless
   every entry's path, inode, mtime, ctime and size match the plan (so a
@@ -563,33 +877,41 @@ children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
   and recovery checks still compare them with the persisted intent. Content is judged only from a complete walk; any
   unreadable path, device crossing or deadline defers the candidate and all its
   ancestors.
+- **Completed builds.** For registered build runs, the hourly sweep uses
+  `COMPLETED_BUILD_HOURS` after both verified completion and the last content
+  change. Only a live or exited owner qualifies. The cleaner rechecks the
+  receipt at staging, checks open files and working directories, and honors
+  evidence holds. Linux requires an exited owner. An explicit stricter `--min-hours` wins. Allocate backups
+  as evidence. Runs with Git metadata, protected files, or `backup` or `archive` in their bundle ID retain
+  ordinary protection, as do evidence and abandoned runs.
 - **Protected descendants.** A protected descendant blocks removal of every
   ancestor up to the Scratch root and is an opaque, indivisible subtree: any
   path equal to, inside or containing an `evidence-holds.json` entry (active
   open PRs updated within `CONTENT_FLOOR_HOURS`, plus manual holds), and runs
-  whose lease owner is live, unknown, or unreadable. Scratch `evidence/` trees
+  whose lease owner is live (except completed builds above), unknown, or unreadable. Scratch `evidence/` trees
   and `--kind evidence` runs expire on the same `CONTENT_FLOOR_HOURS` floor
   unless actively held in `evidence-holds.json`. Unreadable paths defer only
   their own candidate (`deferred:incomplete`) and never blind unrelated
-  candidates. Each candidate is judged **whole**: a candidate with fresh
-  content, or containing a protected descendant, is kept whole, and its stale
-  children are never removed beside it. This is the protection for active
-  workspaces.
+  candidates. A fresh or protected file keeps its enclosing directory in
+  place. The output pass evaluates other files individually and rechecks
+  each file and its ancestors for active work before staging.
 - Removal is staged (`<root>/.diskm-expired/`), rechecked on the staged tree
   (open files, holds, active lease, newest content) and restored on any doubt;
   interrupted stages are recovered at the next run. Before deleting a verified
-  staged unit, any repository inside it with unpushed commits on `HEAD` gets a
-  best-effort push (existing non-`main`/`master` branch, else
-  `refs/heads/diskm-archive/<unit>-<short-sha>`) whose failure never aborts
-  deletion. Dirty working-tree edits in an otherwise unheld candidate are
-  disposable (see `AGENTS.md`).
+  staged unit, any repository inside it with unpushed commits on `HEAD` must
+  push first (existing non-`main`/`master` branch, else
+  `refs/heads/diskm-archive/<unit>-<short-sha>`); a missing remote or push
+  failure blocks deletion and restores the unit as
+  `deferred:restored:push-failed` (or `deferred:restore-blocked` if restore
+  fails). Uncommitted working-tree edits in an otherwise unheld candidate are
+  disposable; committed Git state is disposable only after a verified remote
+  push succeeds (operator decision 2026-12-24; see `AGENTS.md`).
 - The native cleaner reads no machine-local safety config; protection is the
   verified registered-root scope plus the holds above.
-- **Accepted residual risks** (operator, 2026-11-22, updated 2026-12-01):
+- **Accepted residual risks** (operator, 2026-11-22, updated 2026-12-24):
   (a) a repository outside Scratch or inside an unreadable directory that
   borrows objects from a Scratch clone (`git clone --shared` or manual
-  alternates); (b) a best-effort remote push that fails or is offline before
-  deletion.
+  alternates).
 
 ### The measurement rule — measure every file, 100 MiB stop floor (hard)
 
@@ -775,3 +1097,36 @@ findings (`scripts/safety_check.sh --findings`). When you discover a new
 hotspot/trap, add BOTH a findings_wiki doc (knowledge, fork commit) and a
 safety.local.json rule when enforcement applies — cross-linked. Keep findings
 commits separate from code commits so code can be cherry-picked upstream.
+
+## Git temporary packs
+
+Run `diskm git-temp-packs --repo /absolute/checkout` for a read-only
+inventory. Use the main checkout, with an ordinary local Git object store.
+The report includes only single-link, stale, closed files recognized by Git
+as garbage with a six-character temporary pack suffix and a PACK header.
+The age threshold is CONTENT_FLOOR_HOURS. This command never prunes Git
+objects or removes published packs, indexes, refs or working files.
+
+For an authorized cleanup, run
+`python3 scripts/git_pack_maintenance.py --diskm /absolute/path/to/diskm --repo /absolute/checkout --clean`.
+Omit `--clean` to prepare the backup only. The helper requires Git, Python
+3.9+, zstd and registered Scratch. It serializes maintenance per repository,
+writes a private `packs.tar.zst` to a fresh run and verifies all decompressed
+SHA-256 values before submitting the name-to-digest JSON manifest to diskm.
+Treat the archive as private source material. Recovery is available only until
+the normal Scratch expiry. Decompress with `zstd -dc --long=29` into a tar
+reader in a separate recovery directory. Keep the manifest with the archive.
+
+The low-level `--clean --backup-manifest PATH` interface trusts the caller to
+have verified that backup. It rechecks Git's classification, content hash,
+age, file identity and open handles. Each attempted removal records a prepare
+line with its stage name followed by a remove line on success. If interrupted,
+inspect the named stage and the backup before retrying. Measure free space
+with df because the backup also consumes space. Review any changed or skipped
+files before reporting completion.
+
+On macOS the opt-in launchd template uses CLEANUP_HEALTH_INTERVAL. Render it
+with scripts/render_template.py, setting REPO to the trusted installed helper
+root and GIT_REPO to the single authorized checkout. Check that the stable
+binary supports this command and that the launchd PATH includes zstd. Install
+one job for that checkout only. Boot out its exact label to disable it.

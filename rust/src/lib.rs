@@ -19,15 +19,25 @@ pub fn verified_scratch_volume(
 
 pub mod artifact_batch;
 pub mod artifact_discovery;
+pub mod cleanup_health;
 pub mod evidence_holds;
 pub mod expired_report;
 pub mod frontier;
+pub mod git_temp_packs;
+pub mod growth;
 pub mod history;
 pub mod home_godot_cache;
 pub mod job_receipt;
+pub mod managed_run;
 pub mod preview;
 pub mod preview_scopes;
 pub mod reclaim_report;
+#[cfg(target_os = "linux")]
+mod recorder;
+mod run_admission;
+pub mod run_handoff;
+mod run_hold;
+mod run_supervisor;
 pub mod scan;
 pub mod scratch_dir;
 pub mod scratch_expired;

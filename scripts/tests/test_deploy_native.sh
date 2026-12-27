@@ -46,9 +46,14 @@ fi
 mkdir -p "$CARGO_TARGET_DIR/release"
 cat > "$CARGO_TARGET_DIR/release/diskm" <<'BIN'
 #!/usr/bin/env bash
-case "$1" in --help) echo diskm ;; time-windows) cat "$DISKM_DEPLOY_TEST_ROOT/windows.json" ;; esac
+case "$1" in --help) echo "diskm scratch-sweep --outputs" ;; time-windows) cat "$DISKM_DEPLOY_TEST_ROOT/windows.json" ;; esac
 BIN
 chmod +x "$CARGO_TARGET_DIR/release/diskm"
+SH
+cat > "$fake/bin/git" <<'SH'
+#!/usr/bin/env bash
+if [ "$1" = -C ] && [ "${3:-}" = diff-index ]; then exit 0; fi
+exec /usr/bin/git "$@"
 SH
 cat > "$fake/bin/systemctl" <<'SH'
 #!/usr/bin/env bash
@@ -62,6 +67,7 @@ if [ "${FAIL_ACTIVATION:-0}" = 1 ] && [ "$1" = --user ] && [ "$2" = try-restart 
   exit 1
 fi
 if [ "${FAIL_FIRST_ENABLE:-0}" = 1 ] && [ "$1" = --user ] && [ "$2" = enable ]; then
+  if [ "${FAIL_CLEANUP_HEALTH_ENABLE:-0}" = 1 ] && [ "${*: -1}" = diskm-cleanup-health.timer ]; then exit 1; fi
   exit 1
 fi
 if [ "$1" = --user ] && [ "$2" = start ]; then : > "$DISKM_DEPLOY_TEST_ROOT/timer-active"; fi
@@ -82,6 +88,35 @@ case "$1" in
     fi
     ;;
   *) ;;
+esac
+SH
+cat > "$fake/bin/codesign" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${FAIL_CODESIGN:-0}" = 1 ]; then exit 1; fi
+case "$1" in
+  --force)
+    shift
+    while [ "$1" != --sign ]; do shift; done
+    identity=$2
+    shift 2
+    while [ "$1" != --identifier ]; do shift; done
+    identifier=$2
+    file=${@: -1}
+    requirement="${FAKE_CODESIGN_REQUIREMENT:-identifier \"$identifier\" and certificate leaf[subject.CN] = \"$identity\"}"
+    printf '\n# FAKE-CODESIGN:%s\n' "$requirement" >> "$file"
+    ;;
+  --verify)
+    file=${@: -1}
+    grep -Fq '# FAKE-CODESIGN:' "$file"
+    ;;
+  -d)
+    file=${@: -1}
+    requirement=$(sed -n 's/^# FAKE-CODESIGN://p' "$file" | tail -1)
+    [ -n "$requirement" ]
+    printf 'designated => %s\n' "$requirement" >&2
+    ;;
+  *) exit 2 ;;
 esac
 SH
 chmod +x "$fake/bin/"*
@@ -106,6 +141,11 @@ grep -q 'OnUnitActiveSec=60s' "$HOME/.config/systemd/user/diskm-session-prune.ti
 grep -Fq 'worktree-archive --clean' "$HOME/.config/systemd/user/disk-magician-worktree-hygiene.service"
 grep -Fq 'Environment=WORKTREE_APPROVED=1' "$HOME/.config/systemd/user/disk-magician-worktree-hygiene.service"
 grep -Fq -- '--user enable --now diskm-session-prune.timer' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log"
+test -f "$HOME/.config/systemd/user/diskm-cleanup-health.service"
+test -f "$HOME/.config/systemd/user/diskm-cleanup-health.timer"
+grep -q 'OnUnitActiveSec=60s' "$HOME/.config/systemd/user/diskm-cleanup-health.timer"
+grep -Fq 'cleanup-health' "$HOME/.config/systemd/user/diskm-cleanup-health.service"
+grep -Fq -- '--user enable --now diskm-cleanup-health.timer' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log"
 ! grep -qE -- 'enable --now diskm-(scratch|temp)' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log"
 
 mkdir -p "$HOME/.config/disk-magician"
@@ -116,6 +156,7 @@ grep -Fq "Environment=DISK_MAGICIAN_STATE_DIR=$fake/custom-state" "$HOME/.config
 grep -q '"source_sha"' "$fake/custom-state/deployed.json"
 scripts/deploy_native.sh
 test "$(grep -Fc -- '--user enable --now diskm-session-prune.timer' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log")" -eq 1
+test "$(grep -Fc -- '--user enable --now diskm-cleanup-health.timer' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log")" -eq 1
 
 old_diskm=$(readlink "$HOME/.local/bin/diskm")
 old_metadata=$(cat "$HOME/.disk_magician_state/deployed.json")
@@ -153,6 +194,18 @@ grep -Fq -- '--user disable --now diskm-session-prune.timer' "$DISKM_DEPLOY_TEST
 test "$(readlink "$HOME/.local/bin/diskm")" = "$old_diskm"
 test "$(cat "$HOME/.disk_magician_state/deployed.json")" = "$old_metadata"
 
+rm -f "$HOME/.config/systemd/user/diskm-cleanup-health.timer"
+export FAIL_CLEANUP_HEALTH_ENABLE=1
+export FAIL_FIRST_ENABLE=1
+if scripts/deploy_native.sh; then
+  printf '%s\n' 'cleanup-health first enable failure unexpectedly succeeded' >&2
+  exit 1
+fi
+unset FAIL_CLEANUP_HEALTH_ENABLE
+unset FAIL_FIRST_ENABLE
+test ! -e "$HOME/.config/systemd/user/diskm-cleanup-health.timer"
+grep -Fq -- '--user disable --now diskm-cleanup-health.timer' "$DISKM_DEPLOY_TEST_ROOT/systemctl.log"
+
 export FAIL_ACTIVATION=0
 export FAKE_PLATFORM=Darwin
 export FAKE_LAUNCHD_LOADED=1
@@ -162,6 +215,51 @@ ln -s /old/diskm "$HOME/.local/bin/diskm"
 ln -s /old/magician "$HOME/.local/bin/disk-magician"
 printf '%s\n' '{"source_sha":"old","extra":"retained"}' > "$HOME/.disk_magician_state/deployed.json"
 scripts/deploy_native.sh
+stable_diskm="$HOME/.local/bin/diskm"
+test -f "$stable_diskm" && test ! -L "$stable_diskm"
+test -L "$HOME/.local/bin/disk-magician"
+test "$(readlink "$HOME/.local/bin/disk-magician")" = "$stable_diskm"
+grep -Fq '# FAKE-CODESIGN:identifier "com.jleechanorg.disk-magician" and certificate leaf[subject.CN] = "Apple Development"' "$stable_diskm"
+first_mac_hash=$(shasum -a 256 "$stable_diskm" | awk '{print $1}')
+first_mac_requirement=$(sed -n 's/^# FAKE-CODESIGN://p' "$stable_diskm" | tail -1)
+release_copy="$HOME/.local/libexec/diskm-native/$(git -C "$repo" rev-parse HEAD)/diskm-$first_mac_hash"
+test -x "$release_copy"
+snapshot_plist="$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-snapshot.plist"
+grep -Fq "<string>$stable_diskm</string>" "$snapshot_plist"
+for plist in "$HOME"/Library/LaunchAgents/com.jleechanorg.disk-magician-*.plist; do
+  if ! grep -Fq "<string>$stable_diskm</string>" "$plist"; then
+    grep -Fq '"$HOME/.local/bin/diskm"' "$plist"
+  fi
+done
+scripts/deploy_native.sh
+test "$(shasum -a 256 "$stable_diskm" | awk '{print $1}')" = "$first_mac_hash"
+test "$(sed -n 's/^# FAKE-CODESIGN://p' "$stable_diskm" | tail -1)" = "$first_mac_requirement"
+test "$(cat "$HOME/.disk_magician_state/deployed.json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["previous_binary_path"])')" = "$release_copy"
+old_diskm_hash=$(shasum -a 256 "$stable_diskm" | awk '{print $1}')
+old_metadata=$(cat "$HOME/.disk_magician_state/deployed.json")
+export FAKE_CODESIGN_REQUIREMENT='identifier "different"'
+if scripts/deploy_native.sh; then
+  printf '%s\n' 'changed Mac designated requirement unexpectedly succeeded' >&2
+  exit 1
+fi
+unset FAKE_CODESIGN_REQUIREMENT
+test "$(shasum -a 256 "$stable_diskm" | awk '{print $1}')" = "$old_diskm_hash"
+test "$(cat "$HOME/.disk_magician_state/deployed.json")" = "$old_metadata"
+export FAIL_CODESIGN=1
+if scripts/deploy_native.sh; then
+  printf '%s\n' 'signing failure unexpectedly succeeded' >&2
+  exit 1
+fi
+unset FAIL_CODESIGN
+test "$(shasum -a 256 "$stable_diskm" | awk '{print $1}')" = "$old_diskm_hash"
+test "$(cat "$HOME/.disk_magician_state/deployed.json")" = "$old_metadata"
+export DISKM_CODESIGN_IDENTITY=-
+if scripts/deploy_native.sh; then
+  printf '%s\n' 'ad-hoc Mac signing identity unexpectedly succeeded' >&2
+  exit 1
+fi
+unset DISKM_CODESIGN_IDENTITY
+test "$(shasum -a 256 "$HOME/.local/libexec/diskm-native/$(git -C "$repo" rev-parse HEAD)/diskm-$first_mac_hash" | awk '{print $1}')" = "$first_mac_hash"
 grep -q 'bootstrap gui/' "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
 cache_plist="$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-home-godot-cache.plist"
 grep -Fq "bootstrap gui/$(id -u) $cache_plist" "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
@@ -169,17 +267,23 @@ grep -Fq '<string>home-godot-cache</string>' "$cache_plist"
 session_plist="$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-session-prune.plist"
 grep -Fq "bootstrap gui/$(id -u) $session_plist" "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
 grep -Fq '<string>session-prune</string>' "$session_plist"
+health_plist="$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-cleanup-health.plist"
+rotate_plist="$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-log-rotate.plist"
+grep -Fq '<string>cleanup-health</string>' "$health_plist"
+grep -Fq '<string>rotate-logs</string>' "$rotate_plist"
+grep -Fq "bootstrap gui/$(id -u) $health_plist" "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
+grep -Fq "bootstrap gui/$(id -u) $rotate_plist" "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
 hygiene_plist="$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-worktree-hygiene.plist"
 grep -Fq 'worktree-archive --clean --root "$HOME/.worktrees" --root "$HOME/scratch"' "$hygiene_plist"
 old_plist=$(cat "$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-snapshot.plist")
-old_diskm=$(readlink "$HOME/.local/bin/diskm")
+old_diskm_hash=$(shasum -a 256 "$HOME/.local/bin/diskm" | awk '{print $1}')
 old_metadata=$(cat "$HOME/.disk_magician_state/deployed.json")
 export FAIL_ACTIVATION=1
 if scripts/deploy_native.sh; then
   printf '%s\n' 'launchd activation failure unexpectedly succeeded' >&2
   exit 1
 fi
-test "$(readlink "$HOME/.local/bin/diskm")" = "$old_diskm"
+test "$(shasum -a 256 "$HOME/.local/bin/diskm" | awk '{print $1}')" = "$old_diskm_hash"
 test "$(cat "$HOME/.disk_magician_state/deployed.json")" = "$old_metadata"
 test "$(cat "$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-snapshot.plist")" = "$old_plist"
 printf '%s\n' 'deployment success, repeat, and failed-activation rollback passed'

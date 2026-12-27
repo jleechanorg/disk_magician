@@ -1,5 +1,7 @@
 # Disk Magician agent instructions
 
+Keep `AGENTS.md` <= 200 lines and < 24,000 bytes (extract overflow detail into repo-local `.claude/skills/<name>/SKILL.md`), and keep `CLAUDE.md` and `GEMINI.md` directly symlinked to `AGENTS.md`. Edit `AGENTS.md` only; never replace either symlink with a copy.
+
 ## Primary goal — find and reclaim disposable agent-generated data
 
 **Find the exact files and folders we can safely delete, show the evidence,
@@ -54,64 +56,120 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   itself grants neither deletion authority nor proof of safe removal.
 - Preserve live or unknown owners, active leases, open files, live working
   directories, AO-owned worktrees, secrets, unmeasurable paths, dirty or
-  unpushed work, and evidence still referenced by an open PR. Honor machine
-  safety rules, mount identity, and preservation checks. Scoped amendments
-  (operator decisions 2026-11-22 and 2026-12-03) are in the next bullets. The
-  never-delete list includes `~/.codex/state*.sqlite`, `~/.codex/log`,
+  unpushed work, and evidence still referenced by an open PR. Never delete
+  code repositories or worktrees without pushing unpushed commits to `origin`
+  first; push failures block deletion. Prefer `diskm worktree-archive
+  --push-only` or a verified remote push before removing any worktree. Honor
+  machine safety rules, mount identity, and preservation checks. Scoped
+  amendments (2026-11-22, 2026-12-03, 2026-12-24) are below. Never delete
+  `~/.codex/state*.sqlite`, `~/.codex/log`,
   `~/.gemini/antigravity-cli/conversations`, Claude auto-memory (`*/memory/*`
-  and `MEMORY.md`), `*.sqlite*`/`*.db*`, and any session-store file within
+  and `MEMORY.md`), `*.sqlite*`/`*.db*`, or any conversation file within
   `SESSION_STORE_FLOOR_DAYS`. Never replace a mutable tool state root with a
   symlink to another live state root.
-- Standing session-store retention (operator decision 2026-12-03; scheduled on
+- Standing session-store retention (operator decisions 2026-12-03 and 2026-12-24; scheduled on
   the `SESSION_PRUNE_INTERVAL` cadence, `diskm session-prune --clean`):
-  removes only regular files strictly older than `SESSION_STORE_FLOOR_DAYS`
+  normally removes only regular files strictly older than `SESSION_STORE_FLOOR_DAYS`
   inside `.codex/sessions`, `.codex/sessions_archive`, `.claude/projects`,
   `.gemini/antigravity-cli/brain`, `.hermes/sessions`, and `.pi/agent/sessions`,
   prunes empty child directories, rejects `--min-days` below
-  `SESSION_STORE_FLOOR_DAYS`, and preserves all protected paths above.
+  `SESSION_STORE_FLOOR_DAYS`, honors `evidence-holds.json` for every file, and
+  preserves all protected paths above.
+- Gemini generated artifacts (operator decision 2026-12-21) use
+  `GEMINI_ARTIFACT_FLOOR_DAYS` only in the default session prune. Under
+  `brain/<UUID>/.system_generated/` this covers numbered step outputs,
+  task logs and generated step media listed in the operator playbook.
+  Explicit `--min-days` restores the session floor for all files.
+  Keep transcripts, scratch files and other stores on their normal schedule.
 - Expired Scratch sweep (operator decision 2026-11-22, updated 2026-12-01;
   scheduled on the `EXPIRED_SWEEP_INTERVAL` cadence,
   `diskm scratch-sweep --expired --clean`):
   idle Scratch content is removed on a schedule, whatever the Scratch fill
   level. A registered-Scratch folder whose newest content is past the content
   floor (`CONTENT_FLOOR_HOURS`, including `evidence/` and `--kind evidence`
-  runs) is removed whole unless a hold applies (live or unknown lease owner,
+  runs) is removed whole unless a hold applies (live or unknown lease owner
+  subject to the completed-build exception below,
   `evidence-holds.json` for active open PRs updated within `CONTENT_FLOOR_HOURS`
-  plus manual holds, open files or working directories, or incomplete
-  observation of that candidate itself). An unreadable candidate is kept as
+  plus manual holds, open files or working directories, or incomplete observation of that candidate itself). Past `CONTENT_FLOOR_HOURS`, a unit held only by automatic PR-evidence holds is offloaded to GCS (`gs://wa-test-evidence/agent-evidence-7d/expired-evidence/`, excluding secrets, after age-7 `Delete` check) and removed on exit 0; failures fail closed as `kept:protected-subtree:pr-evidence`. An unreadable candidate is kept as
   `deferred:incomplete` and never blinds unrelated candidates. During
   `--clean`, any repository inside the staged unit with unpushed commits on
-  `HEAD` receives a best-effort push (existing non-`main`/`master` branch, else
-  `refs/heads/diskm-archive/<unit>-<short-sha>`) before removal; push failures
-  never block deletion.
-  Candidates are only direct children of the Scratch root, run directories
-  under `runs/<date>/<repo>/<run>`, and direct children of registered shared
-  containers. Defaults include `tmp/`, `worldarchitect.ai/`, `mirrors/`, and
+  `HEAD` must push first (existing non-`main`/`master` branch, else
+  `refs/heads/diskm-archive/<unit>-<short-sha>`) before removal; a missing
+  remote or push failure blocks deletion and restores the unit as
+  `deferred:restored:push-failed` (or `deferred:restore-blocked` on failure).
+  Candidates are direct children of the Scratch root, run directories
+  under `runs/<date>/<repo>/<run>`, direct children of registered shared
+  containers and per-user Scratch Trash items (operator request 2026-12-16).
+  For Trash only, keep the container and other users' items. Apply the content
+  floor to the item's change time too and never push discarded repositories.
+  Keep Linux restore metadata while the payload is present or staged.
+  With no restore path, hold regular content within SESSION_STORE_FLOOR_DAYS.
+  Shared containers include `tmp/`, `worldarchitect.ai/`, `mirrors/`, and
   `worldarchitect.ai/unknown/` (operator decisions 2026-11-26 and 2026-11-30),
   plus `evidence/` and nested `evidence/worldai2d/` (operator request
   2026-12-03). The machine config key `scratch_expired_candidate_containers`
   adds relative paths to these mandatory defaults. A nested path requires its
-  parent to be registered explicitly. Registered containers are traversed,
-  and each one's direct children are independently judged whole: a
-  fresh candidate, or one containing a protected descendant, is kept whole and
-  its stale children are never removed. This is the protection for active
-  workspaces.
-  - **Dirty-work scope, exactly:** uncommitted working-tree edits and unpushed
-    or unreferenced Git state (after best-effort push) inside a stale Scratch
-    candidate that is otherwise unheld are disposable. Leased runs are governed
-    by their live-owner lease verdicts.
+  parent to be registered explicitly. A recent or protected descendant blocks
+  removal of the enclosing folder. Always check unrelated build outputs
+  independently, even when their enclosing folder must stay.
+  - **Individual disposable outputs (operator request 2026-12-20).**
+    `diskm scratch-sweep --outputs` previews recognized generated media,
+    compiled objects, caches and logs individually in managed Scratch build
+    runs. Files use their own content age under `CONTENT_FLOOR_HOURS`; fresh
+    siblings do not reset that age. Candidates are ordered by allocated size,
+    largest first. Use `--path ABSOLUTE_FILE` to focus a preview and add
+    `--clean` to apply. `--large-files` applies the same policy only to files
+    of at least 10 MiB. The unscoped scheduled `--expired` run checks these
+    files after directory expiry, even when a sibling remains fresh or held.
+    Explicit `--expired --path` remains scoped to that directory. A hold
+    protects its own subtree. A sibling-only hold does not block an unrelated
+    stale file. Keep live-owner and lease checks, Git and source files,
+    evidence, databases, archives, identity checks, hard links, open files and
+    working directories protected.
+  - **Completed builds.** The hourly sweep may release a verified completed
+    build on Linux or macOS with an exited owner, or on macOS with a live owner,
+    after both completion and content activity
+    pass `COMPLETED_BUILD_HOURS`. Keep repositories, protected data and backup or archive runs
+    on normal retention. Preserve open-file, cwd and evidence holds. Allocate
+    backups as evidence.
+  On macOS a real (not symlinked) `~/scratch` on the Data volume is a temporary
+  root of the same hourly sweep, its direct children judged whole (operator
+  decision 2026-12-13).
+  - **Dirty-work scope, exactly:** uncommitted working-tree edits inside a
+    stale Scratch candidate that is otherwise unheld are disposable, and
+    committed Git state is disposable only after a verified remote push
+    succeeds (2026-12-24). Leased runs follow their live-owner lease verdicts.
   - **Secrets:** the secrets rule covers credential stores outside Scratch's
     disposable namespace. Scratch is declared disposable; the job does no
     keyword or pattern routing for secrets.
   - **Machine-local safety rules:** the native cleaner reads none; protection
     is the verified registered-Scratch-root scope plus the holds above.
   - **Accepted residual risks:** (a) a repository outside Scratch or inside an
-    unreadable directory that borrows objects from a Scratch clone; (b) a
-    best-effort remote push that fails or is offline before deletion.
-- Allocate worktrees via `diskm worktree-new`. Use
-  `diskm scratch-new <repo> <purpose> --kind build` for disposable run output
-  and retain the returned producer lease until the run finishes. Publish
-  evidence that must survive cleanup through the durable evidence route.
+    unreadable directory that borrows objects from a Scratch clone.
+- Allocate worktrees via `diskm worktree-new`. Launch disposable builds, tests,
+  renders and agent workers through `diskm run --repo "$PWD" --purpose
+  "$purpose" --kind build --budget-bytes "$bytes" -- COMMAND ...` when the
+  installed dispatcher supports it. Give workers and retries one explicit
+  positive shared budget, use the assigned `OUTPUT_ROOT` in every output flag,
+  and stop the launch if allocation fails. Until `diskm run` is installed,
+  check available space and retain a `diskm scratch-new <repo> <purpose>
+  --kind build` producer lease for each independent job. Verify the lease has
+  a live producer and resolves to the registered Scratch mount. Export
+  `OUTPUT_ROOT` and install an exit trap before starting. Stop owned helpers,
+  await child exit and evidence handoff, then finish the lease as completed or
+  abandoned on failure. Publish
+  evidence that must survive cleanup through the durable evidence route. Pass
+  each leased output path explicitly to workers and tools. Do not let them
+  fall back to home-directory or OS temporary paths. For temporary evidence,
+  especially files over 10 MB, prefer authorized GCS storage. Verify that a
+  Delete rule with age 7 applies to the object prefix using
+  `gcloud storage buckets describe gs://BUCKET --format='json(lifecycle_config)'`. Soft-delete
+  duration and link expiry do not establish the object lifetime. Leave bucket
+  policy unchanged and exclude secrets.
+  Verify the uploaded object's checksum and save its receipt or link
+  before finishing the Scratch lease with `diskm scratch-finish`. If no
+  qualifying destination is available, use the approved evidence route
+   and report its retention limits.
   Use `diskm scratch-dir` for ad hoc scratch paths. Keep writes on the
   registered volume and preserve `.diskm-ballast`. Follow the playbook's
   pressure and LRU rules only for the requested scope. A usage target supplies
@@ -131,9 +189,10 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
 
 ## Rust migration production LOC budget
 
-The Rust migration's agreed maximum is **15,978 production lines, not counting Rust comment-only lines** (operator decision 2026-12-08: the cap ignores docs and test code, and was re-based from the 16,280 physical-line cap for the hourly worktree archive and TemporaryItems fix, PR #462; the 16,280 cap had been raised from 15,230 for the 2026-12-03 standing `SESSION_STORE_FLOOR_DAYS` `diskm session-prune` retention rule; previously raised from 15,100 with operator approval 2026-12-03 for PR #459 after #458 verification; previously raised from 14,695 with operator approval 2026-12-03 for the combined deadline and scheduled Godot cache work; previously raised from 14,667 with operator approval 2026-12-01 for the Linux pressure-cleaner fix, PR #450; 14,667 had been raised from 14,600 with operator approval 2026-11-29 for the read-only reclaim report, PR #444; 14,600 had been raised from 14,300 with operator approval for Phase 4 native `diskm frontier` / `disk_magician-5fba`; 14,300 had been raised from 14,100 on 2026-11-26, 14,100 from 14,000 on 2026-11-25, and 14,000 from 13,500 on 2026-11-23) across tracked Rust source files anywhere under the rust directory. Unit test implementations belong under rust/tests. Other tracked production sources there count toward the existing-code net-growth budget.
+The Rust migration's agreed maximum is **25,000 production lines, not counting Rust comment-only lines** (raised by operator approval on 2026-12-20 for the native `diskm run` launcher and its enforcement, lease, and evidence handling) across tracked Rust source files anywhere under the rust directory. Unit test implementations belong under rust/tests. Other tracked production sources there count toward the existing-code net-growth budget.
 
-- Rust production may not exceed 15,978 lines, not counting comment-only lines.
+- Rust production may not exceed 25,000 lines, not counting comment-only lines.
+- Per-subsystem advisory budgets (non-blocking, summing to 25,000) are defined in `.github/scripts/check_loc_budget.js` and reported on every check without failing CI.
 - Existing non-Rust non-generated production code may grow by at most 250 net lines per pull request compared with the PR base. Production source additions and deletions both count. Unit tests, test fixtures, documentation, `.github` tooling, and the generated `src/disk_magician/` package mirror are excluded.
 
 To change either limit, update the policy and the shared values in `.github/workflows/loc-budget.yml` in the same reviewed change.

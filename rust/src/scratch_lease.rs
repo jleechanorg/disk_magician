@@ -4,11 +4,12 @@
 use crate::job_receipt::create_once;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
@@ -17,8 +18,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const RUNS_DIR: &str = "runs";
 const RECORDS_DIR: &str = "scratch-runs";
+const CREATOR_RECORDS_DIR: &str = "scratch-creators";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BundleKind {
     Scratch,
@@ -38,7 +40,47 @@ pub struct ProcessOwner {
     pub command: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Creator {
+    pub label: String,
+    pub cwd: Option<PathBuf>,
+    pub hints: BTreeMap<String, String>,
+}
+
+fn creator(command: Option<&str>) -> Creator {
+    let label = std::env::var("DISKM_CREATOR")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            command.and_then(|value| Path::new(value).file_name()?.to_str().map(str::to_owned))
+        })
+        .unwrap_or_else(|| "unknown".into());
+    let hints = [
+        "DISKM_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "CODEX_SESSION_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "CMUX_WORKSPACE_ID",
+        "CMUX_SURFACE_ID",
+    ]
+    .into_iter()
+    .filter_map(|key| std::env::var(key).ok().map(|value| (key.into(), value)))
+    .collect();
+    Creator {
+        label,
+        cwd: std::env::current_dir()
+            .ok()
+            .filter(|p| p.to_str().is_some()),
+        hints,
+    }
+}
+
+pub(crate) fn current_creator() -> Creator {
+    let owner = caller_owner().ok();
+    creator(owner.as_ref().map(|owner| owner.command.as_str()))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BundleLease {
     pub schema_version: u8,
     pub bundle_id: String,
@@ -53,6 +95,8 @@ pub struct BundleLease {
     pub filesystem_created_epoch_nanos: Option<i64>,
     pub filesystem_modified_epoch_nanos: Option<i64>,
     pub filesystem_times_observed_epoch_nanos: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator: Option<Creator>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -77,7 +121,7 @@ pub struct FinishEvent {
     pub finished_by: Option<ProcessOwner>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OwnerProcessState {
     Live,
@@ -86,7 +130,7 @@ pub enum OwnerProcessState {
     Unavailable,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VerifiedBundle {
     pub lease: BundleLease,
     pub finish: Option<FinishEvent>,
@@ -119,17 +163,15 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
 }
 
 fn now_ns() -> io::Result<i64> {
-    i64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_nanos(),
-    )
-    .map_err(io::Error::other)
+    to_ns(SystemTime::now()).ok_or_else(|| io::Error::other("invalid system time"))
 }
 
 fn to_ns(time: SystemTime) -> Option<i64> {
     i64::try_from(time.duration_since(UNIX_EPOCH).ok()?.as_nanos()).ok()
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
 fn valid_slug(value: &str) -> bool {
@@ -155,6 +197,7 @@ pub(crate) fn temp_path() -> io::Result<PathBuf> {
 pub fn temp_roots() -> io::Result<Vec<PathBuf>> {
     let mut roots = vec![temp_path()?];
     roots.extend(crate::preview_scopes::user_temp_root()?);
+    roots.extend(crate::preview_scopes::home_scratch_root());
     Ok(roots)
 }
 
@@ -162,37 +205,66 @@ pub(crate) fn is_temp_root(root: &Path) -> bool {
     temp_roots().is_ok_and(|roots| roots.iter().any(|r| r == root))
 }
 
-fn state_records() -> io::Result<PathBuf> {
+fn records(name: &str) -> io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
     let state = crate::job_receipt::state_dir(None)?;
-    match fs::symlink_metadata(&state) {
-        Ok(metadata)
-            if metadata.is_dir()
-                && !metadata.file_type().is_symlink()
-                && metadata.uid() == unsafe { libc::geteuid() }
-                && metadata.mode() & 0o077 == 0 => {}
-        Ok(_) => return Err(io::Error::other("state directory must be a real directory")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(&state)?;
-            fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
+    let dir = state.join(name);
+    for path in [&state, &dir] {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
+        let m = fs::symlink_metadata(path)?;
+        if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+            return Err(io::Error::other("lease directory must be private and real"));
         }
-        Err(error) => return Err(error),
     }
-    let records = state.join(RECORDS_DIR);
-    match fs::create_dir(&records) {
-        Ok(()) => fs::set_permissions(&records, fs::Permissions::from_mode(0o700))?,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            let metadata = fs::symlink_metadata(&records)?;
-            if !metadata.is_dir()
-                || metadata.file_type().is_symlink()
-                || metadata.uid() != unsafe { libc::geteuid() }
-                || metadata.mode() & 0o077 != 0
-            {
-                return Err(io::Error::other("lease directory must be private and real"));
-            }
-        }
-        Err(error) => return Err(error),
+    Ok(dir)
+}
+
+fn creator_record_path(path: &Path, m: &fs::Metadata) -> io::Result<PathBuf> {
+    let birth = m
+        .created()?
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    let digest = Sha256::new()
+        .chain_update(path.as_os_str().as_bytes())
+        .chain_update(m.dev().to_le_bytes())
+        .chain_update(m.ino().to_le_bytes())
+        .chain_update(birth.as_nanos().to_le_bytes())
+        .finalize();
+    Ok(records(CREATOR_RECORDS_DIR)?.join(format!("{digest:x}.json")))
+}
+
+pub(crate) fn record_shared_creator(
+    directory: crate::scratch_dir::CreatedDirectory,
+    creator: &Creator,
+) -> io::Result<()> {
+    let path = creator_record_path(&directory.path, &directory.metadata)?;
+    create_once(&path, &serde_json::to_vec(creator)?)
+}
+
+fn shared_creator(path: &Path, root: Option<PathBuf>, missing: io::Error) -> io::Result<String> {
+    let Some(root) = root else {
+        return Err(missing);
+    };
+    let absolute = path.canonicalize()?;
+    let metadata = fs::symlink_metadata(path)?;
+    let digest = Sha256::digest(absolute.as_os_str().as_bytes());
+    let lease = records(RECORDS_DIR)?.join(format!("{digest:x}.json"));
+    if !metadata.is_dir()
+        || !absolute.starts_with(root.canonicalize()?)
+        || metadata.dev() != fs::metadata(root)?.dev()
+        || !matches!(fs::symlink_metadata(lease), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    {
+        return Err(missing);
     }
-    Ok(records)
+    let record = creator_record_path(&absolute, &metadata)?;
+    let creator: Creator = serde_json::from_slice(&fs::read(record)?)?;
+    Ok(
+        serde_json::json!({"lease": null, "creator": creator, "attribution": "unverified"})
+            .to_string(),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -228,15 +300,6 @@ fn owner_details(pid: u32) -> io::Result<(u32, Option<String>, String, String)> 
         .env("TZ", "UTC")
         .output()?;
     if !output.status.success() {
-        // ps exit 1 alone cannot distinguish an absent PID from a probe failure.
-        if unsafe { libc::kill(pid as libc::pid_t, 0) } == -1
-            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "producer has exited",
-            ));
-        }
         return Err(io::Error::other("producer process identity is unavailable"));
     }
     let value = String::from_utf8(output.stdout).map_err(io::Error::other)?;
@@ -305,8 +368,11 @@ pub(crate) fn live_cwd_in(bundle: &Path) -> io::Result<bool> {
     }))
 }
 
-fn caller_owner() -> io::Result<ProcessOwner> {
-    let pid = unsafe { libc::getppid() } as u32;
+pub(crate) fn caller_owner() -> io::Result<ProcessOwner> {
+    process_owner(unsafe { libc::getppid() } as u32)
+}
+
+pub(crate) fn process_owner(pid: u32) -> io::Result<ProcessOwner> {
     if pid <= 1 {
         return Err(io::Error::other("producer process is unavailable"));
     }
@@ -322,26 +388,23 @@ fn caller_owner() -> io::Result<ProcessOwner> {
 
 /// `staged` names where a bundle's directory now lives while `bundle` is the
 /// path its lease was recorded under: identity is read from `staged`.
-fn record_path(
+pub(crate) fn bundle_data(
     bundle: &Path,
     root: &Path,
     staged: Option<&Path>,
-) -> io::Result<(PathBuf, BundleLease)> {
+) -> io::Result<(BundleLease, Option<FinishEvent>)> {
     let (absolute, metadata) = if let Some(staged) = staged {
         (bundle.to_path_buf(), fs::symlink_metadata(staged)?)
     } else {
         if fs::symlink_metadata(bundle)?.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "lease path cannot be a symlink",
-            ));
+            return Err(invalid("lease path cannot be a symlink"));
         }
         let absolute = bundle.canonicalize()?;
         let metadata = fs::symlink_metadata(&absolute)?;
         (absolute, metadata)
     };
     let digest = Sha256::digest(absolute.as_os_str().as_bytes());
-    let record = state_records()?.join(format!("{digest:x}.json"));
+    let record = records(RECORDS_DIR)?.join(format!("{digest:x}.json"));
     let lease: BundleLease =
         serde_json::from_slice(&fs::read(&record)?).map_err(io::Error::other)?;
     let root_dev = fs::symlink_metadata(root)?.dev();
@@ -364,7 +427,25 @@ fn record_path(
             "lease does not match the current bundle identity",
         ));
     }
-    Ok((record, lease))
+    let finish_path = record.with_extension("finished.json");
+    let finish = match fs::read(finish_path) {
+        Ok(bytes) => {
+            let event: FinishEvent = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            if event.bundle_id != lease.bundle_id
+                || event.filepath != lease.filepath
+                || event.owner != lease.owner
+                || event.finished_epoch_nanos < lease.created_epoch_nanos
+            {
+                return Err(io::Error::other(
+                    "finish event does not match the verified bundle lease",
+                ));
+            }
+            Some(event)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    Ok((lease, finish))
 }
 
 /// Read and validate a lease against the current Scratch root, bundle path and
@@ -386,30 +467,11 @@ pub(crate) fn lookup_bundle_at(
     root: &Path,
     staged: Option<&Path>,
 ) -> io::Result<VerifiedBundle> {
-    let (record_path, lease) = record_path(bundle, root, staged)?;
-    let finish_path = record_path.with_extension("finished.json");
-    let finish = match fs::read(finish_path) {
-        Ok(bytes) => {
-            let event: FinishEvent = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-            if event.bundle_id != lease.bundle_id
-                || event.filepath != lease.filepath
-                || event.owner != lease.owner
-                || event.finished_epoch_nanos < lease.created_epoch_nanos
-            {
-                return Err(io::Error::other(
-                    "finish event does not match the verified bundle lease",
-                ));
-            }
-            Some(event)
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
-    };
-    let owner_process_state = owner_process_state(&lease.owner);
+    let (lease, finish) = bundle_data(bundle, root, staged)?;
     Ok(VerifiedBundle {
+        owner_process_state: owner_process_state(&lease.owner),
         lease,
         finish,
-        owner_process_state,
     })
 }
 
@@ -423,56 +485,50 @@ fn owner_process_state(expected: &ProcessOwner) -> OwnerProcessState {
             OwnerProcessState::Live
         }
         Ok(_) => OwnerProcessState::IdentityChanged,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => OwnerProcessState::Exited,
+        // Missing identity metadata (including Linux boot_id) is not proof
+        // of exit. Signal zero sends no signal and ESRCH confirms absence.
+        Err(_)
+            if unsafe { libc::kill(expected.pid as libc::pid_t, 0) } == -1
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) =>
+        {
+            OwnerProcessState::Exited
+        }
         Err(_) => OwnerProcessState::Unavailable,
     }
 }
 
 fn create_bundle(args: &[OsString], system_tmp: bool) -> io::Result<String> {
+    allocate(args, system_tmp, None)
+}
+
+pub(crate) fn allocate(
+    args: &[OsString],
+    system_tmp: bool,
+    registered: Option<&Path>,
+) -> io::Result<String> {
     if args.len() < 2 || (system_tmp && args.len() != 2) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "usage: diskm scratch-new <repo> <purpose> [--kind scratch|build|evidence] [--owner-pid PID]",
-        ));
+        return Err(invalid("usage: diskm scratch-new <repo> <purpose> [--kind scratch|build|evidence] [--owner-pid PID]"));
     }
     let repository = PathBuf::from(&args[0]).canonicalize()?;
     if !repository.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "repository must be a directory",
-        ));
+        return Err(invalid("repository must be a directory"));
     }
     let repo = repository
         .file_name()
         .and_then(OsStr::to_str)
         .filter(|value| valid_slug(value))
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "repository name must be a filesystem slug",
-            )
-        })?;
+        .ok_or_else(|| invalid("repository name must be a filesystem slug"))?;
     let purpose = args[1]
         .to_str()
         .filter(|value| valid_slug(value))
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "purpose must be a filesystem slug",
-            )
-        })?;
+        .ok_or_else(|| invalid("purpose must be a filesystem slug"))?;
     let (kind_args, owner_pid) = match &args[2..] {
         [rest @ .., flag, value] if flag == "--owner-pid" && !system_tmp => {
             let pid = value
                 .to_str()
                 .and_then(|value| value.parse::<u32>().ok())
                 .filter(|pid| *pid > 1)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "--owner-pid requires a process id",
-                    )
-                })?;
+                .ok_or_else(|| invalid("--owner-pid requires a process id"))?;
             (rest, Some(pid))
         }
         rest => (rest, None),
@@ -482,15 +538,12 @@ fn create_bundle(args: &[OsString], system_tmp: bool) -> io::Result<String> {
         [] => "scratch",
         [flag, value] if flag == "--kind" => value
             .to_str()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "kind must be UTF-8"))?,
+            .ok_or_else(|| invalid("kind must be UTF-8"))?,
         [value] if !value.to_string_lossy().starts_with('-') => value
             .to_str()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "kind must be UTF-8"))?,
+            .ok_or_else(|| invalid("kind must be UTF-8"))?,
         _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "usage: diskm scratch-new <repo> <purpose> [--kind scratch|build|evidence] [--owner-pid PID]",
-            ))
+            return Err(invalid("usage: diskm scratch-new <repo> <purpose> [--kind scratch|build|evidence] [--owner-pid PID]"))
         }
     };
     let kind = match kind_value {
@@ -498,41 +551,35 @@ fn create_bundle(args: &[OsString], system_tmp: bool) -> io::Result<String> {
         "scratch" => BundleKind::Scratch,
         "build" => BundleKind::Build,
         "evidence" => BundleKind::Evidence,
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "kind must be scratch, build, or evidence",
-            ))
-        }
+        _ => return Err(invalid("kind must be scratch, build, or evidence")),
     };
-    let root = if system_tmp {
+    let root = if let Some(expected) = registered {
+        crate::verified_scratch_volume(Some(expected), false)?
+            .ok_or_else(|| invalid("Scratch unavailable"))?
+    } else if system_tmp {
         temp_path()?
     } else {
         scratch_root()?
     };
     let root_metadata = fs::metadata(&root)?;
+    let caller = caller_owner();
+    let creator = creator(caller.as_ref().ok().map(|p| p.command.as_str()));
     let owner = match owner_pid {
         Some(pid) => {
-            let (uid, host_boot_id, started, command) = owner_details(pid)?;
-            if uid != unsafe { libc::getuid() } {
+            let owner = process_owner(pid)?;
+            if owner.uid != unsafe { libc::getuid() } {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "--owner-pid must name a process of the current user",
                 ));
             }
-            ProcessOwner {
-                pid,
-                uid,
-                host_boot_id,
-                started,
-                command,
-            }
+            owner
         }
-        None => caller_owner()?,
+        None => caller?,
     };
     let created = now_ns()?;
     let date = crate::job_receipt::timestamp(SystemTime::now())?[..10].replace('-', "");
-    let records = state_records()?;
+    let records = records(RECORDS_DIR)?;
     let mut id = format!("{purpose}-{}-{}", owner.pid, created);
     let path = if system_tmp {
         id = format!("diskm-temp-{id}");
@@ -573,6 +620,7 @@ fn create_bundle(args: &[OsString], system_tmp: bool) -> io::Result<String> {
         filesystem_created_epoch_nanos: metadata.created().ok().and_then(to_ns),
         filesystem_modified_epoch_nanos: metadata.modified().ok().and_then(to_ns),
         filesystem_times_observed_epoch_nanos: now_ns()?,
+        creator: Some(creator),
     };
     let digest = Sha256::digest(path.as_os_str().as_bytes());
     let record = records.join(format!("{digest:x}.json"));
@@ -583,10 +631,9 @@ fn create_bundle(args: &[OsString], system_tmp: bool) -> io::Result<String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
-fn finish_bundle(args: &[OsString]) -> io::Result<String> {
+pub(crate) fn finish_bundle(args: &[OsString]) -> io::Result<String> {
     if !(1..=2).contains(&args.len()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+        return Err(invalid(
             "usage: diskm scratch-finish <bundle-path> [completed|abandoned]",
         ));
     }
@@ -597,12 +644,7 @@ fn finish_bundle(args: &[OsString]) -> io::Result<String> {
     {
         "completed" => FinishOutcome::Completed,
         "abandoned" => FinishOutcome::Abandoned,
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "outcome must be completed or abandoned",
-            ))
-        }
+        _ => return Err(invalid("outcome must be completed or abandoned")),
     };
     let verified = lookup_bundle(Path::new(&args[0]))?;
     let lease = verified.lease;
@@ -623,7 +665,7 @@ fn finish_bundle(args: &[OsString]) -> io::Result<String> {
     };
     let name = Path::new(&lease.filepath).as_os_str().as_bytes();
     let event_name = format!("{:x}.finished.json", Sha256::digest(name));
-    let event_path = state_records()?.join(event_name);
+    let event_path = records(RECORDS_DIR)?.join(event_name);
     let data = serde_json::to_vec(&event).map_err(io::Error::other)?;
     match create_once(&event_path, &data) {
         Ok(()) => Ok(event_path.to_string_lossy().into_owned()),
@@ -644,12 +686,16 @@ fn finish_bundle(args: &[OsString]) -> io::Result<String> {
 
 fn inspect_bundle(args: &[OsString]) -> io::Result<String> {
     if args.len() != 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "usage: diskm scratch-lease <bundle-path>",
-        ));
+        return Err(invalid("usage: diskm scratch-lease <bundle-path>"));
     }
-    let verified = lookup_bundle(Path::new(&args[0]))?;
+    let path = Path::new(&args[0]);
+    let verified = match lookup_bundle(path) {
+        Ok(verified) => verified,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return shared_creator(path, crate::verified_scratch_volume(None, false)?, error);
+        }
+        Err(error) => return Err(error),
+    };
     let mut lease = verified.lease;
     // This is a live observation of the directory's own mtime. Recursive content
     // freshness comes from the age scanner and has its own scan timestamp.
@@ -680,7 +726,7 @@ pub(crate) enum LegacyLease {
     OtherKind,
 }
 
-/// Reads `worktree_leases/*.json`, written by the retired Python allocator.
+/// Reads native and legacy records in `worktree_leases/*.json`.
 /// A record counts only when both its path and its recorded directory identity
 /// match the run, so a replaced directory never inherits an old lease. Any
 /// process holding a recorded owner PID keeps the run; a PID reused by an
@@ -692,30 +738,64 @@ pub(crate) fn legacy_lease(
     staged: Option<&Path>,
     strict: bool,
 ) -> io::Result<Option<LegacyLease>> {
+    lease_at(bundle, staged.unwrap_or(bundle), strict, None)
+}
+
+/// A trashed directory has lost its original pathname. Check every recorded
+/// identity, including older matching leases, before considering it disposable.
+pub(crate) fn lease_at(
+    original: &Path,
+    actual: &Path,
+    strict: bool,
+    moved: Option<(&std::collections::HashSet<u64>, std::time::Instant)>,
+) -> io::Result<Option<LegacyLease>> {
+    let metadata = fs::symlink_metadata(actual)?;
+    let expired = || moved.is_some_and(|(_, end)| std::time::Instant::now() >= end);
+    let timeout = || io::Error::other("lease scan deadline");
+    let within_budget = || (!expired()).then_some(()).ok_or_else(timeout);
+    if let Some((dirs, _)) = moved {
+        for entry in fs::read_dir(records(RECORDS_DIR)?)? {
+            within_budget()?;
+            let path = entry?.path();
+            let name = path.file_name().unwrap_or_default().as_encoded_bytes();
+            let hidden = name.starts_with(b".");
+            if hidden || !name.ends_with(b".json") || name.ends_with(b".finished.json") {
+                continue;
+            }
+            let bytes = crate::job_receipt::read_bounded(&path, 1 << 20)?;
+            let lease: BundleLease = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            // Like record_path, rely on the current volume and inode after remount.
+            if !dirs.contains(&lease.inode) {
+                continue;
+            }
+            let state = owner_process_state(&lease.owner);
+            if crate::scratch_expired::lease_protects(&lease.kind, &state).is_some() {
+                return Ok(Some(LegacyLease::Build { owner_live: true }));
+            }
+        }
+    }
     let directory = crate::job_receipt::state_dir(None)?.join("worktree_leases");
     let entries = match fs::read_dir(&directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let metadata = fs::symlink_metadata(staged.unwrap_or(bundle))?;
+
+    // AGENTS.md:55-57. A stale lease must never mask a live owner of the same checkout.
+    let mut inactive = None;
     for entry in entries {
+        within_budget()?;
         let path = entry?.path();
-        if path.extension() != Some(OsStr::new("json"))
-            || path
-                .file_name()
-                .is_some_and(|n| n.as_encoded_bytes().starts_with(b"."))
-        {
+        let name = path.file_name().unwrap_or_default().as_encoded_bytes();
+        if path.extension() != Some(OsStr::new("json")) || name.starts_with(b".") {
             continue;
         }
-        let bytes = match crate::job_receipt::read_bounded(&path, 1 << 20) {
-            Ok(bytes) => bytes,
-            Err(error) if strict && error.kind() != io::ErrorKind::NotFound => return Err(error),
-            Err(_) => continue,
+        let parse = |bytes: Vec<u8>| {
+            serde_json::from_slice::<serde_json::Value>(&bytes).map_err(io::Error::other)
         };
-        let record = match serde_json::from_slice::<serde_json::Value>(&bytes) {
-            Ok(record) => record,
-            Err(error) if strict => return Err(io::Error::other(error)),
+        let record = match crate::job_receipt::read_bounded(&path, 1 << 20).and_then(parse) {
+            Ok(value) => value,
+            Err(e) if strict && e.kind() != io::ErrorKind::NotFound => return Err(e),
             Err(_) => continue,
         };
         // Only a record that clearly belongs to another path is skipped; with
@@ -726,27 +806,32 @@ pub(crate) fn legacy_lease(
             }
             continue;
         };
-        if Path::new(recorded) != bundle {
+        if moved.is_none() && Path::new(recorded) != original {
             continue;
         }
-        let identity = (
-            record["checkout_dev"].as_u64(),
-            record["checkout_ino"].as_u64(),
-        );
-        if strict && (identity.0.is_none() || identity.1.is_none()) {
-            return Err(io::Error::other(
-                "legacy lease record has no usable identity",
-            ));
-        }
-        if identity.1 != Some(metadata.ino()) {
+        let dev = record["checkout_dev"].as_u64();
+        let ino = record["checkout_ino"].as_u64();
+        if let Some((dirs, _)) = moved {
+            // A replacement at the old name is not proof of identity. A
+            // legacy Scratch record without an inode must retain its owner vote.
+            let local = Path::new(recorded).starts_with(original);
+            if !ino.map_or(local, |i| dirs.contains(&i)) {
+                continue;
+            }
+        } else if strict && (dev.is_none() || ino.is_none()) {
+            return Err(io::Error::other("invalid legacy lease identity"));
+        } else if ino != Some(metadata.ino()) || dev.is_some_and(|dev| dev != metadata.dev()) {
             continue;
         }
         if strict && !record["owners"].is_array() {
             return Err(io::Error::other("legacy lease record has no owners list"));
         }
         let kind = record["kind"].as_str();
-        if !matches!(kind, Some("build" | "worktree")) {
-            return Ok(Some(LegacyLease::OtherKind));
+        use LegacyLease::{Build, OtherKind, Worktree};
+        match (kind, &inactive) {
+            (Some("worktree"), None | Some(Worktree { .. }))
+            | (Some("build"), None | Some(Build { .. })) => {}
+            _ => return Ok(Some(OtherKind)),
         }
         if kind == Some("worktree")
             && record["pending"].as_bool() == Some(false)
@@ -754,38 +839,35 @@ pub(crate) fn legacy_lease(
             && record["owners"].as_array().is_some_and(Vec::is_empty)
             && matches!(record["creator"].as_str(), Some("adopt" | "birth-audit"))
         {
-            return Ok(Some(LegacyLease::Worktree { owner_live: false }));
+            inactive = Some(LegacyLease::Worktree { owner_live: false });
+            continue;
         }
         // An owner entry without a usable PID is an unknown owner; keep the run.
         // Only an absent top-level `owner` key is skipped; a null entry counts
         // as an owner without a PID.
-        let owners: Vec<&serde_json::Value> = record["owners"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .chain(record.get("owner"))
-            .collect();
-        let pids: Vec<u64> = owners
-            .iter()
-            .filter_map(|owner| owner["pid"].as_u64())
-            .collect();
-        let owner_live = if pids.len() != owners.len() || pids.is_empty() {
-            true
-        } else {
-            pids.into_iter().any(|pid| {
-                let Ok(pid) = libc::pid_t::try_from(pid) else {
-                    return true;
-                };
+        let listed = record["owners"].as_array().into_iter().flatten();
+        let mut owners = listed.chain(record.get("owner")).peekable();
+        let owner_live = owners.peek().is_none()
+            || owners.any(|owner| {
+                let pid = owner["pid"].as_u64().unwrap_or(0);
+                let pid = libc::pid_t::try_from(pid).unwrap_or(0);
                 pid <= 1
                     || unsafe { libc::kill(pid, 0) } == 0
                     || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-            })
-        };
-        return Ok(Some(if kind == Some("worktree") {
+            });
+        let current = if kind == Some("worktree") {
             LegacyLease::Worktree { owner_live }
         } else {
             LegacyLease::Build { owner_live }
-        }));
+        };
+        if owner_live {
+            return Ok(Some(current));
+        }
+        inactive = Some(current);
     }
-    Ok(None)
+    Ok(inactive)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/scratch_creator.rs"]
+mod creator_tests;

@@ -25,6 +25,8 @@ backups=()
 committed=0
 touched_jobs=()
 loaded_jobs=()
+bin_dir="$home/.local/bin"
+signed_candidate=""
 snapshot() {
   local target=$1 backup="$1.rollback.$$"
   if [ -e "$target" ] || [ -L "$target" ]; then
@@ -39,6 +41,9 @@ rollback() {
   local backup target
   if [ "$platform" = Linux ] && [ "${first_session_timer:-false}" = true ]; then
     systemctl --user disable --now diskm-session-prune.timer >/dev/null 2>&1 || true
+  fi
+  if [ "$platform" = Linux ] && [ "${first_cleanup_health_timer:-false}" = true ]; then
+    systemctl --user disable --now diskm-cleanup-health.timer >/dev/null 2>&1 || true
   fi
   for backup in ${backups[@]+"${backups[@]}"}; do
     if [[ "$backup" == *.absent ]]; then
@@ -68,6 +73,7 @@ finish() {
   local status=$?
   if [ "$status" -ne 0 ] && [ "$committed" -eq 0 ] && [ -n "${backups[0]-}" ]; then rollback; fi
   for backup in ${backups[@]+"${backups[@]}"}; do rm -f "$backup"; done
+  if [ -n "$signed_candidate" ]; then rm -f "$signed_candidate" "$bin_dir/.diskm.stable.$$"; fi
   diskm scratch-finish "$build_root" "$([ "$status" -eq 0 ] && echo completed || echo abandoned)" >/dev/null 2>&1 || true
   exit "$status"
 }
@@ -83,7 +89,8 @@ if [ "$mode" = apply ] && ! git -C "$repo" diff-index --quiet HEAD --; then
   exit 75
 fi
 binary_hash=$(shasum -a 256 "$candidate" | awk '{print $1}')
-"$candidate" --help >/dev/null
+# An older folder-only binary must not silently replace individual output expiry.
+"$candidate" --help | grep -F -- '--outputs' >/dev/null
 "$candidate" time-windows >/dev/null
 if [ "$mode" = check ]; then
   printf 'candidate_sha=%s\nversion=%s\nbinary_sha256=%s\nplatform=%s\n' "$sha" "$version" "$binary_hash" "$platform"
@@ -91,24 +98,54 @@ if [ "$mode" = check ]; then
 fi
 
 libexec="$home/.local/libexec/diskm-native/$sha"
-bin_dir="$home/.local/bin"
 mkdir -p "$libexec" "$bin_dir"
 metadata_dir="${DISK_MAGICIAN_STATE_DIR:-$home/.disk_magician_state}"
 mkdir -p "$metadata_dir"
+stable_diskm="$bin_dir/diskm"
+release_binary="$libexec/diskm"
+if [ "$platform" = Darwin ]; then
+  signing_identity="${DISKM_CODESIGN_IDENTITY:-Apple Development}"
+  if [ "$signing_identity" = "-" ]; then
+    printf '%s\n' 'ad-hoc signing is not permitted for the stable Mac executable' >&2
+    exit 78
+  fi
+  signed_candidate="$CARGO_TARGET_DIR/release/diskm.signed.$$"
+  cp "$candidate" "$signed_candidate"
+  codesign --force --timestamp=none --sign "$signing_identity" --identifier com.jleechanorg.disk-magician "$signed_candidate"
+  codesign --verify --strict "$signed_candidate"
+  new_requirement=$(codesign -d -r- "$signed_candidate" 2>&1 | sed -n 's/^designated => //p')
+  [ -n "$new_requirement" ] || { printf '%s\n' 'signed Mac executable has no designated requirement' >&2; exit 78; }
+  if [ -f "$stable_diskm" ] && [ ! -L "$stable_diskm" ] && codesign --verify --strict "$stable_diskm" >/dev/null 2>&1; then
+    old_requirement=$(codesign -d -r- "$stable_diskm" 2>&1 | sed -n 's/^designated => //p')
+    [ "$old_requirement" = "$new_requirement" ] || { printf '%s\n' 'Mac signing identity changed; refusing to replace the stable TCC executable' >&2; exit 78; }
+  fi
+  binary_hash=$(shasum -a 256 "$signed_candidate" | awk '{print $1}')
+  release_binary="$libexec/diskm-$binary_hash"
+fi
 snapshot "$bin_dir/diskm"
 snapshot "$bin_dir/disk-magician"
 snapshot "$metadata_dir/deployed.json"
-if [ ! -e "$libexec/diskm" ]; then
-  install -m 0755 "$candidate" "$libexec/diskm.tmp.$$"
-  mv "$libexec/diskm.tmp.$$" "$libexec/diskm"
+if [ ! -e "$release_binary" ]; then
+  install -m 0755 "${signed_candidate:-$candidate}" "$release_binary.tmp.$$"
+  mv "$release_binary.tmp.$$" "$release_binary"
 fi
-test "$(shasum -a 256 "$libexec/diskm" | awk '{print $1}')" = "$binary_hash"
-"$libexec/diskm" --help >/dev/null
+test "$(shasum -a 256 "$release_binary" | awk '{print $1}')" = "$binary_hash"
+"$release_binary" --help >/dev/null
 
-for alias in diskm disk-magician; do
-  ln -s "$libexec/diskm" "$bin_dir/$alias.tmp.$$"
-  mv -f "$bin_dir/$alias.tmp.$$" "$bin_dir/$alias"
-done
+if [ "$platform" = Darwin ]; then
+  stable_candidate="$bin_dir/.diskm.stable.$$"
+  install -m 0755 "$release_binary" "$stable_candidate"
+  codesign --verify --strict "$stable_candidate"
+  test "$(codesign -d -r- "$stable_candidate" 2>&1 | sed -n 's/^designated => //p')" = "$new_requirement"
+  mv -f "$stable_candidate" "$stable_diskm"
+  ln -s "$stable_diskm" "$bin_dir/disk-magician.tmp.$$"
+  mv -f "$bin_dir/disk-magician.tmp.$$" "$bin_dir/disk-magician"
+else
+  for alias in diskm disk-magician; do
+    ln -s "$libexec/diskm" "$bin_dir/$alias.tmp.$$"
+    mv -f "$bin_dir/$alias.tmp.$$" "$bin_dir/$alias"
+  done
+fi
 
 if [ "$platform" = Linux ]; then
   unit_dir="$home/.config/systemd/user"
@@ -120,7 +157,9 @@ if [ "$platform" = Linux ]; then
   fi
   first_session_timer=false
   if [ ! -e "$unit_dir/diskm-session-prune.timer" ]; then first_session_timer=true; fi
-  for unit in diskm-scratch-expired.service diskm-scratch-expired.timer diskm-scratch-reclaim.service diskm-scratch-reclaim.timer diskm-temp-clean.service diskm-temp-clean.timer diskm-session-prune.service diskm-session-prune.timer disk-magician-worktree-hygiene.service disk-magician-worktree-hygiene.timer; do
+  first_cleanup_health_timer=false
+  if [ ! -e "$unit_dir/diskm-cleanup-health.timer" ]; then first_cleanup_health_timer=true; fi
+  for unit in diskm-scratch-expired.service diskm-scratch-expired.timer diskm-scratch-reclaim.service diskm-scratch-reclaim.timer diskm-temp-clean.service diskm-temp-clean.timer diskm-session-prune.service diskm-session-prune.timer diskm-cleanup-health.service diskm-cleanup-health.timer disk-magician-worktree-hygiene.service disk-magician-worktree-hygiene.timer; do
     template="$repo/systemd/$unit.in"
     [ -f "$template" ] || continue
     snapshot "$unit_dir/$unit"
@@ -130,20 +169,23 @@ if [ "$platform" = Linux ]; then
     python3 "$repo/scripts/render_template.py" "$template" "$unit_dir/$unit" --diskm "$libexec/diskm" \
       --set CONFIG_PATH="$linux_config" \
       --set STATE_PATH="$metadata_dir" \
+      --set ROOT_PATH=/ \
       --set DELETION_LOG="$home/.local/state/disk-magician/deletions.log"
   done
   systemctl --user daemon-reload
-  for timer in diskm-scratch-expired.timer diskm-scratch-reclaim.timer diskm-temp-clean.timer diskm-session-prune.timer disk-magician-worktree-hygiene.timer; do
+  for timer in diskm-scratch-expired.timer diskm-scratch-reclaim.timer diskm-temp-clean.timer diskm-session-prune.timer diskm-cleanup-health.timer disk-magician-worktree-hygiene.timer; do
     if [[ " ${loaded_jobs[*]-} " == *" $timer "* ]]; then
       systemctl --user try-restart "$timer"
     elif [ "$timer" = diskm-session-prune.timer ] && [ "$first_session_timer" = true ]; then
+      systemctl --user enable --now "$timer"
+    elif [ "$timer" = diskm-cleanup-health.timer ] && [ "$first_cleanup_health_timer" = true ]; then
       systemctl --user enable --now "$timer"
     fi
   done
 else
   agent_dir="$home/Library/LaunchAgents"
   mkdir -p "$agent_dir"
-  for job in snapshot scratch-pressure scratch-expired tmp-scratch evidence-holds state-commit home-godot-cache session-prune worktree-hygiene; do
+  for job in snapshot scratch-pressure scratch-expired tmp-scratch evidence-holds state-commit home-godot-cache session-prune cleanup-health log-rotate worktree-hygiene; do
     if [ "$job" = state-commit ] && [ "${DISK_MAGICIAN_DEPLOY_STATE_COMMIT:-0}" != 1 ]; then
       continue
     fi
@@ -151,11 +193,13 @@ else
     template="$repo/launchd/$label.plist.template"
     [ -f "$template" ] || continue
     first_auto_install=false
-    if { [ "$job" = home-godot-cache ] || [ "$job" = session-prune ]; } && [ ! -e "$agent_dir/$label.plist" ]; then first_auto_install=true; fi
+    if { [ "$job" = home-godot-cache ] || [ "$job" = session-prune ] || [ "$job" = cleanup-health ] || [ "$job" = log-rotate ]; } && [ ! -e "$agent_dir/$label.plist" ]; then first_auto_install=true; fi
     snapshot "$agent_dir/$label.plist"
     touched_jobs+=("$label")
     if launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; then loaded_jobs+=("$label"); fi
-    python3 "$repo/scripts/render_template.py" "$template" "$agent_dir/$label.plist" --diskm "$libexec/diskm"
+    plist_diskm="$libexec/diskm"
+    if [ "$platform" = Darwin ]; then plist_diskm="$stable_diskm"; fi
+    python3 "$repo/scripts/render_template.py" "$template" "$agent_dir/$label.plist" --diskm "$plist_diskm"
     if [[ " ${loaded_jobs[*]-} " == *" $label "* ]]; then
       launchctl bootout "gui/$(id -u)/$label"
       launchctl bootstrap "gui/$(id -u)" "$agent_dir/$label.plist"
@@ -165,11 +209,17 @@ else
   done
 fi
 
-"$bin_dir/diskm" --help >/dev/null
+if [ "$platform" = Linux ]; then
+  "$bin_dir/diskm" --help >/dev/null
+else
+  codesign --verify --strict "$stable_diskm"
+fi
 "$bin_dir/disk-magician" --help >/dev/null
-python3 - "$metadata_dir/deployed.json.tmp.$$" "$metadata_dir/deployed.json" "$libexec/diskm" "$version" "$sha" "$binary_hash" "$platform" <<'PY'
+deployed_binary="$libexec/diskm"
+if [ "$platform" = Darwin ]; then deployed_binary="$stable_diskm"; fi
+python3 - "$metadata_dir/deployed.json.tmp.$$" "$metadata_dir/deployed.json" "$deployed_binary" "$version" "$sha" "$binary_hash" "$platform" "$home/.local/libexec/diskm-native" <<'PY'
 import datetime, json, os, sys
-temporary, destination, binary_path, version, revision, digest, platform = sys.argv[1:]
+temporary, destination, binary_path, version, revision, digest, platform, native_root = sys.argv[1:]
 value = {}
 try:
     with open(destination, encoding="utf-8") as stream:
@@ -181,6 +231,14 @@ except (OSError, ValueError):
 previous_path = value.get("binary_path")
 previous_version = value.get("installed_version")
 previous_revision = value.get("source_sha", value.get("revision"))
+if platform == "Darwin" and previous_revision:
+    previous_digest = value.get("binary_sha256")
+    previous_dir = os.path.join(native_root, previous_revision)
+    immutable_previous = os.path.join(previous_dir, "diskm-" + previous_digest) if previous_digest else ""
+    if not os.path.isfile(immutable_previous):
+        immutable_previous = os.path.join(previous_dir, "diskm")
+    if os.path.isfile(immutable_previous):
+        previous_path = immutable_previous
 value.update({
     "binary_path": binary_path,
     "binary_sha256": digest,

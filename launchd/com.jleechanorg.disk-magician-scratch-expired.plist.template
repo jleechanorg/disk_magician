@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- On the EXPIRED_SWEEP_INTERVAL cadence (rust/src/time_windows.rs), remove Scratch folders whose newest content is
-     past the content floor, regardless of how full Scratch is. -->
+<!-- On the EXPIRED_SWEEP_INTERVAL cadence (rust/src/time_windows.rs), expire whole idle units, then independently
+     evaluate stale disposable build outputs in mixed-age runs. -->
 <plist version="1.0">
 <dict>
   <key>Label</key>

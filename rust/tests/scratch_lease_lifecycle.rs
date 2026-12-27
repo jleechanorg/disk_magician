@@ -1,6 +1,8 @@
 use diskm_shadow::scratch_expired::{sweep, Hooks, Run};
 use diskm_shadow::scratch_target::check_completed_build;
+use sha2::{Digest, Sha256};
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -26,7 +28,10 @@ impl Drop for Fixture {
 }
 
 fn fixture(name: &str) -> Fixture {
-    let state = std::env::temp_dir().join(format!("diskm-lease-{name}-{}", std::process::id()));
+    let state = std::env::var_os("OUTPUT_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("diskm-lease-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&state);
     fs::create_dir_all(&state).unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
@@ -83,12 +88,15 @@ fn in_fixture_env<T>(f: &Fixture, action: impl FnOnce() -> T) -> T {
 /// Allocates through a short-lived `sh`, as `$(diskm scratch-new ...)` does,
 /// so the recorded owner exits as soon as allocation returns.
 fn allocate(f: &mut Fixture, kind: &str, extra: &[&str]) -> PathBuf {
+    allocate_named(f, kind, extra, "lease-lifecycle")
+}
+fn allocate_named(f: &mut Fixture, kind: &str, extra: &[&str], purpose: &str) -> PathBuf {
     let output = Command::new("sh")
         .arg("-c")
         .arg(r#"exec_out=$("$0" scratch-new "$@") || exit $?; printf '%s' "$exec_out""#)
         .arg(DISKM)
         .arg(repo())
-        .arg("lease-lifecycle")
+        .arg(purpose)
         .arg("--kind")
         .arg(kind)
         .args(extra)
@@ -205,11 +213,342 @@ fn abandoned_finish_qualifies() {
     assert_eq!(verdict(&f, &run), Ok(()));
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
+    let mut f = fixture("live-completed-sweep");
+    let pid = std::process::id().to_string();
+    let completed = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    assert!(finish(&f, &completed, "completed").status.success());
+    assert_eq!(lease(&f, &completed)["owner_process_state"], "live");
+    let abandoned = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    assert!(finish(&f, &abandoned, "abandoned").status.success());
+    let evidence = allocate(&mut f, "evidence", &["--owner-pid", &pid]);
+    let backup = allocate_named(&mut f, "build", &["--owner-pid", &pid], "compiler-backup");
+    let late = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    let linked = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    fs::create_dir(linked.join("checkout")).unwrap();
+    fs::write(
+        linked.join("checkout/.GIT"),
+        "gitdir: ../../shared/worktrees/linked",
+    )
+    .unwrap();
+    fs::write(linked.join("checkout/dirty"), "local edits").unwrap();
+    let archive = allocate_named(&mut f, "build", &["--owner-pid", &pid], "archive-extra");
+    let bare = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    fs::write(bare.join("head"), "ref: refs/heads/main").unwrap();
+    fs::create_dir(bare.join("Objects")).unwrap();
+    fs::create_dir(bare.join("rEFs")).unwrap();
+    assert!(finish(&f, &bare, "completed").status.success());
+    let logs = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    fs::create_dir_all(logs.join(".CODEX/LOG")).unwrap();
+    assert!(finish(&f, &logs, "completed").status.success());
+    let database = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    fs::write(database.join("build.db"), b"protected").unwrap();
+    for path in [&evidence, &backup, &late, &linked, &archive, &database] {
+        assert!(finish(&f, path, "completed").status.success());
+    }
+    let recent = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    let exited = allocate(&mut f, "build", &[]);
+    assert_eq!(lease(&f, &exited)["owner_process_state"], "exited");
+    let recent_cutoff = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    )
+    .unwrap();
+    assert!(finish(&f, &recent, "completed").status.success());
+    assert!(finish(&f, &exited, "completed").status.success());
+    fs::write(late.join("new-output"), b"fresh").unwrap();
+    fs::File::open(late.join("new-output"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+
+    let root = PathBuf::from(lease(&f, &completed)["lease"]["root"].as_str().unwrap());
+    let device = fs::symlink_metadata(&root).unwrap().dev();
+    let alias = PathBuf::from(format!(
+        "{}//./{}/",
+        root.parent().unwrap().display(),
+        root.file_name().unwrap().to_string_lossy()
+    ));
+    let mut old = Run::new(&alias, device, 0);
+    assert_eq!(old.root.as_os_str(), root.as_os_str());
+    old.build_cutoff = Some(future_cutoff_ns());
+    old.paths = vec![
+        completed.clone(),
+        abandoned.clone(),
+        backup.clone(),
+        evidence.clone(),
+        linked.clone(),
+        archive.clone(),
+        database.clone(),
+        logs.clone(),
+        bare.clone(),
+    ];
+    old.hooks = Hooks {
+        open: Box::new(|_, _timeout| Ok(false)),
+        ..Hooks::default()
+    };
+    let report = in_fixture_env(&f, || sweep(&old).unwrap());
+    assert_eq!(
+        report.would_remove,
+        vec![completed.clone()],
+        "kept={:?}",
+        report.kept
+    );
+    assert!(report
+        .kept
+        .iter()
+        .any(|(reason, count)| *count == 8 && reason.contains("live-or-unknown-owner")));
+
+    let mut fresh = Run::new(&root, device, 0);
+    fresh.build_cutoff = Some(recent_cutoff);
+    fresh.paths = vec![recent.clone(), late.clone()];
+    fresh.hooks = Hooks {
+        open: Box::new(|_, _timeout| Ok(false)),
+        ..Hooks::default()
+    };
+    let report = in_fixture_env(&f, || sweep(&fresh).unwrap());
+    assert!(
+        report.would_remove.is_empty(),
+        "removed={:?}",
+        report.would_remove
+    );
+    assert!(report
+        .kept
+        .iter()
+        .any(|(reason, count)| *count == 2 && reason.contains("build-not-ready")));
+
+    // Even when ordinary expiry sees stale content, a new completion holds it.
+    fresh.cutoff = future_cutoff_ns();
+    fresh.paths = vec![exited.clone()];
+    let report = in_fixture_env(&f, || sweep(&fresh).unwrap());
+    assert!(report.would_remove.is_empty());
+    assert!(report.kept.keys().any(|r| r.contains("build-not-ready")));
+    fresh.build_cutoff = Some(future_cutoff_ns());
+    assert_eq!(
+        in_fixture_env(&f, || sweep(&fresh).unwrap()).would_remove,
+        vec![exited]
+    );
+
+    old.hooks.open = Box::new(|_, _| Ok(true));
+    assert!(in_fixture_env(&f, || sweep(&old).unwrap())
+        .would_remove
+        .is_empty());
+    old.hooks.open = Box::new(|_, _| Ok(false));
+    old.clean = true;
+    old.log = f.state.join("deletions.log");
+    let removed = in_fixture_env(&f, || sweep(&old).unwrap());
+    assert_eq!(removed.removed.len(), 1, "{:?}", removed.deferred);
+    assert!(!completed.exists());
+    assert!(logs.exists() && bare.exists());
+    assert!(
+        [recent, abandoned, backup, evidence, late, linked, archive, database]
+            .iter()
+            .all(|p| p.exists())
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn missing_completed_lease_after_stage_restores_old_live_build() {
+    check_lost_lease(false);
+    check_lost_lease(true);
+}
+
+#[cfg(target_os = "macos")]
+fn check_lost_lease(during_probe: bool) {
+    let mut f = fixture("lost-lease");
+    let pid = std::process::id().to_string();
+    let build = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    fs::write(build.join("payload"), b"preserve").unwrap();
+    assert!(finish(&f, &build, "completed").status.success());
+    let root = PathBuf::from(lease(&f, &build)["lease"]["root"].as_str().unwrap());
+    let mut run = Run::new(
+        &root,
+        fs::metadata(&root).unwrap().dev(),
+        future_cutoff_ns(),
+    );
+    run.build_cutoff = Some(future_cutoff_ns());
+    run.paths = vec![build.clone()];
+    run.clean = true;
+    run.log = f.state.join("deletions.log");
+    run.hooks.open = Box::new(|_, _| Ok(false));
+    let state = f.state.clone();
+    let displace = move || {
+        let dir = state.join("scratch-runs");
+        let target = if during_probe {
+            fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.to_string_lossy().ends_with(".finished.json"))
+                .unwrap()
+        } else {
+            dir
+        };
+        fs::rename(target, state.join("displaced")).unwrap();
+    };
+    if during_probe {
+        run.hooks.open = Box::new(move |paths, _| {
+            if paths.len() > 1 {
+                displace();
+            }
+            Ok(false)
+        });
+    } else {
+        run.hooks.after_stage = Box::new(move |_, _| displace());
+    }
+    let result = in_fixture_env(&f, || sweep(&run).unwrap());
+    assert!(f.state.join("displaced").exists());
+    assert!(result.removed.is_empty());
+    assert_eq!(fs::read(build.join("payload")).unwrap(), b"preserve");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn live_owner_must_be_fully_observable_and_outside_the_build() {
+    use diskm_shadow::scratch_expired::owner_clear;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let f = fixture("owner-probe");
+    // Probe a stable descriptor table, independent of other parallel test threads.
+    // The cleaner passes canonical paths, even when the temp dir is a /var alias.
+    let root = f.state.canonicalize().unwrap();
+    let held = root.join("held");
+    let free = root.join("free");
+    let cwd = root.join("cwd");
+    for dir in [&held, &free, &cwd] {
+        fs::create_dir(dir).unwrap();
+    }
+    let clear = |pid, path: &Path| owner_clear(pid, path, Instant::now() + Duration::from_secs(10));
+    assert!(
+        !clear(2_000_000_000, &free),
+        "invisible owner must fail closed"
+    );
+    let mut child = Command::new("cat")
+        .current_dir(&cwd)
+        .stdin(Stdio::piped())
+        .stdout(fs::File::create(held.join("artifact")).unwrap())
+        .spawn()
+        .unwrap();
+    let observed = [
+        clear(child.id(), &free),
+        clear(child.id(), &held),
+        clear(child.id(), &cwd),
+    ];
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    assert_eq!(observed, [true, false, false]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_keeps_the_live_parent_hold_even_with_a_build_cutoff() {
+    let mut f = fixture("linux-owner");
+    let pid = std::process::id().to_string();
+    let build = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    assert!(finish(&f, &build, "completed").status.success());
+    let root = PathBuf::from(lease(&f, &build)["lease"]["root"].as_str().unwrap());
+    let mut run = Run::new(
+        &root,
+        fs::metadata(&root).unwrap().dev(),
+        future_cutoff_ns(),
+    );
+    run.build_cutoff = Some(future_cutoff_ns());
+    run.paths = vec![build];
+    let report = in_fixture_env(&f, || sweep(&run).unwrap());
+    assert!(report.would_remove.is_empty());
+    assert!(report
+        .kept
+        .keys()
+        .any(|r| r.contains("live-or-unknown-owner")));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_reclaims_old_completed_build_after_owner_exits() {
+    let mut f = fixture("linux-exited-completed-build");
+    let build = allocate(&mut f, "build", &[]);
+    assert!(finish(&f, &build, "completed").status.success());
+    assert_eq!(lease(&f, &build)["owner_process_state"], "exited");
+    let root = PathBuf::from(lease(&f, &build)["lease"]["root"].as_str().unwrap());
+    let mut run = Run::new(&root, fs::metadata(&root).unwrap().dev(), 0);
+    run.paths = vec![build.clone()];
+    let report = in_fixture_env(&f, || sweep(&run).unwrap());
+    assert!(report.would_remove.is_empty());
+    run.build_cutoff = Some(future_cutoff_ns());
+    let report = in_fixture_env(&f, || sweep(&run).unwrap());
+    assert_eq!(report.would_remove, vec![build]);
+}
+
 #[test]
 fn unfinished_evidence_run_is_kept() {
     let mut f = fixture("evidence");
     let run = allocate(&mut f, "evidence", &[]);
     assert_eq!(verdict(&f, &run), Err("kept:protected-bundle-kind"));
+}
+
+#[test]
+fn lease_records_allocator_creator_hints_separately_from_owner() {
+    let mut f = fixture("creator");
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(r#"exec_out=$("$0" scratch-new "$@") || exit $?; printf '%s' "$exec_out""#)
+        .arg(DISKM)
+        .arg(repo())
+        .arg("creator")
+        .arg("--kind")
+        .arg("build")
+        .arg("--owner-pid")
+        .arg(std::process::id().to_string())
+        .envs(env(&f))
+        .env("DISKM_CREATOR", "creator-test")
+        .env("DISKM_SESSION_ID", "session-inner")
+        .env("CODEX_THREAD_ID", "thread-outer")
+        .env("CLAUDE_CODE_SESSION_ID", "claude-session")
+        .env("CMUX_WORKSPACE_ID", "workspace-7")
+        .env("CMUX_SURFACE_ID", "surface-9")
+        .env("UNLISTED_CREATOR_TEST", "must-not-be-captured")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "scratch-new failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let run = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+    f.runs.push(run.clone());
+
+    let inspected = lease(&f, &run);
+    assert_eq!(inspected["lease"]["owner"]["pid"], std::process::id());
+    assert_eq!(inspected["lease"]["creator"]["label"], "creator-test");
+    assert_eq!(
+        inspected["lease"]["creator"]["hints"]["DISKM_SESSION_ID"],
+        "session-inner"
+    );
+    assert_eq!(
+        inspected["lease"]["creator"]["hints"]["CODEX_THREAD_ID"],
+        "thread-outer"
+    );
+    assert_eq!(
+        inspected["lease"]["creator"]["hints"]["CLAUDE_CODE_SESSION_ID"],
+        "claude-session"
+    );
+    assert_eq!(
+        inspected["lease"]["creator"]["hints"]["CMUX_WORKSPACE_ID"],
+        "workspace-7"
+    );
+    assert_eq!(
+        inspected["lease"]["creator"]["hints"]["CMUX_SURFACE_ID"],
+        "surface-9"
+    );
+    assert_eq!(
+        inspected["lease"]["creator"]["cwd"],
+        std::env::current_dir().unwrap().to_string_lossy().as_ref()
+    );
+    assert!(!inspected.to_string().contains("must-not-be-captured"));
 }
 
 #[test]
@@ -259,6 +598,19 @@ fn mutate_lease_record(f: &Fixture, field: &str, delta: u64) {
     let old = json[field].as_u64().unwrap();
     json[field] = serde_json::json!(old + delta);
     fs::write(&record, serde_json::to_vec(&json).unwrap()).unwrap();
+}
+
+#[test]
+fn old_lease_without_creator_still_finishes() {
+    let mut f = fixture("legacy-creator");
+    let path = allocate(&mut f, "build", &[]);
+    let digest = Sha256::digest(path.as_os_str().as_bytes());
+    let file = f.state.join(format!("scratch-runs/{digest:x}.json"));
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    value.as_object_mut().unwrap().remove("creator").unwrap();
+    fs::write(file, serde_json::to_vec(&value).unwrap()).unwrap();
+    assert!(lease(&f, &path)["lease"].get("creator").is_none());
+    assert!(finish(&f, &path, "completed").status.success());
 }
 
 fn future_cutoff_ns() -> i64 {
@@ -354,4 +706,156 @@ fn reboot_dev_shift_protects_live_owner_and_inode_mismatch_still_rejects() {
         report.kept
     );
     assert!(!report.complete());
+}
+
+#[test]
+fn trash_nested_live_and_unknown_legacy_leases_survive_device_shift() {
+    let mut f = fixture("trash-nested-device-shift");
+    let pid = std::process::id().to_string();
+    let live = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    mutate_lease_record(&f, "device", 1);
+    let root = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    let files = root.join(format!(".Trash-{}/files", unsafe { libc::geteuid() }));
+    let native = files.join("native");
+    let old = files.join("legacy");
+    let sibling = files.join("ordinary");
+    for path in [&native, &old, &sibling] {
+        fs::create_dir_all(path).unwrap();
+    }
+    fs::rename(live, native.join("live")).unwrap();
+    let legacy = root.join(".legacy-source");
+    fs::create_dir(&legacy).unwrap();
+    let meta = fs::symlink_metadata(&legacy).unwrap();
+    let registry = f.state.join("worktree_leases");
+    fs::create_dir_all(&registry).unwrap();
+    fs::write(
+        registry.join("unknown.json"),
+        serde_json::json!({
+            "path":legacy, "checkout_dev":meta.dev(), "checkout_ino":meta.ino(),
+            "owners":[{}], "kind":"build"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::rename(legacy, old.join("unknown")).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let mut run = Run::new(&root, meta.dev(), future_cutoff_ns());
+    run.hooks.open = Box::new(|_, _| Ok(false));
+    run.clean = true;
+    run.holds = f.state.join("holds.json");
+    run.log = f.state.join("removed.log");
+    let report = in_fixture_env(&f, || sweep(&run).unwrap());
+    assert!(native.join("live").is_dir());
+    assert!(old.join("unknown").is_dir());
+    assert!(!sibling.exists(), "{:?}", report.kept);
+    assert_eq!(report.removed.len(), 1);
+}
+
+#[test]
+fn trash_moved_native_lease_is_checked_by_identity() {
+    let mut f = fixture("trash-lease");
+    let pid = std::process::id().to_string();
+    let root = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    let files = root.join(format!(".Trash-{}/files", unsafe { libc::geteuid() }));
+    fs::create_dir_all(&files).unwrap();
+    let live = files.join("renamed-live");
+    let dead = files.join("renamed-exited");
+    fs::rename(allocate(&mut f, "build", &["--owner-pid", &pid]), &live).unwrap();
+    fs::rename(allocate(&mut f, "build", &[]), &dead).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+    let mut run = Run::new(
+        &root,
+        fs::metadata(&root).unwrap().dev(),
+        now - 1_000_000_000,
+    );
+    run.hooks.open = Box::new(|_, _| Ok(false));
+    run.holds = f.state.join("holds.json");
+    run.log = f.state.join("removed.log");
+    run.clean = true;
+    let report = in_fixture_env(&f, || sweep(&run).unwrap());
+    assert!(live.exists() && !dead.exists(), "{:?}", report.kept);
+    assert_eq!(report.removed[0].0, dead);
+}
+
+#[test]
+fn trash_missing_legacy_identity_cannot_be_disproved_by_a_reused_name() {
+    let mut f = fixture("trash-identity-unknown");
+    let pid = std::process::id();
+    let root = allocate(&mut f, "build", &["--owner-pid", &pid.to_string()]);
+    let files = root.join(format!(".Trash-{}/files", unsafe { libc::geteuid() }));
+    let nested = files.join("older-parent");
+    fs::create_dir_all(&nested).unwrap();
+    let original = root.join(".previous");
+    fs::create_dir(&original).unwrap();
+    fs::rename(&original, nested.join("leased")).unwrap();
+    fs::create_dir(&original).unwrap();
+    let registry = f.state.join("worktree_leases");
+    fs::create_dir_all(&registry).unwrap();
+    let mut run = Run::new(
+        &root,
+        fs::metadata(&root).unwrap().dev(),
+        future_cutoff_ns(),
+    );
+    run.clean = true;
+    run.hooks.open = Box::new(|_, _| Ok(false));
+    run.holds = f.state.join("holds.json");
+    run.log = f.state.join("removed.log");
+    for mistyped in [false, true] {
+        let mut record = serde_json::json!({"path":original,"owners":[{"pid":pid}],"kind":"build"});
+        if mistyped {
+            record["checkout_ino"] = serde_json::json!("invalid");
+        }
+        fs::write(registry.join("unknown.json"), record.to_string()).unwrap();
+        let report = in_fixture_env(&f, || sweep(&run).unwrap());
+        assert!(nested.join("leased").exists());
+        assert!(
+            report
+                .kept
+                .keys()
+                .any(|k| k.contains("live-or-unknown-owner")),
+            "{:?}",
+            report.kept
+        );
+    }
+}
+
+#[test]
+fn explicit_completed_build_release_distinguishes_rust_objects_from_databases() {
+    let mut f = fixture("approved-compiler-objects");
+    let build = allocate(&mut f, "build", &[]);
+    let artifact = build.join("compiler.dbj4t.2.rcgu.o");
+    let mut header = [0u8; 32];
+    header[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+    header[12..16].copy_from_slice(&1u32.to_le_bytes());
+    fs::write(&artifact, header).unwrap();
+    assert!(finish(&f, &build, "completed").status.success());
+    let root = PathBuf::from(lease(&f, &build)["lease"]["root"].as_str().unwrap());
+    let mut run = Run::new(&root, fs::metadata(&root).unwrap().dev(), 0);
+    run.paths = vec![build.clone()];
+    run.build_cutoff = Some(future_cutoff_ns());
+    assert!(in_fixture_env(&f, || sweep(&run).unwrap())
+        .would_remove
+        .is_empty());
+    run.cutoff = future_cutoff_ns();
+    assert!(in_fixture_env(&f, || sweep(&run).unwrap())
+        .would_remove
+        .is_empty());
+    run.release_build = true;
+    assert_eq!(
+        in_fixture_env(&f, || sweep(&run).unwrap()).would_remove,
+        vec![build.clone()]
+    );
+    fs::write(&artifact, b"SQLite format 3").unwrap();
+    assert!(in_fixture_env(&f, || sweep(&run).unwrap())
+        .would_remove
+        .is_empty());
+    fs::write(&artifact, header).unwrap();
+    fs::write(build.join("cache.db"), b"real data").unwrap();
+    assert!(in_fixture_env(&f, || sweep(&run).unwrap())
+        .would_remove
+        .is_empty());
 }

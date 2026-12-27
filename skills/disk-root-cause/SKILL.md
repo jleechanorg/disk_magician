@@ -41,6 +41,14 @@ that prevents descent through a real directory at or above 100 MiB stays on the
 unfinished frontier and makes coverage incomplete. Measurement does not change
 deletion protections.
 
+For mixed-age registered Scratch runs, fresh siblings do not make every
+descendant fresh. Preview `diskm scratch-sweep --outputs` to inspect recognized
+generated media, compiled objects, caches and logs by their own content age.
+Candidates are ordered largest first by allocated size. Apply through the same
+command with `--clean`, preserving producer, lease, Git, evidence, open-file
+and working-directory checks. `--large-files` limits output cleanup to files
+at least 10 MiB. Whole-directory expiration remains a separate pass.
+
 This is the mandatory three-lane diagnostic. It launches in parallel:
 
 1. top-down whole-disk accounting from physical/APFS capacity through itemised leaves;
