@@ -168,22 +168,23 @@ keep the installed floor unless a per-run override is authorized.
   Require a nonempty validated absolute path in `candidate`. Preview the
   **single path** and require it to be the sole eligible file (or sole would-remove unit), with
   complete coverage and no deferral.
+- Select one mode per candidate. For a managed temp file, require a completed
+  lease and use the non-expired mode in both passes. Never retry a rejected
+  file as a directory. Reserve directory mode for the capacity pass only.
 
   ```bash
-  # Individual managed build output
-  diskm scratch-sweep --outputs --path "${candidate:?}"
-  # For a single system-temp file or an expired unit use --expired --root "$kind" --path "$candidate".
+  case "$type" in
+    temp-file) mode=(--root system-tmp) ;;
+    build-output) mode=(--outputs) ;;
+    directory) mode=(--expired --root "${kind:?}") ;;
+    *) exit 1 ;;
+  esac
+  diskm scratch-sweep "${mode[@]}" --path "${candidate:?}"
   ```
 
-- Recheck the same conditions and approval immediately before applying.
-  Use identical age options for both calls. Never drop the path filter.
-  Run only the following apply for that candidate, then remeasure.
-
-  ```bash
-  # Use the same mode and path as the successful preview.
-  diskm scratch-sweep --outputs --path "${candidate:?}" --clean
-  df -kP "$root"
-  ```
+- After a passing preview, recheck all conditions and approval. Apply only
+  the identical mode and exact path with `--clean` appended. Remeasure with
+  `df -kP "$root"`. Stop on any mismatch, missing receipt or failed check.
 
 - Check the terminal receipt, deletion log and path absence. On refusal record
   the reason and continue with independent candidates. Follow the repository
@@ -192,7 +193,6 @@ keep the installed floor unless a per-run override is authorized.
   Check Linux discard and configured trim status if root space lags.
 
 ## Report
-
 Write a dated report in `~/roadmap/` and return counts of contacts, replies
 and unverified surfaces, exclusions, per-root before/after capacity, logged
 bytes removed or none, and whether the goal was met. Name any shortfall and
