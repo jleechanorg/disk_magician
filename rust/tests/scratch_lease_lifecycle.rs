@@ -827,7 +827,7 @@ fn trash_missing_legacy_identity_cannot_be_disproved_by_a_reused_name() {
 fn explicit_completed_build_release_distinguishes_rust_objects_from_databases() {
     let mut f = fixture("approved-compiler-objects");
     let build = allocate(&mut f, "build", &[]);
-    let artifact = build.join("compiler.dbj4t.2.rcgu.o");
+    let artifact = build.join("compiler.db.rcgu.o");
     let mut header = [0u8; 32];
     header[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
     header[12..16].copy_from_slice(&1u32.to_le_bytes());

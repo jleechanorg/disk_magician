@@ -132,13 +132,13 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
             }
         };
         if !found.protected_data {
-            // A rustc codegen hash can begin with "db". Only explicit build
-            // release can distinguish verified Mach-O objects from DB names.
+            // A rustc codegen object can collide with a `.db` extension name.
+            // Only explicit build release distinguishes verified Mach-O objects.
             let object = found.owner.is_none()
                 && info.is_file()
                 && !name.starts_with('.')
-                && name.contains(".db")
                 && name.ends_with(".rcgu.o")
+                && crate::session_prune::has_db_ext(&name.to_ascii_lowercase())
                 && mach_object(&path);
             found.rust_object_collision |= object;
             let path = PathBuf::from(path.as_os_str().to_ascii_lowercase());

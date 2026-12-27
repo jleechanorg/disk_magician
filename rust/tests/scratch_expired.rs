@@ -5009,3 +5009,86 @@ fn offload_evidence_dir_verifies_lifecycle_excludes_secrets_and_fails_closed() {
             .is_err()
     );
 }
+
+#[test]
+fn cargo_db_hash_artifacts_are_not_protected_data() {
+    let fx = Fx::new("cargo-db-hash");
+    let mut macho = [0u8; 32];
+    macho[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+    macho[12..16].copy_from_slice(&1u32.to_le_bytes());
+
+    let cargo_artifacts = [
+        "rules_movement-5afee9c3db039173.dbcfe30a3q98woolk8pez98z4.1wcvwnu.rcgu.o",
+        "foo.dbm0e5j5.rcgu.o",
+        "foo.db123.o",
+        "foo.dbcfe.d",
+        "foo.dbcfe.rmeta",
+        "foo.db3abc.rcgu.o",
+    ];
+    let target = fx.root.join("cargo-target");
+    for name in cargo_artifacts {
+        let p = target.join(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let bytes: &[u8] = if name.ends_with(".rcgu.o") {
+            &macho
+        } else {
+            b"artifact"
+        };
+        fs::write(&p, bytes).unwrap();
+    }
+
+    let (_, trash_files, _) = trash_paths(&fx, TrashLayout::Mac);
+    let trash_unit = trash_files.join("cargo-trash");
+    for name in cargo_artifacts {
+        let p = trash_unit.join(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, b"artifact").unwrap();
+        past_session_floor(&p);
+    }
+
+    let protected = [
+        "app.db",
+        "app.db-wal",
+        "app.db-shm",
+        "app.db-journal",
+        "app.db.bak",
+        "app.db3",
+        "app.db3-wal",
+        "app.db3.bak",
+        "state.sqlite",
+        "state.sqlite3",
+        "state.sqlite-wal",
+        "state.sqlite-shm",
+        "state.sqlite-journal",
+        "state.sqlite.bak",
+        "MEMORY.md",
+        "foo.dbx.db-wal",
+    ];
+    for name in protected {
+        let p = trash_files.join(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, b"protected").unwrap();
+        past_session_floor(&p);
+    }
+
+    let cutoff = age();
+    let mut run = Run::new(&fx.root, fx.device(), cutoff);
+    run.paths = vec![target.clone()];
+    let target_report = sweep(&run).unwrap();
+    assert_eq!(
+        target_report.would_remove,
+        vec![target.clone()],
+        "kept={:?}",
+        target_report.kept
+    );
+
+    let trash_report = sweep(&clean_run(&fx, cutoff)).unwrap();
+    assert!(
+        !trash_unit.exists(),
+        "trash cargo dir kept: {:?}",
+        trash_report.kept
+    );
+    for name in protected {
+        assert!(trash_files.join(name).exists(), "must preserve {name}");
+    }
+}
