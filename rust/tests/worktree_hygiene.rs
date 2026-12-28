@@ -771,6 +771,12 @@ fn archive_pushes_detached_head_checks_collision_and_removes() {
     git(&wt_collide, &["add", "c.txt"]);
     git(&wt_collide, &["commit", "-q", "-m", "local"]);
     age_files(&wt_collide, 10);
+    // Ordinary local Git now sees fabricated ancestry for the remote SHA.
+    git(&wt_collide, &["replace", "--graft", &other_sha, "HEAD"]);
+    git(
+        &wt_collide,
+        &["merge-base", "--is-ancestor", "HEAD", &other_sha],
+    );
 
     let res = run_diskm(
         &[
@@ -1452,4 +1458,34 @@ fn archive_rejects_redirected_origin_without_github_readback() {
     );
     assert_eq!(find_wt(&report, &wt)["reason"], "lfs_unverified");
     assert!(wt.is_dir());
+}
+
+#[test]
+fn archive_relative_root_removes_only_verified_checkout_and_respects_late_lease() {
+    let root = temp_root("relative-root");
+    let (_, repo) = init_origin_and_repo(&root.0, "relative");
+    let wt = root.0.join("caller/topic");
+    let other = repo.parent().unwrap().join("topic");
+    let cwd = root.0.join("caller/here");
+    fs::create_dir_all(&cwd).unwrap();
+    add_worktree(&repo, &wt, "first");
+    add_worktree(&repo, &other, "second");
+    age_files(&wt, 10);
+    let state = root.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut env = vec![
+        ("WORKTREE_APPROVED", "1"),
+        ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
+        ("MOCK_LATE_LEASE_PATH", wt.to_str().unwrap()),
+    ];
+    let args = ["worktree-archive", "--root", "../topic", "--clean"];
+    let report = run_diskm(&args, &env, Some(&cwd));
+    assert_eq!(report["worktrees"][0]["reason"], "held", "{report}");
+    assert!(wt.exists() && other.exists());
+    env.pop();
+    fs::remove_file(state.join("worktree_leases/mock-late.json")).unwrap();
+    let report = run_diskm(&args, &env, Some(&cwd));
+    assert_eq!(report["worktrees"][0]["status"], "archived", "{report}");
+    assert!(!wt.exists() && other.exists());
 }

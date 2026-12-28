@@ -1676,6 +1676,51 @@ fn deleting_stage_with_a_new_hold_is_restored_then_kept() {
 }
 
 #[test]
+fn deleting_stage_registered_as_independent_media_is_restored() {
+    const CHILD: &str = "DISKM_RECOVERY_MEDIA_TEST_CHILD";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(root);
+        let scratch = root.join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        let fx = Fx {
+            root: scratch.clone(),
+        };
+        let (item, _) = stage(&fx, dead_pid(), "deleting", "media", true);
+        fs::write(
+            root.join("media-config.json"),
+            r#"{"scratch_independent_media_roots":["media"]}"#,
+        )
+        .unwrap();
+        let run = clean_run(&fx, age());
+        sweep(&run).unwrap();
+        assert!(scratch.join("media/f").is_file());
+        assert!(!item.exists());
+        return;
+    }
+
+    let root = std::env::temp_dir().join(format!("diskm-recovery-media-{}", now_ns()));
+    fs::create_dir_all(&root).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "deleting_stage_registered_as_independent_media_is_restored",
+        ])
+        .env(CHILD, &root)
+        .env("DISKM_REGISTRY_TEST_ROOT", &root)
+        .env("DISK_MAGICIAN_CONFIG", root.join("media-config.json"))
+        .env("HOME", &root)
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&root);
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn restore_blocked_keeps_the_stage_and_intent() {
     let fx = Fx::new("restore-blocked");
     let (item, nonce) = stage(&fx, dead_pid(), "staged", "taken", true);

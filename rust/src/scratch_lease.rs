@@ -809,6 +809,13 @@ pub(crate) fn lease_at(
         if moved.is_none() && Path::new(recorded) != original {
             continue;
         }
+        // A record naming this exact checkout is a veto even when its
+        // ownership fields are incomplete. Treat it strictly so malformed
+        // live-owner records cannot disappear from a final archive check.
+        let record_strict = strict
+            || (moved.is_none()
+                && Path::new(recorded) == original
+                && record["kind"].as_str() == Some("worktree"));
         let dev = record["checkout_dev"].as_u64();
         let ino = record["checkout_ino"].as_u64();
         if let Some((dirs, _)) = moved {
@@ -818,12 +825,12 @@ pub(crate) fn lease_at(
             if !ino.map_or(local, |i| dirs.contains(&i)) {
                 continue;
             }
-        } else if strict && (dev.is_none() || ino.is_none()) {
+        } else if record_strict && (dev.is_none() || ino.is_none()) {
             return Err(io::Error::other("invalid legacy lease identity"));
         } else if ino != Some(metadata.ino()) || dev.is_some_and(|dev| dev != metadata.dev()) {
             continue;
         }
-        if strict && !record["owners"].is_array() {
+        if record_strict && !record["owners"].is_array() {
             return Err(io::Error::other("legacy lease record has no owners list"));
         }
         let kind = record["kind"].as_str();

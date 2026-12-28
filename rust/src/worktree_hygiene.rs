@@ -237,6 +237,8 @@ fn git_env(d: &Path, a: &[&str], env: &[(&str, &OsStr)], deadline: Instant) -> O
         cmd.env_remove(key);
     }
     cmd.arg("-C").arg(d).args(a).envs(env.iter().copied());
+    cmd.env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_GRAFT_FILE", "/dev/null");
     let (st, out, _) = run_capture(&mut cmd, None, timeout).ok()?;
     st.success()
         .then(|| String::from_utf8_lossy(&out).into_owned())
@@ -358,8 +360,18 @@ fn archive_one(
     deadline: Instant,
 ) -> Result<Value, &'static str> {
     let git = |dir: &Path, args: &[&str]| git_out(dir, args, deadline);
-    let canon = fs::canonicalize(wt).unwrap_or_else(|_| wt.to_path_buf());
-    let s = wt.to_string_lossy();
+    // Resolve caller-relative discovery paths once. Every later Git operation,
+    // including removal, must name the same checkout that was inspected.
+    let canon = fs::canonicalize(wt).map_err(|_| "not_linked")?;
+    let s = canon.to_str().ok_or("not_linked")?.to_owned();
+    let wt = canon.as_path();
+    use std::os::unix::fs::MetadataExt;
+    let identity = || {
+        fs::symlink_metadata(wt)
+            .map(|m| (m.dev(), m.ino()))
+            .map_err(|_| "changed_after_push")
+    };
+    let initial = identity()?;
     if s.contains("/.ao/")
         || s.contains("/.ao-")
         || fs::symlink_metadata(wt.join(".ao-owner")).is_ok()
@@ -509,6 +521,8 @@ fn archive_one(
     }
     // Recheck mutable local vetoes after all network operations.
     let state = job_receipt::state_dir(None).map_err(|_| "held")?;
+    let _lock = crate::evidence_holds::UpdateLock::acquire_before(&state, Some(deadline))
+        .map_err(|_| "held")?;
     let current = job_receipt::read_json_if_exists(&state.join("evidence-holds.json"), 16 << 20);
     archive_one(wt, cut, 0, false, None, &current, deadline)?;
     if git(wt, &["rev-parse", "--verify", "HEAD"])
@@ -520,6 +534,9 @@ fn archive_one(
     }
     check_private_refs(wt, &source_head, deadline)?;
     let m = main.ok_or("remove_failed")?;
+    if identity()? != initial || !ok_lease(wt) {
+        return Err("changed_after_push");
+    }
     git(&m, &["worktree", "remove", "--", &s]).ok_or("remove_failed")?;
     if let (Ok(log), Ok(ts)) = (
         deletion_log_path(),
@@ -717,9 +734,11 @@ fn lfs_unverified(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
         Command::new("git")
             .arg("-C")
             .arg(wt)
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
             .args([
                 "grep",
                 "-q",
+                "-x",
                 "-F",
                 "-e",
                 "version https://git-lfs.github.com/spec/v1",

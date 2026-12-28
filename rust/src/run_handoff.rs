@@ -100,20 +100,28 @@ impl PrivateMedia {
             )
         };
         let bucket = format!("gs://{}", self.bucket);
-        let (status,out,_)=call(&["storage","buckets","describe",&bucket,"--format=json(public_access_prevention,uniform_bucket_level_access,lifecycle_config)"],None)?;
-        let info: Value = serde_json::from_slice(&out)?;
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(io::Error::other)?
             .as_nanos();
         let name = format!("{}/{digest}-{nonce}", self.prefix);
-        if !status.success()
-            || info["public_access_prevention"] != "enforced"
-            || info["uniform_bucket_level_access"] != true
-            || !private_retention(&info, &name, self.durable)
-        {
-            return Err(invalid("private bucket access or retention unverified"));
-        }
+        let check_bucket = || -> io::Result<()> {
+            let (status, out, _) = call(
+                &["storage", "buckets", "describe", &bucket,
+                 "--format=json(public_access_prevention,uniform_bucket_level_access,lifecycle_config)"],
+                None,
+            )?;
+            let info: Value = serde_json::from_slice(&out)?;
+            if !status.success()
+                || info["public_access_prevention"] != "enforced"
+                || info["uniform_bucket_level_access"] != true
+                || !private_retention(&info, &name, self.durable)
+            {
+                return Err(invalid("private bucket access or retention unverified"));
+            }
+            Ok(())
+        };
+        check_bucket()?;
         // The operator pins the reviewed IAM bindings, including inheritance.
         let check_audience = || -> io::Result<()> {
             let json = |args: &[&str]| -> io::Result<Value> {
@@ -225,6 +233,7 @@ impl PrivateMedia {
             return Err(invalid("private object readback mismatch"));
         }
         check_audience()?;
+        check_bucket()?;
         Ok(pinned)
     }
 }

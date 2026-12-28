@@ -31,6 +31,9 @@ case "$2" in
         ;;
     cat)
         case "$3" in *#42) ;; *) exit 1 ;; esac
+        case "$mode" in
+            late-public|late-retention|late-acl) printf '%s' "${mode#late-}" > "$root/mode" ;;
+        esac
         if [ "$mode" = corrupt ]; then printf nope; else printf test; fi
         ;;
     *) exit 1 ;;

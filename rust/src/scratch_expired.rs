@@ -1225,6 +1225,18 @@ fn staged_observation(
     if (info.dev(), info.ino()) != (intent.device, intent.inode) {
         return Ok(Err("identity".into()));
     }
+    // Recovery can run after an interrupted deletion was staged. Re-read the
+    // configured boundaries here because the media root may have been
+    // registered after the original plan was made.
+    if !run.system_tmp && run.home_cache_candidates.is_none() {
+        let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("missing HOME"))?;
+        if intersects_independent_media(
+            original,
+            &independent_media_roots(Path::new(&home), &run.root)?,
+        ) {
+            return Ok(Err("independent-media-root".into()));
+        }
+    }
     let owner = trash_owner(run, original);
     let seen = inspect(item, run.device, run.deadline, run.cutoff, owner);
     if !seen.complete {

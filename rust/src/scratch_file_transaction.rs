@@ -105,6 +105,7 @@ pub(crate) fn remove_exact(
         relative,
         expected,
         stage_name,
+        media: false,
         reviewed_sha256: None,
     };
     let mut outcomes = remove_batch(root, root_identity, &[item], operation_deadline, |b| {
@@ -122,6 +123,7 @@ pub(crate) struct BatchItem<'a> {
     pub(crate) relative: &'a Path,
     pub(crate) expected: FileIdentity,
     pub(crate) stage_name: &'a OsStr,
+    pub(crate) media: bool,
     pub(crate) reviewed_sha256: Option<&'a str>,
 }
 
@@ -416,6 +418,28 @@ pub(crate) fn remove_batch_with_probe(
                 continue;
             }
         }
+        let _guard = if e.item.media {
+            match crate::scratch_target::staged_media_guard(
+                root,
+                e.item.relative,
+                &root.join(&stage_item),
+                operation_deadline,
+            ) {
+                Ok(lock) => Some(lock),
+                Err(reason) => {
+                    outcomes[e.index] = Some(restore_or_recover(
+                        &anchor,
+                        e,
+                        Outcome::DeferredCheck {
+                            reason: reason.into(),
+                        },
+                    ));
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         let allocated_bytes = meta.blocks().saturating_mul(512);
         if unsafe { libc::unlinkat(e.private.as_raw_fd(), c"item".as_ptr(), 0) } != 0 {
             let err = io::Error::last_os_error();

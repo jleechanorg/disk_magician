@@ -217,6 +217,7 @@ fn remove_batch_with_probe_scans_once_and_restores_held_files() {
     }
     let items: Vec<BatchItem<'_>> = (0..4)
         .map(|i| BatchItem {
+            media: false,
             reviewed_sha256: None,
             relative: Path::new(&names[i]),
             expected: ids[i],
@@ -300,6 +301,7 @@ fn remove_batch_with_probe_scans_once_and_restores_held_files() {
     }
     let err_items: Vec<BatchItem<'_>> = (0..2)
         .map(|i| BatchItem {
+            media: false,
             reviewed_sha256: None,
             relative: Path::new(&err_names[i]),
             expected: err_ids[i],
@@ -340,6 +342,7 @@ fn remove_batch_with_probe_scans_once_and_restores_held_files() {
     }
     let short_items: Vec<BatchItem<'_>> = (0..2)
         .map(|i| BatchItem {
+            media: false,
             reviewed_sha256: None,
             relative: Path::new(&short_names[i]),
             expected: short_ids[i],
@@ -820,6 +823,7 @@ fn private_payload_changed_before_staging_is_restored() {
         relative: Path::new("capture.png"),
         expected: FileIdentity::read(&initial),
         stage_name: OsStr::new(&stage),
+        media: false,
         reviewed_sha256: Some(&digest),
     };
     let result = scratch_file_transaction::remove_batch_with_probe(
@@ -854,4 +858,74 @@ fn private_manifest_cannot_be_replayed_without_a_new_upload() {
         .unwrap();
     assert!(err.to_string().contains("fresh qualification"), "{err}");
     assert!(files[0].exists());
+}
+
+#[test]
+fn private_staged_media_restores_on_late_veto() {
+    use crate::scratch_file_transaction::{self, BatchItem, FileIdentity, Outcome};
+    let _lock = TEST_ENV_LOCK.lock().unwrap();
+    for veto in ["hold", "lease", "cwd", "none"] {
+        let base = temp_base("late-veto");
+        let root = base.join("scratch");
+        let dir = root.join("media");
+        let path = dir.join("capture.png");
+        let state = base.join("state");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(state.join("worktree_leases")).unwrap();
+        let config = base.join("config.json");
+        fs::write(&config, br#"{"scratch_independent_media_roots":["media"]}"#).unwrap();
+        let _config = EnvGuard::set("DISK_MAGICIAN_CONFIG", &config);
+        let _state = EnvGuard::set("DISK_MAGICIAN_STATE_DIR", &state);
+        fs::write(&path, b"original").unwrap();
+        let meta = fs::metadata(&root).unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"original"));
+        let stage = format!(".diskm-remove-{}-root-private", std::process::id());
+        let item = BatchItem {
+            relative: Path::new("media/capture.png"),
+            expected: FileIdentity::read(&fs::metadata(&path).unwrap()),
+            stage_name: OsStr::new(&stage),
+            media: true,
+            reviewed_sha256: Some(&digest),
+        };
+        let mut child = None;
+        let result = scratch_file_transaction::remove_batch_with_probe(
+            &root,
+            (meta.dev(), meta.ino()),
+            &[item],
+            None,
+            |_| Ok(()),
+            |_, _| {
+                assert!(!path.exists());
+                match veto {
+                    "hold" => fs::write(
+                        state.join("evidence-holds.json"),
+                        json!({path.to_str().unwrap():"late"}).to_string(),
+                    )?,
+                    "lease" => {
+                        let m = fs::metadata(&dir)?;
+                        fs::write(state.join("worktree_leases/new.json"),json!({"path":dir,"checkout_dev":m.dev(),"checkout_ino":m.ino(),"kind":"worktree","owners":[{"pid":std::process::id()}]}).to_string())?;
+                    }
+                    "cwd" => {
+                        child = Some(Command::new("sleep").arg("15").current_dir(&dir).spawn()?)
+                    }
+                    _ => {}
+                }
+                Ok(vec![vec![]])
+            },
+        );
+        if let Some(mut c) = child {
+            let _ = c.kill();
+            c.wait().unwrap();
+        }
+        let outcomes = result.unwrap();
+        if veto == "none" {
+            assert!(!path.exists(), "{outcomes:?}");
+        } else {
+            assert!(
+                matches!(outcomes[0], Outcome::DeferredCheck { .. }),
+                "{veto}: {outcomes:?}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"original");
+        }
+    }
 }

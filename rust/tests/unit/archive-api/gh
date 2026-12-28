@@ -2,6 +2,12 @@
 set -eu
 test "$1" = api && test "$2" = --hostname && test "$3" = github.com
 test -z "${MOCK_GITHUB_ABSENT:-}"
+if test -n "${MOCK_LATE_LEASE_PATH:-}"; then
+  mkdir -p "${DISK_MAGICIAN_STATE_DIR}/worktree_leases"
+  printf '{"path":"%s","kind":"worktree","owners":[{"pid":%s}]}' \
+    "$MOCK_LATE_LEASE_PATH" "$PPID" \
+    > "${DISK_MAGICIAN_STATE_DIR}/worktree_leases/mock-late.json"
+fi
 case "$4" in
   repos/disk-magician-tests/*/git/ref/heads/*) ref=${4##*/git/ref/heads/} ;;
   *) exit 1 ;;

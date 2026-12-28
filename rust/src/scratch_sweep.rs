@@ -579,6 +579,7 @@ fn private_pass(state: &Path, root: &Path, device: u64, end: Instant) -> io::Res
     let policy: crate::run_handoff::PrivateMedia = serde_json::from_value(raw.clone())?;
     let roots = crate::scratch_expired::independent_media_roots(&home, root)?;
     let mut rows = vec![];
+    let expired = preview::current_cutoff(crate::time_windows::CONTENT_FLOOR_HOURS)?;
     for (rel, digest) in &policy.reviewed {
         if Instant::now() >= end {
             rows.push(json!({"error":"deadline"}));
@@ -597,6 +598,9 @@ fn private_pass(state: &Path, root: &Path, device: u64, end: Instant) -> io::Res
         }
         if capacity_target(root, device, &mut json!({}))?.is_none() {
             break;
+        }
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.mtime() < expired) {
+            continue;
         }
         let one = || -> io::Result<Value> {
             scratch_target::check_build_lease_with_media_roots(root, rel, &roots)

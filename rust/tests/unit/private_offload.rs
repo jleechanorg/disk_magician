@@ -51,6 +51,9 @@ fn private_offload_checks_policy_and_pinned_readback() {
     fs::write(&mode, "ok").unwrap();
     assert!(upload().unwrap().ends_with("#42"));
     for bad in [
+        "late-public",
+        "late-retention",
+        "late-acl",
         "public",
         "retention",
         "corrupt",
