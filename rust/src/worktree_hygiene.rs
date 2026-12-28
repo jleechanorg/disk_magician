@@ -506,8 +506,8 @@ fn archive_one(
     {
         return Err("ref_collision");
     }
-    // LFS needs no separate check: GitHub rejects a push whose LFS objects it
-    // lacks, and local LFS objects live in the shared .git, not the worktree.
+    // LFS needs no separate check: local LFS objects live in the shared .git,
+    // which removing a worktree leaves alone.
     if push {
         git(wt, &["push", "origin", &format!("{source_head}:{rref}")]).ok_or("push_failed")?;
     }
@@ -604,12 +604,11 @@ fn is_secret_name(rel: &str) -> bool {
 
 /// Ignored names that installs, builds and tools recreate. Any other ignored file
 /// may be the only copy, so it keeps the worktree.
-const REBUILDABLE: [&str; 17] = [
+const REBUILDABLE: [&str; 16] = [
     ".DS_Store",
     ".expo",
     ".godot",
     ".gradle",
-    ".husky",
     ".mypy_cache",
     ".next",
     ".pytest_cache",
@@ -624,16 +623,29 @@ const REBUILDABLE: [&str; 17] = [
     "venv",
 ];
 
-fn dirty_status(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
-    if git_out(wt, &["ls-files", "-v", "-z"], deadline)
-        .ok_or("dirty")?
-        .split('\0')
-        .any(|e| {
-            e.as_bytes().first().is_some_and(|b| b.is_ascii_lowercase())
-                || e.strip_prefix("S ")
-                    .is_some_and(|p| wt.join(p).try_exists().unwrap_or(true))
+/// Godot `.uid` files and husky's `_` shims are recreated too. A matching directory
+/// that holds tracked files is someone's source, not tool output.
+fn rebuildable(path: &str, tracked: &str) -> bool {
+    let mut end = 0;
+    path.ends_with(".uid")
+        || path.contains(".husky/_/")
+        || path.split_inclusive('/').any(|part| {
+            end += part.len();
+            REBUILDABLE.contains(&part.trim_end_matches('/'))
+                && !(part.ends_with('/')
+                    && tracked
+                        .split('\0')
+                        .any(|e| e.get(2..).is_some_and(|p| p.starts_with(&path[..end]))))
         })
-    {
+}
+
+fn dirty_status(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
+    let tracked = git_out(wt, &["ls-files", "-v", "-z"], deadline).ok_or("dirty")?;
+    if tracked.split('\0').any(|e| {
+        e.as_bytes().first().is_some_and(|b| b.is_ascii_lowercase())
+            || e.strip_prefix("S ")
+                .is_some_and(|p| wt.join(p).try_exists().unwrap_or(true))
+    }) {
         return Err("hidden_index");
     }
     if git_out(wt, &["ls-files", "--stage"], deadline)
@@ -652,10 +664,7 @@ fn dirty_status(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
     let (mut parts, mut dirty) = (out.split('\0').filter(|e| !e.is_empty()), false);
     while let Some(entry) = parts.next() {
         let path = entry.get(3..).filter(|_| entry.len() >= 4).ok_or("dirty")?;
-        // Godot recreates ignored .uid files when it opens the project.
-        if entry.starts_with("!!")
-            && (path.ends_with(".uid") || path.split('/').any(|part| REBUILDABLE.contains(&part)))
-        {
+        if entry.starts_with("!!") && rebuildable(path, &tracked) {
             continue;
         }
         dirty = true;
@@ -861,6 +870,10 @@ fn scan_tree(wt: &Path, cut: SystemTime, deadline: Instant) -> Result<(), &'stat
                         git_out(wt, &["ls-files", "--error-unmatch", "--", r], deadline).is_some()
                     })
             {
+                return Err("secret_env");
+            }
+            // Godot keeps signing passwords here, inside the otherwise rebuildable .godot.
+            if n == "export_credentials.cfg" {
                 return Err("secret_env");
             }
             let m = fs::symlink_metadata(&p).map_err(|_| "too_recent")?;

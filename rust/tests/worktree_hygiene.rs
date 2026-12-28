@@ -1367,7 +1367,7 @@ fn archive_ignores_rebuildable_files_but_keeps_other_ignored_data() {
     let (_origin, repo) = init_origin_and_repo(&root.0, "vendorproj");
     fs::write(
         repo.join(".gitignore"),
-        "node_modules\nrenders\n*.uid\n.husky/_\n",
+        "node_modules\nrenders\n*.uid\n.husky/_\n.godot\n",
     )
     .unwrap();
     git(&repo, &["add", ".gitignore"]);
@@ -1378,6 +1378,21 @@ fn archive_ignores_rebuildable_files_but_keeps_other_ignored_data() {
     fs::create_dir_all(wt_render.join("renders")).unwrap();
     fs::write(wt_render.join("renders/only-copy.png"), "render").unwrap();
     age_files(&wt_render, 10);
+
+    let wt_godot = wt_root.join("vendorproj/wt-godot");
+    add_worktree(&repo, &wt_godot, "b-godot");
+    fs::create_dir_all(wt_godot.join(".godot")).unwrap();
+    fs::write(wt_godot.join(".godot/export_credentials.cfg"), "x").unwrap();
+    age_files(&wt_godot, 10);
+
+    let wt_source = wt_root.join("vendorproj/wt-source");
+    add_worktree(&repo, &wt_source, "b-source");
+    fs::create_dir_all(wt_source.join("target/renders")).unwrap();
+    fs::write(wt_source.join("target/keep.rs"), "source").unwrap();
+    git(&wt_source, &["add", "target/keep.rs"]);
+    git(&wt_source, &["commit", "-q", "-m", "tracked target"]);
+    fs::write(wt_source.join("target/renders/only-copy.png"), "x").unwrap();
+    age_files(&wt_source, 10);
 
     let wt_vendor = wt_root.join("vendorproj/wt-vendor");
     add_worktree(&repo, &wt_vendor, "b-vendor");
@@ -1417,6 +1432,8 @@ fn archive_ignores_rebuildable_files_but_keeps_other_ignored_data() {
     assert!(!wt_vendor.exists());
     assert_eq!(find_wt(&out, &wt_render)["reason"], "dirty");
     assert!(wt_render.join("renders/only-copy.png").exists());
+    assert_eq!(find_wt(&out, &wt_godot)["reason"], "secret_env");
+    assert_eq!(find_wt(&out, &wt_source)["reason"], "dirty");
     assert_eq!(find_wt(&out, &wt_real)["reason"], "dirty_secret");
     assert!(wt_real.join(".env.local").exists());
 }
@@ -1530,7 +1547,7 @@ fn archive_rejects_redirected_origin_without_github_readback() {
         &wt,
         &["commit", "-m", "pointer without repository attributes"],
     );
-    // GitHub refuses a push whose LFS objects it does not have.
+    // GitHub refuses a push whose LFS objects it lacks; a refusal keeps the worktree.
     let hook = origin.join("hooks/pre-receive");
     fs::create_dir_all(hook.parent().unwrap()).unwrap();
     fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
