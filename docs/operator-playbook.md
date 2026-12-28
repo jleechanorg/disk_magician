@@ -13,34 +13,18 @@ dispatch, safety gates, and outcomes; never invent an ad-hoc runner, parallel
 workflow, or separately operated script. Existing scripts are implementation
 helpers behind the CLI, not additional interfaces agents must discover.
 
-Use `diskm`. Both `diskm` and `disk-magician` are packaged entry points for
-`disk_magician.cli:main`. Keep scheduled jobs on that shared dispatcher.
+Use `diskm`. Verify `diskm` and `disk-magician` resolve to the same native build. Keep scheduled jobs on that shared dispatcher.
 New operational commands and scheduler integrations must use this shared
 dispatch. Migrate legacy direct-script schedules with behavior and safety
 checks; their current existence is not permission to add more. Build, package,
 and isolated test harnesses may call internal files directly.
 
-## Fast-Path Execution Protocol — `<10s` Zero-`du` Triage -> Parallel `flash` Cleanup (hard)
+## First checks
 
-When the user invokes `/diskm`, asks why disk space is low, or requests a disk cleanup, **start working within 10 seconds** without launching a 15-minute `diskm audit` whole-disk `du` walk first:
-
-1. **Step 1 (`<10s` Zero-`du` Triage — run in parallel in a single turn)**:
-   - `df -h /System/Volumes/Data /Volumes/diskm-scratch /System/Volumes/VM` (macOS) or `df -h / ~/Scratch` (Linux)
-   - `diskm check-launchd-fleet` (macOS fleet liveness)
-   - `diskm reclaim-ledger --read-existing` (instant pre-computed per-host reclaim ledger; never `--stdout` first)
-   - `diskm history growth-top10 --days 7` (instant 7-day floor + top-10 growing buckets from git-backed snapshot history)
-2. **Step 2 (Parallel Cleanup Qualification)**:
-   - Preview non-contending lanes in parallel when host resources allow. Use the
-     matching dry run with the same roots, filters, and age settings as the
-     intended cleanup. Apply only verified paths within the operator’s scope,
-     with the command’s required approvals. If a cleaner cannot apply that
-     exact scope, keep its results in the preview.
-   - Start with Scratch (`diskm scratch-prune --dry-run`) and the relevant
-     worktree previews (`diskm slim-worktrees`, `diskm cleanup-worktree-deps`,
-     `diskm cleanup-worktrees`, then `diskm cleanup-worktree-venvs`). Preview
-     other approved scopes using the matching commands in the tier list below.
-3. **Step 3 (Zero-Reclaim / Silent-Preservation Diagnostic Rule)**:
-   - Never report *"canonical stack is exhausted"* when free space is still below target. If a cleaner exits `0` with `0 B` reclaimed, inspect the skip breakdown (`kept:lease-busy`, `ao-owned-or-unknown`, `kept:admin-unknown`, `kept:recent-activity`, `dirty-or-untracked`) and verify `~/.disk_magician_state/worktree_leases/.owner-mutation.reuse-lock` is not wedged before concluding nothing is reclaimable.
+Run [the native checklist](../.agents/skills/diskm/SKILL.md) on each host.
+Compare receipts to the deletion log and concurrent free-space change.
+If no bytes qualify, report the actual holds, unsupported paths, gaps and
+producer growth. A zero exit alone cannot establish successful reclamation.
 
 ## Agent Scratch placement (Mac and Linux) — optional quota-bounded Scratch volume
 
@@ -301,13 +285,16 @@ a specific installed identity when needed. Verify the new signature with
 requirement with `codesign -dr - ~/.local/bin/diskm`. Compare it with the
 previous build and verify the next scheduled receipt after any change.
 
-## Individual generated outputs in mixed-age builds
+## Installed individual-output behavior
+
+This describes existing native behavior. The operator policy keeps builds atomic.
+Do not apply the individual cleaner to a member of a build.
 
 Run `diskm scratch-sweep --outputs` for a fresh preview of recognized generated
 media, compiled objects, caches and logs in managed Scratch build runs. Each
 file uses its own content age from `CONTENT_FLOOR_HOURS`, so a recent sibling
 does not renew it. Candidates are ordered by allocated size, largest first.
-Add `--clean` to apply, or use `--path ABSOLUTE_FILE` to check one file.
+Use `--path ABSOLUTE_FILE` to check one file without removing it.
 `--large-files` restricts the same behavior to files at least 10 MiB allocated.
 Explicit paths identify files. Unscoped `--expired --clean` first performs the
 directory expiry pass, then runs a bounded individual-output pass over managed
@@ -419,166 +406,55 @@ Under the 2026-12-03 standing operator rule (floor lowered on 2026-12-24), `disk
 
 ## Investigation methodology — fleet, existing ledger, floor/buckets, bounded audit
 
-Disk-fill investigations in this repo MUST follow a fixed pre-analysis
-sequence (added 2026-07-30 after four "200 GiB does not exist" misses that
-underestimated cumulative-reservoir growth):
+Check the host schedule and receipts before attributing a missed cleanup.
+Read `diskm reclaim-ledger --read-existing` first. Missing, stale or partial
+reports are a measurement gap. Never extrapolate old directory sizes to today.
+Use [the history commands](../.agents/skills/diskm/SKILL.md) with the actual
+state repository. Report the lowest observed used bytes across seven and
+thirty days separately, including sample count and coverage. A sampled low
+can be transient. Subtract it from current used bytes on the same filesystem.
+This is neither a cleanup target nor a measure of safe deletions.
 
--1. **Verify the scheduled jobs are alive BEFORE trusting any floor/history
-    number.** A floor computed from a dead collector is not a floor; report an
-    unhealthy fleet as the primary finding. Installed is not running.
-    - The native jobs are snapshot, scratch-pressure (Linux: scratch-reclaim),
-      scratch-expired (Linux: `diskm-scratch-expired.{service,timer}`),
-      tmp-scratch (Linux: temp-clean), state-commit, evidence-holds,
-      home-godot-cache (macOS), and session-prune (Linux:
-      `diskm-session-prune.{service,timer}`). Other
-      templates in `launchd/` belong to retired jobs and call commands native
-      `diskm` does not have; do not install them.
-    - macOS: each `launchd/com.jleechanorg.disk-magician-<job>.plist.template`
-      job must show a `run interval` in
-      `launchctl print gui/$(id -u)/com.jleechanorg.disk-magician-<job>`.
-    - Linux: `systemctl --user list-timers` must list the timers rendered from
-      `systemd/*.timer.in`, and `diskm volume path scratch` must succeed
-      (`diskm-scratch.service` mounts the Scratch image via its fstab entry).
-      State-commit is installed only where the host has its own backup remote.
-    - Install or repair: render each template with
-      `python3 scripts/render_template.py <template> <destination>` (it fills
-      windows from `diskm time-windows`; pass other placeholders with `--set`),
-      then `launchctl bootout`/`bootstrap` the job, or `systemctl --user
-      daemon-reload` and `enable --now` the timer.
-    - Inspect a live plist only with `plutil -p <plist>` or
-      `plutil -extract <key> raw -o - <plist>`; the bare `-extract` form
-      overwrites the plist
-      (`findings_wiki/2026-09-11-plutil-extract-in-place-rewrite-corrupts-plists.md`).
+Use non-overlapping bucket deltas only with comparable complete inventories.
+Otherwise inspect current roots directly, including children of mixed-age
+directories and recent deletion-log entries. Measure file allocation, age,
+hard links, open files, working directories and producer leases. Check mount
+boundaries, APFS volume sharing, Linux loop backing and concurrent growth.
+Preserve hidden infrastructure, shared caches and unknown writers. Check CPU,
+memory and I/O before deep scans. Time-box each walk and name inaccessible,
+timed-out and unexamined roots. Only a complete root frontier can support a
+new historical directory comparison.
 
-0. **Consult prior memory files before live probes & recognize full disk readability.**
-   Empirical verification on 2026-08-30/31 confirmed that **ALL user-data and TCC
-   paths (`MobileSync`, `Mail`, `Messages`, `Containers`, `Group Containers`, `Safari`,
-   `HomeKit`, `PersonalizationPortrait`, `Suggestions`) ARE 100% READABLE AND ACCESSIBLE**
-   to the scanner with zero permission walls (total user TCC data is ~4.6 GiB).
-   **Stop assuming parts of the disk are unreadable or that a 200+ GiB "TCC permission wall"
-   exists.** The system residual floor consists of active browser code_sign_clones
-   (`/private/var/folders/.../X/`), APFS local snapshots (`com.apple.os.update-...`),
-   and system daemon state (`/private/var/db`). Measure directly with bounded timeouts.
+## Native cleaner boundaries
 
-0b. **Read the existing per-host reclaim ledger** (`diskm reclaim-ledger --read-existing`)
-    before any deeper live probe. The existing state resolver selects the Mac
-    configured `~/.disk_magician_backup` or Linux XDG state root; do not hardcode
-    a different host's path. This reads `<state-repo>/reclaim/known-reclaim-dirs.md`
-    without regenerating history or writing state. `--stdout` regenerates a preview
-    and is NOT the cheap read-first path. Missing/unreadable/stale reports are
-    explicit evidence gaps, never evidence of no growth; diagnosis may continue.
-    `audit` prints fleet health and this report synchronously before its scanners.
-    Check current CPU/RAM/I/O and the existing resource gate before starting the
-    bounded deeper audit; defer heavy scans when the host is saturated. The report
-    it lists this machine's cleaned roots, fast regrowers, growth vs floor and
-    uncovered rows, with a stale-ledger banner. Machine-specific paths and sizes
-    belong there, never in repo docs. It is a report over `monitored_dirs`
-    (`config/config.json`, the one list of directories to check), not a second
-    list: add roots it flags as not-monitored to `monitored_dirs`.
+The [two-layer policy](../AGENTS.md#two-layers-for-operator-directed-cleanup)
+governs operator choices. The deployed mechanisms differ in these ways.
 
-1. **Find the seven-day floor** before proposing anything. Use the lowest
-   observed `df used` within the last seven days and report the 30-day window
-   separately. Start with `diskm history diff --days 7` and
-   `diskm history diff --days 30`. For direct Git inspection, get the host’s
-   state repo from `diskm state status`, then use
-   `git -C <state-repo> log -- ledger/topdown-5g.json` and
-   `git -C <state-repo> show <sha>:ledger/topdown-5g.json`.
-   Report each floor date, value, and gap from current used space.
-   **Coverage gate (hard):** never treat `disk_snapshot.json`'s
-   `disk_used_gb` as a floor when `snapshot_coverage_pct` (or
-   `snapshot_metadata.coverage_pct`) is **< 70%** — low-coverage mins
-   are bogus (e.g. 714 GiB at 5.5% coverage). Prefer the ledger floor when
-   `ledger/topdown-5g.json` has a commit within `LEDGER_STALE_HOURS` (`rust/src/time_windows.rs`); if the ledger is
-   older, say so and do not invent bucket deltas from stale ledger HEAD.
-   Live snapshot path:
-   `<state-repo>/snapshots/disk_snapshot.json` (legacy
-   `backup/<host>/` is frozen — bead `disk_magician-q9x`).
-
-2. **Pull per-directory granularity buckets** from that same ledger (the
-   schema stores every ≥5 GiB entry it observed with `size_mb`). Do NOT
-   run a fresh `du` sweep on the loaded disk — `du` repeatedly stalls
-   >60s on this box under load, and a stalled du is a timed-out du.
-   Compare the buckets at the floor snapshot vs the current snapshot
-   and present the **per-path before/after delta table**. Every "x GiB"
-   cited in the report must be from the ledger, not from a proxy.
-
-3. **Then** supplement with cheap spot-checks only for items the ledger
-   doesn't cover (small dirs, new dirs created after the last snapshot).
-   Always re-measure per item before deletion (smoke-test memory:
-   0.00002 GiB "verified" was actually 2.4 GiB+).
-
-4. **System Residual & Mega-Table Invariant**: All disk breakdown reports
-   must recursively itemise every real directory at or above 100 MiB until
-   measured leaves are files or directories strictly under 100 MiB. Any
-   unexplored directory at or above 100 MiB remains on the unfinished frontier
-   and makes coverage incomplete. When residual unaccounted space is >10 GiB, run
-   `./scripts/check_system_residual.sh` to check system staging paths
-   (`/private/var/dirs_cleaner`) and `deleted_helper` unified logs for
-   `removefile error ENAMETOOLONG`. Clean via `./disk_magician.sh cleanup-dirs-cleaner --clean`.
-
-The canonical read of this rule lives at
-`~/.claude/CLAUDE.md` → "Disk diagnosis — three concurrent lanes"
-(composition: whole-disk top-down + snapshot deltas + safety-gated quick
-wins). The floor-and-buckets requirement above is the **specific
-pre-analysis order** for this repo's investigations, on top of that.
-
-## Proactive floor deltas — unprompted on every disk turn (hard)
-
-Whenever the disk is the subject (status, "how's the disk", cleanup, a
-free-space alert, an investigation), do this **without being asked**, then act:
-
-1. Compute the **7d and 30d floors** (lowest used) and report `current − floor`
-   for each, plus per-path deltas where buckets exist.
-2. Act on the actionable deltas through `diskm` scripts within the safety
-   guidelines, and report what was reclaimed (measured by `df`, not `du`).
-   Ask only before a delete that falls outside the guidelines.
-3. **Never stop at "no valid floor".** If `diskm history diff --days N` reports no
-   valid ledger, fall back, label the source, and keep going:
-   - used-space floor: daily minimum of `host_disk.used_kb` in
-     `~/.disk_magician_state/disk_observer.jsonl{,.1,.2}` (df-only; report the
-     earliest date it covers if that is shorter than N days);
-   - bucket deltas: committed snapshots in
-     `git -C ~/.disk_magician_backup log -- snapshots/disk_snapshot.json`, only
-     where `snapshot_coverage_pct >= 70`.
-   A missing or invalid ledger is itself a finding: say so first and name the
-   fix (the root frontier run must reach `mode=complete`).
-4. A daily minimum can be a transient dip (a purge in flight); report the
-   minimum and the typical daily minimum, not the minimum alone.
-5. Check the producer rate before grinding reclaim: if free space falls faster
-   than you reclaim (Colima datadisk allocation is the usual one), stop the
-   producer first (ask before pausing CI runners) rather than loop.
-
-## 6-tier routine cleanup stack — unified safe maintenance
-
-> The jobs in this section belong to the retired Python runtime and are not installed. Their windows are historical; current defaults come only from `rust/src/time_windows.rs`, and the active native templates are rendered with `scripts/render_template.py`.
-
-**Emergency reclaim order:** Use the repo’s [diskm skill](../.agents/skills/diskm/SKILL.md) and the user-scope `disk-reclaim-playbook` skill. The first steps find the producer, apply per-worktree sparse exclusion where appropriate, and reclaim then trim Linux Scratch. Those steps accounted for ~108 of ~250 GiB recovered on 2026-11-13. For a parallel fleet cleanup, use [diskm-emergency](../.claude/skills/diskm-emergency/SKILL.md). It checks active cmux paths and removes eligible temp and Scratch directories oldest first until each volume has 25% free or candidates run out. The six tiers below cover routine maintenance.
-
-When cleaning or recommending disk cleanups on this workstation, execute the canonical 6-tier stack via `./disk_magician.sh clean` (or `--routine`), or fan out the tiers in parallel across `flash` subagents for large reclaims. Do not guess, write ad-hoc scripts, or require user steering to identify the primary high-yield cleanup targets:
-
-1. **Tier 1: Scratch Volume, Developer Caches & Temp (Safe, 10–150+ GiB)**:
-   - Scripts: `cleanup_scratch_top_level.sh` (`scratch-prune`), `cleanup_tmp.sh`, `cleanup_pr_scratch.sh`, `cleanup_llm_inspector.sh`, `cleanup_dev_caches.sh`
-- Targets: C14-recognized top-level and managed Scratch entries older than the default content floor (preserving `.diskm-ballast`, live PIDs, active leases, secrets, and dirty/unpushed repositories), `/private/tmp` ephemera, and compiler/npm/cargo/test caches (`cleanup_dev_caches.sh` runs last so its `~/Library/Caches` walk does not hold `.owner-mutation.reuse-lock` ahead of fast cleaners).
-- `diskm clean` uses the measured host-free `<40 GiB` and Scratch-used `>=70%` thresholds only as triggers. Budget eviction is enabled only when the process also carries an operator-configured `DISK_MAGICIAN_SCRATCH_LRU_BUDGET_PCT=1..99`; pressure measurements never choose the percentage or create approval. A healthy host skips budget eviction even if the setting exists. If the trigger fires without a valid setting, `diskm clean` uses conservative `--available-floor` cleanup.
-- The automatic budget branch and `--budget-preserve-content-keeps` use the default content floor; only C14 `remove` verdicts are eligible there, so dirty, not-pushed, secret-like, ignored-data, unproven-content and unknown checks remain protected. Direct manual `scratch-prune --budget-pct` callers keep their explicit selected `--budget-floor-minutes` control, passed into C14 with the existing 60-minute minimum.
-- `diskm clean --dry-run` preserves the dry-run argument. Its budget projection uses candidate-size estimates and reports physical budget attainment as `unknown` when shared allocation cannot be ruled out. A completed clean measures Scratch usage after the pass; safe-candidate exhaustion above target reports `budget_unmet=1` with exit 75, while incomplete measurement reports `budget_unmet=unknown`. Data-volume free-space before/after is an observed interval delta, not bytes attributable to this cleanup alone.
-- Correct target arithmetic example: on a 200 GiB Scratch quota at 80% used (160 GiB allocated), a 20 GiB recovery target is 70% used; a 40 GiB recovery target is 60% used. Budget targets are percentages of quota usage.
-2. **Tier 2: Xcode & Simulator Caches (Safe, 10–50+ GiB)**:
-   - Script: `cleanup_xcode.sh`
-   - Targets: rebuildable `~/Library/Developer/Xcode/DerivedData` and CoreSimulator temp/caches.
-3. **Tier 3: Container VM & Docker Disk Reclaim (Safe, 20–80+ GiB)**:
-   - Script: `cleanup_colima.sh`
-   - Targets: Colima VM Docker prune (unused images/containers) + in-VM `fstrim -av` to shrink the host sparse disk (`~/.colima/_lima`).
-4. **Tier 4: Browser Sessions, Code-Sign Clones & Cloud Caches (Safe / Gated, 10–60+ GiB)**:
-   - Scripts: `prune_aside_sessions.sh`, `cleanup_code_sign_clones.sh` (requires `CODE_SIGN_CLONES_APPROVED=1`), `evict_fileprovider.sh` (requires `FILEPROVIDER_EVICT_APPROVED=1`)
-   - Targets: Aside sessions past the default content floor of measured content inactivity (session-name dates do not establish age), dead macOS `code_sign_clone` bundles past the default content floor, and uploaded/closed local CloudStorage FileProvider files past the default content floor. Explicit per-run age overrides remain available; C14, open-file, provider-state, and approval gates still apply.
-5. **Tier 5: Agent State Compaction, SQLite Vacuum & Rotated Logs (Safe, 5–20 GiB)**:
-   - Scripts: `cleanup_antigravity_brain.sh`, `cleanup_codex_db.sh`, `vacuum_hermes_state.sh`, `cleanup_codex_documents.sh`, `cleanup_supervisor_logs.sh`, `cleanup_uv_cache.sh`
-   - Targets: retains Antigravity brain artifacts for 21 days and migration backups for 30 days, while preserving `conversations/` history; nested Antigravity worktrees and dormant Codex task documents use the default content floor. SQLite vacuum and orphaned uv-tool wheel cleanup retain their content-aware behavior. Rotated supervisor logs use the default content floor; active logs and state remain protected.
-6. **Tier 6: Worktree Slimming, Dependency Stripping, Dormant Worktrees & Venvs (Safety-Gated, 30–180+ GiB)**:
-   - Scripts (run in order): `slim_worktree_checkouts.sh` (`slim-worktrees`), `cleanup_worktree_deps.sh` (`cleanup-worktree-deps`), `cleanup_worktrees.sh` (`cleanup-worktrees`), `cleanup_worktree_venvs.sh` (`cleanup-worktree-venvs`), `cleanup_claude_state.sh`
-   - Targets: evaluates worktree inactivity at the default content floor for sparse checkout, rebuildable `node_modules`/`target`/`.mypy_cache`, merged/pushed worktree removal, and `.venv`/`venv` stripping.
-   - **GATING**: `WORKTREE_APPROVED=1` remains required where the command requires it. Recency never overrides live-cwd, C14 lease, hidden-state, source-preservation or AO ownership (`C` container vs `P` project `worktreeDir`) gates; AO-owned worktrees use the default content floor while retaining their separate ownership veto.
+- Directory expiry evaluates direct children of registered Scratch and shared
+  containers, per-run roots and per-user Trash entries. Container defaults
+  include `tmp`, `worldarchitect.ai`, its `unknown` directory, `mirrors`,
+  `evidence` and `evidence/worldai2d`. Register each intermediate container.
+  Preserve Trash containers, other users, restore metadata, timestamps and
+  session retention protections. Never push discarded repositories.
+- The current expired sweep can remove a stale directory as a unit. Do not
+  apply that mode to mixed evidence. Completed builds have additional
+  finish, activity, ownership and protected-descendant checks. Native
+  `--outputs` can address some generated files inside builds. Do not use it
+  to dismantle atomic builds. It cannot handle arbitrary loose media.
+- Automatic evidence offload and WIP snapshots are existing runtime features,
+  not equivalent to owner release or verified private preservation. Never
+  assume a lifecycle rule proves privacy. A public object viewer grant rules
+  out private content. Do not invoke automatic offload on sensitive evidence.
+- Native worktree archival may snapshot dirty content and force removal
+  after publication. Exclude dirty worktrees from operator-directed cleanup.
+  Inspect status and eligibility first. A preview does not test the push.
+  `WORKTREE_APPROVED=1` enables the archive apply path, without overriding
+  the user's scope, recency or GitHub requirements. Sparse checkout is a
+  separate operation. Preview exact exclusions and verify all consumers
+  before changing the files available in an active checkout.
+- The quiet owner launcher can report timer status without starting a sweep.
+  Verify the actual scheduler, executable path, run time, trigger and receipt.
+  A machine can have fresh capacity samples but no directory history.
 
 ## Cross-repo authority: dir switching is ALWAYS allowed from this repo
 
@@ -619,120 +495,14 @@ occur only when a second tool later writes through the alias.
 
 Agents MUST NEVER write, execute, or substitute ad-hoc or temporary cleanup scripts (e.g. inline bash in /tmp or python one-liners) to prune worktrees, caches, or user data. ALL worktree cleanup operations MUST use established canonical scripts (`scripts/cleanup_worktrees.sh` or `scripts/worktree_hygiene.sh`) that strictly enforce the default content-floor recency gate. Writing ad-hoc scripts bypasses safety gates and is strictly banned.
 
-## Disposable content uses the default content floor
+## Content age and worktree activity
 
-**The default is `CONTENT_FLOOR_HOURS` in `rust/src/time_windows.rs`, the single definition of every default time window** (operator decision 2026-11-22; it replaced the 2026-11-13 value). It applies to disposable cleanup. This applies to Scratch, temporary trees, generated build/cache artifacts, nested worktrees, dependency folders, venvs, and AO worktrees. Worktree recency uses `worktree_is_recently_active_minutes`; `.git` metadata is not content activity. `safety_worktree_floor_minutes` and `safety_disposable_recency_floor_minutes` provide the shared baseline; machine config or caller-selected larger floors may raise it.
-
-`diskm emergency` makes one pass at the default content floor. Lower ages require an explicit operator option or environment on that invocation; no automatic 24/12/6/2-hour descent. The native worktree archive job inherits the shared content floor on both hosts. A longer configured floor still applies. Explicit emergency overrides remain scoped to the calling cleanup.
-
-Age is only one condition. Live cwd, open files, active/unknown leases, AO ownership, secret material, unmeasurable activity, and failed preservation checks still keep the affected content. Source files remain in the worktree when only an untracked rebuildable venv is stripped. Full worktree removal or stripping unrelated data still applies its current content/source-preservation checks.
-
-Do not shorten retention for durable backups, session stores, history, credentials, or other explicitly retained data to meet this disposable-content floor.
-
-### Historical worktree recency policy (superseded)
-
-The following records preserve earlier age-floor decisions. Their 3-day/7-day values and age shortcuts do not set current defaults; use the default content floor above. Separate ownership and preservation vetoes remain active.
-
-<details>
-<summary>Previous worktree age floor amendments (historical)</summary>
-
-**Amended 2026-10-08 (user decision; floor superseded 2026-11-12 by 48 h above):** `scripts/cleanup_worktrees.sh` used a
-3-day floor for ALL worktrees (`safety_worktree_floor_days`; the
-`worktree_min_stale_days` config key may only raise it). Every other condition
-below is unchanged (clean, no unpushed commits, not live-cwd, not locked, not
-AO-owned, merged or gh-verified). The venv strip, Claude-state and hygiene
-scripts keep the 7-day floor. Read "7 days" below as 7 for those scripts and 3
-for `cleanup_worktrees.sh` and `cleanup_worktree_deps.sh` (dependency dirs only:
-`node_modules`, `target`, `.mypy_cache`). Those two read `worktree_min_stale_days`
-(default 3), not `min_stale_days`, so a machine-local `min_stale_days: 7` does not
-raise their floor; set `worktree_min_stale_days` to do that. For
-`cleanup_worktrees.sh`, every removal candidate at any age runs the hidden-state
-(secret files, assume-unchanged) and AO/live-cwd gates. `cleanup_worktree_deps.sh`
-only strips rebuildable dependency dirs and does not run the hidden-state check;
-it relies on fail-closed recency, live-cwd, AO and `safety_gate` checks.
-`cleanup_worktrees.sh` also treats a clean worktree as removable when its branch tip is
-already on `origin` (live `git ls-remote` equals HEAD; any failure keeps it preserved), since
-the branch ref and the remote copy both survive. A clean DETACHED worktree is removable
-the same way when its HEAD is an ancestor of a tip origin advertises live (`ls-remote`
-heads and PR heads, never stale remote-tracking refs; failure or timeout keeps it);
-the ledger and deletion-log lines carry `reason=detached-on-origin`.
-
-**A git worktree touched within the last 7 days is PROTECTED.** No script,
-sweeper, launchd job, or agent in this repo may delete, archive, strip
-(including its `venv/`), or `git worktree remove` it — regardless of merged
-PR, clean status, zero-ahead, or disk pressure. 7 days is a floor, not a
-target; `safety_min_stale_days` may raise it, never lower it.
-
-**Sole exception (bead `disk_magician-plf`, user-directed):** in
-`scripts/cleanup_worktrees.sh` only, and only while its own floor is the
-default 7 days, a worktree that canonical `worktree_is_recently_active` reports
-as not active within 3 days may be ELIGIBLE when ALL hold: `git status
---porcelain --untracked-files=normal --ignore-submodules=none` is empty (no
-tracked changes, no untracked files; `normal` reports an untracked directory as
-one `??` entry, which gives the same empty/non-empty answer as `all`);
-no index entry is assume-unchanged or skip-worktree; no ignored secret-like
-file exists (case-insensitive `.env*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`,
-`id_rsa*`/`id_ed25519*`/`id_ecdsa*`/`id_dsa*`, `.npmrc`, `.netrc`, `*credentials*`, `secrets*`); HEAD is an ancestor of
-main or matches a gh-verified MERGED PR head (bead `ueh`); no live process has
-a cwd inside it; it is not locked; and it is not under an AO worktreeDir
-(`*ao/data/worktrees/*` or the AO config, which, if present, must be readable). Any
-unknown keeps it protected. `DISK_MAGICIAN_MERGED_WORKTREE_MIN_DAYS` may
-raise the 3, clamped to [3,7]; nothing else may lower the 7-day floor, apart from the override below.
-
-**Sole override to the floor (user decision 2026-10-20, "remove the overly strict
-gate"):** `scripts/worktree_remove_hook.sh` (and nothing else) accepts the env-only
-opt-in `DISK_MAGICIAN_REMOVE_HOOK_RECENCY=days:N` (N >= 7) or `minutes:N` (N >= 60).
-Anything lower or malformed falls back to the default `days:7`. It applies only to a
-clean, pushed, non-live-cwd, non-AO linked worktree, and the owner-null lease relax in
-`artifact_removal_verdict` requires clean + pushed + non-AO + idle >= max(caller
-floor, 60 min), failing closed on an unreadable AO config. An active override is
-written to `worktree_guard.log` and to the deletion-log line (`recency=<spec>`).
-No config file, flag, or other script may lower the floor this way, apart from the
-second override below.
-
-**Second override (user decision 2026-10-22, "do worktrees not modified last 12hr"):**
-`scripts/cleanup_worktrees.sh` (and nothing else besides the hook above) accepts the
-env-only opt-in `DISK_MAGICIAN_WORKTREE_FLOOR_HOURS=N` (N >= 12), which lowers its
-non-AO recency floor to N hours via `worktree_is_recently_active_minutes`. Lower or
-malformed values (including `6` and zero-padded) fall back to the day floor; AO
-worktrees keep 7 days. Every other gate still applies at any age: clean, no hidden
-index state or ignored secrets, HEAD on main / gh-verified merged / live `origin` tip,
-no live cwd, not locked, not AO-owned, unmeasurable recency preserved. An active
-override is written to `worktree_guard.log` (audit-first; an unwritable log keeps the
-day floor), the ledger line, and the deletion-log line (`recency=hours:N`).
-
-**Measure recency, never proxy it.** The only sanctioned implementation is
-`worktree_age_days` / `worktree_is_recently_active` from
-`scripts/lib/worktree_recency.sh`. New code calls it; it does not re-derive
-age. Two proxies are specifically banned because both were shipped here and
-both were measured wrong against the live 340-worktree worldarchitect.ai
-registry on 2026-07-26 (2 of 30 sampled read 20.4 days old when their newest
-file was 12.8 days old — inside the protected window):
-
-- `stat <wt>/.git` — for a linked worktree that is a one-line `gitdir:`
-  pointer written once by `git worktree add`. It measures creation age.
-- `stat <wt>` — a directory mtime only moves when a *top-level* entry is
-  added or removed. Editing files deep in the tree never touches it.
-
-Conversely, git metadata does NOT count as activity: `git status` rewrites
-the index, and this repo's own triage runs `git status` on every candidate,
-so counting it would make each run exempt the worktrees the previous run
-identified. Content mtime is the signal; commit/checkout/reset/rebase all
-rewrite working-tree files, so real work always appears there.
-
-**Fail closed.** Cannot measure it → treat as active → preserve. A sweeper
-that cannot prove a worktree is old must not touch it. Any new "is this
-stale?" check must have a test asserting the unmeasurable case is protected
-(`tests/test_worktree_recency.sh` case 5 is the pattern).
-
-**Deleting is not the only way to lose a worktree.** Removing it while its
-branch still holds unpushed commits, or while a shell/agent has it as cwd,
-is the same incident with extra steps — see the triage ladder in
-`scripts/worktree_hygiene.sh` (`classify_candidate`), which is the canonical
-SAFE/NEEDS-REVIEW judgment. `--execute` still requires `WORKTREE_APPROVED=1`.
-
-
-</details>
+Check `diskm time-windows` on the execution host. The worktree floor is
+derived from the content floor in [time_windows.rs](../rust/src/time_windows.rs).
+Use meaningful content changes, excluding Git metadata. Do not confuse the
+history window, worktree scheduler interval or Gemini retention with cleanup
+age. Keep any longer applicable retention and existing owner safeguards.
+Superseded shell-script defaults are available in Git history.
 
 ## Machine-specific state repo — where the ledger lives (read this first in any disk investigation)
 
@@ -755,12 +525,17 @@ XDG default.
 
 ### What diskm reads from it
 
-| Path | Read by | Contents |
-|---|---|---|
-| `reclaim/known-reclaim-dirs.md` | humans + any investigation | **the ledger**: cleaned roots (C), fast regrowers (D), growth vs floor (B), uncovered/needs-decision (A). Regenerate with `diskm reclaim-ledger` (`--stdout` previews) |
-| `snapshots/disk_snapshot.json` | `diskm history`, `disk_status.py`, floor math | used/free + per-`monitored_dirs` sizes every `SNAPSHOT_INTERVAL`; coverage-gated (≥70%) |
-| `ledger/topdown-5g.json` | `diskm history diff`, `growth-top10`, ledger freshness | ≥5 GiB buckets from a **complete** `diskm frontier` run; empty until one succeeds |
-| `config/config.json` | config chain fallback | copy — see the trap below |
+| Source | Native reader | Meaning |
+| --- | --- | --- |
+| `reclaim/known-reclaim-dirs.md` | `diskm reclaim-ledger --read-existing` | Existing report only. Check generation date. |
+| `snapshots/disk_snapshot.json` | `diskm history --state-dir DIR --days 7 --capacity --json` | Capacity samples. No directory attribution. |
+| `ledger/topdown-5g.json` | `diskm history --state-dir DIR --days 7 --json` | Comparable complete frontier samples only. |
+| `config/config.json` | Config chain fallback | A copy, not a reliable edit target. |
+
+The snapshot job alone cannot refresh the directory ledger. If history says
+`no_valid_floor`, report the missing evidence, measure current roots directly
+and check for a separate frontier collector. A partial scan is diagnostic
+only. Never label an observed capacity delta as directory growth.
 
 For a native history sample, run `diskm frontier --state-dir <runtime-state-dir>`
 without an alternate root, then run the existing `diskm state-commit --repo
@@ -867,8 +642,8 @@ children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
   files in managed build runs. Those files are judged by their own content
   age and ordered largest first, even if siblings are recent or protected.
   Parent holds cover their subtrees. A sibling-only hold does not hide another
-  eligible file. Explicit per-path output cleanup uses
-  `diskm scratch-sweep --outputs --path ABSOLUTE_FILE [--clean]`.
+  eligible file. For diagnostics, preview with
+  `diskm scratch-sweep --outputs --path ABSOLUTE_FILE`.
   `--large-files` limits this pass to files at least 10 MiB allocated. Ctime and directory times are
   change detection, not age: a candidate with any timestamp at or after the
   start of its walk is not eligible, staging re-walks it and defers it unless
@@ -1063,8 +838,7 @@ contradicted it. Check them in this order before proposing a reclaim change:
 - **Deletion log is the reclaim list.** Every deletion path must log to
   `~/Library/Logs/disk-magician-deletions.log` via `deletion_log`; before any
   disk investigation or cleanup, read this machine's reclaim ledger
-  (`diskm reclaim-ledger --read-existing`; regenerate separately only when needed
-  with `diskm reclaim-ledger`; reading guide `docs/known-reclaim-dirs.md`) and the last
+  (`diskm reclaim-ledger --read-existing`; check the generation date; reading guide `docs/known-reclaim-dirs.md`) and the last
   7 days of that log: those directories are the known growers; re-clean them
   first. Log from a removal primitive (`quarantine_remove`, `wrh_remove_now`,
   `strip_dir`, `rm_logged`), not per script; a caller that already logs the
