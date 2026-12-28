@@ -82,8 +82,8 @@ for the exact-file protocol, recovery and limits of the installed implementation
   leaves. Name any unfinished path and mark coverage incomplete. Never infer
   that there are zero candidates from parent mtime or aggregate size.
 - Default disposable cleanup uses the content-inactivity floor `CONTENT_FLOOR_HOURS` in `rust/src/time_windows.rs`. Keep numeric defaults in that file.
-  A lower floor must be explicitly selected for the invocation through a
-  supported override. Use the canonical worktree recency helpers. Check exact scope and holds before applying a change.
+  Clean worktrees default to `CLEAN_WORKTREE_FLOOR_HOURS`. Any other lower
+  floor must be explicitly selected for the invocation through a supported override. Use the canonical worktree recency helpers. Check exact scope and holds before applying a change.
 - Preserve live or unknown owners, active leases, open files, live working
   directories, AO-owned worktrees, secrets, unmeasurable paths, dirty or
   unpushed work, and evidence still referenced by an open PR. Never delete
