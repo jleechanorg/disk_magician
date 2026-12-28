@@ -1,6 +1,6 @@
 use super::*;
 use sha2::{Digest, Sha256};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::symlink;
 use std::time::{Duration, Instant};
 #[test]
 fn private_offload_checks_policy_and_pinned_readback() {
@@ -22,31 +22,22 @@ fn private_offload_checks_policy_and_pinned_readback() {
         reviewed: [(rel.to_path_buf(), digest)].into(),
     };
     let upload = || policy.upload(&root, rel, &g, Instant::now() + Duration::from_secs(5));
-    let script = r#"#!/bin/sh
-case "$2" in
-buckets) echo '{"uniform_bucket_level_access":true,"public_access_prevention":"enforced","lifecycle_config":{"rule":[{"action":{"type":"Delete"},"condition":{"matchesPrefix":["proof/"],"age":7}}]}}';;
-cp) test "$3" = "--if-generation-match=0" && test "$(cat)" = test || exit 1;;
-objects) echo '{"generation":"42","size":"4"}';;
-cat) case "$3" in *#42) printf test;; *) exit 1;; esac;;
-*) exit 1;;
-esac
-"#;
-    let stub = |s: &str| {
-        fs::write(&g, s).unwrap();
-        fs::set_permissions(&g, fs::Permissions::from_mode(0o700)).unwrap();
-    };
-    stub(script);
+    // Execute a checked-in read-only stub. A concurrent fork can inherit a
+    // writable script descriptor and make Linux reject exec with ETXTBSY.
+    symlink(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/unit/private_gcloud.sh"),
+        &g,
+    )
+    .unwrap();
+    let mode = root.join("mode");
+    fs::write(&mode, "ok").unwrap();
     assert!(upload().unwrap().ends_with("#42"));
-    for bad in [
-        script.replace("enforced", "inherited"),
-        script.replace("proof/", "other/"),
-        script.replace("printf test", "printf nope"),
-        script.replace("true", "false"),
-    ] {
-        stub(&bad);
-        assert!(upload().is_err());
+    for bad in ["public", "retention", "corrupt", "acl", "upload"] {
+        fs::write(&mode, bad).unwrap();
+        assert!(upload().is_err(), "{bad}");
+        assert_eq!(fs::read(root.join(rel)).unwrap(), b"test");
     }
-    stub(script);
+    fs::write(mode, "ok").unwrap();
     fs::write(root.join(rel), b"edit").unwrap();
     assert!(upload().is_err());
 }
