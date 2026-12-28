@@ -67,6 +67,11 @@ fn init_origin_and_repo(base: &Path, name: &str) -> (PathBuf, PathBuf) {
         ],
     );
     git(&repo, &["config", "ssh.variant", "simple"]);
+    // Keep Git LFS hooks on the same local fixture as the SSH test transport.
+    git(
+        &repo,
+        &["config", "lfs.url", &format!("file://{}", origin.display())],
+    );
     git(
         &repo,
         &[
