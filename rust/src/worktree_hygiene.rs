@@ -632,6 +632,19 @@ fn archive_one(
     Ok(json!({"path": wt, "status": "archived", "reason": null, "ref": rref}))
 }
 
+fn is_env_template(n: &str) -> bool {
+    [
+        ".env.test",
+        ".env.schema",
+        ".example",
+        ".sample",
+        ".template",
+        ".dist",
+    ]
+    .iter()
+    .any(|s| n.ends_with(s))
+}
+
 fn is_secret_name(rel: &str) -> bool {
     let l = Path::new(rel)
         .file_name()
@@ -695,33 +708,51 @@ fn wip_snapshot(wt: &Path, deadline: Instant) -> Result<String, &'static str> {
         ("GIT_COMMITTER_EMAIL", OsStr::new("diskm-archive@localhost")),
     ];
     let run = |a: &[&str]| git_env(wt, a, &env, deadline).ok_or("snapshot_failed");
-    let res = run(&["read-tree", "HEAD"])
-        .and_then(|_| run(&["add", "-A", "--", "."]))
-        .and_then(|_| run(&["write-tree"]))
-        .and_then(|t| {
+    // Sparse worktrees refuse plain `add -A` on paths outside the checkout
+    // (exit 1, "outside of your sparse-checkout definition"), so the snapshot
+    // failed on every slimmed tree. --sparse stages the worktree change
+    // without resurrecting excluded content.
+    let res = (|| {
+        let git = |args: &[&str]| git_out(wt, args, deadline).ok_or("snapshot_failed");
+        let head = git(&["rev-parse", "--verify", "HEAD"])?;
+        let index = git(&["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+        // Keep sparse skip-worktree bits and preserve staged edits as a parent.
+        fs::copy(index.trim_end(), &idx).map_err(|_| "snapshot_failed")?;
+        let commit = |tree: &str, parent: &str, msg: &str| {
             run(&[
                 "-c",
                 "commit.gpgsign=false",
                 "commit-tree",
-                t.trim(),
+                tree.trim(),
                 "-p",
-                "HEAD",
+                parent.trim(),
                 "-m",
-                "diskm-archive WIP snapshot",
+                msg,
             ])
-        })
-        .and_then(|s| {
-            (!s.trim().is_empty())
-                .then(|| s.trim().to_owned())
-                .ok_or("snapshot_failed")
-        });
+        };
+        let staged = run(&["write-tree"])?;
+        let parent = if staged == git(&["rev-parse", "HEAD^{tree}"])? {
+            head
+        } else {
+            commit(&staged, &head, "diskm-archive staged snapshot")?
+        };
+        run(&["add", "-A", "--sparse", "--", "."])?;
+        let sha = commit(
+            &run(&["write-tree"])?,
+            &parent,
+            "diskm-archive WIP snapshot",
+        )?;
+        (!sha.trim().is_empty())
+            .then(|| sha.trim().to_owned())
+            .ok_or("snapshot_failed")
+    })();
     let _ = fs::remove_dir_all(&dir);
     res
 }
 
 fn scan_tree(wt: &Path, cut: Option<SystemTime>, deadline: Instant) -> Result<(), &'static str> {
-    let (mut st, mut seen, mut rec) = (vec![wt.to_path_buf()], false, false);
-    while let Some(d) = st.pop() {
+    let (mut st, mut seen, mut rec) = (vec![(wt.to_path_buf(), false)], false, false);
+    while let Some((d, vendored)) = st.pop() {
         if Instant::now() >= deadline {
             return Err("deadline");
         }
@@ -738,19 +769,11 @@ fn scan_tree(wt: &Path, cut: Option<SystemTime>, deadline: Instant) -> Result<()
                 }
                 return Err("nested_repo");
             }
+            let vendored = vendored || n == "node_modules";
             let p = e.path();
-            let safe_tpl = [
-                ".env.test",
-                ".env.schema",
-                ".example",
-                ".sample",
-                ".template",
-                ".dist",
-            ]
-            .iter()
-            .any(|s| n.ends_with(s));
-            if (n == ".env" || n.starts_with(".env."))
-                && !safe_tpl
+            if !vendored
+                && (n == ".env" || n.starts_with(".env."))
+                && !is_env_template(&n)
                 && !p
                     .strip_prefix(wt)
                     .ok()
@@ -763,7 +786,7 @@ fn scan_tree(wt: &Path, cut: Option<SystemTime>, deadline: Instant) -> Result<()
             }
             let m = fs::symlink_metadata(&p).map_err(|_| "too_recent")?;
             if m.is_dir() && !m.file_type().is_symlink() {
-                st.push(p);
+                st.push((p, vendored));
             } else {
                 seen = true;
                 if cut.is_some_and(|c| m.modified().map_or(true, |t| t >= c)) {
