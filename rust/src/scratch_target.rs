@@ -1071,7 +1071,11 @@ pub(crate) fn check_build_lease_with_media_roots(
         MAX_MANIFEST_BYTES,
     )
     .map_err(|_| "deferred:evidence-holds")?;
-    if holds.is_some_and(|holds| holds.keys().any(|held| path.starts_with(held))) {
+    if holds.is_some_and(|holds| {
+        holds
+            .keys()
+            .any(|held| crate::scratch_expired::held_under(&path, held))
+    }) {
         return Err("kept:pr-evidence");
     }
     if let Some(media_root) = media_roots

@@ -225,6 +225,17 @@ fn git_env(d: &Path, a: &[&str], env: &[(&str, &OsStr)], deadline: Instant) -> O
         return None;
     }
     let mut cmd = Command::new("git");
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+    ] {
+        cmd.env_remove(key);
+    }
     cmd.arg("-C").arg(d).args(a).envs(env.iter().copied());
     let (st, out, _) = run_capture(&mut cmd, None, timeout).ok()?;
     st.success()
@@ -490,11 +501,14 @@ fn archive_one(
     if mode == 1 {
         return Ok(json!({"path": wt, "status": "pushed", "reason": null, "ref": rref}));
     }
+    // Recheck mutable local vetoes after all network operations.
+    let state = job_receipt::state_dir(None).map_err(|_| "held")?;
+    let current = job_receipt::read_json_if_exists(&state.join("evidence-holds.json"), 16 << 20);
+    archive_one(wt, cut, 0, false, None, &current, deadline)?;
     if git(wt, &["rev-parse", "--verify", "HEAD"])
         .as_deref()
         .map(str::trim)
         != Some(source_head.as_str())
-        || dirty_status(wt, deadline)?
     {
         return Err("changed_after_push");
     }
@@ -559,8 +573,15 @@ fn dirty_status(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
     .ok_or("dirty")?;
     let (mut parts, mut dirty) = (out.split('\0').filter(|e| !e.is_empty()), false);
     while let Some(entry) = parts.next() {
-        dirty = true;
         let path = entry.get(3..).filter(|_| entry.len() >= 4).ok_or("dirty")?;
+        if entry.starts_with("!! ")
+            && Path::new(path)
+                .components()
+                .any(|part| part.as_os_str() == "node_modules")
+        {
+            continue;
+        }
+        dirty = true;
         if path.ends_with('/') && !entry.starts_with("!!") {
             return Err("nested_repo");
         }

@@ -268,6 +268,20 @@ fn sweep(
         if !output_followup(options) {
             return Ok((report, complete));
         }
+        let mut private_ok = true;
+        if options.clean {
+            match private_pass(state, &root, device, end) {
+                Ok(rows) if !rows.is_empty() => {
+                    private_ok = !rows.iter().any(|r| r.get("error").is_some());
+                    report["private_media"] = json!(rows);
+                }
+                Err(e) => {
+                    private_ok = false;
+                    report["private_media"] = json!({"error":e.to_string()});
+                }
+                _ => {}
+            }
+        }
         let remaining = end.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             report["outputs"] = json!({"status":"deadline"});
@@ -284,10 +298,10 @@ fn sweep(
             Err(error) => (json!({"status":"error","error":error.to_string()}), false),
         };
         report["outputs"] = files;
-        if !done && complete {
+        if (!done || !private_ok) && complete {
             report["status"] = json!("partial");
         }
-        return Ok((report, complete && done));
+        return Ok((report, complete && done && private_ok));
     }
     let operation_deadline = Instant::now() + options.deadline;
     // Keep one third of the job window for staging/removal/finalization. A
@@ -463,8 +477,45 @@ fn sweep(
         });
         return Ok((result, file_pass && plan_complete && recovered));
     };
+    let (applied, attempt) = apply_manifest(
+        state,
+        &root,
+        &manifest,
+        target_used,
+        started,
+        operation_deadline,
+        None,
+    )?;
+    let retry = applied.pending_paths.iter().map(|path| root.join(path));
+    advance_queue(checkpoint.as_deref(), &paths, checked, retry)?;
+    result["status"] = json!(&applied.status);
+    result["attempt"] = json!(attempt);
+    let removed = applied.receipts.iter().filter(|r| r.result == "removed");
+    result["removed"] = json!(removed.count());
+    result["apply"] = serde_json::to_value(&applied)?;
+    result["volume_used_delta_bytes"] = json!(applied
+        .used_before_bytes
+        .zip(applied.used_after_bytes)
+        .map(|(before, after)| i128::from(after) - i128::from(before)));
+    let complete = if file_pass {
+        applied.complete && plan_complete
+    } else {
+        applied.target_reached
+    };
+    Ok((result, complete && recovered))
+}
+
+fn apply_manifest(
+    state: &Path,
+    root: &Path,
+    manifest: &scratch_manifest::Manifest,
+    target_used: u64,
+    started: SystemTime,
+    operation_deadline: Instant,
+    receipt: Option<&Value>,
+) -> io::Result<(scratch_target::Report, PathBuf)> {
     let state = state.canonicalize()?;
-    if state.starts_with(&root) {
+    if state.starts_with(root) {
         return Err(io::Error::other("sweep state must be outside Scratch"));
     }
     let work = state.join("sweeps");
@@ -477,8 +528,14 @@ fn sweep(
     DirBuilder::new().mode(0o700).create(&attempt)?;
     let manifest_path = attempt.join("manifest.json");
     let resume = attempt.join("resume.json");
-    let bytes = serde_json::to_vec(&manifest)?;
+    let bytes = serde_json::to_vec(manifest)?;
     let digest = format!("{:x}", Sha256::digest(&bytes));
+    if let Some(record) = receipt {
+        write_durable(
+            &attempt.join("private-upload.json"),
+            &serde_json::to_vec(record)?,
+        )?;
+    }
     write_durable(&manifest_path, &bytes)?;
     write_durable(
         &attempt.join("request.json"),
@@ -499,23 +556,81 @@ fn sweep(
         None,
         Some(operation_deadline),
     )?;
-    let retry = applied.pending_paths.iter().map(|path| root.join(path));
-    advance_queue(checkpoint.as_deref(), &paths, checked, retry)?;
-    result["status"] = json!(&applied.status);
-    result["attempt"] = json!(attempt);
-    let removed = applied.receipts.iter().filter(|r| r.result == "removed");
-    result["removed"] = json!(removed.count());
-    result["apply"] = serde_json::to_value(&applied)?;
-    result["volume_used_delta_bytes"] = json!(applied
-        .used_before_bytes
-        .zip(applied.used_after_bytes)
-        .map(|(before, after)| i128::from(after) - i128::from(before)));
-    let complete = if file_pass {
-        applied.complete && plan_complete
-    } else {
-        applied.target_reached
+    Ok((applied, attempt))
+}
+
+// AGENTS.md: young loose evidence requires a verified private copy before removal.
+fn private_pass(state: &Path, root: &Path, device: u64, end: Instant) -> io::Result<Vec<Value>> {
+    let home = PathBuf::from(
+        std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME unavailable"))?,
+    );
+    let config = volume_config::configuration(&home)?;
+    let Some(raw) = config.get("scratch_private_media_offload") else {
+        return Ok(vec![]);
     };
-    Ok((result, complete && recovered))
+    let policy: crate::run_handoff::PrivateMedia = serde_json::from_value(raw.clone())?;
+    let roots = crate::scratch_expired::independent_media_roots(&home, root)?;
+    let mut rows = vec![];
+    for (rel, digest) in &policy.reviewed {
+        if Instant::now() >= end {
+            rows.push(json!({"error":"deadline"}));
+            break;
+        }
+        let path = root.join(rel);
+        if !path.exists() {
+            continue;
+        }
+        if !roots.iter().any(|r| path.starts_with(r))
+            || rel.is_absolute()
+            || !disposable_output(rel)
+        {
+            rows.push(json!({"path":rel,"error":"not independent media"}));
+            continue;
+        }
+        if capacity_target(root, device, &mut json!({}))?.is_none() {
+            break;
+        }
+        let one = || -> io::Result<Value> {
+            scratch_target::check_build_lease_with_media_roots(root, rel, &roots)
+                .map_err(io::Error::other)?;
+            let now = preview::current_cutoff(0)?;
+            let paths = std::slice::from_ref(&path);
+            let check = qualify_queue(
+                paths,
+                root,
+                now,
+                scan::ScanOptions {
+                    deadline: end.saturating_duration_since(Instant::now()),
+                    max_entries: usize::MAX,
+                },
+                1,
+                true,
+            )?;
+            if !check.is_some_and(|q| {
+                q.complete && q.entries.len() == 1 && q.entries[0].verdict == "remove"
+            }) {
+                return Ok(json!({"path":rel,"status":"kept"}));
+            }
+            let manifest = scratch_manifest::create_sweep_manifest(paths, now, false, false)?
+                .ok_or_else(|| io::Error::other("unqualified media"))?;
+            let pinned = policy.upload(root, rel, Path::new("gcloud"), end)?;
+            let mut record = json!({"path":rel,"sha256":digest,"object":pinned});
+            let (result, attempt) = apply_manifest(
+                state,
+                root,
+                &manifest,
+                1,
+                SystemTime::now(),
+                end,
+                Some(&record),
+            )?;
+            record["attempt"] = json!(attempt);
+            record["receipts"] = json!(result.receipts);
+            Ok(record)
+        };
+        rows.push(one().unwrap_or_else(|e| json!({"path":rel,"error":e.to_string()})));
+    }
+    Ok(rows)
 }
 
 /// Qualifies the queue batch by batch until it is exhausted or the deadline passes.

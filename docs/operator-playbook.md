@@ -285,34 +285,41 @@ a specific installed identity when needed. Verify the new signature with
 requirement with `codesign -dr - ~/.local/bin/diskm`. Compare it with the
 previous build and verify the next scheduled receipt after any change.
 
-## Installed individual-output behavior
+## Independent media and verified private handoff
 
-This describes existing native behavior. The operator policy keeps builds atomic.
-Do not apply the individual cleaner to a member of a build.
+Treat worktrees and build runs as whole units. Configure only directories
+containing disposable independent captures in `scratch_independent_media_roots`.
+Use relative Scratch paths outside `runs`. The normal age pass can remove
+eligible old files in these roots without a backup. Never register shared
+workspace, source, profile or mixed-use directories.
 
-Run `diskm scratch-sweep --outputs` for a fresh preview of recognized generated
-media, compiled objects, caches and logs in managed Scratch build runs. Each
-file uses its own content age from `CONTENT_FLOOR_HOURS`, so a recent sibling
-does not renew it. Candidates are ordered by allocated size, largest first.
-Use `--path ABSOLUTE_FILE` to check one file without removing it.
-`--large-files` restricts the same behavior to files at least 10 MiB allocated.
-Explicit paths identify files. Unscoped `--expired --clean` first performs the
-directory expiry pass, then runs a bounded individual-output pass over managed
-build runs even when sibling content is recent or held. An explicit
-`--expired --path DIRECTORY` retains its directory-only scope. System temp
-continues to use its existing exact-root policy.
+For younger captures, the scheduled unscoped `scratch-sweep --expired --clean`
+checks the Scratch pressure threshold. Add this optional section to the same
+machine configuration only for reviewed and sanitized files. This example
+authorizes no uploads until reviewed paths and hashes are supplied.
 
-The individual pass uses the existing lease, evidence, repository, identity,
-hard-link, open-file and working-directory checks. A parent hold protects all
-files beneath it. A hold on one sibling leaves unrelated candidates
-independently eligible. Evidence, source code, databases, archives, live
-producers and unknown formats remain protected. Clean runs use a separate
-discovery checkpoint and recover interrupted file transactions. A preview
-starts fresh after timeout, so narrow it with explicit paths.
+```json
+{
+  "scratch_independent_media_roots": ["loose-captures"],
+  "scratch_private_media_offload": {
+    "bucket": "your-private-bucket",
+    "prefix": "agent-evidence-7d",
+    "reviewed": {}
+  }
+}
+```
 
-The scheduled Scratch job reserves one third of its deadline, capped at
-`SCAN_DEADLINE`, for the independent file pass. Read the nested `outputs`
-result separately. Preview counts can overlap when a whole unit is eligible.
+Map each exact relative path such as `loose-captures/shot.png` to its lowercase
+SHA-256 in `reviewed`. Require enforced public access prevention and uniform
+bucket access. The Delete rule must match the prefix with a trailing slash
+and age seven days. Set `durable` to true only for an explicitly authorized
+durable destination. It does not relax access checks. The job sends the
+reviewed bytes to a digest-named object using a create-only precondition,
+then checks a generation-pinned download. A matching object can be reused on
+retry. It writes `private-upload.json` beside the exact manifest before local
+removal. Inspect `private_media` and `outputs` separately. Failed verification
+or changed identity retains the file. No configuration means no private upload.
+A scoped preview with `--outputs --path ABSOLUTE_FILE` does not contact GCS.
 
 ### Operator-approved early build release
 
@@ -438,16 +445,12 @@ governs operator choices. The deployed mechanisms differ in these ways.
   session retention protections. Never push discarded repositories.
 - The current expired sweep can remove a stale directory as a unit. Do not
   apply that mode to mixed evidence. Completed builds have additional
-  finish, activity, ownership and protected-descendant checks. Native
-  `--outputs` can address some generated files inside builds. Do not use it
-  to dismantle atomic builds. It cannot handle arbitrary loose media.
-- Automatic evidence offload and WIP snapshots are existing runtime features,
-  not equivalent to owner release or verified private preservation. Never
-  assume a lifecycle rule proves privacy. A public object viewer grant rules
-  out private content. Do not invoke automatic offload on sensitive evidence.
-- Native worktree archival may snapshot dirty content and force removal
-  after publication. Exclude dirty worktrees from operator-directed cleanup.
-  Inspect status and eligibility first. A preview does not test the push.
+  finish, activity, ownership and protected-descendant checks. Use
+  `--outputs` only for registered independent media.
+- Held directories are excluded from automatic offload. Private handoff
+  requires explicit per-file review as described above.
+- Worktree clean mode preserves dirty checkouts. An explicit `--push-only`
+  can archive a sparse working copy and its staged parent without removing it.
   `WORKTREE_APPROVED=1` enables the archive apply path, without overriding
   the user's scope, recency or GitHub requirements. Sparse checkout is a
   separate operation. Preview exact exclusions and verify all consumers

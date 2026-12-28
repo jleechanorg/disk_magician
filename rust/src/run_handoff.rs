@@ -31,6 +31,116 @@ fn command_json(gcloud: &Path, args: &[&str]) -> io::Result<Value> {
     serde_json::from_slice(&output.stdout).map_err(io::Error::other)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PrivateMedia {
+    bucket: String,
+    prefix: String,
+    #[serde(default)]
+    durable: bool,
+    pub reviewed: std::collections::BTreeMap<PathBuf, String>,
+}
+
+impl PrivateMedia {
+    pub(crate) fn upload(
+        &self,
+        root: &Path,
+        relative: &Path,
+        gcloud: &Path,
+        end: std::time::Instant,
+    ) -> io::Result<String> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let valid = |s: &str| valid_slug(s) && s != "." && s != "..";
+        if !valid(&self.bucket)
+            || !self.prefix.split('/').all(valid)
+            || relative
+                .components()
+                .any(|p| !matches!(p, Component::Normal(_)))
+        {
+            return Err(invalid("invalid private media target"));
+        }
+        let path = root.join(relative);
+        if path.canonicalize()? != path {
+            return Err(invalid("media path changed"));
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(invalid("invalid media identity"));
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(usize::try_from(meta.len()).map_err(io::Error::other)?)
+            .map_err(io::Error::other)?;
+        file.take(meta.len()).read_to_end(&mut bytes)?;
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        if bytes.len() as u64 != meta.len() || self.reviewed.get(relative) != Some(&digest) {
+            return Err(invalid("media differs from reviewed SHA-256"));
+        }
+        let call = |args: &[&str], input| {
+            let time = end.saturating_duration_since(std::time::Instant::now());
+            if time.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "media deadline"));
+            }
+            crate::scratch_file_transaction::capture_bytes(
+                Command::new(gcloud).args(args),
+                input,
+                time,
+            )
+        };
+        let bucket = format!("gs://{}", self.bucket);
+        let (status,out,_)=call(&["storage","buckets","describe",&bucket,"--format=json(public_access_prevention,uniform_bucket_level_access,lifecycle_config)"],None)?;
+        let info: Value = serde_json::from_slice(&out)?;
+        if !status.success()
+            || info["public_access_prevention"] != "enforced"
+            || info["uniform_bucket_level_access"] != true
+            || !self.durable && !seven_day_prefix(&info, &format!("{}/", self.prefix))
+        {
+            return Err(invalid("private bucket access or retention unverified"));
+        }
+        let object = format!("{}/{}/{}", bucket, self.prefix, digest);
+        // A prior interrupted attempt may already have created this object.
+        // Only the exact generation's bytes can authorize the handoff.
+        call(
+            &["storage", "cp", "--if-generation-match=0", "-", &object],
+            Some(bytes),
+        )?;
+        let (status, out, _) = call(
+            &[
+                "storage",
+                "objects",
+                "describe",
+                &object,
+                "--format=json(generation,size)",
+            ],
+            None,
+        )?;
+        let obj: Value = serde_json::from_slice(&out)?;
+        let number = |v: &Value| v.as_u64().or_else(|| v.as_str()?.parse().ok());
+        let generation = number(&obj["generation"])
+            .filter(|g| *g > 0)
+            .ok_or_else(|| invalid("invalid object generation"))?;
+        if !status.success() || number(&obj["size"]) != Some(meta.len()) {
+            return Err(invalid("object size mismatch"));
+        }
+        let pinned = format!("{object}#{generation}");
+        let (status, out, _) = call(&["storage", "cat", &pinned], None)?;
+        if !status.success() || format!("{:x}", Sha256::digest(&out)) != digest {
+            return Err(invalid("private object readback mismatch"));
+        }
+        Ok(pinned)
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/private_offload.rs"]
+mod private_offload_tests;
+
 fn verify_lifecycle(gcloud: &Path) -> io::Result<()> {
     let bucket = format!("gs://{BUCKET}");
     let args = [
@@ -49,6 +159,9 @@ fn verify_lifecycle(gcloud: &Path) -> io::Result<()> {
 }
 
 fn has_seven_day_delete_rule(v: &Value) -> bool {
+    seven_day_prefix(v, "agent-evidence-7d/")
+}
+fn seven_day_prefix(v: &Value, expected: &str) -> bool {
     v.pointer("/lifecycle_config/rule")
         .and_then(Value::as_array)
         .is_some_and(|rules| {
@@ -56,11 +169,9 @@ fn has_seven_day_delete_rule(v: &Value) -> bool {
                 let action = rule.pointer("/action/type").and_then(Value::as_str);
                 let condition = &rule["condition"];
                 let age = condition["age"].as_u64();
-                let prefix = condition["matchesPrefix"].as_array().is_some_and(|values| {
-                    values
-                        .iter()
-                        .any(|p| p.as_str() == Some("agent-evidence-7d/"))
-                });
+                let prefix = condition["matchesPrefix"]
+                    .as_array()
+                    .is_some_and(|values| values.iter().any(|p| p.as_str() == Some(expected)));
                 action == Some("Delete") && age == Some(7) && prefix
             })
         })

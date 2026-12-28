@@ -1132,6 +1132,14 @@ pub fn run_capture(
     input: Option<String>,
     limit: Duration,
 ) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    capture_bytes(command, input.map(String::into_bytes), limit)
+}
+
+pub(crate) fn capture_bytes(
+    command: &mut Command,
+    input: Option<Vec<u8>>,
+    limit: Duration,
+) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     command
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -1143,7 +1151,7 @@ pub fn run_capture(
         .process_group(0);
     let mut child = command.spawn()?;
     if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
-        std::thread::spawn(move || stdin.write_all(text.as_bytes()));
+        std::thread::spawn(move || stdin.write_all(&text));
     }
     let (sender, receiver) = std::sync::mpsc::channel();
     let drain = |stream: Option<Box<dyn Read + Send>>, is_stdout: bool| {
