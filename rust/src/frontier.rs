@@ -8,7 +8,7 @@ use std::fs::{self, Metadata as FsMeta};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::{
     io,
     time::{Duration, Instant, SystemTime},
@@ -36,6 +36,55 @@ type Acc = (
     BTreeSet<String>,
     Vec<Value>,
 );
+const READ_DIR_WORKERS: usize = 4;
+use crate::time_windows::READ_DIR_BUDGET;
+type ReadDirJob = Box<dyn FnOnce() + Send>;
+static READ_DIR_QUEUE: OnceLock<mpsc::SyncSender<ReadDirJob>> = OnceLock::new();
+
+fn read_dir_queue() -> &'static mpsc::SyncSender<ReadDirJob> {
+    READ_DIR_QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<ReadDirJob>(64);
+        let receiver = std::sync::Arc::new(Mutex::new(rx));
+        for index in 0..READ_DIR_WORKERS {
+            let receiver = receiver.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("diskm-frontier-read-dir-{index}"))
+                .spawn(move || loop {
+                    let job = match receiver.lock() {
+                        Ok(rx) => rx.recv(),
+                        Err(_) => return,
+                    };
+                    match job {
+                        Ok(job) => job(),
+                        Err(_) => return,
+                    }
+                });
+        }
+        tx
+    })
+}
+
+fn bounded_call<T: Send + 'static>(
+    end: Option<Instant>,
+    operation: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let limit = Instant::now() + READ_DIR_BUDGET;
+    let deadline = end.map_or(limit, |end| end.min(limit));
+    let (tx, rx) = mpsc::sync_channel(1);
+    read_dir_queue()
+        .try_send(Box::new(move || {
+            if Instant::now() < deadline {
+                let _ = tx.send(operation());
+            }
+        }))
+        .map_err(|_| io::Error::other("read_dir queue unavailable"))?;
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
+#[cfg(test)]
+#[path = "../tests/support/frontier_bounded.rs"]
+mod bounded_read_tests;
 
 fn pstr(p: &Path) -> String {
     scan::path_parts_for_report(p).0
@@ -113,15 +162,19 @@ fn walk(
     if exp(end) {
         return fail_dir(acc, dir, Deadline, "deadline exceeded", root);
     }
-    let rd = match fs::read_dir(dir) {
-        Ok(rd) => rd,
+    let path = dir.to_path_buf();
+    let entries = match bounded_call(end, move || Ok(fs::read_dir(path)?.collect::<Vec<_>>())) {
+        Ok(entries) => entries,
         Err(e) if !root && e.kind() == io::ErrorKind::NotFound => return (0, 0),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+            return fail_dir(acc, dir, Deadline, "deadline exceeded", root)
+        }
         Err(_) => return fail_dir(acc, dir, ReadDirectory, "read_dir failed", root),
     };
     let g0 = acc.3.len();
     let (mut app, mut alloc) = (metadata.len(), scan::allocated_bytes(metadata));
     let (mut sub_b, mut dirs) = (vec![], vec![]);
-    for (i, entry) in rd.enumerate() {
+    for (i, entry) in entries.into_iter().enumerate() {
         if i & 63 == 63 && exp(end) {
             pgap(acc, dir, Deadline, "deadline exceeded");
             break;
