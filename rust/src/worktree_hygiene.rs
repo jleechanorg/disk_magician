@@ -55,6 +55,7 @@ fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
     let deadline = Instant::now() + time_windows::EXPIRED_SWEEP_DEADLINE;
     let (mut roots, mut excl, mut clean, mut push) = (Vec::new(), Vec::new(), false, false);
     let (mut cfg, mut state_dir, mut sfx, mut floor) = (None, None, None, None::<(bool, u32)>);
+    let (mut release, mut owner) = (false, None);
     let mut it = args.iter();
     let val = |it: &mut std::slice::Iter<'_, OsString>, f: &str| -> io::Result<String> {
         it.next()
@@ -66,6 +67,21 @@ fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
     while let Some(a) = it.next() {
         let s = a.to_str().ok_or_else(|| bad("non-UTF-8 arg"))?;
         match s {
+            "--release-worktree" if cmd == "worktree-archive" && !release => {
+                if val(&mut it, s)? != "DELETION APPROVED" {
+                    return Err(bad("expected DELETION APPROVED"));
+                }
+                release = true;
+            }
+            "--owner-pid" if cmd == "worktree-archive" && owner.is_none() => {
+                let pid = val(&mut it, s)?
+                    .parse::<u32>()
+                    .map_err(|_| bad("invalid owner PID"))?;
+                if pid <= 1 || pid > i32::MAX as u32 {
+                    return Err(bad("invalid owner PID"));
+                }
+                owner = Some(pid);
+            }
             "--root" => roots.push(PathBuf::from(val(&mut it, s)?)),
             "--state-dir" => state_dir = Some(PathBuf::from(val(&mut it, s)?)),
             "--clean" => clean = true,
@@ -102,12 +118,31 @@ fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
     if push && clean {
         return Err(bad("--push-only conflicts with --clean"));
     }
+    if release != owner.is_some()
+        || (release
+            && (roots.len() != 1
+                || push
+                || floor.is_some()
+                || sfx.is_some()
+                || !roots[0].is_absolute()
+                || fs::canonicalize(&roots[0])? != roots[0]
+                || !fs::symlink_metadata(roots[0].join(".git"))?.is_file()))
+    {
+        return Err(bad(
+            "release requires one canonical linked worktree --root and --owner-pid",
+        ));
+    }
     if let Some(d) = &state_dir {
         std::env::set_var("DISK_MAGICIAN_STATE_DIR", d);
     }
     let started = SystemTime::now();
     let state = job_receipt::state_dir(state_dir.as_deref())?;
-    let wts = discover(&roots)?;
+    // Never recurse or expand the scope of an explicit one-checkout release.
+    let wts = if release {
+        roots.clone()
+    } else {
+        discover(&roots)?
+    };
     let mut report = if cmd == "worktree-slim" {
         let map = if excl.is_empty() {
             load_cfg(cfg.as_deref())?
@@ -135,13 +170,25 @@ fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
         let rows: Vec<Value> = wts
             .iter()
             .map(|wt| {
-                archive_one(wt, cut, mode, app, sfx.as_deref(), &holds, deadline)
-                    .unwrap_or_else(|r| json!({"path": wt, "status": "skipped", "reason": r}))
+                archive_one(
+                    wt,
+                    (cut, owner),
+                    mode,
+                    app,
+                    sfx.as_deref(),
+                    &holds,
+                    deadline,
+                )
+                .unwrap_or_else(|r| json!({"path": wt, "status": "skipped", "reason": r}))
             })
             .collect();
         let m = ["dry_run", "push_only", "clean"][mode];
         json!({"mode": m, (if hours { "min_hours" } else { "min_days" }): age, "worktrees": rows})
     };
+    if let Some(pid) = owner {
+        report["release"] =
+            json!({"approval":"DELETION APPROVED","owner_pid":pid,"worktree":roots[0]});
+    }
     let timed_out = Instant::now() >= deadline;
     report["timed_out"] = json!(timed_out);
     let completion = if timed_out {
@@ -339,7 +386,7 @@ fn slim_one(
 
 fn archive_one(
     wt: &Path,
-    cut: SystemTime,
+    (cut, owner): (SystemTime, Option<u32>),
     mode: usize,
     app: bool,
     sfx: Option<&str>,
@@ -348,6 +395,11 @@ fn archive_one(
 ) -> Result<Value, &'static str> {
     let git = |dir: &Path, args: &[&str]| git_out(dir, args, deadline);
     let canon = fs::canonicalize(wt).unwrap_or_else(|_| wt.to_path_buf());
+    if owner.is_some()
+        && (wt != canon || !fs::symlink_metadata(wt.join(".git")).is_ok_and(|m| m.is_file()))
+    {
+        return Err("not_linked");
+    }
     let s = wt.to_string_lossy();
     if s.contains("/.ao/")
         || s.contains("/.ao-")
@@ -368,6 +420,12 @@ fn archive_one(
         })
     });
     let ok_lease = |p: &Path| {
+        if owner.is_some() {
+            return matches!(
+                crate::scratch_lease::lease_at(p, p, true, None, owner),
+                Ok(Some(LegacyLease::Worktree { owner_live: false }))
+            );
+        }
         matches!(
             legacy_lease(p, None, false),
             Ok(None | Some(LegacyLease::Worktree { owner_live: false }))
@@ -391,7 +449,33 @@ fn archive_one(
         return Err("locked");
     }
     let dirty = dirty_status(wt, deadline)?;
-    scan_tree(wt, cut, deadline)?;
+    let released_head = if owner.is_some() {
+        if dirty
+            || !git(wt, &["status", "--porcelain", "--ignored=matching"])
+                .is_some_and(|x| x.is_empty())
+        {
+            return Err("dirty");
+        }
+        if git(wt, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .as_deref()
+            .map(str::trim)
+            != Some("HEAD")
+        {
+            return Err("attached");
+        }
+        let head = git(wt, &["rev-parse", "HEAD"]).ok_or("unverified_head")?;
+        let remote = git(
+            wt,
+            &["ls-remote", "--exit-code", "origin", "refs/heads/main"],
+        )
+        .ok_or("remote_error")?;
+        let tip = remote.split_whitespace().next().ok_or("remote_error")?;
+        git(wt, &["merge-base", "--is-ancestor", head.trim(), tip]).ok_or("not_merged")?;
+        Some(head)
+    } else {
+        None
+    };
+    scan_tree(wt, owner.is_none().then_some(cut), deadline)?;
     if !matches!(live_cwd_in(&canon), Ok(false)) {
         return Err("open_files");
     }
@@ -452,6 +536,17 @@ fn archive_one(
     }
     if mode == 1 {
         return Ok(json!({"path": wt, "status": "pushed", "reason": null, "ref": rref}));
+    }
+    if let Some(head) = released_head {
+        // A network push can take time. Recheck every veto against the same
+        // detached commit after the backup and before removing the checkout.
+        let state = job_receipt::state_dir(None).map_err(|_| "held")?;
+        let current =
+            job_receipt::read_json_if_exists(&state.join("evidence-holds.json"), 16 << 20);
+        archive_one(wt, (cut, owner), 0, false, None, &current, deadline)?;
+        if git(wt, &["rev-parse", "HEAD"]) != Some(head) {
+            return Err("head_changed");
+        }
     }
     let m = main.ok_or("remove_failed")?;
     let mut rm = vec!["worktree", "remove", "--", &s];
@@ -562,7 +657,7 @@ fn wip_snapshot(wt: &Path, deadline: Instant) -> Result<String, &'static str> {
     res
 }
 
-fn scan_tree(wt: &Path, cut: SystemTime, deadline: Instant) -> Result<(), &'static str> {
+fn scan_tree(wt: &Path, cut: Option<SystemTime>, deadline: Instant) -> Result<(), &'static str> {
     let (mut st, mut seen, mut rec) = (vec![wt.to_path_buf()], false, false);
     while let Some(d) = st.pop() {
         if Instant::now() >= deadline {
@@ -609,19 +704,21 @@ fn scan_tree(wt: &Path, cut: SystemTime, deadline: Instant) -> Result<(), &'stat
                 st.push(p);
             } else {
                 seen = true;
-                if m.modified().map_or(true, |t| t >= cut) {
+                if cut.is_some_and(|c| m.modified().map_or(true, |t| t >= c)) {
                     rec = true;
                 }
             }
         }
     }
-    if rec
-        || (!seen
-            && fs::symlink_metadata(wt)
-                .and_then(|m| m.modified())
-                .map_or(true, |t| t >= cut))
-    {
-        return Err("too_recent");
+    if let Some(cut) = cut {
+        if rec
+            || (!seen
+                && fs::symlink_metadata(wt)
+                    .and_then(|m| m.modified())
+                    .map_or(true, |t| t >= cut))
+        {
+            return Err("too_recent");
+        }
     }
     Ok(())
 }

@@ -729,7 +729,7 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
         }
         if !seen.trash_dirs.is_empty() {
             let moved = Some((&seen.trash_dirs, run.deadline));
-            let leases = scratch_lease::lease_at(&run.root, actual, true, moved);
+            let leases = scratch_lease::lease_at(&run.root, actual, true, moved, None);
             if let Some(reason) = legacy_verdict(leases) {
                 return Some(reason);
             }

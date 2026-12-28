@@ -738,7 +738,7 @@ pub(crate) fn legacy_lease(
     staged: Option<&Path>,
     strict: bool,
 ) -> io::Result<Option<LegacyLease>> {
-    lease_at(bundle, staged.unwrap_or(bundle), strict, None)
+    lease_at(bundle, staged.unwrap_or(bundle), strict, None, None)
 }
 
 /// A trashed directory has lost its original pathname. Check every recorded
@@ -748,6 +748,7 @@ pub(crate) fn lease_at(
     actual: &Path,
     strict: bool,
     moved: Option<(&std::collections::HashSet<u64>, std::time::Instant)>,
+    release_owner: Option<u32>,
 ) -> io::Result<Option<LegacyLease>> {
     let metadata = fs::symlink_metadata(actual)?;
     let expired = || moved.is_some_and(|(_, end)| std::time::Instant::now() >= end);
@@ -832,6 +833,21 @@ pub(crate) fn lease_at(
             (Some("worktree"), None | Some(Worktree { .. }))
             | (Some("build"), None | Some(Build { .. })) => {}
             _ => return Ok(Some(OtherKind)),
+        }
+        // A release belongs to one checkout and one recorded owner. Never
+        // change the stored lease or weaken a later unattended sweep.
+        if let Some(pid) = release_owner {
+            if kind != Some("worktree")
+                || record["pending"] != false
+                || record["owner"]["pid"] != pid
+                || !record["owners"].as_array().is_some_and(|owners| {
+                    !owners.is_empty() && owners.iter().all(|o| o["pid"] == pid)
+                })
+            {
+                return Ok(Some(OtherKind));
+            }
+            inactive = Some(Worktree { owner_live: false });
+            continue;
         }
         if kind == Some("worktree")
             && record["pending"].as_bool() == Some(false)

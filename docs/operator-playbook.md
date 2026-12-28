@@ -338,6 +338,25 @@ When rustc generates a filename containing `.db` in its hash, early release
 also requires a regular `.rcgu.o` file with a Mach-O object header. Without
 that approval the database-name protection stays in effect.
 
+### One-time release of a finished worktree
+
+When the operator explicitly says `DELETION APPROVED` for the finished
+checkout, leave that directory first. Verify its clean detached HEAD is on
+GitHub main, refresh the local main tracking ref and check the owner in the
+worktree lease. Preview the **single absolute checkout path**, never a parent:
+
+```bash
+diskm worktree-archive --root "$checkout" --owner-pid "$lease_pid" --release-worktree "DELETION APPROVED"
+```
+
+Only for a candidate, repeat with `WORKTREE_APPROVED=1` and `--clean`.
+This releases the named owner and content age for that invocation only.
+It does not terminate anything, change stored leases or relax scheduled
+sweeps. Multiple owners, evidence holds, locks, live working directories,
+open files, ignored or dirty files and unmerged commits still stop removal.
+The normal archive push and deletion log apply. Verify the receipt reports
+`archived` before counting space.
+
 ## Lightweight PR Workflow (/prw) — Internal Tool Contract
 
 Because `disk_magician` is an internal host-maintenance tool, it opts into a **lightweight `/prw` contract** (per `~/.claude/skills/pr-workflow-manager/SKILL.md` § "One operational contract"):

@@ -1272,3 +1272,113 @@ fn archive_dirty_fails_closed_on_nested_repo_and_submodule() {
     assert!(wt_embedded.join("sub/inner.txt").exists());
     assert!(wt_submod.join("deps/sub/local.txt").exists());
 }
+
+#[test]
+fn explicit_worktree_release_is_scoped_and_keeps_vetoes() {
+    let root = temp_root("explicit-release");
+    let base = fs::canonicalize(&root.0).unwrap();
+    let (origin, repo) = init_origin_and_repo(&base, "app");
+    let wt = base.join("done");
+    add_worktree(&repo, &wt, "topic");
+    git(&wt, &["switch", "--detach"]);
+    let state = base.join("state");
+    let leases = state.join("worktree_leases");
+    fs::create_dir_all(&leases).unwrap();
+    let meta = fs::metadata(&wt).unwrap();
+    let owner = std::process::id();
+    let record = json!({"path":wt,"kind":"worktree","pending":false,
+        "checkout_dev":meta.dev(),"checkout_ino":meta.ino(),
+        "owner":{"pid":owner},"owners":[{"pid":owner}]});
+    let lease = leases.join("one.json");
+    fs::write(&lease, record.to_string()).unwrap();
+    let log = base.join("deletions.tsv");
+    let envs = [
+        ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
+        ("DISK_MAGICIAN_DELETION_LOG", log.to_str().unwrap()),
+        ("WORKTREE_APPROVED", "1"),
+    ];
+    let path = wt.to_str().unwrap();
+    let pid = owner.to_string();
+    let args = [
+        "worktree-archive",
+        "--root",
+        path,
+        "--release-worktree",
+        "DELETION APPROVED",
+        "--owner-pid",
+        &pid,
+    ];
+    let mut clean = args.to_vec();
+    clean.push("--clean");
+    let reason = |args: &[&str], cwd: Option<&Path>| {
+        find_wt(&run_diskm(args, &envs, cwd), &wt)["reason"].clone()
+    };
+    assert_eq!(reason(&args[..3], None), "held");
+    for invalid in [
+        vec!["--root", path],
+        vec!["--push-only"],
+        vec!["--min-days", "1"],
+    ] {
+        assert!(!Command::new(DISKM)
+            .args(args)
+            .args(invalid)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+    let mut parent = args;
+    parent[2] = base.to_str().unwrap();
+    assert!(!Command::new(DISKM)
+        .args(parent)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    git(&wt, &["switch", "topic"]);
+    assert_eq!(reason(&clean, None), "attached");
+    git(&wt, &["switch", "--detach"]);
+    git(&wt, &["commit", "--allow-empty", "-m", "unmerged"]);
+    assert_eq!(reason(&clean, None), "not_merged");
+    git(&wt, &["switch", "--detach", "main"]);
+    let mut replaced = record.clone();
+    replaced["checkout_ino"] = json!(meta.ino() + 1);
+    fs::write(&lease, replaced.to_string()).unwrap();
+    assert_eq!(reason(&clean, None), "held");
+    fs::write(&lease, record.to_string()).unwrap();
+    let mut wrong = args;
+    wrong[4] = "yes";
+    assert!(!Command::new(DISKM)
+        .args(wrong)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    wrong[4] = args[4];
+    wrong[6] = "999999";
+    assert_eq!(reason(&wrong, None), "held");
+    let mut group = record.clone();
+    group["owners"] = json!([{"pid":owner},{"pid":1}]);
+    fs::write(&lease, group.to_string()).unwrap();
+    assert_eq!(reason(&clean, None), "held");
+    fs::write(&lease, record.to_string()).unwrap();
+    assert_eq!(reason(&clean, Some(&wt)), "open_files");
+    let holds = state.join("evidence-holds.json");
+    fs::write(&holds, json!({(path):"preserve"}).to_string()).unwrap();
+    assert_eq!(reason(&clean, None), "held");
+    fs::write(&holds, "{}").unwrap();
+    fs::write(wt.join("README.md"), "edits\n").unwrap();
+    assert_eq!(reason(&clean, None), "dirty");
+    fs::write(wt.join("README.md"), "base\n").unwrap();
+    let report = run_diskm(&args, &envs, None);
+    assert_eq!(find_wt(&report, &wt)["status"], "candidate");
+    assert_eq!(report["release"]["owner_pid"], owner);
+    assert!(wt.exists());
+    assert_eq!(reason(&args[..3], None), "held");
+    let result = run_diskm(&clean, &envs, None);
+    assert_eq!(find_wt(&result, &wt)["status"], "archived");
+    assert!(!wt.exists());
+    assert!(git(&origin, &["ls-remote", ".", "refs/heads/archive/done"])
+        .contains(git(&repo, &["rev-parse", "HEAD"]).trim()));
+    assert!(fs::read_to_string(&log).unwrap().contains(path));
+}
