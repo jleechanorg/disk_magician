@@ -8,10 +8,12 @@ Keep `AGENTS.md` <= 200 lines and < 24,000 bytes (extract overflow detail into r
 then reclaim the verified set when authorized.** Prioritize build and test
 outputs, caches, finished-run logs, and completed scratch artifacts.
 
-- **Find.** Check the whole requested Scratch volume, host temp, managed
-  worktrees, and relevant roots from the machine's reclaim ledger and deletion
-  history. Follow stale children inside mixed-age trees. Measure file content
-  age, ignoring Git metadata as a worktree activity signal.
+- **Find.** Start a direct, read-only filesystem inventory on each host.
+  Measure all requested mounts, temporary directories, Scratch, home,
+  worktrees and other local storage. Never restrict discovery to the cleaner's
+  registered paths, known suffixes, leases or last published ledger. Include
+  large files, mixed-age trees and space that cannot be reclaimed.
+
 - **Report.** Give exact paths, age, provenance, safety verdict, and estimated
   allocation. Distinguish allocated bytes from apparent size. Include largest
   files examined, any inaccessible frontier, and every omitted or unchecked
@@ -35,25 +37,53 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
 
 ## Operating rules
 
-- Use the shared `diskm` dispatch for all disk operations. The packaged
+### Two layers for operator-directed cleanup
+
+Identify the entity before age or pressure. A build inside a worktree belongs to that worktree. A worktree, repository or build
+is never a bag of disposable files. Even an old screenshot inside a build
+stays with the build. Independent captures in a loose evidence directory
+can move or expire separately. If membership is unclear, report the gap.
+Use `CONTENT_FLOOR_HOURS` in `rust/src/time_windows.rs` as the default.
+The operator rules below do not imply the running cleaner supports each case.
+
+| Unit | Younger, only under pressure | At or beyond cutoff |
+| --- | --- | --- |
+| Finished disposable build | Reclaim whole after the completed-build minimum | Reclaim whole |
+| Released clean worktree | Verify a GitHub archive before whole removal | Same GitHub proof and whole removal |
+| Independent media or evidence | Verify a private GCS copy before removing the exact file | Expire disposable files individually by mtime |
+
+Use newest meaningful content for atomic units. Never remove their children
+independently. A fresh sibling cannot refresh unrelated loose evidence.
+For held files, authorized sanitized backup is possible without local removal.
+Open use, uncertain ownership, explicit KEEP, protected data and open reviews
+preserve local material under both layers. Verify all needed worktree content,
+including LFS, ignored source, local refs and submodules. A push alone is
+insufficient. See the [emergency procedure](.claude/skills/diskm-emergency/SKILL.md)
+for the exact-file protocol, recovery and limits of the installed implementation.
+
+### Operating safeguards
+
+- Use the shared `diskm` dispatch for cleanup. Direct read-only inspection is welcome. The packaged
   `disk-magician` name uses the same implementation. No hand deletion, ad-hoc
   cleaner, or second operational dispatcher. Use the canonical worktree
   cleaners and their existing approval and source-preservation checks.
-- Start with parallel zero-`du` triage. Read `df`, fleet health on macOS, the
-  existing reclaim ledger, and recent growth history. Read machine findings
-  and recent deletion receipts. Check 7- and 30-day floors, bucket deltas,
-  ledger freshness, and producer rate before a deeper walk. Use the fallbacks
-  in the playbook when ledger coverage is missing. Qualify independent cleanup
-  lanes in parallel subject to resource and ownership checks.
+- Measure actual allocated and apparent bytes with `df -kP`, `du`, file
+  metadata and open-handle checks. Count hard links once per filesystem,
+  distinguish APFS private bytes from shared extents, and never add a
+  loop-mounted image to its own contents. Report both older bytes inside
+  each entity and the distinct amount eligible as a complete unit.
+- Run history and scheduler checks alongside direct inspection. Neither
+  `diskm` nor a fresh history sample is required for a scan. Use the
+  [attribution skill](skills/disk-root-cause/SKILL.md) for details.
+
 - Itemise every real directory at or above **100 MiB**, including equality,
   until each measured leaf is a file or a directory strictly below the limit.
   Measure Git, source, and session trees read-only. Report symlinks as link
   leaves. Name any unfinished path and mark coverage incomplete. Never infer
   that there are zero candidates from parent mtime or aggregate size.
-- Default disposable cleanup uses the content-inactivity floor `CONTENT_FLOOR_HOURS` in `rust/src/time_windows.rs`. Every default time window is defined only in that file; scheduler templates, docs and other code refer to it and never restate a value.
+- Default disposable cleanup uses the content-inactivity floor `CONTENT_FLOOR_HOURS` in `rust/src/time_windows.rs`. Keep numeric defaults in that file.
   A lower floor must be explicitly selected for the invocation through a
-  supported override. Use the canonical worktree recency helpers. Age by
-  itself grants neither deletion authority nor proof of safe removal.
+  supported override. Use the canonical worktree recency helpers. Check exact scope and holds before applying a change.
 - Preserve live or unknown owners, active leases, open files, live working
   directories, AO-owned worktrees, secrets, unmeasurable paths, dirty or
   unpushed work, and evidence still referenced by an open PR. Never delete
@@ -81,71 +111,17 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   task logs and generated step media listed in the operator playbook.
   Explicit `--min-days` restores the session floor for all files.
   Keep transcripts, scratch files and other stores on their normal schedule.
-- Expired Scratch sweep (operator decision 2026-11-22, updated 2026-12-01;
-  scheduled on the `EXPIRED_SWEEP_INTERVAL` cadence,
-  `diskm scratch-sweep --expired --clean`):
-  idle Scratch content is removed on a schedule, whatever the Scratch fill
-  level. A registered-Scratch folder whose newest content is past the content
-  floor (`CONTENT_FLOOR_HOURS`, including `evidence/` and `--kind evidence`
-  runs) is removed whole unless a hold applies (live or unknown lease owner
-  subject to the completed-build exception below,
-  `evidence-holds.json` for active open PRs updated within `CONTENT_FLOOR_HOURS`
-  plus manual holds, open files or working directories, or incomplete observation of that candidate itself). Past `CONTENT_FLOOR_HOURS`, a unit held only by automatic PR-evidence holds is offloaded to GCS (`gs://wa-test-evidence/agent-evidence-7d/expired-evidence/`, excluding secrets, after age-7 `Delete` check) and removed on exit 0; failures fail closed as `kept:protected-subtree:pr-evidence`. An unreadable candidate is kept as
-  `deferred:incomplete` and never blinds unrelated candidates. During
-  `--clean`, any repository inside the staged unit with unpushed commits on
-  `HEAD` must push first (existing non-`main`/`master` branch, else
-  `refs/heads/diskm-archive/<unit>-<short-sha>`) before removal; a missing
-  remote or push failure blocks deletion and restores the unit as
-  `deferred:restored:push-failed` (or `deferred:restore-blocked` on failure).
-  Candidates are direct children of the Scratch root, run directories
-  under `runs/<date>/<repo>/<run>`, direct children of registered shared
-  containers and per-user Scratch Trash items (operator request 2026-12-16).
-  For Trash only, keep the container and other users' items. Apply the content
-  floor to the item's change time too and never push discarded repositories.
-  Keep Linux restore metadata while the payload is present or staged.
-  With no restore path, hold regular content within SESSION_STORE_FLOOR_DAYS.
-  Shared containers include `tmp/`, `worldarchitect.ai/`, `mirrors/`, and
-  `worldarchitect.ai/unknown/` (operator decisions 2026-11-26 and 2026-11-30),
-  plus `evidence/` and nested `evidence/worldai2d/` (operator request
-  2026-12-03). The machine config key `scratch_expired_candidate_containers`
-  adds relative paths to these mandatory defaults. A nested path requires its
-  parent to be registered explicitly. A recent or protected descendant blocks
-  removal of the enclosing folder. Always check unrelated build outputs
-  independently, even when their enclosing folder must stay.
-  - **Individual disposable outputs (operator request 2026-12-20).**
-    `diskm scratch-sweep --outputs` previews recognized generated media,
-    compiled objects, caches and logs individually in managed Scratch build
-    runs. Files use their own content age under `CONTENT_FLOOR_HOURS`; fresh
-    siblings do not reset that age. Candidates are ordered by allocated size,
-    largest first. Use `--path ABSOLUTE_FILE` to focus a preview and add
-    `--clean` to apply. `--large-files` applies the same policy only to files
-    of at least 10 MiB. The unscoped scheduled `--expired` run checks these
-    files after directory expiry, even when a sibling remains fresh or held.
-    Explicit `--expired --path` remains scoped to that directory. A hold
-    protects its own subtree. A sibling-only hold does not block an unrelated
-    stale file. Keep live-owner and lease checks, Git and source files,
-    evidence, databases, archives, identity checks, hard links, open files and
-    working directories protected.
-  - **Completed builds.** The hourly sweep may release a verified completed
-    build on Linux or macOS with an exited owner (or an abandoned build with an
-    exited owner outside `--release-build`), or on macOS with a live owner on a
-    completed build, after both finish and content activity pass `COMPLETED_BUILD_HOURS`
-    (2026-12-26). Keep repositories, protected data, backup/archive runs, and
-    evidence on normal retention. Preserve open-file, cwd, and evidence holds.
-  On macOS a real (not symlinked) `~/scratch` on the Data volume is a temporary
-  root of the same hourly sweep, its direct children judged whole (operator
-  decision 2026-12-13).
-  - **Dirty-work scope, exactly:** uncommitted working-tree edits inside a
-    stale Scratch candidate that is otherwise unheld are disposable, and
-    committed Git state is disposable only after a verified remote push
-    succeeds (2026-12-24). Leased runs follow their live-owner lease verdicts.
-  - **Secrets:** the secrets rule covers credential stores outside Scratch's
-    disposable namespace. Scratch is declared disposable; the job does no
-    keyword or pattern routing for secrets.
-  - **Machine-local safety rules:** the native cleaner reads none; protection
-    is the verified registered-Scratch-root scope plus the holds above.
-  - **Accepted residual risks:** (a) a repository outside Scratch or inside an
-    unreadable directory that borrows objects from a Scratch clone.
+- The installed expiry job uses `EXPIRED_SWEEP_INTERVAL`, and pressure
+  reclamation is a separate job. The native worktree archive inherits
+  the content floor. Its scheduler cadence does not set the cutoff.
+  Read the [operator playbook](docs/operator-playbook.md#native-cleaner-boundaries)
+  for actual cleanup units and differences from the requested policy.
+  Do not assume a timer implements a new rule because this page changed.
+- Inspect one candidate at a time. An unreadable item stays local without
+  blocking other fully verified units. Preserve user Trash boundaries,
+  restore metadata and shared containers. Never mutate a different owner’s
+  files or treat absence of a process alone as permission to delete.
+
 - Allocate worktrees via `diskm worktree-new`. Launch disposable builds, tests,
   renders and agent workers through `diskm run --repo "$PWD" --purpose
   "$purpose" --kind build --budget-bytes "$bytes" -- COMMAND ...` when the
@@ -161,11 +137,12 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
   evidence that must survive cleanup through the durable evidence route. Pass
   each leased output path explicitly to workers and tools. Do not let them
   fall back to home-directory or OS temporary paths. For temporary evidence,
-  especially files over 10 MB, prefer authorized GCS storage. Verify that a
+  especially files over 10 MB, prefer authorized GCS storage. Verify privacy separately from lifecycle. Verify that a
   Delete rule with age 7 applies to the object prefix using
   `gcloud storage buckets describe gs://BUCKET --format='json(lifecycle_config)'`. Soft-delete
   duration and link expiry do not establish the object lifetime. Leave bucket
   policy unchanged and exclude secrets.
+  Upload the exact reviewed immutable bytes and verify a generation-pinned readback.
   Verify the uploaded object's checksum and save its receipt or link
   before finishing the Scratch lease with `diskm scratch-finish`. If no
   qualifying destination is available, use the approved evidence route
