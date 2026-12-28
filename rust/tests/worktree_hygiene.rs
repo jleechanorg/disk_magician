@@ -1274,6 +1274,239 @@ fn archive_dirty_fails_closed_on_nested_repo_and_submodule() {
 }
 
 #[test]
+fn explicit_worktree_release_is_scoped_and_keeps_vetoes() {
+    let root = temp_root("explicit-release");
+    let base = fs::canonicalize(&root.0).unwrap();
+    let (origin, repo) = init_origin_and_repo(&base, "app");
+    let wt = base.join("done");
+    add_worktree(&repo, &wt, "topic");
+    git(&wt, &["switch", "--detach"]);
+    let state = base.join("state");
+    let leases = state.join("worktree_leases");
+    fs::create_dir_all(&leases).unwrap();
+    let meta = fs::metadata(&wt).unwrap();
+    let owner = std::process::id();
+    let record = json!({"path":wt,"kind":"worktree","pending":false,
+        "checkout_dev":meta.dev(),"checkout_ino":meta.ino(),
+        "owner":{"pid":owner},"owners":[{"pid":owner}]});
+    let lease = leases.join("one.json");
+    fs::write(&lease, record.to_string()).unwrap();
+    let log = base.join("deletions.tsv");
+    let envs = [
+        ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
+        ("DISK_MAGICIAN_DELETION_LOG", log.to_str().unwrap()),
+        ("WORKTREE_APPROVED", "1"),
+    ];
+    let path = wt.to_str().unwrap();
+    let pid = owner.to_string();
+    let args = [
+        "worktree-archive",
+        "--root",
+        path,
+        "--release-worktree",
+        "DELETION APPROVED",
+        "--owner-pid",
+        &pid,
+    ];
+    let mut clean = args.to_vec();
+    clean.push("--clean");
+    let reason = |args: &[&str], cwd: Option<&Path>| {
+        find_wt(&run_diskm(args, &envs, cwd), &wt)["reason"].clone()
+    };
+    assert_eq!(reason(&args[..3], None), "held");
+    for invalid in [
+        vec!["--root", path],
+        vec!["--push-only"],
+        vec!["--min-days", "1"],
+    ] {
+        assert!(!Command::new(DISKM)
+            .args(args)
+            .args(invalid)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+    let mut parent = args;
+    parent[2] = base.to_str().unwrap();
+    assert!(!Command::new(DISKM)
+        .args(parent)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    git(&wt, &["switch", "topic"]);
+    assert_eq!(reason(&clean, None), "attached");
+    git(&wt, &["switch", "--detach"]);
+    git(&wt, &["commit", "--allow-empty", "-m", "unmerged"]);
+    assert_eq!(reason(&clean, None), "not_merged");
+    git(&wt, &["switch", "--detach", "main"]);
+    let mut replaced = record.clone();
+    replaced["checkout_ino"] = json!(meta.ino() + 1);
+    fs::write(&lease, replaced.to_string()).unwrap();
+    assert_eq!(reason(&clean, None), "held");
+    fs::write(&lease, record.to_string()).unwrap();
+    let mut wrong = args;
+    wrong[4] = "yes";
+    assert!(!Command::new(DISKM)
+        .args(wrong)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    wrong[4] = args[4];
+    wrong[6] = "999999";
+    assert_eq!(reason(&wrong, None), "held");
+    let mut group = record.clone();
+    group["owners"] = json!([{"pid":owner},{"pid":1}]);
+    fs::write(&lease, group.to_string()).unwrap();
+    assert_eq!(reason(&clean, None), "held");
+    fs::write(&lease, record.to_string()).unwrap();
+    assert_eq!(reason(&clean, Some(&wt)), "open_files");
+    let holds = state.join("evidence-holds.json");
+    fs::write(&holds, json!({(path):"preserve"}).to_string()).unwrap();
+    assert_eq!(reason(&clean, None), "held");
+    fs::write(&holds, "{}").unwrap();
+    fs::write(wt.join("README.md"), "edits\n").unwrap();
+    assert_eq!(reason(&clean, None), "dirty");
+    fs::write(wt.join("README.md"), "base\n").unwrap();
+    let report = run_diskm(&args, &envs, None);
+    assert_eq!(find_wt(&report, &wt)["status"], "candidate");
+    assert_eq!(report["release"]["owner_pid"], owner);
+    assert!(wt.exists());
+    assert_eq!(reason(&args[..3], None), "held");
+    // A remote hook simulates an evidence hold arriving during backup.
+    use std::os::unix::fs::PermissionsExt;
+    let hook = origin.join("hooks/post-receive");
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nprintf '%s' '{}' > '{}'\n",
+            json!({(path):"late"}),
+            holds.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(reason(&clean, None), "held");
+    assert!(wt.exists());
+    fs::write(&holds, "{}").unwrap();
+    let mut routed = envs.to_vec();
+    routed.push(("GIT_DIR", "/nonexistent-diskm-git-dir"));
+    assert_eq!(
+        find_wt(&run_diskm(&args, &routed, None), &wt)["status"],
+        "candidate"
+    );
+    let result = run_diskm(&clean, &envs, None);
+    assert_eq!(find_wt(&result, &wt)["status"], "archived");
+    assert!(!wt.exists());
+    assert!(git(&origin, &["ls-remote", ".", "refs/heads/archive/done"])
+        .contains(git(&repo, &["rev-parse", "HEAD"]).trim()));
+    assert!(fs::read_to_string(&log).unwrap().contains(path));
+}
+
+#[test]
+fn explicit_worktree_release_rejects_assume_unchanged_edits() {
+    let root = temp_root("release-assume-unchanged");
+    let base = fs::canonicalize(&root.0).unwrap();
+    let (_, repo) = init_origin_and_repo(&base, "app");
+    let wt = base.join("done");
+    add_worktree(&repo, &wt, "topic");
+    git(&wt, &["switch", "--detach"]);
+    let state = base.join("state");
+    let leases = state.join("worktree_leases");
+    fs::create_dir_all(&leases).unwrap();
+    let meta = fs::metadata(&wt).unwrap();
+    let owner = std::process::id();
+    fs::write(
+        leases.join("one.json"),
+        json!({"path":wt,"kind":"worktree","pending":false,
+            "checkout_dev":meta.dev(),"checkout_ino":meta.ino(),
+            "owner":{"pid":owner},"owners":[{"pid":owner}]})
+        .to_string(),
+    )
+    .unwrap();
+    let envs = [
+        ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
+        ("WORKTREE_APPROVED", "1"),
+    ];
+    let args = [
+        "worktree-archive",
+        "--root",
+        wt.to_str().unwrap(),
+        "--release-worktree",
+        "DELETION APPROVED",
+        "--owner-pid",
+        &owner.to_string(),
+        "--clean",
+    ];
+    git(&wt, &["update-index", "--assume-unchanged", "README.md"]);
+    fs::write(wt.join("README.md"), "unrecorded tracked edit\n").unwrap();
+    let result = run_diskm(&args, &envs, None);
+    assert_eq!(find_wt(&result, &wt)["reason"], "dirty");
+    assert!(wt.is_dir(), "a local edit must never be discarded");
+    assert_eq!(
+        fs::read_to_string(wt.join("README.md")).unwrap(),
+        "unrecorded tracked edit\n"
+    );
+}
+
+#[test]
+fn explicit_worktree_release_does_not_accept_a_suffix_matching_branch() {
+    let root = temp_root("release-main-suffix");
+    let base = fs::canonicalize(&root.0).unwrap();
+    let (origin, repo) = init_origin_and_repo(&base, "app");
+    let wt = base.join("done");
+    add_worktree(&repo, &wt, "topic");
+    git(&wt, &["switch", "--detach"]);
+    let state = base.join("state");
+    let leases = state.join("worktree_leases");
+    fs::create_dir_all(&leases).unwrap();
+    let meta = fs::metadata(&wt).unwrap();
+    let owner = std::process::id();
+    fs::write(
+        leases.join("one.json"),
+        json!({"path":wt,"kind":"worktree","pending":false,
+            "checkout_dev":meta.dev(),"checkout_ino":meta.ino(),
+            "owner":{"pid":owner},"owners":[{"pid":owner}]})
+        .to_string(),
+    )
+    .unwrap();
+    let envs = [
+        ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
+        ("WORKTREE_APPROVED", "1"),
+    ];
+    let args = [
+        "worktree-archive",
+        "--root",
+        wt.to_str().unwrap(),
+        "--release-worktree",
+        "DELETION APPROVED",
+        "--owner-pid",
+        &owner.to_string(),
+        "--clean",
+    ];
+    git(&wt, &["commit", "--allow-empty", "-m", "candidate"]);
+    let candidate = git(&wt, &["rev-parse", "HEAD"]).trim().to_owned();
+    git(
+        &wt,
+        &[
+            "push",
+            "-q",
+            "origin",
+            "HEAD:refs/heads/aaa/refs/heads/main",
+        ],
+    );
+    let result = run_diskm(&args, &envs, None);
+    assert_eq!(find_wt(&result, &wt)["reason"], "not_merged");
+    assert!(wt.is_dir());
+    assert_eq!(
+        git(&origin, &["rev-parse", "refs/heads/aaa/refs/heads/main"]).trim(),
+        candidate
+    );
+}
+
+#[test]
 fn archive_pushes_dirty_sparse_worktree_snapshot() {
     let root = temp_root("archive-sparse-dirty");
     let wt_root = root.0.join("worktrees");
