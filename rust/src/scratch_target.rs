@@ -1078,10 +1078,23 @@ pub(crate) fn check_build_lease_with_media_roots(
     }) {
         return Err("kept:pr-evidence");
     }
-    if let Some(media_root) = media_roots
-        .iter()
-        .find(|media_root| path.starts_with(media_root))
-    {
+    // A process can use the directory between opening individual captures.
+    // A failed process-table scan is not evidence that the directory is idle.
+    if let Some(media_root) = media_roots.iter().find(|r| path.starts_with(r)) {
+        match scratch_lease::live_cwd_in(media_root) {
+            Ok(false) => {}
+            Ok(true) => return Err("kept:live-working-directory"),
+            Err(_) => return Err("deferred:working-directory-check"),
+        }
+        // A legacy or pending producer lease may cover the directory even
+        // when no process currently has the particular capture open.
+        for ancestor in path.ancestors().take_while(|p| *p != root) {
+            match scratch_lease::legacy_lease(ancestor, None, true) {
+                Ok(None) => {}
+                Ok(Some(_)) => return Err("kept:live-or-unknown-owner"),
+                Err(_) => return Err("deferred:lease-unavailable"),
+            }
+        }
         let canonical = path
             .canonicalize()
             .map_err(|_| "deferred:identity-unavailable")?;

@@ -429,6 +429,12 @@ fn archive_one(
     if mode == 2 && !app {
         return Err("missing_approval");
     }
+    if !github_origin(wt, deadline)? {
+        return Err("remote_not_github");
+    }
+    if lfs_unverified(wt, deadline)? {
+        return Err("lfs_unverified");
+    }
     let name = wt
         .file_name()
         .and_then(OsStr::to_str)
@@ -445,6 +451,25 @@ fn archive_one(
             .trim()
             .to_owned()
     };
+    let local_refs = git(
+        wt,
+        // Shared branches survive removal; only worktree-private refs disappear.
+        &[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/worktree/",
+            "refs/bisect/",
+            "refs/rewritten/",
+        ],
+    )
+    .ok_or("remote_error")?;
+    if local_refs
+        .lines()
+        .filter(|sha| !sha.is_empty())
+        .any(|sha| git(wt, &["merge-base", "--is-ancestor", sha, &source_head]).is_none())
+    {
+        return Err("unarchived_local_ref");
+    }
     let ls = git(wt, &["ls-remote", "--heads", "origin", &rref]).ok_or(remote_err)?;
     let remote_exists = !ls.trim().is_empty();
     if remote_exists {
@@ -558,6 +583,17 @@ fn is_secret_name(rel: &str) -> bool {
 }
 
 fn dirty_status(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
+    if git_out(wt, &["ls-files", "-v", "-z"], deadline)
+        .ok_or("dirty")?
+        .split('\0')
+        .any(|e| {
+            e.as_bytes().first().is_some_and(|b| b.is_ascii_lowercase())
+                || e.strip_prefix("S ")
+                    .is_some_and(|p| wt.join(p).try_exists().unwrap_or(true))
+        })
+    {
+        return Err("hidden_index");
+    }
     if git_out(wt, &["ls-files", "--stage"], deadline)
         .ok_or("dirty")?
         .lines()
@@ -574,13 +610,6 @@ fn dirty_status(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
     let (mut parts, mut dirty) = (out.split('\0').filter(|e| !e.is_empty()), false);
     while let Some(entry) = parts.next() {
         let path = entry.get(3..).filter(|_| entry.len() >= 4).ok_or("dirty")?;
-        if entry.starts_with("!! ")
-            && Path::new(path)
-                .components()
-                .any(|part| part.as_os_str() == "node_modules")
-        {
-            continue;
-        }
         dirty = true;
         if path.ends_with('/') && !entry.starts_with("!!") {
             return Err("nested_repo");
@@ -591,6 +620,65 @@ fn dirty_status(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
         }
     }
     Ok(dirty)
+}
+
+fn github_origin(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
+    let Some(remote) = git_out(wt, &["remote", "get-url", "--all", "origin"], deadline) else {
+        return Ok(false);
+    };
+    if remote.lines().count() != 1
+        || git_out(
+            wt,
+            &["remote", "get-url", "--push", "--all", "origin"],
+            deadline,
+        )
+        .as_ref()
+            != Some(&remote)
+    {
+        return Ok(false);
+    }
+    let remote = remote.trim();
+    let path = if let Some(path) = remote.strip_prefix("https://github.com/") {
+        path
+    } else if let Some(path) = remote.strip_prefix("git@github.com:") {
+        path
+    } else {
+        return Ok(false);
+    };
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let mut parts = path.split('/');
+    let valid = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    };
+    Ok(
+        parts.next().is_some_and(valid)
+            && parts.next().is_some_and(valid)
+            && parts.next().is_none(),
+    )
+}
+
+fn lfs_unverified(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
+    let Some(attributes) = git_out(
+        wt,
+        &["ls-files", "-z", "--", ":(glob)**/.gitattributes"],
+        deadline,
+    ) else {
+        return Err("dirty");
+    };
+    for name in attributes.split('\0').filter(|name| !name.is_empty()) {
+        let Some(text) = git_out(wt, &["show", &format!("HEAD:{name}")], deadline) else {
+            return Err("dirty");
+        };
+        if text.lines().any(|line| line.contains("filter=lfs")) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn wip_snapshot(wt: &Path, deadline: Instant) -> Result<String, &'static str> {

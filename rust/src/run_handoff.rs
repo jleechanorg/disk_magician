@@ -1,5 +1,6 @@
 //! Explicit, single-file publication of sanitized run evidence.
 
+use crate::scratch_file_transaction::FileIdentity;
 use serde_json::Value;
 use std::fs;
 use std::io;
@@ -48,6 +49,7 @@ impl PrivateMedia {
         relative: &Path,
         gcloud: &Path,
         end: std::time::Instant,
+        expected: FileIdentity,
     ) -> io::Result<String> {
         use sha2::{Digest, Sha256};
         use std::io::Read;
@@ -70,14 +72,17 @@ impl PrivateMedia {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&path)?;
         let meta = file.metadata()?;
-        if !meta.is_file() || meta.nlink() != 1 {
+        if !meta.is_file() || meta.nlink() != 1 || FileIdentity::read(&meta) != expected {
             return Err(invalid("invalid media identity"));
         }
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(usize::try_from(meta.len()).map_err(io::Error::other)?)
             .map_err(io::Error::other)?;
-        file.take(meta.len()).read_to_end(&mut bytes)?;
+        (&file).take(meta.len()).read_to_end(&mut bytes)?;
+        if FileIdentity::read(&file.metadata()?) != expected {
+            return Err(invalid("reviewed media changed during read"));
+        }
         let digest = format!("{:x}", Sha256::digest(&bytes));
         if bytes.len() as u64 != meta.len() || self.reviewed.get(relative) != Some(&digest) {
             return Err(invalid("media differs from reviewed SHA-256"));
@@ -96,20 +101,27 @@ impl PrivateMedia {
         let bucket = format!("gs://{}", self.bucket);
         let (status,out,_)=call(&["storage","buckets","describe",&bucket,"--format=json(public_access_prevention,uniform_bucket_level_access,lifecycle_config)"],None)?;
         let info: Value = serde_json::from_slice(&out)?;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos();
+        let name = format!("{}/{digest}-{nonce}", self.prefix);
         if !status.success()
             || info["public_access_prevention"] != "enforced"
             || info["uniform_bucket_level_access"] != true
-            || !self.durable && !seven_day_prefix(&info, &format!("{}/", self.prefix))
+            || !private_retention(&info, &name, self.durable)
         {
             return Err(invalid("private bucket access or retention unverified"));
         }
-        let object = format!("{}/{}/{}", bucket, self.prefix, digest);
-        // A prior interrupted attempt may already have created this object.
-        // Only the exact generation's bytes can authorize the handoff.
-        call(
+        let object = format!("{bucket}/{name}");
+        // A generation that predates this handoff could already be expiring.
+        let (created, _, _) = call(
             &["storage", "cp", "--if-generation-match=0", "-", &object],
             Some(bytes),
         )?;
+        if !created.success() {
+            return Err(invalid("fresh upload not confirmed"));
+        }
         let (status, out, _) = call(
             &[
                 "storage",
@@ -140,6 +152,48 @@ impl PrivateMedia {
 #[cfg(test)]
 #[path = "../tests/unit/private_offload.rs"]
 mod private_offload_tests;
+
+// A filtered or overlapping Delete rule cannot prove the required retention.
+fn private_retention(info: &Value, name: &str, durable: bool) -> bool {
+    let config = &info["lifecycle_config"];
+    if config.is_null() {
+        return durable;
+    }
+    let Some(rules) = config["rule"].as_array() else {
+        return false;
+    };
+    let mut covered = false;
+    for rule in rules {
+        if rule["action"]["type"] != "Delete" {
+            continue;
+        }
+        let Some(c) = rule["condition"].as_object() else {
+            return false;
+        };
+        if let Some(prefixes) = c.get("matchesPrefix") {
+            let Some(prefixes) = prefixes.as_array() else {
+                return false;
+            };
+            if prefixes.is_empty() || prefixes.iter().any(|p| !p.is_string()) {
+                return false;
+            }
+            if !prefixes
+                .iter()
+                .any(|p| name.starts_with(p.as_str().unwrap()))
+            {
+                continue;
+            }
+        }
+        if durable
+            || c.get("age").and_then(Value::as_u64) != Some(7)
+            || c.keys().any(|k| k != "age" && k != "matchesPrefix")
+        {
+            return false;
+        }
+        covered = true;
+    }
+    durable || covered
+}
 
 fn verify_lifecycle(gcloud: &Path) -> io::Result<()> {
     let bucket = format!("gs://{BUCKET}");

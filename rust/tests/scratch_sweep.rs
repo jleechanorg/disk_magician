@@ -860,3 +860,24 @@ fn clear_batch_does_not_override_a_hardlink_or_recent_file() {
         ["remove", "kept:hardlink", "remove", "kept:recent-activity"]
     );
 }
+
+#[test]
+fn media_keeps_live_cwd_and_legacy_lease() {
+    let (f, _config) = independent_fixture("cwd-lease", 1);
+    let dir = f.root.join("media");
+    let mut child = Command::new("sleep")
+        .arg("60")
+        .current_dir(&dir)
+        .spawn()
+        .unwrap();
+    let result = verdicts(&f, &f.paths, true);
+    let _ = child.kill();
+    child.wait().unwrap();
+    assert_eq!(result, ["kept:live-working-directory"]);
+    let m = fs::metadata(&dir).unwrap();
+    let lease = f.base.join("state/worktree_leases/media.json");
+    fs::write(&lease,json!({"path":dir,"kind":"build","checkout_dev":m.dev(),"checkout_ino":m.ino(),"owners":[{"pid":std::process::id()}]}).to_string()).unwrap();
+    assert_ne!(verdicts(&f, &f.paths, true), ["remove"]);
+    fs::write(&lease, json!({"path":dir,"kind":"build"}).to_string()).unwrap();
+    assert_ne!(verdicts(&f, &f.paths, true), ["remove"]);
+}

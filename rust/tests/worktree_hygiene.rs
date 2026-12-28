@@ -56,9 +56,25 @@ fn init_origin_and_repo(base: &Path, name: &str) -> (PathBuf, PathBuf) {
     fs::create_dir_all(&repo).unwrap();
     git(&origin, &["init", "--bare", "-q", "-b", "main"]);
     git(&repo, &["init", "-q", "-b", "main"]);
+    // Exercise the GitHub URI check without contacting a real remote.
+    let transport = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/unit/archive_transport.sh");
     git(
         &repo,
-        &["remote", "add", "origin", origin.to_str().unwrap()],
+        &[
+            "config",
+            "core.sshCommand",
+            &format!("'{}' '{}'", transport.display(), origin.display()),
+        ],
+    );
+    git(&repo, &["config", "ssh.variant", "simple"]);
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &format!("git@github.com:disk-magician-tests/{name}.git"),
+        ],
     );
     fs::write(repo.join("README.md"), "base\n").unwrap();
     git(&repo, &["add", "README.md"]);
@@ -1020,7 +1036,7 @@ fn archive_dirty_fails_closed_on_missing_or_broken_remote() {
             if extra == "--clean" {
                 "dirty"
             } else {
-                "push_failed"
+                "remote_not_github"
             }
         );
         assert_eq!(
@@ -1028,7 +1044,7 @@ fn archive_dirty_fails_closed_on_missing_or_broken_remote() {
             if extra == "--clean" {
                 "dirty"
             } else {
-                "push_failed"
+                "remote_not_github"
             }
         );
     }
@@ -1254,7 +1270,7 @@ fn archive_pushes_dirty_sparse_worktree_snapshot() {
 }
 
 #[test]
-fn archive_does_not_treat_vendored_node_modules_env_as_secret() {
+fn archive_preserves_ignored_vendored_data_and_secrets() {
     let root = temp_root("archive-vendor-env");
     let wt_root = root.0.join("worktrees");
     let state = root.0.join("state");
@@ -1274,6 +1290,11 @@ fn archive_does_not_treat_vendored_node_modules_env_as_secret() {
     )
     .unwrap();
 
+    fs::write(
+        wt_vendor.join("node_modules/expo/local.js"),
+        "unique local edit",
+    )
+    .unwrap();
     age_files(&wt_vendor, 10);
 
     let wt_real = wt_root.join("vendorproj/wt-real");
@@ -1292,11 +1313,77 @@ fn archive_does_not_treat_vendored_node_modules_env_as_secret() {
         &[("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap())],
         None,
     );
-    assert_eq!(
-        find_wt(&dry, &wt_vendor)["status"],
-        "candidate",
-        "vendor row: {}",
-        find_wt(&dry, &wt_vendor)
-    );
+    assert_eq!(find_wt(&dry, &wt_vendor)["reason"], "dirty");
     assert_eq!(find_wt(&dry, &wt_real)["reason"], "dirty_secret");
+    assert!(wt_vendor.join("node_modules/expo/fixtures/.env").exists());
+}
+
+#[test]
+fn archive_rejects_non_github_origin_without_removing_checkout() {
+    let root = temp_root("archive-local-only-origin");
+    let state = root.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let (_origin, repo) = init_origin_and_repo(&root.0, "local-only");
+    let wt = root.0.join("worktrees/local-only/wt");
+    add_worktree(&repo, &wt, "topic");
+    age_files(&wt, 10);
+    git(
+        &wt,
+        &["remote", "set-url", "origin", "../local-only-origin.git"],
+    );
+    let out = run_diskm(
+        &[
+            "worktree-archive",
+            "--root",
+            wt.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--clean",
+        ],
+        &[
+            ("WORKTREE_APPROVED", "1"),
+            ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
+        ],
+        None,
+    );
+    assert_eq!(find_wt(&out, &wt)["reason"], "remote_not_github");
+    assert!(wt.exists());
+}
+
+#[test]
+fn archive_rejects_lfs_without_verified_objects() {
+    let root = temp_root("archive-lfs-unverified");
+    let state = root.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let (_origin, repo) = init_origin_and_repo(&root.0, "lfs-unverified");
+    fs::write(
+        repo.join(".gitattributes"),
+        "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    git(&repo, &["add", ".gitattributes"]);
+    git(&repo, &["commit", "-q", "-m", "lfs rule"]);
+    git(&repo, &["push", "-q", "origin", "main"]);
+    let wt = root.0.join("worktrees/lfs-unverified/wt");
+    add_worktree(&repo, &wt, "topic");
+    age_files(&wt, 10);
+    let out = run_diskm(
+        &[
+            "worktree-archive",
+            "--root",
+            wt.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--clean",
+        ],
+        &[
+            ("WORKTREE_APPROVED", "1"),
+            ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
+        ],
+        None,
+    );
+    assert_eq!(find_wt(&out, &wt)["reason"], "lfs_unverified");
+    assert!(wt.exists());
 }

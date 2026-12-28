@@ -4058,6 +4058,14 @@ fn independent_media_root_expires_loose_files_without_removing_its_container() {
         assert!(planned.removals.is_empty());
         assert!(scratch.join("iso-gameplay").is_dir());
         assert!(old.is_file() && fresh.is_file() && nested.is_file());
+        if scratch.join("ISO-GAMEPLAY").is_dir() {
+            fs::write(
+                root.join("media-config.json"),
+                r#"{"scratch_independent_media_roots":["ISO-GAMEPLAY"]}"#,
+            )
+            .unwrap();
+            assert!(plan(&run).unwrap().removals.is_empty());
+        }
         run.paths = vec![old.clone()];
         assert!(plan(&run).is_err(), "expiry cannot select media files");
         return;

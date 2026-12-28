@@ -616,11 +616,14 @@ pub(crate) fn independent_media_roots(home: &Path, root: &Path) -> io::Result<Ve
     };
     let entries: Vec<PathBuf> =
         serde_json::from_value(entries.clone()).map_err(io::Error::other)?;
-    let device = fs::symlink_metadata(root)?.dev();
     let mut roots = Vec::with_capacity(entries.len());
     for rel in entries {
         if !valid_relative(&rel)
-            || rel.starts_with("runs")
+            || rel.components().next().is_some_and(|part| {
+                part.as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("runs")
+            })
             || rel
                 .components()
                 .any(|part| part.as_os_str().as_encoded_bytes().starts_with(b"."))
@@ -628,29 +631,41 @@ pub(crate) fn independent_media_roots(home: &Path, root: &Path) -> io::Result<Ve
             return Err(io::Error::other("unsafe independent media root"));
         }
         let path = root.join(rel);
-        let mut current = root.to_path_buf();
-        for component in path
-            .strip_prefix(root)
-            .map_err(io::Error::other)?
-            .components()
-        {
-            current.push(component);
-            let meta = fs::symlink_metadata(&current)?;
-            if meta.file_type().is_symlink() || !meta.is_dir() || meta.dev() != device {
-                return Err(io::Error::other(
-                    "independent media root crosses a link or device",
-                ));
-            }
-        }
+        // Preserve the declared boundary even while the root is absent.
+        // Validate components separately before scanning any files.
         roots.push(path);
     }
+    roots.sort();
+    roots.dedup();
     Ok(roots)
+}
+
+pub(crate) fn scan_media_root(root: &Path, path: &Path, device: u64) -> io::Result<PathBuf> {
+    let mut current = root.to_path_buf();
+    for component in path
+        .strip_prefix(root)
+        .map_err(io::Error::other)?
+        .components()
+    {
+        current.push(component);
+        let meta = fs::symlink_metadata(&current)?;
+        if !meta.is_dir() || meta.dev() != device {
+            return Err(io::Error::other(
+                "independent media root crosses a link or device",
+            ));
+        }
+    }
+    let canonical = path.canonicalize()?;
+    if !canonical.starts_with(root) || held_under(&canonical, &root.join("runs")) {
+        return Err(io::Error::other("media root aliases a managed run"));
+    }
+    Ok(canonical)
 }
 
 fn intersects_independent_media(path: &Path, roots: &[PathBuf]) -> bool {
     roots
         .iter()
-        .any(|root| path == root || path.starts_with(root) || root.starts_with(path))
+        .any(|root| held_under(path, root) || held_under(root, path))
 }
 
 fn collision_base(name: &str) -> &str {

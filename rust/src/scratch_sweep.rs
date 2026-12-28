@@ -606,26 +606,36 @@ fn private_pass(state: &Path, root: &Path, device: u64, end: Instant) -> io::Res
                 1,
                 true,
             )?;
-            if !check.is_some_and(|q| {
-                q.complete && q.entries.len() == 1 && q.entries[0].verdict == "remove"
-            }) {
+            let q = check
+                .filter(|q| q.complete && q.entries.len() == 1)
+                .ok_or_else(|| io::Error::other("incomplete private media qualification"))?;
+            if q.entries[0].verdict != "remove" {
                 return Ok(json!({"path":rel,"status":"kept"}));
             }
             let manifest = scratch_manifest::create_sweep_manifest(paths, now, false, false)?
                 .ok_or_else(|| io::Error::other("unqualified media"))?;
-            let pinned = policy.upload(root, rel, Path::new("gcloud"), end)?;
+            let identity = manifest.single_file_identity(rel)?;
+            let pinned = policy.upload(root, rel, Path::new("gcloud"), end, identity)?;
+            let Some(target) = capacity_target(root, device, &mut json!({}))? else {
+                return Ok(
+                    json!({"path":rel,"sha256":digest,"object":pinned,"status":"kept:pressure-cleared"}),
+                );
+            };
             let mut record = json!({"path":rel,"sha256":digest,"object":pinned});
             let (result, attempt) = apply_manifest(
                 state,
                 root,
                 &manifest,
-                1,
+                target,
                 SystemTime::now(),
                 end,
                 Some(&record),
             )?;
             record["attempt"] = json!(attempt);
-            record["receipts"] = json!(result.receipts);
+            if !result.complete || !result.pending_paths.is_empty() || result.recovery.is_some() {
+                record["error"] = json!("incomplete private media application");
+            }
+            record["apply"] = serde_json::to_value(&result)?;
             Ok(record)
         };
         rows.push(one().unwrap_or_else(|e| json!({"path":rel,"error":e.to_string()})));
@@ -846,7 +856,7 @@ pub fn discover(
         };
         let mut targets: Vec<_> = deferred
             .iter()
-            .filter(|gap| retryable(gap))
+            .filter(|gap| retryable(gap) && Path::new(&gap.path).starts_with(&runs))
             .map(|gap| PathBuf::from(&gap.path))
             .collect();
         targets.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
@@ -886,7 +896,27 @@ pub fn discover(
         }
     };
     {
-        for independent_root in &independent_roots {
+        let mut scanned: Vec<PathBuf> = Vec::new();
+        for declared in &independent_roots {
+            let canonical = match crate::scratch_expired::scan_media_root(root, declared, device) {
+                Ok(path) => path,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    report.complete = false;
+                    report.gaps.push(scan::ScanGap {
+                        path: declared.display().to_string(),
+                        path_bytes_hex: None,
+                        kind: scan::ScanGapKind::NotScanned,
+                        message: e.to_string(),
+                    });
+                    continue;
+                }
+            };
+            if scanned.iter().any(|p| canonical.starts_with(p)) {
+                continue;
+            }
+            scanned.push(canonical.clone());
+            let independent_root = &canonical;
             let remaining = options.deadline.saturating_sub(scan_started.elapsed());
             if remaining.is_zero() {
                 report.complete = false;
@@ -898,13 +928,26 @@ pub fn discover(
                 });
                 break;
             }
-            let independent = scan::scan(
-                independent_root,
-                scan::ScanOptions {
-                    deadline: remaining,
-                    max_entries: options.max_entries,
-                },
-            )?;
+            let resume: Vec<_> = previous
+                .iter()
+                .filter(|g| {
+                    g.kind == scan::ScanGapKind::Deadline
+                        && g.path_bytes_hex.is_none()
+                        && Path::new(&g.path).starts_with(independent_root)
+                })
+                .map(|g| PathBuf::from(&g.path))
+                .collect();
+            let independent = if resume.is_empty() || resume.contains(independent_root) {
+                scan::scan(
+                    independent_root,
+                    scan::ScanOptions {
+                        deadline: remaining,
+                        max_entries: options.max_entries,
+                    },
+                )?
+            } else {
+                preview::scan_frontiers(independent_root, device, &resume, remaining)?.0
+            };
             report.complete &= independent.complete;
             report.gaps.extend(independent.gaps);
             report
@@ -958,6 +1001,7 @@ pub fn discover(
             Err(reason) => *holds.entry(reason).or_default() += 1,
         }
     }
+    paths.dedup();
     prune_queue(root, device, &mut paths, holds);
     // Persist the actual processing order. Resuming must never promote retries
     // ahead of unchecked paths or fail advance_queue's identity check.

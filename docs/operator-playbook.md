@@ -315,9 +315,10 @@ bucket access. The Delete rule must match the prefix with a trailing slash
 and age seven days. Set `durable` to true only for an explicitly authorized
 durable destination. It does not relax access checks. The job sends the
 reviewed bytes to a digest-named object using a create-only precondition,
-then checks a generation-pinned download. A matching object can be reused on
-retry. It writes `private-upload.json` beside the exact manifest before local
-removal. Inspect `private_media` and `outputs` separately. Failed verification
+then checks a generation-pinned download. Each retry must create a fresh object. If pressure clears during
+transfer, the original stays local. It writes `private-upload.json` beside the exact manifest before local
+removal. GitHub verification requires matching push and fetch destinations.
+Ignored files and unverified LFS content keep the checkout local. Inspect `private_media` and `outputs` separately. Failed verification
 or changed identity retains the file. No configuration means no private upload.
 A scoped preview with `--outputs --path ABSOLUTE_FILE` does not contact GCS.
 
@@ -642,8 +643,8 @@ children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
   regular file falls back to the max of mtime and ctime over every entry plus
   the root's own mtime) is past the content floor is removed **whole**, even
   when it holds old files beside newer ones. After the directory pass, the
-  scheduled sweep runs the individual-output pass on recognized generated
-  files in managed build runs. Those files are judged by their own content
+  scheduled sweep runs the individual-output pass only on recognized
+  files in registered independent media directories. Those files are judged by their own content
   age and ordered largest first, even if siblings are recent or protected.
   Parent holds cover their subtrees. A sibling-only hold does not hide another
   eligible file. For diagnostics, preview with
