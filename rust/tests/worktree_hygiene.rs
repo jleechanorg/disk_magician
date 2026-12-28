@@ -1293,6 +1293,8 @@ fn archive_pushes_dirty_sparse_worktree_snapshot() {
         &wt,
         &["sparse-checkout", "set", "--no-cone", "/*", "!/docs/"],
     );
+    fs::write(wt.join("README.md"), "staged sparse\n").unwrap();
+    git(&wt, &["add", "README.md"]);
     fs::write(wt.join("README.md"), "tracked edit sparse\n").unwrap();
     fs::create_dir_all(wt.join("docs")).unwrap();
     fs::write(wt.join("docs/new-note.md"), "untracked in sparse dir\n").unwrap();
@@ -1323,6 +1325,21 @@ fn archive_pushes_dirty_sparse_worktree_snapshot() {
         git(&origin, &["show", "refs/heads/archive/wt-sparse:README.md"]),
         "tracked edit sparse\n"
     );
+    assert_eq!(
+        git(
+            &origin,
+            &["show", "refs/heads/archive/wt-sparse^:README.md"]
+        ),
+        "staged sparse\n"
+    );
+    assert_eq!(
+        git(
+            &origin,
+            &["show", "refs/heads/archive/wt-sparse:docs/kept.md"]
+        ),
+        "kept\n"
+    );
+    assert_eq!(git(&wt, &["show", ":README.md"]), "staged sparse\n");
     assert!(wt.exists());
 }
 

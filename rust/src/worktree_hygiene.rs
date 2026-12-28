@@ -554,26 +554,40 @@ fn wip_snapshot(wt: &Path, deadline: Instant) -> Result<String, &'static str> {
     // (exit 1, "outside of your sparse-checkout definition"), so the snapshot
     // failed on every slimmed tree. --sparse stages the worktree change
     // without resurrecting excluded content.
-    let res = run(&["read-tree", "HEAD"])
-        .and_then(|_| run(&["add", "-A", "--sparse", "--", "."]))
-        .and_then(|_| run(&["write-tree"]))
-        .and_then(|t| {
+    let res = (|| {
+        let git = |args: &[&str]| git_out(wt, args, deadline).ok_or("snapshot_failed");
+        let head = git(&["rev-parse", "--verify", "HEAD"])?;
+        let index = git(&["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+        // Keep sparse skip-worktree bits and preserve staged edits as a parent.
+        fs::copy(index.trim_end(), &idx).map_err(|_| "snapshot_failed")?;
+        let commit = |tree: &str, parent: &str, msg: &str| {
             run(&[
                 "-c",
                 "commit.gpgsign=false",
                 "commit-tree",
-                t.trim(),
+                tree.trim(),
                 "-p",
-                "HEAD",
+                parent.trim(),
                 "-m",
-                "diskm-archive WIP snapshot",
+                msg,
             ])
-        })
-        .and_then(|s| {
-            (!s.trim().is_empty())
-                .then(|| s.trim().to_owned())
-                .ok_or("snapshot_failed")
-        });
+        };
+        let staged = run(&["write-tree"])?;
+        let parent = if staged == git(&["rev-parse", "HEAD^{tree}"])? {
+            head
+        } else {
+            commit(&staged, &head, "diskm-archive staged snapshot")?
+        };
+        run(&["add", "-A", "--sparse", "--", "."])?;
+        let sha = commit(
+            &run(&["write-tree"])?,
+            &parent,
+            "diskm-archive WIP snapshot",
+        )?;
+        (!sha.trim().is_empty())
+            .then(|| sha.trim().to_owned())
+            .ok_or("snapshot_failed")
+    })();
     let _ = fs::remove_dir_all(&dir);
     res
 }
