@@ -105,6 +105,7 @@ pub(crate) fn remove_exact(
         relative,
         expected,
         stage_name,
+        reviewed_sha256: None,
     };
     let mut outcomes = remove_batch(root, root_identity, &[item], operation_deadline, |b| {
         if let Some(&(_, id)) = b.first() {
@@ -121,6 +122,7 @@ pub(crate) struct BatchItem<'a> {
     pub(crate) relative: &'a Path,
     pub(crate) expected: FileIdentity,
     pub(crate) stage_name: &'a OsStr,
+    pub(crate) reviewed_sha256: Option<&'a str>,
 }
 
 struct Staged<'a> {
@@ -397,6 +399,23 @@ pub(crate) fn remove_batch_with_probe(
             outcomes[e.index] = Some(restore_or_recover(&anchor, e, Outcome::RestoredMismatch));
             continue;
         };
+        if let Some(digest) = e.item.reviewed_sha256 {
+            let verified = (|| -> io::Result<bool> {
+                use sha2::{Digest, Sha256};
+                let mut file = open_regular(e.private.as_raw_fd(), c"item")?;
+                let before = FileIdentity::read(&meta);
+                let mut hash = Sha256::new();
+                io::copy(&mut file, &mut hash)?;
+                Ok(format!("{:x}", hash.finalize()) == digest
+                    && FileIdentity::read(&file.metadata()?) == before
+                    && staged_meta_matches(&e.private, e.item.expected)
+                        .is_some_and(|m| FileIdentity::read(&m) == before))
+            })();
+            if !matches!(verified, Ok(true)) {
+                outcomes[e.index] = Some(restore_or_recover(&anchor, e, Outcome::RestoredMismatch));
+                continue;
+            }
+        }
         let allocated_bytes = meta.blocks().saturating_mul(512);
         if unsafe { libc::unlinkat(e.private.as_raw_fd(), c"item".as_ptr(), 0) } != 0 {
             let err = io::Error::last_os_error();

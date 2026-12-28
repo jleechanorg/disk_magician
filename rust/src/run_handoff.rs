@@ -39,6 +39,7 @@ pub(crate) struct PrivateMedia {
     prefix: String,
     #[serde(default)]
     durable: bool,
+    audience_sha256: String,
     pub reviewed: std::collections::BTreeMap<PathBuf, String>,
 }
 
@@ -113,6 +114,84 @@ impl PrivateMedia {
         {
             return Err(invalid("private bucket access or retention unverified"));
         }
+        // The operator pins the reviewed IAM bindings, including inheritance.
+        let check_audience = || -> io::Result<()> {
+            let json = |args: &[&str]| -> io::Result<Value> {
+                let (status, out, _) = call(args, None)?;
+                if !status.success() {
+                    return Err(invalid("cannot verify private audience"));
+                }
+                serde_json::from_slice(&out).map_err(io::Error::other)
+            };
+            let project = json(&[
+                "storage",
+                "buckets",
+                "describe",
+                &bucket,
+                "--raw",
+                "--format=json(projectNumber)",
+            ])?;
+            let id = project["projectNumber"]
+                .as_str()
+                .ok_or_else(|| invalid("missing project number"))?;
+            let parents = json(&["projects", "get-ancestors", id, "--format=json"])?;
+            let folders = json(&[
+                "storage",
+                "managed-folders",
+                "list",
+                &bucket,
+                "--format=json",
+            ])?;
+            if folders.as_array().is_none_or(|a| !a.is_empty()) {
+                return Err(invalid("unverified managed folder grants"));
+            }
+            let mut policy = vec![json(&[
+                "storage",
+                "buckets",
+                "get-iam-policy",
+                &bucket,
+                "--format=json(bindings)",
+            ])?];
+            let chain = parents
+                .as_array()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| invalid("missing project hierarchy"))?;
+            if chain[0]["type"] != "project" {
+                return Err(invalid("invalid project hierarchy"));
+            }
+            for parent in chain {
+                let id = parent["id"]
+                    .as_str()
+                    .ok_or_else(|| invalid("missing ancestor"))?;
+                let bindings = match parent["type"].as_str() {
+                    Some("project") => {
+                        json(&["projects", "get-iam-policy", id, "--format=json(bindings)"])?
+                    }
+                    Some("folder") => json(&[
+                        "resource-manager",
+                        "folders",
+                        "get-iam-policy",
+                        id,
+                        "--format=json(bindings)",
+                    ])?,
+                    Some("organization") => json(&[
+                        "organizations",
+                        "get-iam-policy",
+                        id,
+                        "--format=json(bindings)",
+                    ])?,
+                    _ => return Err(invalid("unknown ancestor")),
+                };
+                policy.push(bindings);
+            }
+            if !policy.iter().all(|v| v["bindings"].is_array())
+                || audience_hash(&bucket, &parents, &policy)? != self.audience_sha256
+            {
+                return Err(invalid("private audience changed or not reviewed"));
+            }
+            Ok(())
+        };
+        check_audience()?;
         let object = format!("{bucket}/{name}");
         // A generation that predates this handoff could already be expiring.
         let (created, _, _) = call(
@@ -145,8 +224,17 @@ impl PrivateMedia {
         if !status.success() || format!("{:x}", Sha256::digest(&out)) != digest {
             return Err(invalid("private object readback mismatch"));
         }
+        check_audience()?;
         Ok(pinned)
     }
+}
+
+fn audience_hash(bucket: &str, parents: &Value, policies: &[Value]) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(bucket, parents, policies))?)
+    ))
 }
 
 #[cfg(test)]

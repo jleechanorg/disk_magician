@@ -429,9 +429,7 @@ fn archive_one(
     if mode == 2 && !app {
         return Err("missing_approval");
     }
-    if !github_origin(wt, deadline)? {
-        return Err("remote_not_github");
-    }
+    let repository = github_origin(wt, deadline).ok_or("remote_not_github")?;
     if lfs_unverified(wt, deadline)? {
         return Err("lfs_unverified");
     }
@@ -451,25 +449,7 @@ fn archive_one(
             .trim()
             .to_owned()
     };
-    let local_refs = git(
-        wt,
-        // Shared branches survive removal; only worktree-private refs disappear.
-        &[
-            "for-each-ref",
-            "--format=%(objectname)",
-            "refs/worktree/",
-            "refs/bisect/",
-            "refs/rewritten/",
-        ],
-    )
-    .ok_or("remote_error")?;
-    if local_refs
-        .lines()
-        .filter(|sha| !sha.is_empty())
-        .any(|sha| git(wt, &["merge-base", "--is-ancestor", sha, &source_head]).is_none())
-    {
-        return Err("unarchived_local_ref");
-    }
+    check_private_refs(wt, &source_head, deadline)?;
     let ls = git(wt, &["ls-remote", "--heads", "origin", &rref]).ok_or(remote_err)?;
     let remote_exists = !ls.trim().is_empty();
     if remote_exists {
@@ -523,6 +503,7 @@ fn archive_one(
     {
         return Err("remote_mismatch");
     }
+    verify_github_ref(wt, &repository, &rref, &remote_sha, deadline)?;
     if mode == 1 {
         return Ok(json!({"path": wt, "status": "pushed", "reason": null, "ref": rref}));
     }
@@ -537,6 +518,7 @@ fn archive_one(
     {
         return Err("changed_after_push");
     }
+    check_private_refs(wt, &source_head, deadline)?;
     let m = main.ok_or("remove_failed")?;
     git(&m, &["worktree", "remove", "--", &s]).ok_or("remove_failed")?;
     if let (Ok(log), Ok(ts)) = (
@@ -622,44 +604,96 @@ fn dirty_status(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
     Ok(dirty)
 }
 
-fn github_origin(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
-    let Some(remote) = git_out(wt, &["remote", "get-url", "--all", "origin"], deadline) else {
-        return Ok(false);
-    };
+fn check_private_refs(wt: &Path, source_head: &str, deadline: Instant) -> Result<(), &'static str> {
+    let local_refs = git_out(
+        wt,
+        // Shared branches survive removal; only worktree-private refs disappear.
+        &[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/worktree/",
+            "refs/bisect/",
+            "refs/rewritten/",
+        ],
+        deadline,
+    )
+    .ok_or("remote_error")?;
+    if local_refs.lines().filter(|sha| !sha.is_empty()).any(|sha| {
+        git_out(
+            wt,
+            &["merge-base", "--is-ancestor", sha, source_head],
+            deadline,
+        )
+        .is_none()
+    }) {
+        return Err("unarchived_local_ref");
+    }
+    Ok(())
+}
+
+fn github_origin(wt: &Path, deadline: Instant) -> Option<String> {
+    let remote = git_out(wt, &["remote", "get-url", "--all", "origin"], deadline)?;
     if remote.lines().count() != 1
         || git_out(
             wt,
             &["remote", "get-url", "--push", "--all", "origin"],
             deadline,
-        )
-        .as_ref()
-            != Some(&remote)
+        )? != remote
     {
-        return Ok(false);
+        return None;
     }
-    let remote = remote.trim();
-    let path = if let Some(path) = remote.strip_prefix("https://github.com/") {
-        path
-    } else if let Some(path) = remote.strip_prefix("git@github.com:") {
-        path
-    } else {
-        return Ok(false);
+    let url = remote.trim();
+    let path = url
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.strip_prefix("git@github.com:"))?;
+    let repo = path.strip_suffix(".git").unwrap_or(path);
+    let valid = |p: &str| {
+        !p.is_empty()
+            && p != "."
+            && p != ".."
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
     };
-    let path = path.strip_suffix(".git").unwrap_or(path);
-    let mut parts = path.split('/');
-    let valid = |part: &str| {
-        !part.is_empty()
-            && part != "."
-            && part != ".."
-            && part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
-    };
-    Ok(
-        parts.next().is_some_and(valid)
-            && parts.next().is_some_and(valid)
-            && parts.next().is_none(),
+    let (org, name) = repo.split_once('/')?;
+    (valid(org) && valid(name)).then(|| repo.to_owned())
+}
+
+fn verify_github_ref(
+    wt: &Path,
+    repo: &str,
+    reference: &str,
+    expected: &str,
+    deadline: Instant,
+) -> Result<(), &'static str> {
+    let head = reference.strip_prefix("refs/heads/").ok_or("invalid_ref")?;
+    let encoded: String = head
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"/-._".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    let endpoint = format!("repos/{repo}/git/ref/heads/{encoded}");
+    let (status, bytes, _) = run_capture(
+        Command::new("gh")
+            .current_dir(wt)
+            .args(["api", "--hostname", "github.com", &endpoint]),
+        None,
+        deadline.saturating_duration_since(Instant::now()),
     )
+    .map_err(|_| "github_unverified")?;
+    let v: Value = serde_json::from_slice(&bytes).map_err(|_| "github_unverified")?;
+    if !status.success()
+        || v["ref"] != reference
+        || v["object"]["type"] != "commit"
+        || v["object"]["sha"] != expected
+    {
+        return Err("github_unverified");
+    }
+    Ok(())
 }
 
 fn lfs_unverified(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
@@ -678,7 +712,31 @@ fn lfs_unverified(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
             return Ok(true);
         }
     }
-    Ok(false)
+    // Match stored pointer blobs independently of local attribute sources.
+    let (status, _, _) = run_capture(
+        Command::new("git")
+            .arg("-C")
+            .arg(wt)
+            .args([
+                "grep",
+                "-q",
+                "-F",
+                "-e",
+                "version https://git-lfs.github.com/spec/v1",
+                "-e",
+                "version https://hawser.github.com/spec/v1",
+                "HEAD",
+                "--",
+            ])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_INDEX_FILE"),
+        None,
+        deadline.saturating_duration_since(Instant::now()),
+    )
+    .map_err(|_| "lfs_unverified")?;
+    Ok(status.code() != Some(1))
 }
 
 fn wip_snapshot(wt: &Path, deadline: Instant) -> Result<String, &'static str> {

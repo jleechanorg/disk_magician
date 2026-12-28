@@ -319,6 +319,10 @@ fn archive_supports_the_twelve_hour_content_floor() {
 
 fn run_diskm(args: &[&str], envs: &[(&str, &str)], cwd: Option<&Path>) -> Value {
     let mut cmd = Command::new(DISKM);
+    let stubs = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/unit/archive-api");
+    let mut paths = vec![stubs];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    cmd.env("PATH", std::env::join_paths(paths).unwrap());
     cmd.args(args);
     cmd.env_remove("WORKTREE_APPROVED");
     cmd.env_remove("DISK_MAGICIAN_CONTENT_FLOOR_HOURS");
@@ -1391,4 +1395,61 @@ fn archive_rejects_lfs_without_verified_objects() {
     );
     assert_eq!(find_wt(&out, &wt)["reason"], "lfs_unverified");
     assert!(wt.exists());
+}
+
+#[test]
+fn archive_rejects_redirected_origin_without_github_readback() {
+    let root = temp_root("redirected-origin");
+    let (_, repo) = init_origin_and_repo(&root.0, "redirected");
+    let wt = root.0.join("worktrees/redirected/wt");
+    add_worktree(&repo, &wt, "test-branch");
+    age_files(&wt, 10);
+    let state = root.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let report = run_diskm(
+        &[
+            "worktree-archive",
+            "--root",
+            wt.to_str().unwrap(),
+            "--clean",
+        ],
+        &[
+            ("WORKTREE_APPROVED", "1"),
+            ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
+            ("MOCK_GITHUB_ABSENT", "1"),
+        ],
+        None,
+    );
+    assert_eq!(find_wt(&report, &wt)["reason"], "github_unverified");
+    assert!(wt.is_dir());
+    fs::write(
+        wt.join("missing.bin"),
+        format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 11\n",
+            "0".repeat(64)
+        ),
+    )
+    .unwrap();
+    git(&wt, &["add", "missing.bin"]);
+    git(
+        &wt,
+        &["commit", "-m", "pointer without repository attributes"],
+    );
+    age_files(&wt, 10);
+    let report = run_diskm(
+        &[
+            "worktree-archive",
+            "--root",
+            wt.to_str().unwrap(),
+            "--clean",
+        ],
+        &[
+            ("WORKTREE_APPROVED", "1"),
+            ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
+        ],
+        None,
+    );
+    assert_eq!(find_wt(&report, &wt)["reason"], "lfs_unverified");
+    assert!(wt.is_dir());
 }

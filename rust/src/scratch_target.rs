@@ -36,6 +36,8 @@ struct Manifest {
     root: Root,
     before_epoch_seconds: i64,
     entries: Vec<Entry>,
+    #[serde(default)]
+    private_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -140,6 +142,7 @@ pub struct Report {
 pub(crate) struct Selection<'a> {
     pub(crate) paths: &'a [String],
     pub(crate) all_entries: bool,
+    pub(crate) reviewed_sha256: Option<&'a str>,
 }
 
 fn read_manifest(path: &Path, digest: &str) -> io::Result<Manifest> {
@@ -495,6 +498,7 @@ pub fn apply(
         resume_path,
         target_used_bytes,
         Selection {
+            reviewed_sha256: None,
             paths: selected_paths,
             all_entries,
         },
@@ -596,6 +600,16 @@ pub(crate) fn apply_with_deadline(
         }
         other => other,
     };
+    // Private authorization is single-use. Only the scheduled caller holding
+    // a live upload proof may start it. Recovery may restore but never retry.
+    if manifest.private_sha256.as_deref() != selection.reviewed_sha256
+        || (manifest.private_sha256.is_some()
+            && (existing_state.is_some() || manifest.entries.len() != 1))
+    {
+        return Err(io::Error::other(
+            "private handoff requires fresh qualification and upload",
+        ));
+    }
     let initial_paths = if existing_state.is_none() {
         Some(selected_manifest_paths(
             &manifest,
@@ -702,7 +716,12 @@ pub(crate) fn apply_with_deadline(
             let entry = entries
                 .get(path.as_str())
                 .ok_or_else(|| io::Error::other("checkpoint path is missing from the manifest"))?;
-            match cleanup_policy(&state.root, entry, manifest.before_epoch_seconds) {
+            match cleanup_policy(
+                &state.root,
+                entry,
+                manifest.before_epoch_seconds,
+                selection.reviewed_sha256.is_some(),
+            ) {
                 Err(reason) => {
                     if reason.starts_with("deferred:") {
                         state.pending_paths.push_back(path.clone());
@@ -757,6 +776,7 @@ pub(crate) fn apply_with_deadline(
                 relative: Path::new(p),
                 expected: *e,
                 stage_name: OsStr::new(s),
+                reviewed_sha256: selection.reviewed_sha256,
             })
             .collect();
         let (mut bound, mut bind_failed) = (vec![None; batch.len()], false);
@@ -1272,7 +1292,12 @@ fn check_legacy_build(bundle: &Path) -> Result<(), &'static str> {
     }
 }
 
-fn cleanup_policy(root: &Root, entry: &Entry, cutoff: i64) -> Result<FileIdentity, &'static str> {
+fn cleanup_policy(
+    root: &Root,
+    entry: &Entry,
+    cutoff: i64,
+    verified: bool,
+) -> Result<FileIdentity, &'static str> {
     if entry.kind != "regular_file" {
         return Err("kept:native-file-only");
     }
@@ -1287,6 +1312,14 @@ fn cleanup_policy(root: &Root, entry: &Entry, cutoff: i64) -> Result<FileIdentit
         });
     }
     check_build_lease(&root.path, relative)?;
+    let cutoff = if !verified && !scratch_lease::is_temp_root(&root.path) {
+        cutoff.min(
+            crate::preview::current_cutoff(crate::time_windows::CONTENT_FLOOR_HOURS)
+                .map_err(|_| "deferred:clock")?,
+        )
+    } else {
+        cutoff
+    };
     let metadata = match restored_entry_metadata(root, &entry.path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Err("already-absent"),

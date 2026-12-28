@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+test "$1" = api && test "$2" = --hostname && test "$3" = github.com
+test -z "${MOCK_GITHUB_ABSENT:-}"
+case "$4" in
+  repos/disk-magician-tests/*/git/ref/heads/*) ref=${4##*/git/ref/heads/} ;;
+  *) exit 1 ;;
+esac
+sha=$(git rev-parse --verify "refs/remotes/origin/$ref")
+printf '{"ref":"refs/heads/%s","object":{"type":"commit","sha":"%s"}}\n' "$ref" "$sha"

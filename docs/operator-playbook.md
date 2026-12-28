@@ -304,6 +304,7 @@ authorizes no uploads until reviewed paths and hashes are supplied.
   "scratch_private_media_offload": {
     "bucket": "your-private-bucket",
     "prefix": "agent-evidence-7d",
+    "audience_sha256": "replace-with-reviewed-policy-hash",
     "reviewed": {}
   }
 }
@@ -311,15 +312,27 @@ authorizes no uploads until reviewed paths and hashes are supplied.
 
 Map each exact relative path such as `loose-captures/shot.png` to its lowercase
 SHA-256 in `reviewed`. Require enforced public access prevention and uniform
-bucket access. The Delete rule must match the prefix with a trailing slash
-and age seven days. Set `durable` to true only for an explicitly authorized
-durable destination. It does not relax access checks. The job sends the
-reviewed bytes to a digest-named object using a create-only precondition,
-then checks a generation-pinned download. Each retry must create a fresh object. If pressure clears during
-transfer, the original stays local. It writes `private-upload.json` beside the exact manifest before local
-removal. GitHub verification requires matching push and fetch destinations.
-Ignored files and unverified LFS content keep the checkout local. Inspect `private_media` and `outputs` separately. Failed verification
-or changed identity retains the file. No configuration means no private upload.
+access. Review direct and inherited grants before approving an audience.
+`audience_sha256` pins the compact JSON array containing the gs:// bucket URI,
+the project ancestor list from gcloud, then an array of IAM policies (bindings
+only) for the bucket followed by those ancestors in order. Use sorted object
+keys and UTF-8. Disabled or unreadable IAM checks, changed grants and managed
+folders block transfer. A policy hash cannot detect a membership change within
+an existing group. Reconfirm membership as part of access review.
+
+Temporary backup requires an age-seven Delete rule covering the exact object
+with no conflicting or unverified restrictions. Set `durable` only for an
+explicitly authorized durable destination without applicable Delete rules.
+The job uses fresh create-only objects and checks generation-pinned downloads.
+If pressure clears during transfer, the original stays local. Each private
+attempt records `private-upload.json` beside its manifest before removal.
+Recovery can restore interrupted files. Retrying private removal requires
+new upload proof. The staged file must still match the reviewed digest.
+
+Worktree removal requires matching push and fetch destinations and a separate
+GitHub API ref check. Ignored files and unverified LFS content keep the checkout
+local. Inspect `private_media` and `outputs` separately. No configuration
+means no private upload.
 A scoped preview with `--outputs --path ABSOLUTE_FILE` does not contact GCS.
 
 ### Operator-approved early build release

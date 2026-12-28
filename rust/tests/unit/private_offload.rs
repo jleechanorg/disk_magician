@@ -19,6 +19,15 @@ fn private_offload_checks_policy_and_pinned_readback() {
         bucket: "private".into(),
         prefix: "proof".into(),
         durable: false,
+        audience_sha256: audience_hash(
+            "gs://private",
+            &serde_json::json!([{"type":"project","id":"test"}]),
+            &[
+                serde_json::json!({"bindings":[]}),
+                serde_json::json!({"bindings":[]}),
+            ],
+        )
+        .unwrap(),
         reviewed: [(rel.to_path_buf(), digest)].into(),
     };
     let expected = FileIdentity::read(&fs::metadata(root.join(rel)).unwrap());
@@ -41,7 +50,14 @@ fn private_offload_checks_policy_and_pinned_readback() {
     let mode = root.join("mode");
     fs::write(&mode, "ok").unwrap();
     assert!(upload().unwrap().ends_with("#42"));
-    for bad in ["public", "retention", "corrupt", "acl", "upload"] {
+    for bad in [
+        "public",
+        "retention",
+        "corrupt",
+        "acl",
+        "upload",
+        "audience",
+    ] {
         fs::write(&mode, bad).unwrap();
         assert!(upload().is_err(), "{bad}");
         assert_eq!(fs::read(root.join(rel)).unwrap(), b"test");
@@ -65,6 +81,7 @@ fn private_offload_live_canary() {
         bucket: std::env::var("DISKM_PRIVATE_TEST_BUCKET").unwrap(),
         prefix: "disk-magician/verification".to_string(),
         durable: true,
+        audience_sha256: std::env::var("DISKM_PRIVATE_TEST_AUDIENCE").unwrap(),
         reviewed: [(rel.to_owned(), format!("{:x}", Sha256::digest(bytes)))].into(),
     };
     let pinned = policy
@@ -119,6 +136,15 @@ fn reviewed_bytes_in_swapped_directory_do_not_authorize_original() {
         bucket: "private".into(),
         prefix: "proof".into(),
         durable: false,
+        audience_sha256: audience_hash(
+            "gs://private",
+            &serde_json::json!([{"type":"project","id":"test"}]),
+            &[
+                serde_json::json!({"bindings":[]}),
+                serde_json::json!({"bindings":[]}),
+            ],
+        )
+        .unwrap(),
         reviewed: [(rel.to_owned(), format!("{:x}", Sha256::digest(b"reviewed")))].into(),
     };
     let error = policy

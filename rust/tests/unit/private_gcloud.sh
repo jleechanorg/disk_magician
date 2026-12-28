@@ -2,6 +2,14 @@
 set -eu
 root=$(dirname "$0")
 mode=$(cat "$root/mode")
+case "$*" in
+    *"--raw"*) echo '{"projectNumber":"123"}'; exit 0 ;;
+    *get-ancestors*) echo '[{"type":"project","id":"test"}]'; exit 0 ;;
+    *managed-folders*) echo '[]'; exit 0 ;;
+    *get-iam-policy*)
+        if [ "$mode" = audience ]; then echo '{"bindings":[{"members":["user:outside@example.org"]}]}'; else echo '{"bindings":[]}'; fi
+        exit 0 ;;
+esac
 case "$2" in
     buckets)
         access=enforced; uniform=true; prefix=proof

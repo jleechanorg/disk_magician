@@ -528,7 +528,14 @@ fn apply_manifest(
     DirBuilder::new().mode(0o700).create(&attempt)?;
     let manifest_path = attempt.join("manifest.json");
     let resume = attempt.join("resume.json");
-    let bytes = serde_json::to_vec(manifest)?;
+    let proof = receipt.and_then(|r| r["sha256"].as_str());
+    let bytes = if let Some(sha) = proof {
+        let mut v = serde_json::to_value(manifest)?;
+        v["private_sha256"] = json!(sha);
+        serde_json::to_vec(&v)?
+    } else {
+        serde_json::to_vec(manifest)?
+    };
     let digest = format!("{:x}", Sha256::digest(&bytes));
     if let Some(record) = receipt {
         write_durable(
@@ -552,6 +559,7 @@ fn apply_manifest(
         scratch_target::Selection {
             paths: &[],
             all_entries: true,
+            reviewed_sha256: proof,
         },
         None,
         Some(operation_deadline),
