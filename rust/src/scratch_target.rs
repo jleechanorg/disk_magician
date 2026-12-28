@@ -1047,21 +1047,126 @@ fn restored_entry_metadata(root: &Root, relative: &str) -> io::Result<fs::Metada
 }
 
 pub(crate) fn check_build_lease(root: &Path, relative: &Path) -> Result<(), &'static str> {
-    let bundle = build_bundle(root, relative)?;
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or("deferred:home-unavailable")?;
+    let media_roots = if scratch_lease::is_temp_root(root) {
+        Vec::new()
+    } else {
+        crate::scratch_expired::independent_media_roots(&home, root)
+            .map_err(|_| "deferred:independent-media-config")?
+    };
+    check_build_lease_with_media_roots(root, relative, &media_roots)
+}
+
+pub(crate) fn check_build_lease_with_media_roots(
+    root: &Path,
+    relative: &Path,
+    media_roots: &[PathBuf],
+) -> Result<(), &'static str> {
+    let path = root.join(relative);
     let state = crate::job_receipt::state_dir(None).map_err(|_| "deferred:evidence-holds")?;
     let holds = read_json_if_exists::<std::collections::HashMap<PathBuf, String>>(
         &state.join("evidence-holds.json"),
         MAX_MANIFEST_BYTES,
     )
     .map_err(|_| "deferred:evidence-holds")?;
-    if holds.is_some_and(|holds| {
-        holds
-            .keys()
-            .any(|held| root.join(relative).starts_with(held))
-    }) {
+    if holds.is_some_and(|holds| holds.keys().any(|held| path.starts_with(held))) {
         return Err("kept:pr-evidence");
     }
+    if let Some(media_root) = media_roots
+        .iter()
+        .find(|media_root| path.starts_with(media_root))
+    {
+        let canonical = path
+            .canonicalize()
+            .map_err(|_| "deferred:identity-unavailable")?;
+        if !canonical.starts_with(media_root) {
+            return Err("kept:independent-media-escape");
+        }
+        let mut current = root.to_path_buf();
+        for component in path
+            .strip_prefix(root)
+            .map_err(|_| "kept:independent-media-escape")?
+            .components()
+        {
+            if !matches!(component, Component::Normal(_)) {
+                return Err("kept:independent-media-escape");
+            }
+            current.push(component);
+            let part =
+                fs::symlink_metadata(&current).map_err(|_| "deferred:identity-unavailable")?;
+            if part.file_type().is_symlink() || part.dev() != root_dev_for_media(root)? {
+                return Err("kept:independent-media-escape");
+            }
+            if part.is_dir() {
+                for marker in [".git", "CACHEDIR.TAG"] {
+                    match fs::symlink_metadata(current.join(marker)) {
+                        Ok(_) => return Err("kept:independent-media-repository"),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(_) => return Err("deferred:independent-media-repository"),
+                    }
+                }
+            }
+        }
+        let meta = fs::symlink_metadata(&path).map_err(|_| "deferred:identity-unavailable")?;
+        let root_dev = root_dev_for_media(root)?;
+        if !meta.is_file() || meta.dev() != root_dev {
+            return Err("kept:independent-media-identity");
+        }
+        if meta.nlink() != 1 {
+            return Err("kept:hardlink");
+        }
+        if !matches!(
+            path.extension()
+                .and_then(OsStr::to_str)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some(
+                "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "webp"
+                    | "gif"
+                    | "mp4"
+                    | "mov"
+                    | "webm"
+                    | "mkv"
+                    | "wav"
+                    | "mp3"
+                    | "flac"
+            )
+        ) {
+            return Err("kept:independent-media-type");
+        }
+        if meta.uid() != unsafe { libc::geteuid() }
+            || !crate::scratch_sweep::disposable_output(relative)
+        {
+            return Err("kept:independent-media-identity");
+        }
+        return Ok(());
+    }
+    let bundle = build_bundle(root, relative)?;
+    if bundle != root.join(relative) {
+        match scratch_lease::lookup_bundle_under_root(&bundle, root) {
+            Ok(verified) if matches!(verified.lease.kind, BundleKind::Build) => {
+                return Err("kept:atomic-build");
+            }
+            Ok(verified) if matches!(verified.lease.kind, BundleKind::TempFile) => {}
+            Ok(_) => return Err("kept:protected-bundle-kind"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err("kept:atomic-build");
+            }
+            Err(_) => return Err("deferred:lease-unavailable"),
+        }
+    }
     check_completed_build(root, &bundle)
+}
+
+fn root_dev_for_media(root: &Path) -> Result<u64, &'static str> {
+    fs::symlink_metadata(root)
+        .map(|metadata| metadata.dev())
+        .map_err(|_| "deferred:root-unavailable")
 }
 
 pub(crate) fn build_bundle(root: &Path, relative: &Path) -> Result<PathBuf, &'static str> {

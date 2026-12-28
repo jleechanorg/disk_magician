@@ -532,6 +532,7 @@ fn candidates(run: &Run) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     } else {
         let home = std::env::var_os("HOME").unwrap_or_default();
         let containers = candidate_containers(Path::new(&home), &run.root)?;
+        let media_roots = independent_media_roots(Path::new(&home), &run.root)?;
         let mut pending = vec![(run.root.clone(), 0u8)];
         while let Some((dir, depth)) = pending.pop() {
             let children = match sorted_children(&dir) {
@@ -543,6 +544,11 @@ fn candidates(run: &Run) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
                 }
                 result => result?,
             };
+            if media_roots.iter().any(|media| media == &dir) {
+                // File selection belongs to the exact-output path. Expiry may
+                // never remove an independent media directory as one unit.
+                continue;
+            }
             for path in children {
                 let name = path.file_name().unwrap_or_default();
                 if name.as_encoded_bytes().starts_with(b".") {
@@ -553,7 +559,11 @@ fn candidates(run: &Run) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
                 if m.is_dir() && dir == run.root && name == "runs" {
                     pending.push((path, 3));
                 } else if m.is_dir()
-                    && (depth > 1 || (depth == 0 && (containers.contains(&path) || branch)))
+                    && (depth > 1
+                        || (depth == 0
+                            && (containers.contains(&path)
+                                || media_roots.contains(&path)
+                                || branch)))
                 {
                     pending.push((path, if branch { 0 } else { depth.saturating_sub(1) }));
                 } else {
@@ -594,6 +604,53 @@ fn candidate_containers(home: &Path, root: &Path) -> io::Result<Vec<PathBuf>> {
         }
     }
     Ok(containers)
+}
+
+/// Configured loose media roots are scanned file by file; their directories
+/// remain intact. Roots are Scratch-relative and may not name repository or
+/// managed-run content.
+pub(crate) fn independent_media_roots(home: &Path, root: &Path) -> io::Result<Vec<PathBuf>> {
+    let config = crate::volume_config::configuration(home)?;
+    let Some(entries) = config.get("scratch_independent_media_roots") else {
+        return Ok(Vec::new());
+    };
+    let entries: Vec<PathBuf> =
+        serde_json::from_value(entries.clone()).map_err(io::Error::other)?;
+    let device = fs::symlink_metadata(root)?.dev();
+    let mut roots = Vec::with_capacity(entries.len());
+    for rel in entries {
+        if !valid_relative(&rel)
+            || rel.starts_with("runs")
+            || rel
+                .components()
+                .any(|part| part.as_os_str().as_encoded_bytes().starts_with(b"."))
+        {
+            return Err(io::Error::other("unsafe independent media root"));
+        }
+        let path = root.join(rel);
+        let mut current = root.to_path_buf();
+        for component in path
+            .strip_prefix(root)
+            .map_err(io::Error::other)?
+            .components()
+        {
+            current.push(component);
+            let meta = fs::symlink_metadata(&current)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() || meta.dev() != device {
+                return Err(io::Error::other(
+                    "independent media root crosses a link or device",
+                ));
+            }
+        }
+        roots.push(path);
+    }
+    Ok(roots)
+}
+
+fn intersects_independent_media(path: &Path, roots: &[PathBuf]) -> bool {
+    roots
+        .iter()
+        .any(|root| path == root || path.starts_with(root) || root.starts_with(path))
 }
 
 fn collision_base(name: &str) -> &str {
@@ -808,6 +865,7 @@ fn protection(
 fn judge(
     run: &Run,
     holds: &BTreeMap<PathBuf, String>,
+    media_roots: &[PathBuf],
     plan: &mut Plan,
     path: PathBuf,
     obs: Observation,
@@ -816,23 +874,15 @@ fn judge(
         plan.kept.push((path, "deferred:vanished".into()));
         return Ok(());
     }
+    if intersects_independent_media(&path, media_roots) {
+        plan.kept.push((path, "kept:independent-media-root".into()));
+        return Ok(());
+    }
     let build = completed_build_ready(run, &path, &path, &obs) == Some(true);
     let stale = obs.complete
         && obs.newest.max(obs.newest_file) < obs.start
         && (build || content_time(&obs) < run.cutoff);
     let held = protection(run, holds, &path, stale, &obs, false);
-    if run.clean
-        && !run.system_tmp
-        && run.home_cache_candidates.is_none()
-        && !in_trash(run, &path)
-        && stale
-        && content_time(&obs) < offload_cutoff_ns(run)
-        && held.as_ref().is_some_and(|(r, _)| r == "pr-evidence")
-        && auto_hold_only(holds, &path)
-        && lease_of(run, &path, &path, &obs).is_none()
-    {
-        plan.offload.insert(path.clone(), obs.digest);
-    }
     if stale && held.is_none() {
         if let Err(reason) = run.validate_home(&path, &path) {
             plan.kept.push((path, reason.into()));
@@ -874,6 +924,12 @@ fn judge(
 /// Judge every candidate under the Scratch root. Nothing is changed.
 pub fn plan(run: &Run) -> io::Result<Plan> {
     let (mut found, incomplete_containers) = candidates(run)?;
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    let media_roots = if run.system_tmp || run.home_cache_candidates.is_some() {
+        Vec::new()
+    } else {
+        independent_media_roots(Path::new(&home), &run.root)?
+    };
     if !run.paths.is_empty() {
         if run.paths.iter().any(|path| {
             !found.contains(path)
@@ -929,7 +985,7 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
         if Instant::now() >= run.deadline {
             plan.kept.push((path, "deferred:incomplete".into()));
         } else {
-            judge(run, &holds, &mut plan, path, seen)?;
+            judge(run, &holds, &media_roots, &mut plan, path, seen)?;
         }
         let eligible = plan.removals.len() > removals;
         let why = if eligible {

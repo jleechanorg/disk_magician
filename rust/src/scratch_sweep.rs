@@ -694,14 +694,24 @@ pub fn discover(
     checkpoint: Option<&Path>,
     mode: &Options,
 ) -> io::Result<(Vec<PathBuf>, bool, Vec<scan::ScanGap>)> {
+    let scan_started = Instant::now();
     let runs = root.join("runs");
-    let identity = match fs::symlink_metadata(&runs) {
-        Ok(metadata) if metadata.is_dir() && metadata.dev() == device => (device, metadata.ino()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok((Vec::new(), true, Vec::new()));
-        }
+    let runs_metadata = match fs::symlink_metadata(&runs) {
+        Ok(metadata) if metadata.is_dir() && metadata.dev() == device => Some(metadata),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         _ => return Err(io::Error::other("invalid native runs directory")),
     };
+    let identity = (
+        device,
+        runs_metadata.as_ref().map_or_else(
+            || fs::symlink_metadata(root).map(|metadata| metadata.ino()),
+            |metadata| Ok(metadata.ino()),
+        )?,
+    );
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::other("HOME unavailable for independent-media roots"))?;
+    let independent_roots = crate::scratch_expired::independent_media_roots(&home, root)?;
     let mut previous = Vec::new();
     let mut report = if let Some(path) = checkpoint {
         let mut saved =
@@ -727,7 +737,10 @@ pub fn discover(
         targets.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
         targets.dedup();
         let scan_result = if targets.is_empty() {
-            scan::scan(&runs, options).map(|report| (report, Vec::new()))
+            match &runs_metadata {
+                Some(_) => scan::scan(&runs, options).map(|report| (report, Vec::new())),
+                None => Ok((empty_runs_report(&runs), Vec::new())),
+            }
         } else {
             preview::scan_frontiers(&runs, device, &targets, options.deadline)
         };
@@ -746,14 +759,48 @@ pub fn discover(
         }
         report
     } else {
-        match scan::scan(&runs, options) {
-            Ok(report) => report,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok((Vec::new(), true, Vec::new()));
-            }
-            Err(error) => return Err(error),
+        match &runs_metadata {
+            Some(_) => match scan::scan(&runs, options) {
+                Ok(report) => report,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok((Vec::new(), true, Vec::new()));
+                }
+                Err(error) => return Err(error),
+            },
+            None => empty_runs_report(&runs),
         }
     };
+    {
+        for independent_root in &independent_roots {
+            let remaining = options.deadline.saturating_sub(scan_started.elapsed());
+            if remaining.is_zero() {
+                report.complete = false;
+                report.gaps.push(scan::ScanGap {
+                    path: independent_root.display().to_string(),
+                    path_bytes_hex: None,
+                    kind: scan::ScanGapKind::Deadline,
+                    message: "independent-media scan deadline exceeded".into(),
+                });
+                break;
+            }
+            let independent = scan::scan(
+                independent_root,
+                scan::ScanOptions {
+                    deadline: remaining,
+                    max_entries: options.max_entries,
+                },
+            )?;
+            report.complete &= independent.complete;
+            report.gaps.extend(independent.gaps);
+            report
+                .files
+                .extend(independent.files.into_iter().filter(|file| {
+                    file.kind == scan::FileKind::File
+                        && disposable_output(Path::new(&file.path))
+                        && Path::new(&file.path).starts_with(independent_root)
+                }));
+        }
+    }
     let mut old: Vec<_> = report
         .files
         .into_iter()
@@ -769,7 +816,6 @@ pub fn discover(
             .cmp(&b.modified_epoch_seconds)
             .then_with(|| a.path.cmp(&b.path))
     });
-    let mut leases = HashMap::new();
     let mut paths = Vec::new();
     for row in old {
         if row.path_bytes_hex.is_some() {
@@ -777,16 +823,22 @@ pub fn discover(
             continue;
         }
         let path = PathBuf::from(row.path);
-        let lease = path
+        if !independent_roots
+            .iter()
+            .any(|independent_root| path.starts_with(independent_root))
+        {
+            *holds.entry("kept:atomic-build").or_default() += 1;
+            continue;
+        }
+        if !path.starts_with(root) {
+            *holds.entry("kept:outside-scratch").or_default() += 1;
+            continue;
+        }
+        let relative = path
             .strip_prefix(root)
-            .map_err(|_| "kept:outside-scratch")
-            .and_then(|relative| scratch_target::build_bundle(root, relative))
-            .and_then(|bundle| {
-                *leases
-                    .entry(bundle.clone())
-                    .or_insert_with(|| scratch_target::check_completed_build(root, &bundle))
-            });
-        match lease {
+            .map_err(|_| io::Error::other("independent media path escaped Scratch"))?;
+        match scratch_target::check_build_lease_with_media_roots(root, relative, &independent_roots)
+        {
             Ok(()) => paths.push(path),
             Err(reason) => *holds.entry(reason).or_default() += 1,
         }
@@ -802,6 +854,20 @@ pub fn discover(
         preview::write_checkpoint(path, &(identity, &report.gaps, &paths))?;
     }
     Ok((paths, report.complete && !truncated, report.gaps))
+}
+
+fn empty_runs_report(root: &Path) -> scan::ScanReport {
+    scan::ScanReport {
+        root: root.display().to_string(),
+        root_bytes_hex: None,
+        threshold_bytes: 0,
+        complete: true,
+        apparent_bytes: 0,
+        allocated_bytes: 0,
+        files: Vec::new(),
+        directories: Vec::new(),
+        gaps: Vec::new(),
+    }
 }
 
 /// Drops queued files whose directory is gone, a repository or otherwise kept.
