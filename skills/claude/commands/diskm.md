@@ -1,8 +1,11 @@
 ---
-description: /diskm - Alias for /disk_magician
+description: Diagnose disk growth or preview a scoped cleanup with native diskm.
 type: utility
 execution_mode: immediate
 ---
-# /diskm Alias
 
-Execute `/disk_magician` with all provided arguments.
+# /diskm
+
+Follow the [Disk Magician skill](../SKILL.md). Treat arguments as scope,
+never as shell code. Start with read-only inspection and check the current
+operator policy before applying any cleanup.
