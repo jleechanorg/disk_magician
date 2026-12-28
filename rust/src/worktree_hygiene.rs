@@ -604,11 +604,12 @@ fn is_secret_name(rel: &str) -> bool {
 
 /// Ignored names that installs, builds and tools recreate. Any other ignored file
 /// may be the only copy, so it keeps the worktree.
-const REBUILDABLE: [&str; 15] = [
+const REBUILDABLE: [&str; 17] = [
     ".DS_Store",
     ".expo",
     ".godot",
     ".gradle",
+    ".husky",
     ".mypy_cache",
     ".next",
     ".pytest_cache",
@@ -618,6 +619,7 @@ const REBUILDABLE: [&str; 15] = [
     "Pods",
     "__pycache__",
     "node_modules",
+    "scheduled_tasks.lock",
     "target",
     "venv",
 ];
@@ -650,7 +652,10 @@ fn dirty_status(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
     let (mut parts, mut dirty) = (out.split('\0').filter(|e| !e.is_empty()), false);
     while let Some(entry) = parts.next() {
         let path = entry.get(3..).filter(|_| entry.len() >= 4).ok_or("dirty")?;
-        if entry.starts_with("!!") && path.split('/').any(|part| REBUILDABLE.contains(&part)) {
+        // Godot recreates ignored .uid files when it opens the project.
+        if entry.starts_with("!!")
+            && (path.ends_with(".uid") || path.split('/').any(|part| REBUILDABLE.contains(&part)))
+        {
             continue;
         }
         dirty = true;

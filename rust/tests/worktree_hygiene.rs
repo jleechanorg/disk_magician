@@ -1365,7 +1365,11 @@ fn archive_ignores_rebuildable_files_but_keeps_other_ignored_data() {
     fs::create_dir_all(&state).unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     let (_origin, repo) = init_origin_and_repo(&root.0, "vendorproj");
-    fs::write(repo.join(".gitignore"), "node_modules\nrenders\n").unwrap();
+    fs::write(
+        repo.join(".gitignore"),
+        "node_modules\nrenders\n*.uid\n.husky/_\n",
+    )
+    .unwrap();
     git(&repo, &["add", ".gitignore"]);
     git(&repo, &["commit", "-q", "-m", "ignore node_modules"]);
 
@@ -1384,6 +1388,9 @@ fn archive_ignores_rebuildable_files_but_keeps_other_ignored_data() {
     )
     .unwrap();
 
+    fs::write(wt_vendor.join("map.gd.uid"), "uid://a\n").unwrap();
+    fs::create_dir_all(wt_vendor.join(".husky/_")).unwrap();
+    fs::write(wt_vendor.join(".husky/_/husky.sh"), "").unwrap();
     age_files(&wt_vendor, 10);
 
     let wt_real = wt_root.join("vendorproj/wt-real");
