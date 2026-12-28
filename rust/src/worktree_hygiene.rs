@@ -494,7 +494,8 @@ fn is_secret_name(rel: &str) -> bool {
         .and_then(OsStr::to_str)
         .unwrap_or(rel)
         .to_ascii_lowercase();
-    (l == ".env" || l.starts_with(".env.")) && !is_env_template(&l)
+    l == ".env"
+        || l.starts_with(".env.")
         || [".pem", ".key", ".p12", ".pfx"]
             .iter()
             .any(|e| l.ends_with(e))

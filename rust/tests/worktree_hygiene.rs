@@ -1363,7 +1363,7 @@ fn archive_does_not_treat_vendored_node_modules_env_as_secret() {
         "FIXTURE=1\n",
     )
     .unwrap();
-    fs::write(wt_vendor.join(".env.example"), "FOO=bar\n").unwrap();
+
     age_files(&wt_vendor, 10);
 
     let wt_real = wt_root.join("vendorproj/wt-real");
