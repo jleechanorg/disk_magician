@@ -130,8 +130,9 @@ fn seed(target: &Path, list: &str) -> io::Result<()> {
 
 fn clone_file(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir_all(to.parent().ok_or_else(|| bad("missing parent"))?)?;
-    fs::copy(from, to)?; // clonefile on APFS
-                         // A clone keeps the donor's mtime. Match a fresh checkout for builds and age checks.
+    // Uses clonefile on APFS. A clone keeps the donor's mtime, so reset it as a fresh
+    // checkout would: builds and the worktree age checks read it.
+    fs::copy(from, to)?;
     fs::File::open(to)?.set_modified(SystemTime::now())
 }
 
