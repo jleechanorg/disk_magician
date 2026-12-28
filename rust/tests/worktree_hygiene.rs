@@ -740,7 +740,7 @@ fn archive_refuses_without_approval_and_on_holds() {
         &[("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap())],
         Some(&wt_cwd),
     );
-    assert_eq!(dry["min_hours"], 12);
+    assert_eq!(dry["min_hours"], 4);
     assert!(dry.get("min_days").is_none());
     assert_eq!(find_wt(&dry, &wt_recent)["reason"], "too_recent");
     assert_eq!(find_wt(&dry, &wt_dirty)["reason"], "dirty");

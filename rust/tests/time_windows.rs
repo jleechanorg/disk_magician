@@ -6,7 +6,7 @@ use std::process::Command;
 fn sweep_defaults_come_from_time_windows() {
     let options = Options::default();
     assert_eq!(options.min_hours, CONTENT_FLOOR_HOURS);
-    assert_eq!(options.build_hours, 1);
+    assert_eq!(options.build_hours, 4);
     assert_eq!(
         options.build_hours,
         diskm_shadow::time_windows::COMPLETED_BUILD_HOURS
@@ -100,7 +100,7 @@ fn expired_sweep_windows_are_listed() {
     assert_eq!(secs("SERVICE_SHUTDOWN_GRACE"), 300);
     assert_eq!(secs("EXPIRED_SWEEP_SERVICE_TIMEOUT"), 3900);
     assert_eq!(secs("SCRATCH_RECLAIM_TIMEOUT"), 2100);
-    assert_eq!(secs("COMPLETED_BUILD_FLOOR"), 3600);
+    assert_eq!(secs("COMPLETED_BUILD_FLOOR"), 14_400);
     assert_eq!(secs("SESSION_STORE_FLOOR"), 30 * 86_400);
     assert_eq!(secs("SESSION_PRUNE_INTERVAL"), 3600);
 }
@@ -165,7 +165,7 @@ fn worktree_hygiene_windows_are_exposed_by_cli() {
         .unwrap();
     assert!(output.status.success(), "diskm time-windows failed");
     let windows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(windows["WORKTREE_FLOOR_SECONDS"], 43_200);
+    assert_eq!(windows["WORKTREE_FLOOR_SECONDS"], 14_400);
     assert_eq!(windows["WORKTREE_HYGIENE_INTERVAL_SECONDS"], 3_600);
 }
 

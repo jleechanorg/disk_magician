@@ -225,8 +225,10 @@ fn preview_and_clean_only_remove_unprotected_files_older_than_30d() {
     }
     assert!(fs::symlink_metadata(&symlink_inside).is_ok());
 
-    let log_text = fs::read_to_string(&log).unwrap();
-    assert!(log_text.contains("diskm-session-prune\tsession_prune\t"));
+    assert!(
+        !log.exists(),
+        "retained sessions do not emit deletion audit rows"
+    );
     let receipts = fs::read_dir(state.join("receipts/session-prune"))
         .unwrap()
         .count();
@@ -308,8 +310,11 @@ esac
         String::from_utf8_lossy(&out.stderr)
     );
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["totals"]["removed_files"], 1);
-    assert_eq!(report["totals"]["recovery_verified"], 1);
+    assert_eq!(report["totals"]["removed_files"], 1, "report: {report:#}");
+    assert_eq!(
+        report["totals"]["recovery_verified"], 1,
+        "report: {report:#}"
+    );
     assert!(!session.exists());
     assert_eq!(fs::read(&capture).unwrap(), content);
     let receipt_dir = state.join("session-prune-intent");
@@ -450,10 +455,14 @@ fn default_prunes_only_named_gemini_artifacts_after_7d() {
     assert!(fs::read_to_string(&log)
         .unwrap()
         .contains("artifacts=3 artifact_days=7"));
-    assert_eq!(clean["totals"]["removed_files"], 4);
-    for path in [&old_step, &old_task, &old_media, &old_transcript] {
+    assert_eq!(clean["totals"]["removed_files"], 3);
+    for path in [&old_step, &old_task, &old_media] {
         assert!(!path.exists(), "expected {} to be removed", path.display());
     }
+    assert!(
+        old_transcript.exists(),
+        "ordinary transcript needs private recovery"
+    );
     for path in [&fresh_step, &unrelated_step, &scratch_image, &other_store] {
         assert!(path.exists(), "expected {} to remain", path.display());
     }
@@ -649,9 +658,12 @@ fn allows_stricter_min_days_and_skips_symlinked_store_root() {
     assert!(out.status.success(), "{:?}", out);
     let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(rep["min_days"], 120);
-    assert_eq!(rep["totals"]["removed_files"], 1);
+    assert_eq!(rep["totals"]["removed_files"], 0);
     assert!(d100.exists(), "100d file must stay under --min-days 120");
-    assert!(!d130.exists(), "130d file must be removed");
+    assert!(
+        d130.exists(),
+        "130d conversation remains without private recovery"
+    );
     assert!(outside_old.exists(), "symlinked store root must be skipped");
     assert!(
         outside_anc_old.exists(),
@@ -931,7 +943,7 @@ fn recovers_interrupted_stage_logs_empty_dirs_and_skips_hardlinks_in_preview() {
     );
     assert!(out.status.success(), "{:?}", out);
     let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(rep["totals"]["removed_files"], 1);
+    assert_eq!(rep["totals"]["removed_files"], 0);
     assert_eq!(rep["totals"]["removed_dirs"], 2);
     assert_eq!(
         fs::read(home.join(".codex/sessions/sub/restored-fresh.jsonl")).unwrap(),
@@ -940,7 +952,10 @@ fn recovers_interrupted_stage_logs_empty_dirs_and_skips_hardlinks_in_preview() {
     assert!(intact_orig.exists(), "pre-rename intact file must remain");
     assert!(!staged_fresh.exists());
     assert!(!staged_old.exists());
-    assert!(!home.join(".codex/sessions/sub/restored-old.jsonl").exists());
+    assert_eq!(
+        fs::read(home.join(".codex/sessions/sub/restored-old.jsonl")).unwrap(),
+        vec![b'o'; 4096]
+    );
     assert!(!intent_fresh.exists());
     assert!(!intent_old.exists());
     assert!(!intent_unlinked.exists());
@@ -955,9 +970,8 @@ fn recovers_interrupted_stage_logs_empty_dirs_and_skips_hardlinks_in_preview() {
         "empty-dir-only prune must emit canonical audit row: {log_text}"
     );
     assert!(
-        log_text.contains("\t4\t")
-            && log_text.contains(".codex/sessions\tmin_days=30 files=1 dirs=0 bytes=4096"),
-        "recovered-and-pruned file must emit KiB canonical audit row: {log_text}"
+        !log_text.contains("restored-old.jsonl"),
+        "restored session without a backup receipt must not be logged as deleted: {log_text}"
     );
     assert!(
         log_text.contains("\t4\t")

@@ -460,6 +460,7 @@ fn pressure_sweep_skips_vanished_files_without_crashing() {
     let add_temp = |name: &str| {
         let path = user_tmp.join(name);
         fs::write(&path, b"stale").unwrap();
+        set_modified(&path, SystemTime::now() - Duration::from_secs(5 * 3600));
         let meta = fs::metadata(&path).unwrap();
         let owner = json!({"pid": pid, "start_epoch": 1, "comm": "codex"});
         let record = json!({"schema_version": 1, "path": path, "creator": "scratch-new",
@@ -494,7 +495,7 @@ fn pressure_sweep_skips_vanished_files_without_crashing() {
         clean: true,
         system_tmp: true,
         tmp_root: Some(user_tmp.clone()),
-        min_hours: 0,
+        min_hours: 4,
         paths: vec![gone_early.clone()],
         ..scratch_sweep::Options::default()
     })
@@ -546,7 +547,7 @@ fn pressure_sweep_skips_vanished_files_without_crashing() {
         clean: true,
         system_tmp: true,
         tmp_root: Some(user_tmp),
-        min_hours: 0,
+        min_hours: 4,
         ..scratch_sweep::Options::default()
     })
     .unwrap();
@@ -595,7 +596,7 @@ fn stale_loose_media_obeys_file_holds_and_individual_mtime() {
     }
     let now = SystemTime::now();
     f.cutoff = now.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 - 12 * 60 * 60;
-    set_modified(&old, now - Duration::from_secs(24 * 60 * 60));
+    set_modified(&old, now - Duration::from_secs(49 * 60 * 60));
     set_modified(&held, now - Duration::from_secs(24 * 60 * 60));
     fs::write(&recent, &bytes).unwrap();
     set_modified(&recent, now);
@@ -737,7 +738,7 @@ fn independent_media_root_selects_old_files_by_own_mtime_and_respects_holds() {
     let build_image = f.root.join("runs/20261101/repo/build-done/old-build.png");
     fs::write(&build_image, b"finished build output").unwrap();
     let now = SystemTime::now();
-    set_modified(&old, now - Duration::from_secs(24 * 60 * 60));
+    set_modified(&old, now - Duration::from_secs(49 * 60 * 60));
     set_modified(&held, now - Duration::from_secs(24 * 60 * 60));
     set_modified(&build_image, now - Duration::from_secs(24 * 60 * 60));
     let cutoff = now.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 - 12 * 60 * 60;
@@ -877,7 +878,7 @@ fn clear_batch_does_not_override_a_hardlink_or_recent_file() {
     let now = SystemTime::now();
     f.cutoff = now.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 - 12 * 60 * 60;
     for path in &f.paths[..3] {
-        set_modified(path, now - Duration::from_secs(24 * 60 * 60));
+        set_modified(path, now - Duration::from_secs(49 * 60 * 60));
     }
     fs::write(&f.paths[3], b"fresh").unwrap();
     set_modified(&f.paths[3], now);

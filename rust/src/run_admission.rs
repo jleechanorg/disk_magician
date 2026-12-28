@@ -64,32 +64,10 @@ pub(crate) fn live_allocations() -> io::Result<BTreeMap<String, u64>> {
         .open(dir.join("ledger.lock"))?;
     lock(ledger.as_raw_fd(), libc::LOCK_EX)?;
     let mut active = BTreeMap::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let Some(id) = name.split_once('.').map(|(id, _)| id) else {
-            continue;
-        };
-        if !name.ends_with(".lease") {
-            continue;
-        }
-        let file = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(entry.path())
-        {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        if lock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB).is_ok() {
-            continue;
-        }
-        let (_budget, consumed) = read_record(file, &entry.path())?;
+    scan_records(&dir, false, |id, _, consumed| {
         active.insert(id.to_owned(), consumed);
-    }
+        Ok(())
+    })?;
     lock(ledger.as_raw_fd(), libc::LOCK_UN)?;
     Ok(active)
 }
@@ -150,49 +128,15 @@ pub(crate) fn reserve(root: &Path, id: &str, budget: u64) -> io::Result<Reservat
     validate_file(&ledger_lock)?;
     lock(ledger_lock.as_raw_fd(), libc::LOCK_EX)?;
     let mut reserved = 0u64;
-    for entry in fs::read_dir(&dir)? {
-        let entry = entry?;
-        if entry.file_name() == "ledger.lock" {
-            continue;
-        }
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            return Err(io::Error::other("non-UTF8 admission entry"));
-        };
-        if name.contains(".usage") {
-            continue;
-        }
-        if !name.ends_with(".lease") || name.len() > 180 {
-            return Err(io::Error::other("unexpected admission entry"));
-        }
-        let meta = match fs::symlink_metadata(entry.path()) {
-            Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        if !meta.file_type().is_file() {
-            return Err(io::Error::other("unexpected admission entry type"));
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(entry.path())?;
-        validate_file(&file)?;
-        if lock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB).is_ok() {
-            fs::remove_file(entry.path())?;
-            let _ = fs::remove_file(entry.path().with_extension("usage"));
-            continue;
-        }
-        if name.starts_with(&format!("{id}.")) {
+    scan_records(&dir, true, |other, budget, consumed| {
+        if other == id {
             return Err(io::Error::other("run id already active"));
         }
-        let (budget, consumed) = read_record(file, &entry.path())?;
-        let amount = unconsumed(budget, consumed)?;
         reserved = reserved
-            .checked_add(amount)
+            .checked_add(unconsumed(budget, consumed)?)
             .ok_or_else(|| io::Error::other("admission overflow"))?;
-    }
+        Ok(())
+    })?;
     let available = available_bytes(&root)?.min(available_bytes(&dir)?);
     let pressure = crate::pressure::sample()?;
     if pressure["incomplete"].as_bool().unwrap_or(true) {
@@ -350,4 +294,55 @@ fn stats(path: &Path) -> io::Result<libc::statvfs> {
         return Err(io::Error::last_os_error());
     }
     Ok(unsafe { stats.assume_init() })
+}
+
+fn scan_records(
+    dir: &Path,
+    reap: bool,
+    mut visit: impl FnMut(&str, u64, u64) -> io::Result<()>,
+) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() == "ledger.lock" {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Err(io::Error::other("non-UTF8 admission entry"));
+        };
+        if name.ends_with(".usage") || name.contains(".usage.tmp.") {
+            continue;
+        }
+        if !name.ends_with(".lease") || name.len() > 180 {
+            return Err(io::Error::other("unexpected admission entry"));
+        }
+        let meta = match fs::symlink_metadata(entry.path()) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if !meta.file_type().is_file() {
+            return Err(io::Error::other("unexpected admission entry type"));
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(entry.path())?;
+        validate_file(&file)?;
+        if lock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB).is_ok() {
+            if !reap {
+                continue;
+            }
+            fs::remove_file(entry.path())?;
+            let _ = fs::remove_file(entry.path().with_extension("usage"));
+            continue;
+        }
+        let (id, _) = name
+            .split_once('.')
+            .ok_or_else(|| io::Error::other("invalid admission record"))?;
+        let (budget, consumed) = read_record(file, &entry.path())?;
+        visit(id, budget, consumed)?;
+    }
+    Ok(())
 }

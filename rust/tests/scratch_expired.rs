@@ -1827,7 +1827,7 @@ fn expired_without_a_registered_scratch_volume_is_a_usage_error() {
             "scratch-sweep",
             "--expired",
             "--min-hours",
-            "1",
+            "4",
             "--deadline-ms",
             "5",
         ])
@@ -3152,7 +3152,7 @@ fn cli_open_directory_deferral_has_success_receipt() {
     let candidate = Fx::new("cli-open-only");
     let state = Fx::new("cli-open-state");
     assert!(Command::new("touch")
-        .args(["-d", "2 hours ago"])
+        .args(["-d", "5 hours ago"])
         .arg(&candidate.root)
         .status()
         .unwrap()
@@ -3170,7 +3170,7 @@ fn cli_open_directory_deferral_has_success_receipt() {
             "system-tmp",
             "--clean",
             "--min-hours",
-            "1",
+            "4",
             "--path",
         ])
         .arg(&candidate.root)

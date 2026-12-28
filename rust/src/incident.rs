@@ -5,8 +5,8 @@
 //! involved. Missing routing inventories remain visible as pending records.
 
 use serde_json::{json, Map, Value};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::{self, OpenOptions};
+use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -25,15 +25,17 @@ pub fn observe(state: &Path, sample: &Value) -> io::Result<Value> {
     let lock = OpenOptions::new()
         .write(true)
         .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
         .mode(0o600)
         .open(&lock_path)?;
     if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    observe_locked(state, &path, &host, sample)
+    observe_locked(&path, &host, sample)
 }
 
-fn observe_locked(state: &Path, path: &Path, host: &str, sample: &Value) -> io::Result<Value> {
+fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> {
     let mut saved = read_state(path)?;
     let percent = sample["percent"]
         .as_f64()
@@ -72,7 +74,10 @@ fn observe_locked(state: &Path, path: &Path, host: &str, sample: &Value) -> io::
         .map(str::to_owned);
 
     if let Some(recovered) = saved["recovered"].as_array_mut() {
-        for incident in recovered {
+        for incident in recovered.iter_mut() {
+            if percent >= 80.0 {
+                continue;
+            }
             let id = incident["id"].as_str().unwrap_or_default().to_owned();
             let old_pending = incident["pending"].as_array().cloned().unwrap_or_default();
             let mut still_pending = Vec::new();
@@ -80,7 +85,7 @@ fn observe_locked(state: &Path, path: &Path, host: &str, sample: &Value) -> io::
                 let Some(recipient) = item["recipient"].as_str() else {
                     continue;
                 };
-                let row = delivery(sample, &host, &id, "recovery", recipient)?;
+                let row = delivery(sample, host, &id, "recovery", recipient)?;
                 if row["state"] == "pending" {
                     still_pending.push(
                         json!({"recipient":recipient,"severity":"recovery","reason":row["reason"]}),
@@ -92,6 +97,7 @@ fn observe_locked(state: &Path, path: &Path, host: &str, sample: &Value) -> io::
             }
             incident["pending"] = json!(still_pending);
         }
+        recovered.retain(|v| v["pending"].as_array().is_some_and(|p| !p.is_empty()));
     }
 
     if percent >= 80.0 && active.is_none() && !incident_pools(sample).is_empty() {
@@ -162,7 +168,7 @@ fn observe_locked(state: &Path, path: &Path, host: &str, sample: &Value) -> io::
                         continue;
                     }
                 }
-                let row = delivery(sample, &host, &id, &severity, &recipient)?;
+                let row = delivery(sample, host, &id, &severity, &recipient)?;
                 if row["state"] == "pending" {
                     pending.push(json!({"key":key,"recipient":recipient,"severity":severity,"reason":row["reason"]}));
                 }
@@ -182,7 +188,7 @@ fn observe_locked(state: &Path, path: &Path, host: &str, sample: &Value) -> io::
             let mut recovery = Vec::new();
             let mut recovery_pending = Vec::new();
             for recipient in reached {
-                let row = delivery(sample, &host, &id, "recovery", &recipient)?;
+                let row = delivery(sample, host, &id, "recovery", &recipient)?;
                 if row["state"] == "pending" {
                     let item =
                         json!({"recipient":recipient,"severity":"recovery","reason":row["reason"]});
@@ -211,8 +217,7 @@ fn observe_locked(state: &Path, path: &Path, host: &str, sample: &Value) -> io::
     saved["last_stage"] = json!(stage);
     saved["active"] = active.map_or(Value::Null, Value::Object);
     saved["updated_at"] = json!(timestamp());
-    append_receipt(state, host, &saved, &actions)?;
-    write_state(path, &saved)?;
+    crate::preview::write_checkpoint(path, &saved)?;
     Ok(
         json!({"host":host,"incident":incident_id,"percent":percent,"free_bytes":sample["free_bytes"],"collect":collect,"actions":actions,"pending":pending,"state":saved}),
     )
@@ -267,6 +272,9 @@ fn delivery(
 }
 
 fn message(sample: &Value, host: &str, severity: &str) -> String {
+    if severity == "recovery" {
+        return format!("{host} disk capacity recovered. {} bytes free. Check outstanding pause records before reporting resumed jobs.",sample["free_bytes"]);
+    }
     format!("{host} disk pressure {severity}%. {} bytes free. Growth: {}. Largest writers: {}. Release unused leases, clean disposable outputs with diskm, preserve work on GitHub and evidence in private GCS, then report bytes and blockers.", sample["free_bytes"].as_u64().map_or_else(|| "unknown".into(), |n| n.to_string()), growth(sample), sample["largest_writers"].to_string())
 }
 fn growth(sample: &Value) -> String {
@@ -312,7 +320,7 @@ fn pools_recovered(incident: &Value, sample: &Value) -> bool {
     let Some(pools) = incident["pools"].as_array() else {
         return false;
     };
-    if pools.is_empty() {
+    if pools.is_empty() || sample["incomplete"] == true {
         return false;
     }
     let Some(constraints) = sample["constraints"].as_array() else {
@@ -356,41 +364,8 @@ fn timestamp() -> String {
     crate::job_receipt::timestamp(SystemTime::now()).unwrap_or_else(|_| "unknown".into())
 }
 fn read_state(path: &Path) -> io::Result<Value> {
-    if !path.exists() {
-        return Ok(
-            json!({"schema_version":1,"last_percent":null,"peak_stage":0,"active":null,"recovered":[]}),
-        );
-    }
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
-    if len > MAX_STATE {
-        return Err(io::Error::other("incident state too large"));
-    }
-    let mut bytes = Vec::with_capacity(len as usize);
-    file.read_to_end(&mut bytes)?;
-    serde_json::from_slice(&bytes).map_err(io::Error::other)
-}
-fn write_state(path: &Path, value: &Value) -> io::Result<()> {
-    let mut bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
-    bytes.push(b'\n');
-    let temp = path.with_extension(format!("tmp-{}", now_id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    fs::rename(&temp, path)?;
-    File::open(path.parent().unwrap())?.sync_all()
-}
-fn append_receipt(state: &Path, host: &str, value: &Value, actions: &[Value]) -> io::Result<()> {
-    let directory = state.join("receipts").join("incidents").join(host);
-    fs::create_dir_all(&directory)?;
-    let mut bytes = serde_json::to_vec(
-        &json!({"at":timestamp(),"host":host,"active":value["active"],"actions":actions}),
+    Ok(
+        crate::job_receipt::read_json_if_exists(path, MAX_STATE)?
+            .unwrap_or_else(|| json!({"schema_version":1,"active":null,"recovered":[]})),
     )
-    .map_err(io::Error::other)?;
-    bytes.push(b'\n');
-    crate::job_receipt::create_once(&directory.join(format!("{}.json", now_id())), &bytes)
 }
