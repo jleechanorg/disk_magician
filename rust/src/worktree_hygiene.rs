@@ -475,14 +475,26 @@ fn archive_one(
     Ok(json!({"path": wt, "status": "archived", "reason": null, "ref": rref}))
 }
 
+fn is_env_template(n: &str) -> bool {
+    [
+        ".env.test",
+        ".env.schema",
+        ".example",
+        ".sample",
+        ".template",
+        ".dist",
+    ]
+    .iter()
+    .any(|s| n.ends_with(s))
+}
+
 fn is_secret_name(rel: &str) -> bool {
     let l = Path::new(rel)
         .file_name()
         .and_then(OsStr::to_str)
         .unwrap_or(rel)
         .to_ascii_lowercase();
-    l == ".env"
-        || l.starts_with(".env.")
+    (l == ".env" || l.starts_with(".env.")) && !is_env_template(&l)
         || [".pem", ".key", ".p12", ".pfx"]
             .iter()
             .any(|e| l.ends_with(e))
@@ -538,8 +550,12 @@ fn wip_snapshot(wt: &Path, deadline: Instant) -> Result<String, &'static str> {
         ("GIT_COMMITTER_EMAIL", OsStr::new("diskm-archive@localhost")),
     ];
     let run = |a: &[&str]| git_env(wt, a, &env, deadline).ok_or("snapshot_failed");
+    // Sparse worktrees refuse plain `add -A` on paths outside the checkout
+    // (exit 1, "outside of your sparse-checkout definition"), so the snapshot
+    // failed on every slimmed tree. --sparse stages the worktree change
+    // without resurrecting excluded content.
     let res = run(&["read-tree", "HEAD"])
-        .and_then(|_| run(&["add", "-A", "--", "."]))
+        .and_then(|_| run(&["add", "-A", "--sparse", "--", "."]))
         .and_then(|_| run(&["write-tree"]))
         .and_then(|t| {
             run(&[
@@ -563,8 +579,8 @@ fn wip_snapshot(wt: &Path, deadline: Instant) -> Result<String, &'static str> {
 }
 
 fn scan_tree(wt: &Path, cut: SystemTime, deadline: Instant) -> Result<(), &'static str> {
-    let (mut st, mut seen, mut rec) = (vec![wt.to_path_buf()], false, false);
-    while let Some(d) = st.pop() {
+    let (mut st, mut seen, mut rec) = (vec![(wt.to_path_buf(), false)], false, false);
+    while let Some((d, vendored)) = st.pop() {
         if Instant::now() >= deadline {
             return Err("deadline");
         }
@@ -581,19 +597,11 @@ fn scan_tree(wt: &Path, cut: SystemTime, deadline: Instant) -> Result<(), &'stat
                 }
                 return Err("nested_repo");
             }
+            let vendored = vendored || n == "node_modules";
             let p = e.path();
-            let safe_tpl = [
-                ".env.test",
-                ".env.schema",
-                ".example",
-                ".sample",
-                ".template",
-                ".dist",
-            ]
-            .iter()
-            .any(|s| n.ends_with(s));
-            if (n == ".env" || n.starts_with(".env."))
-                && !safe_tpl
+            if !vendored
+                && (n == ".env" || n.starts_with(".env."))
+                && !is_env_template(&n)
                 && !p
                     .strip_prefix(wt)
                     .ok()
@@ -606,7 +614,7 @@ fn scan_tree(wt: &Path, cut: SystemTime, deadline: Instant) -> Result<(), &'stat
             }
             let m = fs::symlink_metadata(&p).map_err(|_| "too_recent")?;
             if m.is_dir() && !m.file_type().is_symlink() {
-                st.push(p);
+                st.push((p, vendored));
             } else {
                 seen = true;
                 if m.modified().map_or(true, |t| t >= cut) {
