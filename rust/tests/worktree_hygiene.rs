@@ -167,6 +167,79 @@ fn archive_scans_both_roots_without_following_a_root_link() {
 }
 
 #[test]
+fn archive_removes_clean_worktrees_after_four_hours_but_not_changed_ones() {
+    let root = temp_root("clean-floor");
+    let wt_root = root.0.join("worktrees");
+    let state = root.0.join("state");
+    let deletion_log = root.0.join("deletions.log");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let (origin, repo) = init_origin_and_repo(&root.0, "clean-floor");
+    let make = |name: &str, hours: u64, change: &str| {
+        let wt = wt_root.join("clean-floor").join(name);
+        add_worktree(&repo, &wt, name);
+        match change {
+            "commit" => {
+                fs::write(wt.join("local.txt"), "local commit\n").unwrap();
+                git(&wt, &["add", "."]);
+                git(&wt, &["commit", "-q", "-m", "local"]);
+            }
+            "edit" => fs::write(wt.join("README.md"), "unsaved\n").unwrap(),
+            _ => {}
+        }
+        age_files_ago(&wt, Duration::from_secs(hours * 3600));
+        wt
+    };
+    let idle = make("idle", 5, "");
+    let unpushed = make("unpushed", 5, "commit");
+    let edited = make("edited", 5, "edit");
+    let busy = make("busy", 3, "");
+    let sha = git(&unpushed, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    let report = run_diskm(
+        &[
+            "worktree-archive",
+            "--clean",
+            "--root",
+            wt_root.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+        ],
+        &[
+            ("WORKTREE_APPROVED", "1"),
+            ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
+            ("DISK_MAGICIAN_DELETION_LOG", deletion_log.to_str().unwrap()),
+        ],
+        None,
+    );
+    for gone in [&idle, &unpushed] {
+        assert_eq!(find_wt(&report, gone)["status"], "archived", "{report}");
+        assert!(!gone.exists());
+    }
+    for (kept, reason) in [(&edited, "dirty"), (&busy, "too_recent")] {
+        assert_eq!(find_wt(&report, kept)["reason"], reason, "{report}");
+        assert!(kept.exists());
+    }
+    let push = run_diskm(
+        &[
+            "worktree-archive",
+            "--push-only",
+            "--root",
+            wt_root.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+        ],
+        &[("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap())],
+        None,
+    );
+    // Unsaved work is still copied to origin only after the full 12 hours.
+    assert_eq!(find_wt(&push, &edited)["reason"], "too_recent", "{push}");
+    // The unpushed commit reached origin before its folder went.
+    let saved = git(&origin, &["rev-parse", "refs/heads/archive/unpushed"]);
+    assert_eq!(saved.trim(), sha);
+}
+
+#[test]
 fn archive_supports_the_twelve_hour_content_floor() {
     let root = temp_root("archive-hours");
     let wt_root = root.0.join("worktrees");
@@ -220,11 +293,11 @@ fn archive_supports_the_twelve_hour_content_floor() {
         None,
     );
     assert_eq!(central_default["min_hours"], 12);
+    assert_eq!(central_default["clean_min_hours"], 4);
     assert_eq!(find_wt(&central_default, &wt_old)["status"], "candidate");
-    assert_eq!(
-        find_wt(&central_default, &wt_recent)["reason"],
-        "too_recent"
-    );
+    // Clean, so the shorter default applies.
+    assert_eq!(find_wt(&central_default, &wt_recent)["status"], "candidate");
+    assert_eq!(dry["clean_min_hours"], 12, "an explicit floor covers all");
 
     let longer_default = run_diskm(
         &[

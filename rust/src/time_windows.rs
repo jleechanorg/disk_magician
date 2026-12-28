@@ -75,6 +75,9 @@ pub const GIT_REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const RECORDER_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Default `worktree-archive` uses the shared disposable-content floor.
 pub const WORKTREE_ARCHIVE_FLOOR_HOURS: u32 = CONTENT_FLOOR_HOURS;
+/// Shorter default for a worktree with no local changes (operator decision 2026-12-27).
+/// Archiving puts its commit on origin before removal.
+pub const CLEAN_WORKTREE_FLOOR_HOURS: u32 = 4;
 pub const WORKTREE_HYGIENE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Standing retention floor for agent session-store pruning, in days
@@ -128,6 +131,7 @@ pub fn listing() -> Vec<(&'static str, Duration)> {
         ("GIT_REMOTE_PROBE_TIMEOUT", GIT_REMOTE_PROBE_TIMEOUT),
         ("RECORDER_PROBE_TIMEOUT", RECORDER_PROBE_TIMEOUT),
         ("WORKTREE_FLOOR", hours(WORKTREE_ARCHIVE_FLOOR_HOURS)),
+        ("CLEAN_WORKTREE_FLOOR", hours(CLEAN_WORKTREE_FLOOR_HOURS)),
         ("WORKTREE_HYGIENE_INTERVAL", WORKTREE_HYGIENE_INTERVAL),
         (
             "SESSION_STORE_FLOOR",

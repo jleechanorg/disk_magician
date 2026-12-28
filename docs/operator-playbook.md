@@ -467,6 +467,10 @@ governs operator choices. The deployed mechanisms differ in these ways.
   `--outputs` only for registered independent media.
 - Held directories are excluded from automatic offload. Private handoff
   requires explicit per-file review as described above.
+- A worktree with no local changes counts as untouched (operator decision
+  2026-12-27). Native archival puts its commit on GitHub, then removes it after
+  `CLEAN_WORKTREE_FLOOR_HOURS`. Open files, live owners, holds and locks still
+  keep it. An explicit `--min-hours` or `--min-days` applies to every worktree.
 - Worktree clean mode preserves dirty checkouts. An explicit `--push-only`
   can archive a sparse working copy and its staged parent without removing it.
   `WORKTREE_APPROVED=1` enables the archive apply path, without overriding
