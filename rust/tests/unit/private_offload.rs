@@ -51,6 +51,39 @@ fn private_offload_checks_policy_and_pinned_readback() {
     let mode = root.join("mode");
     fs::write(&mode, "ok").unwrap();
     assert!(upload().unwrap().ends_with("#42"));
+    assert!(
+        policy
+            .upload_retention(
+                &root,
+                rel,
+                &g,
+                Instant::now() + Duration::from_secs(5),
+                expected,
+                60
+            )
+            .is_err(),
+        "seven-day evidence policy cannot satisfy a 60-day session request"
+    );
+    let durable = PrivateMedia {
+        bucket: policy.bucket.clone(),
+        prefix: policy.prefix.clone(),
+        durable: true,
+        retention_days: 7,
+        audience_sha256: policy.audience_sha256.clone(),
+        reviewed: policy.reviewed.clone(),
+    };
+    assert!(
+        durable
+            .upload(
+                &root,
+                rel,
+                &g,
+                Instant::now() + Duration::from_secs(5),
+                expected
+            )
+            .is_err(),
+        "durable evidence policy is not accepted as a seven-day route"
+    );
     for bad in [
         "late-public",
         "late-retention",

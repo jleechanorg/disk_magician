@@ -786,10 +786,16 @@ fn completed_build_ready(
 /// Recheck leases and Trash entry identity at discovery and after staging.
 fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Option<&'static str> {
     if original.starts_with(run.root.join("runs")) {
-        if scratch_lease::lookup_bundle_at(original, &run.root, (original != actual).then_some(actual))
-            .is_ok_and(|bundle| matches!(bundle.lease.kind, BundleKind::Evidence))
+        if scratch_lease::lookup_bundle_at(
+            original,
+            &run.root,
+            (original != actual).then_some(actual),
+        )
+        .is_ok_and(|bundle| matches!(bundle.lease.kind, BundleKind::Evidence))
         {
-            let now = epoch_ns(SystemTime::now()).unwrap_or(0).div_euclid(1_000_000_000);
+            let now = epoch_ns(SystemTime::now())
+                .unwrap_or(0)
+                .div_euclid(1_000_000_000);
             let age = now.saturating_sub(content_time(seen).div_euclid(1_000_000_000));
             if age <= 48 * 3600 {
                 return Some("private-backup-required");

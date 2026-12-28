@@ -263,6 +263,26 @@ pub(crate) fn qualify_under_roots(
     roots: Vec<PathBuf>,
     policy_root: Option<PathBuf>,
 ) -> io::Result<QualificationReport> {
+    qualify_under_roots_with_backup_candidate(
+        paths,
+        cutoff_epoch_seconds,
+        scan_options,
+        jobs,
+        roots,
+        policy_root,
+        false,
+    )
+}
+
+pub(crate) fn qualify_under_roots_with_backup_candidate(
+    paths: &[PathBuf],
+    cutoff_epoch_seconds: i64,
+    scan_options: ScanOptions,
+    jobs: usize,
+    roots: Vec<PathBuf>,
+    policy_root: Option<PathBuf>,
+    backup_candidate: bool,
+) -> io::Result<QualificationReport> {
     if paths.is_empty() || jobs == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -346,6 +366,7 @@ pub(crate) fn qualify_under_roots(
                     cutoff_epoch_seconds,
                     probe_deadline,
                     batch_clear.get(path.as_path()).copied(),
+                    backup_candidate,
                 )
             } else {
                 "kept:native-file-only"

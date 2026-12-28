@@ -2,6 +2,9 @@ use diskm_shadow::incident;
 use serde_json::json;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Mutex;
+
+static SENDER_ENV: Mutex<()> = Mutex::new(());
 
 fn temp_state(label: &str) -> PathBuf {
     let output = std::env::var_os("OUTPUT_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
@@ -94,4 +97,50 @@ fn recovery_waits_for_every_incident_constraint_to_be_observed() {
         &json!({"host":"host-c","percent":70,"free_bytes":20,"constraints":[{"path":"/disk/a","percent":70}]}),
     ).unwrap();
     assert!(recovered["incident"].is_null());
+}
+
+#[test]
+fn configured_adapter_delivers_and_deduplicates_confirmed_delivery() {
+    let _guard = SENDER_ENV.lock().unwrap();
+    let state = temp_state("adapter");
+    let adapter = state.join("fixture-sender");
+    fs::write(&adapter, "#!/bin/sh\ncat >/dev/null\nprintf '{\"status\":\"delivered\",\"delivery_id\":\"fixture-1\",\"picked_up\":true,\"owner_report\":\"received\"}'\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
+    std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
+    let result = incident::observe(&state, &json!({"host":"fixture","percent":80,"free_bytes":7,"owners":["agent-x"],"growth":"20 MiB/20s"})).unwrap();
+    std::env::remove_var("DISKM_INCIDENT_SENDER");
+    let row = result["state"]["active"]["recipients"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(row["state"], "delivered");
+    assert_eq!(row["delivery_id"], "fixture-1");
+    assert_eq!(row["picked_up"], true);
+}
+
+#[test]
+fn missing_owner_inventory_is_visible_and_not_synthesized_as_a_destination() {
+    let state = temp_state("no-owner-inventory");
+    let result = incident::observe(
+        &state,
+        &json!({"host":"unknown","percent":80,"free_bytes":4}),
+    )
+    .unwrap();
+    assert_eq!(result["pending"][0]["recipient"], "inventory:owners");
+    assert_eq!(result["pending"][0]["reason"], "inventory_missing");
+}
+
+#[test]
+fn missing_pool_suppresses_pressure_incident() {
+    let state = temp_state("no-pool");
+    let result = incident::observe(
+        &state,
+        &json!({"host":"unknown","percent":82,"constraints":[]}),
+    )
+    .unwrap();
+    assert!(result["incident"].is_null());
+    assert!(result["state"]["active"].is_null());
 }

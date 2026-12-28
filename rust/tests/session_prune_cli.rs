@@ -184,7 +184,7 @@ fn preview_and_clean_only_remove_unprotected_files_older_than_30d() {
     assert_eq!(clean["totals"]["removed_files"], 0);
     assert_eq!(clean["totals"]["recovery_required"], 6);
     assert_eq!(clean["totals"]["recovery_verified"], 0);
-    assert!(clean["totals"]["freed_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(clean["totals"]["freed_bytes"], 0);
     assert!(clean["totals"]["protected_skipped"].as_u64().unwrap() >= 8);
 
     for p in [
@@ -201,7 +201,7 @@ fn preview_and_clean_only_remove_unprotected_files_older_than_30d() {
             p.display()
         );
     }
-    assert!(!home.join(".claude/projects/proj-a/subagents").exists());
+    assert!(home.join(".claude/projects/proj-a/subagents").is_dir());
     assert!(home.join(".hermes/sessions").is_dir());
 
     for p in [
@@ -232,6 +232,149 @@ fn preview_and_clean_only_remove_unprotected_files_older_than_30d() {
         .count();
     assert!(receipts >= 2);
 
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn verified_private_sixty_day_backup_allows_staged_session_removal() {
+    use sha2::{Digest, Sha256};
+    let home = make_temp_home("private-backup");
+    let log = home.join("deletions.log");
+    let state = home.join("state");
+    let session = home.join(".codex/sessions/old.jsonl");
+    let content = b"recoverable private conversation\n";
+    write_aged(&session, content, 31);
+    let audience = format!(
+        "{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&(
+                "gs://private",
+                &json!([{"type":"project","id":"test"}]),
+                &vec![json!({"bindings": []}), json!({"bindings": []})],
+            ))
+            .unwrap()
+        )
+    );
+    let config = home.join("config.json");
+    fs::write(
+        &config,
+        serde_json::to_vec(&json!({
+            "session_private_media_offload": {
+                "bucket":"private", "prefix":"sessions", "durable":false,
+                "retention_days":60, "audience_sha256":audience,
+                "reviewed":{"old.jsonl":format!("{:x}", Sha256::digest(content))}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let bin = home.join("mock-bin");
+    fs::create_dir_all(&bin).unwrap();
+    let capture = home.join("uploaded-bytes");
+    let mock = bin.join("gcloud");
+    fs::write(&mock, format!(r##"#!/bin/sh
+set -eu
+case "$*" in
+  *"--raw"*) echo '{{"projectNumber":"123"}}'; exit 0 ;;
+  *get-ancestors*) echo '[{{"type":"project","id":"test"}}]'; exit 0 ;;
+  *managed-folders*) echo '[]'; exit 0 ;;
+  *get-iam-policy*) echo '{{"bindings":[]}}'; exit 0 ;;
+  *"buckets describe"*) echo '{{"public_access_prevention":"enforced","uniform_bucket_level_access":true,"lifecycle_config":{{"rule":[{{"action":{{"type":"Delete"}},"condition":{{"age":60,"matchesPrefix":["sessions/"]}}}}]}}}}'; exit 0 ;;
+  *"storage cp"*) /bin/cat > "{}"; exit 0 ;;
+  *"objects describe"*) echo '{{"generation":"42","size":"{}"}}'; exit 0 ;;
+  *"storage cat"*) /bin/cat "{}"; exit 0 ;;
+  *) exit 1 ;;
+esac
+"##, capture.display(), content.len(), capture.display())).unwrap();
+    let mut permissions = fs::metadata(&mock).unwrap().permissions();
+    permissions.set_mode(0o700);
+    fs::set_permissions(&mock, permissions).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_diskm"))
+        .args([
+            "session-prune",
+            "--clean",
+            "--state-dir",
+            state.to_str().unwrap(),
+        ])
+        .env("HOME", &home)
+        .env("DISK_MAGICIAN_CONFIG", &config)
+        .env("DISK_MAGICIAN_DELETION_LOG", &log)
+        .env("PATH", &bin)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["totals"]["removed_files"], 1);
+    assert_eq!(report["totals"]["recovery_verified"], 1);
+    assert!(!session.exists());
+    assert_eq!(fs::read(&capture).unwrap(), content);
+    let receipt_dir = state.join("session-prune-intent");
+    let receipts = fs::read_dir(receipt_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "private.json")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(receipts.len(), 1);
+    assert!(fs::read_to_string(receipts[0].path())
+        .unwrap()
+        .contains("#42"));
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn failed_private_backup_keeps_staged_session_source() {
+    use sha2::{Digest, Sha256};
+    let home = make_temp_home("private-backup-failure");
+    let log = home.join("deletions.log");
+    let state = home.join("state");
+    let session = home.join(".codex/sessions/old.jsonl");
+    let content = b"keep me when backup proof fails\n";
+    write_aged(&session, content, 31);
+    let config = home.join("config.json");
+    let audience = format!("{:x}", Sha256::digest(b"reviewed private audience"));
+    fs::write(
+        &config,
+        serde_json::to_vec(&json!({
+            "session_private_media_offload": {
+                "bucket":"private", "prefix":"sessions", "durable":false,
+                "retention_days":60, "audience_sha256":audience,
+                "reviewed":{"old.jsonl":format!("{:x}", Sha256::digest(b"different bytes"))}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_diskm"))
+        .args([
+            "session-prune",
+            "--clean",
+            "--state-dir",
+            state.to_str().unwrap(),
+        ])
+        .env("HOME", &home)
+        .env("DISK_MAGICIAN_CONFIG", &config)
+        .env("DISK_MAGICIAN_DELETION_LOG", &log)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["totals"]["removed_files"], 0);
+    assert_eq!(report["totals"]["recovery_required"], 1);
+    assert_eq!(report["totals"]["recovery_verified"], 0);
+    assert_eq!(fs::read(&session).unwrap(), content);
     let _ = fs::remove_dir_all(&home);
 }
 

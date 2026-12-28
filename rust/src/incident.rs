@@ -1,8 +1,8 @@
 //! Durable per-host pressure incident state and notification deduplication.
 //!
-//! The configured sender is a JSON-lines subprocess adapter. It receives one
-//! request on stdin and returns a JSON acknowledgement on stdout; no shell is
-//! involved and no recipient is synthesized by this module.
+//! `DISKM_INCIDENT_SENDER` selects a JSON-lines subprocess adapter. It receives
+//! one request on stdin and returns an acknowledgement on stdout; no shell is
+//! involved. Missing routing inventories remain visible as pending records.
 
 use serde_json::{json, Map, Value};
 use std::fs::{self, File, OpenOptions};
@@ -37,7 +37,6 @@ fn observe_locked(state: &Path, path: &Path, host: &str, sample: &Value) -> io::
     let mut saved = read_state(path)?;
     let percent = sample["percent"]
         .as_f64()
-        .or_else(|| sample["percent"].as_u64().map(|x| x as f64))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "sample.percent is required"))?;
     if !(0.0..=100.0).contains(&percent) {
         return Err(io::Error::new(
@@ -46,7 +45,7 @@ fn observe_locked(state: &Path, path: &Path, host: &str, sample: &Value) -> io::
         ));
     }
     let previous = saved["last_percent"].as_f64().unwrap_or(percent);
-    let high_water = saved["peak_stage"].as_u64().unwrap_or(0);
+    let high_water = saved["last_stage"].as_u64().unwrap_or(0);
     let stage = if percent >= 90.0 {
         90
     } else if percent >= 80.0 {
@@ -95,7 +94,7 @@ fn observe_locked(state: &Path, path: &Path, host: &str, sample: &Value) -> io::
         }
     }
 
-    if percent >= 80.0 && active.is_none() {
+    if percent >= 80.0 && active.is_none() && !incident_pools(sample).is_empty() {
         let id = format!("{}-{}", now_id(), host);
         let mut incident = Map::new();
         incident.insert("id".into(), json!(id));
@@ -139,6 +138,19 @@ fn observe_locked(state: &Path, path: &Path, host: &str, sample: &Value) -> io::
                     .map(|r| (r, "80".into()))
                     .collect()
             };
+            let inventory = if stage >= 90 { "surfaces" } else { "owners" };
+            if recipients(sample, inventory).is_empty() {
+                let recipient = format!("inventory:{inventory}");
+                let key = format!("{id}:{}:{recipient}", if stage >= 90 { 90 } else { 80 });
+                let row =
+                    json!({"recipient":recipient,"state":"pending","reason":"inventory_missing"});
+                incident
+                    .get_mut("recipients")
+                    .and_then(Value::as_object_mut)
+                    .unwrap()
+                    .insert(key, row.clone());
+                pending.push(json!({"recipient":recipient,"severity":if stage >= 90 { "90" } else { "80" },"reason":"inventory_missing"}));
+            }
             for (recipient, severity) in targets {
                 let key = format!("{id}:{severity}:{recipient}");
                 let records = incident
@@ -159,7 +171,7 @@ fn observe_locked(state: &Path, path: &Path, host: &str, sample: &Value) -> io::
         }
         incident_id = Some(id.clone());
         if percent < 75.0 && pools_recovered(&Value::Object(incident.clone()), sample) {
-            let reached: Vec<String> = incident
+            let reached: std::collections::BTreeSet<String> = incident
                 .get("recipients")
                 .and_then(Value::as_object)
                 .into_iter()
@@ -180,9 +192,11 @@ fn observe_locked(state: &Path, path: &Path, host: &str, sample: &Value) -> io::
                 recovery.push(row);
             }
             actions.push(json!({"kind":"recovery","incident":id,"deliveries":recovery}));
-            saved["recovered"]
-                .as_array_mut()
-                .map(|a| a.push(json!({"id":id,"at":timestamp(),"pending":recovery_pending})));
+            if !recovery_pending.is_empty() {
+                if let Some(records) = saved["recovered"].as_array_mut() {
+                    records.push(json!({"id":id,"at":timestamp(),"pending":recovery_pending}));
+                }
+            }
             active = None;
             incident_id = None;
         }
@@ -194,11 +208,7 @@ fn observe_locked(state: &Path, path: &Path, host: &str, sample: &Value) -> io::
         actions.push(json!({"kind":"delivery_pending","items":pending}));
     }
     saved["last_percent"] = json!(percent);
-    saved["peak_stage"] = json!(if active.is_some() {
-        high_water.max(stage)
-    } else {
-        0
-    });
+    saved["last_stage"] = json!(stage);
     saved["active"] = active.map_or(Value::Null, Value::Object);
     saved["updated_at"] = json!(timestamp());
     append_receipt(state, host, &saved, &actions)?;
@@ -220,13 +230,6 @@ fn delivery(
         .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(recipient)));
     if muted {
         return Ok(json!({"recipient":recipient,"state":"pending","reason":"muted_by_user"}));
-    }
-    let key = format!("{incident}:{severity}:{recipient}");
-    if let Some(result) = sample["delivery_results"].get(key.as_str()) {
-        let delivered = result["status"] == "delivered" && result["delivery_id"].as_str().is_some();
-        return Ok(
-            json!({"recipient":recipient,"state":if delivered { "delivered" } else { "pending" },"delivery_id":result["delivery_id"],"reason":result["reason"]}),
-        );
     }
     let Some(exe) = std::env::var_os("DISKM_INCIDENT_SENDER") else {
         return Ok(json!({"recipient":recipient,"state":"pending","reason":"sender_unavailable"}));
@@ -264,7 +267,17 @@ fn delivery(
 }
 
 fn message(sample: &Value, host: &str, severity: &str) -> String {
-    format!("{host} disk pressure {severity}%. {} bytes free. Growth: {}. Largest writers: {}. Release unused leases, clean disposable outputs with diskm, preserve work on GitHub and evidence in private GCS, then report bytes and blockers.", sample["free_bytes"].as_u64().map_or_else(|| "unknown".into(), |n| n.to_string()), sample["growth"].as_str().unwrap_or("unknown"), sample["largest_writers"].to_string())
+    format!("{host} disk pressure {severity}%. {} bytes free. Growth: {}. Largest writers: {}. Release unused leases, clean disposable outputs with diskm, preserve work on GitHub and evidence in private GCS, then report bytes and blockers.", sample["free_bytes"].as_u64().map_or_else(|| "unknown".into(), |n| n.to_string()), growth(sample), sample["largest_writers"].to_string())
+}
+fn growth(sample: &Value) -> String {
+    sample["growth"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            sample["growth_bytes"]
+                .as_i64()
+                .map_or_else(|| "unknown".into(), |n| format!("{n} bytes"))
+        })
 }
 fn recipients(sample: &Value, key: &str) -> Vec<String> {
     sample[key]

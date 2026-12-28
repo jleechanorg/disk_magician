@@ -1013,10 +1013,32 @@ fn ordinary_media_preview_and_apply_agree_on_age_overrides() {
         ino: r.ino(),
     };
     let floor = crate::time_windows::CONTENT_FLOOR_HOURS;
-    for (age, requested, eligible) in [
-        (floor - 1, 1, false),
-        (floor + 1, 1, true),
-        (floor + 1, floor + 2, false),
+    for (age, requested, ordinary_verdict, backup_verdict, apply_eligible, verified_eligible) in [
+        (
+            floor - 1,
+            floor,
+            "kept:recent-activity",
+            "kept:recent-activity",
+            false,
+            false,
+        ),
+        (
+            floor + 1,
+            floor,
+            "kept:private-backup-required",
+            "private-backup-required",
+            false,
+            true,
+        ),
+        (49, floor, "remove", "remove", true, true),
+        (
+            floor + 1,
+            floor + 2,
+            "kept:recent-activity",
+            "kept:recent-activity",
+            false,
+            false,
+        ),
     ] {
         fs::write(&path, b"capture").unwrap();
         File::open(&path)
@@ -1047,15 +1069,29 @@ fn ordinary_media_preview_and_apply_agree_on_age_overrides() {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(
-            report.entries[0].verdict == "remove",
-            eligible,
-            "{}",
-            report.entries[0].verdict
-        );
+        assert_eq!(report.entries[0].verdict, ordinary_verdict);
+        let backup_report = crate::scratch_sweep::qualify_queue_with_backup_candidate(
+            std::slice::from_ref(&path),
+            &root.path,
+            crate::preview::current_cutoff(requested).unwrap(),
+            crate::scan::ScanOptions {
+                deadline: Duration::from_secs(30),
+                max_entries: usize::MAX,
+            },
+            1,
+            true,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(backup_report.entries[0].verdict, backup_verdict);
         assert_eq!(
             cleanup_policy(&root, &entry, cutoff, false).is_ok(),
-            eligible
+            apply_eligible
+        );
+        assert_eq!(
+            cleanup_policy(&root, &entry, cutoff, true).is_ok(),
+            verified_eligible
         );
     }
 }

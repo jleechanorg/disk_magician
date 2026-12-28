@@ -5,10 +5,11 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const SAFETY_RESERVE: u64 = 1024 * 1024 * 1024;
 
@@ -16,10 +17,17 @@ pub(crate) struct Reservation {
     path: PathBuf,
     _lock_file: File,
     ledger_lock: File,
+    last_consumed: Option<u64>,
+    last_recorded: Instant,
 }
 
 impl Reservation {
     pub(crate) fn record_consumed(&mut self, consumed: u64, budget: u64) -> io::Result<()> {
+        if self.last_consumed == Some(consumed)
+            || self.last_recorded.elapsed() < Duration::from_secs(2)
+        {
+            return Ok(());
+        }
         lock(self.ledger_lock.as_raw_fd(), libc::LOCK_EX)?;
         let result = (|| {
             let temp = self
@@ -37,6 +45,10 @@ impl Reservation {
             fs::rename(temp, self.path.with_extension("usage"))
         })();
         lock(self.ledger_lock.as_raw_fd(), libc::LOCK_UN)?;
+        if result.is_ok() {
+            self.last_consumed = Some(consumed);
+            self.last_recorded = Instant::now();
+        }
         result
     }
 }
@@ -75,17 +87,7 @@ pub(crate) fn live_allocations() -> io::Result<BTreeMap<String, u64>> {
         if lock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB).is_ok() {
             continue;
         }
-        let mut text = String::new();
-        let mut reader = file;
-        reader.read_to_string(&mut text)?;
-        let budget = text
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| io::Error::other("corrupt active admission record"))?;
-        let consumed = read_consumed(&entry.path(), budget)?;
-        if consumed > budget {
-            return Err(io::Error::other("corrupt active admission record"));
-        }
+        let (_budget, consumed) = read_record(file, &entry.path())?;
         active.insert(id.to_owned(), consumed);
     }
     lock(ledger.as_raw_fd(), libc::LOCK_UN)?;
@@ -179,39 +181,28 @@ pub(crate) fn reserve(root: &Path, id: &str, budget: u64) -> io::Result<Reservat
         validate_file(&file)?;
         if lock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB).is_ok() {
             fs::remove_file(entry.path())?;
+            let _ = fs::remove_file(entry.path().with_extension("usage"));
             continue;
         }
         if name.starts_with(&format!("{id}.")) {
             return Err(io::Error::other("run id already active"));
         }
-        let mut contents = String::new();
-        let mut reader = file;
-        reader.seek(SeekFrom::Start(0))?;
-        reader.read_to_string(&mut contents)?;
-        let budget = contents
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| io::Error::other("corrupt active admission record"))?;
-        let consumed = read_consumed(&entry.path(), budget)?;
-        if consumed > budget {
-            return Err(io::Error::other("corrupt active admission record"));
-        }
-        let amount = budget - consumed;
+        let (budget, consumed) = read_record(file, &entry.path())?;
+        let amount = unconsumed(budget, consumed)?;
         reserved = reserved
             .checked_add(amount)
             .ok_or_else(|| io::Error::other("admission overflow"))?;
     }
     let available = available_bytes(&root)?.min(available_bytes(&dir)?);
-    let capacity = capacity_bytes(&root)?;
-    let committed = capacity
-        .saturating_sub(available_bytes(&root)?)
-        .saturating_add(reserved)
-        .saturating_add(budget);
-    // Authority: approved redesign design D1 defers a disposable launch when
-    // its declared peak plus active reservations would reach 90% of a store.
-    if (committed as u128) * 100 >= (capacity as u128) * 90 {
+    let pressure = crate::pressure::sample()?;
+    if pressure["incomplete"].as_bool().unwrap_or(true) {
         return Err(io::Error::other(
-            "deferred: projected capacity reaches critical pressure (90%)",
+            "deferred: pressure measurement incomplete",
+        ));
+    }
+    if projected_critical(&pressure, reserved, budget) {
+        return Err(io::Error::other(
+            "deferred: current pressure is at least 80% and projected capacity reaches 90%",
         ));
     }
     let remaining = available
@@ -238,6 +229,8 @@ pub(crate) fn reserve(root: &Path, id: &str, budget: u64) -> io::Result<Reservat
         path,
         _lock_file: lock_file,
         ledger_lock,
+        last_consumed: None,
+        last_recorded: Instant::now() - Duration::from_secs(2),
     })
 }
 
@@ -267,6 +260,48 @@ fn read_consumed(lease: &Path, budget: u64) -> io::Result<u64> {
     }
     Ok(consumed)
 }
+
+fn read_record(mut lease: File, path: &Path) -> io::Result<(u64, u64)> {
+    let mut text = String::new();
+    lease.read_to_string(&mut text)?;
+    let budget = text
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| io::Error::other("corrupt active admission record"))?;
+    let consumed = read_consumed(path, budget)?;
+    if consumed > budget {
+        return Err(io::Error::other("corrupt active admission record"));
+    }
+    Ok((budget, consumed))
+}
+
+fn projected_critical(pressure: &serde_json::Value, reserved: u64, budget: u64) -> bool {
+    let constraints = pressure["constraints"].as_array();
+    constraints.is_some_and(|constraints| {
+        constraints.iter().any(|row| {
+            let capacity = row["capacity_bytes"].as_u64();
+            let used = row["used_bytes"].as_u64();
+            match (capacity, used) {
+                (Some(capacity), Some(used)) if capacity > 0 => {
+                    (used as u128) * 100 >= (capacity as u128) * 80
+                        && ((used as u128 + reserved as u128 + budget as u128) * 100)
+                            >= (capacity as u128) * 90
+                }
+                _ => true,
+            }
+        })
+    })
+}
+
+fn unconsumed(budget: u64, consumed: u64) -> io::Result<u64> {
+    budget
+        .checked_sub(consumed)
+        .ok_or_else(|| io::Error::other("corrupt active admission record"))
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/admission.rs"]
+mod tests;
 
 fn validate_dir(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
     if !meta.file_type().is_dir()
@@ -303,14 +338,6 @@ fn lock(fd: i32, operation: i32) -> io::Result<()> {
 fn available_bytes(path: &Path) -> io::Result<u64> {
     let stats = stats(path)?;
     (stats.f_bavail as u128)
-        .checked_mul(stats.f_frsize as u128)
-        .and_then(|n| u64::try_from(n).ok())
-        .ok_or_else(|| io::Error::other("Scratch capacity overflow"))
-}
-
-fn capacity_bytes(path: &Path) -> io::Result<u64> {
-    let stats = stats(path)?;
-    (stats.f_blocks as u128)
         .checked_mul(stats.f_frsize as u128)
         .and_then(|n| u64::try_from(n).ok())
         .ok_or_else(|| io::Error::other("Scratch capacity overflow"))

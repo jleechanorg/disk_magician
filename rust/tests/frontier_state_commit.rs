@@ -141,13 +141,11 @@ fn absent_or_partial_frontier_keeps_snapshot_publication_working() {
         "--state-dir",
         state.to_str().unwrap(),
     ]);
-    assert!(
-        git(
-            &repo,
-            &["cat-file", "-e", "HEAD:snapshots/disk_snapshot.json"]
-        )
-        .is_empty()
-    );
+    assert!(git(
+        &repo,
+        &["cat-file", "-e", "HEAD:snapshots/disk_snapshot.json"]
+    )
+    .is_empty());
     let absent = Command::new("git")
         .arg("-C")
         .arg(&repo)
@@ -225,11 +223,9 @@ fn linked_frontier_source_is_not_followed_or_published() {
         .status()
         .unwrap();
     assert!(!exists.success());
-    assert!(
-        git(
-            &repo,
-            &["cat-file", "-e", "HEAD:snapshots/disk_snapshot.json"]
-        )
-        .is_empty()
-    );
+    assert!(git(
+        &repo,
+        &["cat-file", "-e", "HEAD:snapshots/disk_snapshot.json"]
+    )
+    .is_empty());
 }

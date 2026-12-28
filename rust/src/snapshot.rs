@@ -1,7 +1,7 @@
 //! Native capacity snapshot using the existing history fields.
 
 use crate::{job_receipt, preview, status};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -30,15 +30,23 @@ pub fn incident(state: &Path) -> io::Result<()> {
     let snapshot = format_sample(&root, &capacity)?;
     fs::create_dir_all(state.join("snapshots"))?;
     publish(&state.join("snapshots/disk_snapshot.json"), &snapshot)?;
+    capture_frontier(&root, &state, capacity)?;
+    Ok(())
+}
+
+fn capture_frontier(
+    root: &Path,
+    state: &Path,
+    capacity: status::CapacityReport,
+) -> io::Result<(Value, bool)> {
     let options = crate::frontier::Options {
-        root: Some(root.clone()),
+        root: Some(root.to_path_buf()),
         min_mb: 5120,
         deadline: crate::time_windows::SCAN_DEADLINE,
         output: None,
-        state_dir: Some(state),
+        state_dir: Some(state.to_path_buf()),
     };
-    crate::frontier::run_with_capacity(&options, &root, capacity)?;
-    Ok(())
+    crate::frontier::run_with_capacity(&options, root, capacity)
 }
 
 fn format_sample(root: &Path, capacity: &status::CapacityReport) -> io::Result<Value> {
@@ -107,22 +115,19 @@ pub fn run(
             fs::create_dir_all(state_dir.join("snapshots"))?;
         }
         publish(&output, &snapshot)?;
-        let frontier = crate::frontier::run_with_capacity(
-            &crate::frontier::Options {
-                root: Some(root.to_path_buf()),
-                min_mb: 5120,
-                deadline: crate::time_windows::SCAN_DEADLINE,
-                output: None,
-                state_dir: Some(state_dir.clone()),
-            },
-            root,
-            capacity,
-        );
-        let frontier = match frontier {
-            Ok((report, complete)) => {
-                json!({"status": if complete { "complete" } else { "partial" }, "report": report})
+        let frontier = if std::env::var("DISK_MAGICIAN_TRIGGER").as_deref() == Ok("timer") {
+            match capture_frontier(root, &state_dir, capacity) {
+                Ok((report, complete)) => json!({
+                    "status": if complete { "complete" } else { "partial" },
+                    "trigger": "timer",
+                    "report": report
+                }),
+                Err(error) => {
+                    json!({"status":"unavailable","trigger":"timer","reason":error.to_string()})
+                }
             }
-            Err(error) => json!({"status":"unavailable","reason":error.to_string()}),
+        } else {
+            json!({"status":"not_requested"})
         };
         phase = "local_only";
         let available_after = status::status(root, None)

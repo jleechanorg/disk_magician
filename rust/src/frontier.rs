@@ -2,7 +2,7 @@
 
 use crate::{job_receipt, preview, scan, status};
 use scan::ScanGapKind::{self, Deadline, Metadata, ReadDirectory};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, Metadata as FsMeta};
 use std::os::unix::fs::MetadataExt;

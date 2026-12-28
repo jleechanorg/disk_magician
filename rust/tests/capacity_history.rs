@@ -158,6 +158,7 @@ fn actual_snapshot_reaches_git_capacity_history() {
     let run = |args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_diskm"))
             .args(args)
+            .env_remove("DISK_MAGICIAN_TRIGGER")
             .output()
             .unwrap();
         assert!(
@@ -170,6 +171,7 @@ fn actual_snapshot_reaches_git_capacity_history() {
     let state_str = state.to_str().unwrap();
     let sample = run(&["snapshot", "--path", "/", "--state-dir", state_str]);
     assert_eq!(sample["snapshot"]["measurement_status"], "partial");
+    assert_eq!(sample["frontier"]["status"], "not_requested");
     let metadata = &sample["snapshot"]["snapshot_metadata"];
     assert!(metadata["used_kib"].is_u64());
     assert!(metadata["hostname"].as_str().is_some_and(|s| !s.is_empty()));
@@ -186,5 +188,50 @@ fn actual_snapshot_reaches_git_capacity_history() {
         assert_eq!(metadata[k], report["scope"][k]);
     }
     assert_eq!(history(&repo, &[])["availability"], "no_valid_floor");
+    fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
+fn timer_snapshot_pairs_capacity_and_frontier_on_the_requested_fixture() {
+    let parent = std::env::temp_dir().join(format!(
+        "diskm-native-timer-snapshot-{}",
+        std::process::id()
+    ));
+    let state = parent.join("state");
+    let fixture = parent.join("fixture");
+    fs::create_dir_all(&fixture).unwrap();
+    fs::write(fixture.join("sample.txt"), "fixture data\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_diskm"))
+        .args([
+            "snapshot",
+            "--path",
+            fixture.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+        ])
+        .env("DISK_MAGICIAN_TRIGGER", "timer")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["frontier"]["trigger"], "timer");
+    assert_eq!(result["frontier"]["status"], "complete");
+    assert_eq!(result["frontier"]["report"]["min_mb"], 5120);
+    assert_eq!(
+        result["frontier"]["report"]["root"],
+        fixture.to_str().unwrap()
+    );
+    assert!(state.join("snapshots/disk_snapshot.json").is_file());
+    let ledger: Value =
+        serde_json::from_slice(&fs::read(state.join("ledger/topdown-5g.json")).unwrap()).unwrap();
+    assert_eq!(ledger["root"], fixture.to_str().unwrap());
+    assert_eq!(
+        ledger["disk_used_kb"],
+        result["snapshot"]["snapshot_metadata"]["used_kib"]
+    );
     fs::remove_dir_all(parent).unwrap();
 }

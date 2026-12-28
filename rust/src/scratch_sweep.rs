@@ -693,7 +693,7 @@ fn private_pass(state: &Path, root: &Path, min_hours: u32, end: Instant) -> io::
                 .map_err(io::Error::other)?;
             let now = preview::current_cutoff(min_hours)?;
             let paths = std::slice::from_ref(&path);
-            let check = qualify_queue(
+            let check = qualify_queue_with_backup_candidate(
                 paths,
                 root,
                 now,
@@ -703,11 +703,12 @@ fn private_pass(state: &Path, root: &Path, min_hours: u32, end: Instant) -> io::
                 },
                 1,
                 true,
+                true,
             )?;
             let q = check
                 .filter(|q| q.complete && q.entries.len() == 1)
                 .ok_or_else(|| io::Error::other("incomplete private media qualification"))?;
-            if q.entries[0].verdict != "remove" {
+            if q.entries[0].verdict != "private-backup-required" {
                 return Ok(json!({"path":rel,"status":"kept"}));
             }
             let manifest = scratch_manifest::create_sweep_manifest(paths, now, false, false)?
@@ -745,7 +746,9 @@ pub fn independent_evidence_backup_window(meta: &fs::Metadata, observed: SystemT
     let Ok(age) = observed.duration_since(modified) else {
         return false;
     };
-    age >= Duration::from_secs(4 * 60 * 60) && age <= Duration::from_secs(48 * 60 * 60)
+    age >= Duration::from_secs(
+        u64::from(crate::time_windows::AUTOMATIC_CLEANUP_MIN_HOURS) * 60 * 60,
+    ) && age <= Duration::from_secs(48 * 60 * 60)
 }
 
 /// Qualifies the queue batch by batch until it is exhausted or the deadline passes.
@@ -757,6 +760,26 @@ pub fn qualify_queue(
     limit: usize,
     single_batch: bool,
 ) -> io::Result<Option<scratch_manifest::QualificationReport>> {
+    qualify_queue_with_backup_candidate(
+        paths,
+        root,
+        cutoff,
+        scan_options,
+        limit,
+        single_batch,
+        false,
+    )
+}
+
+pub fn qualify_queue_with_backup_candidate(
+    paths: &[PathBuf],
+    root: &Path,
+    cutoff: i64,
+    scan_options: scan::ScanOptions,
+    limit: usize,
+    single_batch: bool,
+    backup_candidate: bool,
+) -> io::Result<Option<scratch_manifest::QualificationReport>> {
     let start = Instant::now();
     let deadline = start + scan_options.deadline;
     let mut qualification: Option<scratch_manifest::QualificationReport> = None;
@@ -766,7 +789,7 @@ pub fn qualify_queue(
             break;
         }
         let (all, one) = (vec![root.to_path_buf()], Some(root.to_path_buf()));
-        let r = scratch_manifest::qualify_under_roots(
+        let r = scratch_manifest::qualify_under_roots_with_backup_candidate(
             batch,
             cutoff,
             scan::ScanOptions {
@@ -776,6 +799,7 @@ pub fn qualify_queue(
             1,
             all,
             one,
+            backup_candidate,
         )?;
         if let Some(total) = &mut qualification {
             total.complete &= r.complete;

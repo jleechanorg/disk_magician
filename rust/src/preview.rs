@@ -231,6 +231,7 @@ fn checked_verdict(root: &Path, path: &Path, device: u64, cutoff: i64) -> String
         cutoff,
         Instant::now() + crate::time_windows::OPEN_FILE_PROBE_TIMEOUT,
         None,
+        false,
     )
     .into()
 }
@@ -242,6 +243,7 @@ pub(crate) fn managed_file_verdict_until(
     cutoff: i64,
     deadline: Instant,
     batch_clear: Option<scratch_file_transaction::FileIdentity>,
+    backup_candidate: bool,
 ) -> &'static str {
     let Ok(relative) = path.strip_prefix(root) else {
         return "kept:outside-scratch";
@@ -279,6 +281,20 @@ pub(crate) fn managed_file_verdict_until(
     }
     if let Some(reason) = check_verdict_path(root, path, device) {
         return reason;
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs() as i64);
+    match crate::scratch_target::private_media_backup_window(root, path, before.mtime(), now) {
+        Err(_) => return "deferred:media-root-config",
+        Ok(true) => {
+            return if backup_candidate {
+                "private-backup-required"
+            } else {
+                "kept:private-backup-required"
+            }
+        }
+        Ok(false) => {}
     }
     if fs::symlink_metadata(path).is_ok_and(|after| file_identity(&before) == file_identity(&after))
     {
@@ -391,8 +407,8 @@ fn live_preview(
 }
 
 pub(crate) fn current_cutoff(min_hours: u32) -> io::Result<i64> {
-    let min_hours = crate::time_windows::validate_automatic_min_hours(min_hours)
-        .map_err(io::Error::other)?;
+    let min_hours =
+        crate::time_windows::validate_automatic_min_hours(min_hours).map_err(io::Error::other)?;
     let now = i64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
