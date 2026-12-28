@@ -624,9 +624,10 @@ pub(crate) fn allocate(
     };
     let digest = Sha256::digest(path.as_os_str().as_bytes());
     let record = records.join(format!("{digest:x}.json"));
-    create_once(
+    publish_lease(
         &record,
         &serde_json::to_vec(&lease).map_err(io::Error::other)?,
+        None,
     )?;
     Ok(path.to_string_lossy().into_owned())
 }
@@ -726,6 +727,18 @@ pub(crate) enum LegacyLease {
     OtherKind,
 }
 
+/// Publish producer ownership under the same lock held from final media
+/// qualification through removal. A producer may only start after publication.
+pub(crate) fn publish_lease(
+    record: &Path,
+    bytes: &[u8],
+    deadline: Option<std::time::Instant>,
+) -> io::Result<()> {
+    let state = crate::job_receipt::state_dir(None)?;
+    let _guard = crate::evidence_holds::UpdateLock::acquire_before(&state, deadline)?;
+    create_once(record, bytes)
+}
+
 /// Reads native and legacy records in `worktree_leases/*.json`.
 /// A record counts only when both its path and its recorded directory identity
 /// match the run, so a replaced directory never inherits an old lease. Any
@@ -798,19 +811,25 @@ pub(crate) fn lease_at(
             Err(e) if strict && e.kind() != io::ErrorKind::NotFound => return Err(e),
             Err(_) => continue,
         };
-        // Only a record that clearly belongs to another path is skipped; with
-        // `strict`, one that may be this run's but is mistyped is an error.
-        let Some(recorded) = record["path"].as_str() else {
-            if strict {
+        // Path and inode are independent ownership signals. A malformed
+        // path must never suppress an otherwise matching identity.
+        let dev = record["checkout_dev"].as_u64();
+        let ino = record["checkout_ino"].as_u64();
+        let same_inode = ino == Some(metadata.ino()) && dev.is_none_or(|d| d == metadata.dev());
+        let Some(recorded) = record["path"].as_str().filter(|s| !s.is_empty()) else {
+            if strict || same_inode {
                 return Err(io::Error::other("legacy lease record has no usable path"));
             }
             continue;
         };
-        if moved.is_none() && Path::new(recorded) != original {
+        if moved.is_none()
+            && !same_inode
+            && Path::new(recorded) != original
+            && !fs::canonicalize(recorded).is_ok_and(|p| p == original)
+        {
             continue;
         }
-        let dev = record["checkout_dev"].as_u64();
-        let ino = record["checkout_ino"].as_u64();
+        let record_strict = strict || moved.is_none();
         if let Some((dirs, _)) = moved {
             // A replacement at the old name is not proof of identity. A
             // legacy Scratch record without an inode must retain its owner vote.
@@ -818,12 +837,12 @@ pub(crate) fn lease_at(
             if !ino.map_or(local, |i| dirs.contains(&i)) {
                 continue;
             }
-        } else if strict && (dev.is_none() || ino.is_none()) {
+        } else if record_strict && (dev.is_none() || ino.is_none()) {
             return Err(io::Error::other("invalid legacy lease identity"));
         } else if ino != Some(metadata.ino()) || dev.is_some_and(|dev| dev != metadata.dev()) {
             continue;
         }
-        if strict && !record["owners"].is_array() {
+        if record_strict && !record["owners"].is_array() {
             return Err(io::Error::other("legacy lease record has no owners list"));
         }
         let kind = record["kind"].as_str();

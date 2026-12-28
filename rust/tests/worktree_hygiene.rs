@@ -56,9 +56,30 @@ fn init_origin_and_repo(base: &Path, name: &str) -> (PathBuf, PathBuf) {
     fs::create_dir_all(&repo).unwrap();
     git(&origin, &["init", "--bare", "-q", "-b", "main"]);
     git(&repo, &["init", "-q", "-b", "main"]);
+    // Exercise the GitHub URI check without contacting a real remote.
+    let transport = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/unit/archive_transport.sh");
     git(
         &repo,
-        &["remote", "add", "origin", origin.to_str().unwrap()],
+        &[
+            "config",
+            "core.sshCommand",
+            &format!("'{}' '{}'", transport.display(), origin.display()),
+        ],
+    );
+    git(&repo, &["config", "ssh.variant", "simple"]);
+    // Keep Git LFS hooks on the same local fixture as the SSH test transport.
+    git(
+        &repo,
+        &["config", "lfs.url", &format!("file://{}", origin.display())],
+    );
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &format!("git@github.com:disk-magician-tests/{name}.git"),
+        ],
     );
     fs::write(repo.join("README.md"), "base\n").unwrap();
     git(&repo, &["add", "README.md"]);
@@ -195,10 +216,24 @@ fn archive_removes_clean_worktrees_after_four_hours_but_not_changed_ones() {
         assert_eq!(find_wt(&report, gone)["status"], "archived", "{report}");
         assert!(!gone.exists());
     }
-    for kept in [&edited, &busy] {
-        assert_eq!(find_wt(&report, kept)["reason"], "too_recent", "{report}");
+    for (kept, reason) in [(&edited, "dirty"), (&busy, "too_recent")] {
+        assert_eq!(find_wt(&report, kept)["reason"], reason, "{report}");
         assert!(kept.exists());
     }
+    let push = run_diskm(
+        &[
+            "worktree-archive",
+            "--push-only",
+            "--root",
+            wt_root.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+        ],
+        &[("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap())],
+        None,
+    );
+    // Unsaved work is still copied to origin only after the full 12 hours.
+    assert_eq!(find_wt(&push, &edited)["reason"], "too_recent", "{push}");
     // The unpushed commit reached origin before its folder went.
     let saved = git(&origin, &["rev-parse", "refs/heads/archive/unpushed"]);
     assert_eq!(saved.trim(), sha);
@@ -357,6 +392,10 @@ fn archive_supports_the_twelve_hour_content_floor() {
 
 fn run_diskm(args: &[&str], envs: &[(&str, &str)], cwd: Option<&Path>) -> Value {
     let mut cmd = Command::new(DISKM);
+    let stubs = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/unit/archive-api");
+    let mut paths = vec![stubs];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    cmd.env("PATH", std::env::join_paths(paths).unwrap());
     cmd.args(args);
     cmd.env_remove("WORKTREE_APPROVED");
     cmd.env_remove("DISK_MAGICIAN_CONTENT_FLOOR_HOURS");
@@ -706,9 +745,9 @@ fn archive_refuses_without_approval_and_on_holds() {
     assert_eq!(dry["min_hours"], 12);
     assert!(dry.get("min_days").is_none());
     assert_eq!(find_wt(&dry, &wt_recent)["reason"], "too_recent");
-    assert_eq!(find_wt(&dry, &wt_dirty)["reason"], "too_recent");
+    assert_eq!(find_wt(&dry, &wt_dirty)["reason"], "dirty");
     assert_eq!(find_wt(&dry, &wt_locked)["reason"], "locked");
-    assert_eq!(find_wt(&dry, &wt_env)["reason"], "secret_env");
+    assert_eq!(find_wt(&dry, &wt_env)["reason"], "dirty_secret");
     assert_eq!(find_wt(&dry, &wt_ao_marker)["reason"], "ao_owned");
     assert_eq!(find_wt(&dry, &wt_ao_path)["reason"], "ao_owned");
     assert_eq!(find_wt(&dry, &wt_ev)["reason"], "held");
@@ -805,6 +844,12 @@ fn archive_pushes_detached_head_checks_collision_and_removes() {
     git(&wt_collide, &["add", "c.txt"]);
     git(&wt_collide, &["commit", "-q", "-m", "local"]);
     age_files(&wt_collide, 10);
+    // Ordinary local Git now sees fabricated ancestry for the remote SHA.
+    git(&wt_collide, &["replace", "--graft", &other_sha, "HEAD"]);
+    git(
+        &wt_collide,
+        &["merge-base", "--is-ancestor", "HEAD", &other_sha],
+    );
 
     let res = run_diskm(
         &[
@@ -970,166 +1015,62 @@ fn archive_allows_env_templates_and_tracked_env_and_ignores_unrelated_corrupt_le
         None,
     );
     assert_eq!(find_wt(&dry, &wt_safe)["status"], "candidate");
-    assert_eq!(find_wt(&dry, &wt_secret)["reason"], "secret_env");
+    assert_eq!(find_wt(&dry, &wt_secret)["reason"], "dirty_secret");
 }
 
 #[test]
-fn archive_pushes_dirty_worktree_snapshot_and_handles_collision() {
-    let root = temp_root("archive-dirty-push");
+fn archive_keeps_dirty_worktree_during_clean() {
+    let root = temp_root("archive-dirty-held");
     let wt_root = root.0.join("worktrees");
     let state = root.0.join("state");
-    let del_log = root.0.join("deletions.log");
     fs::create_dir_all(&state).unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
-
     let (origin, repo) = init_origin_and_repo(&root.0, "dirtyproj");
+    let wt = wt_root.join("dirtyproj/wt-dirty");
+    add_worktree(&repo, &wt, "b-dirty");
+    age_files(&wt, 10);
+    fs::write(wt.join("README.md"), "modified local content\n").unwrap();
+    fs::write(wt.join("untracked.txt"), "untracked local content\n").unwrap();
+    fs::write(wt.join(".gitignore"), "generated/\n").unwrap();
+    fs::create_dir_all(wt.join("generated")).unwrap();
+    fs::write(wt.join("generated/required.bin"), [1_u8, 2, 3]).unwrap();
+    let head = git(&wt, &["rev-parse", "HEAD"]).trim().to_owned();
 
-    let wt_push = wt_root.join("dirtyproj/wt-dirty-push");
-    add_worktree(&repo, &wt_push, "b-dirty-push");
-    let push_head = git(&wt_push, &["rev-parse", "HEAD"]).trim().to_owned();
-    fs::write(wt_push.join("README.md"), "tracked edit push\n").unwrap();
-    fs::create_dir_all(wt_push.join("notes")).unwrap();
-    fs::write(wt_push.join("notes/todo.txt"), "untracked push\n").unwrap();
-    age_files(&wt_push, 10);
-
-    let wt_clean = wt_root.join("dirtyproj/wt-dirty-clean");
-    add_worktree(&repo, &wt_clean, "b-dirty-clean");
-    fs::write(wt_clean.join("README.md"), "tracked edit clean\n").unwrap();
-    fs::create_dir_all(wt_clean.join("notes")).unwrap();
-    fs::write(wt_clean.join("notes/todo.txt"), "untracked clean\n").unwrap();
-    age_files(&wt_clean, 10);
-
-    let wt_helper = wt_root.join("dirtyproj/wt-helper");
-    add_worktree(&repo, &wt_helper, "b-helper");
-    git(&wt_helper, &["checkout", "-q", "--orphan", "orphan-dirty"]);
-    fs::write(wt_helper.join("other.txt"), "unrelated\n").unwrap();
-    git(&wt_helper, &["add", "other.txt"]);
-    git(&wt_helper, &["commit", "-q", "-m", "unrelated"]);
-    let other_sha = git(&wt_helper, &["rev-parse", "HEAD"]).trim().to_owned();
-    git(
-        &wt_helper,
-        &[
-            "push",
-            "-q",
-            "origin",
-            "HEAD:refs/heads/archive/wt-dirty-collide",
-        ],
-    );
-    git(&repo, &["worktree", "remove", wt_helper.to_str().unwrap()]);
-
-    let wt_collide = wt_root.join("dirtyproj/wt-dirty-collide");
-    add_worktree(&repo, &wt_collide, "b-dirty-collide");
-    fs::write(wt_collide.join("README.md"), "tracked edit collide\n").unwrap();
-    fs::write(wt_collide.join("extra.txt"), "untracked collide\n").unwrap();
-    age_files(&wt_collide, 10);
-
-    let push_only = run_diskm(
-        &[
-            "worktree-archive",
-            "--root",
-            wt_push.to_str().unwrap(),
-            "--state-dir",
-            state.to_str().unwrap(),
-            "--push-only",
-        ],
-        &[("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap())],
-        None,
-    );
-    let push_row = find_wt(&push_only, &wt_push);
-    assert_eq!(push_row["status"], "pushed");
-    assert_eq!(push_row["ref"], "refs/heads/archive/wt-dirty-push");
-    assert!(wt_push.exists());
-    assert_eq!(
-        git(&wt_push, &["rev-parse", "HEAD"]).trim(),
-        push_head,
-        "local HEAD must not be mutated"
-    );
-    assert_eq!(
-        fs::read_to_string(wt_push.join("README.md")).unwrap(),
-        "tracked edit push\n"
-    );
-    assert_eq!(
-        fs::read_to_string(wt_push.join("notes/todo.txt")).unwrap(),
-        "untracked push\n"
-    );
-    assert_eq!(
-        git(
-            &origin,
-            &["show", "refs/heads/archive/wt-dirty-push:README.md"]
-        ),
-        "tracked edit push\n"
-    );
-    assert_eq!(
-        git(
-            &origin,
-            &["show", "refs/heads/archive/wt-dirty-push:notes/todo.txt"]
-        ),
-        "untracked push\n"
-    );
-
-    let clean = run_diskm(
-        &[
+    {
+        let args = [
             "worktree-archive",
             "--root",
             wt_root.to_str().unwrap(),
             "--state-dir",
             state.to_str().unwrap(),
             "--clean",
-        ],
-        &[
+        ];
+        let env = [
             ("WORKTREE_APPROVED", "1"),
-            ("DISK_MAGICIAN_DELETION_LOG", del_log.to_str().unwrap()),
             ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
-        ],
-        None,
-    );
-    let clean_row = find_wt(&clean, &wt_clean);
-    assert_eq!(clean_row["status"], "archived");
-    assert_eq!(clean_row["ref"], "refs/heads/archive/wt-dirty-clean");
-    assert!(!wt_clean.exists());
+        ];
+        let report = run_diskm(&args, &env, None);
+        assert_eq!(find_wt(&report, &wt)["reason"], "dirty");
+        assert!(wt.exists());
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"]).trim(), head);
+        assert!(
+            git(&origin, &["ls-remote", ".", "refs/heads/archive/wt-dirty"])
+                .trim()
+                .is_empty()
+        );
+    }
     assert_eq!(
-        git(
-            &origin,
-            &["show", "refs/heads/archive/wt-dirty-clean:README.md"]
-        ),
-        "tracked edit clean\n"
-    );
-    assert_eq!(
-        git(
-            &origin,
-            &["show", "refs/heads/archive/wt-dirty-clean:notes/todo.txt"]
-        ),
-        "untracked clean\n"
-    );
-
-    let collide_row = find_wt(&clean, &wt_collide);
-    assert_eq!(collide_row["status"], "archived");
-    let collide_ref = collide_row["ref"].as_str().unwrap();
-    assert!(
-        collide_ref.starts_with("refs/heads/archive/wt-dirty-collide-wip-"),
-        "expected wip suffix ref, got {collide_ref}"
-    );
-    assert!(!wt_collide.exists());
-    assert_eq!(
-        git(
-            &origin,
-            &["rev-parse", "refs/heads/archive/wt-dirty-collide"]
-        )
-        .trim(),
-        other_sha
+        fs::read_to_string(wt.join("README.md")).unwrap(),
+        "modified local content\n"
     );
     assert_eq!(
-        git(&origin, &["show", &format!("{collide_ref}:README.md")]),
-        "tracked edit collide\n"
+        fs::read_to_string(wt.join("untracked.txt")).unwrap(),
+        "untracked local content\n"
     );
     assert_eq!(
-        git(&origin, &["show", &format!("{collide_ref}:extra.txt")]),
-        "untracked collide\n"
+        fs::read(wt.join("generated/required.bin")).unwrap(),
+        [1_u8, 2, 3]
     );
-
-    let log_text = fs::read_to_string(&del_log).unwrap();
-    assert!(log_text.contains("refs/heads/archive/wt-dirty-clean"));
-    assert!(log_text.contains(collide_ref));
 }
 
 #[test]
@@ -1178,8 +1119,22 @@ fn archive_dirty_fails_closed_on_missing_or_broken_remote() {
             ],
             None,
         );
-        assert_eq!(find_wt(&rep, &wt_missing)["reason"], "push_failed");
-        assert_eq!(find_wt(&rep, &wt_broken)["reason"], "push_failed");
+        assert_eq!(
+            find_wt(&rep, &wt_missing)["reason"],
+            if extra == "--clean" {
+                "dirty"
+            } else {
+                "remote_not_github"
+            }
+        );
+        assert_eq!(
+            find_wt(&rep, &wt_broken)["reason"],
+            if extra == "--clean" {
+                "dirty"
+            } else {
+                "remote_not_github"
+            }
+        );
     }
 
     for (wt, head, tag) in [
@@ -1403,7 +1358,7 @@ fn archive_pushes_dirty_sparse_worktree_snapshot() {
 }
 
 #[test]
-fn archive_does_not_treat_vendored_node_modules_env_as_secret() {
+fn archive_preserves_ignored_vendored_data_and_secrets() {
     let root = temp_root("archive-vendor-env");
     let wt_root = root.0.join("worktrees");
     let state = root.0.join("state");
@@ -1423,6 +1378,11 @@ fn archive_does_not_treat_vendored_node_modules_env_as_secret() {
     )
     .unwrap();
 
+    fs::write(
+        wt_vendor.join("node_modules/expo/local.js"),
+        "unique local edit",
+    )
+    .unwrap();
     age_files(&wt_vendor, 10);
 
     let wt_real = wt_root.join("vendorproj/wt-real");
@@ -1441,11 +1401,202 @@ fn archive_does_not_treat_vendored_node_modules_env_as_secret() {
         &[("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap())],
         None,
     );
-    assert_eq!(
-        find_wt(&dry, &wt_vendor)["status"],
-        "candidate",
-        "vendor row: {}",
-        find_wt(&dry, &wt_vendor)
-    );
+    assert_eq!(find_wt(&dry, &wt_vendor)["reason"], "dirty");
     assert_eq!(find_wt(&dry, &wt_real)["reason"], "dirty_secret");
+    assert!(wt_vendor.join("node_modules/expo/fixtures/.env").exists());
+}
+
+#[test]
+fn archive_rejects_non_github_origin_without_removing_checkout() {
+    let root = temp_root("archive-local-only-origin");
+    let state = root.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let (_origin, repo) = init_origin_and_repo(&root.0, "local-only");
+    let wt = root.0.join("worktrees/local-only/wt");
+    add_worktree(&repo, &wt, "topic");
+    age_files(&wt, 10);
+    git(
+        &wt,
+        &["remote", "set-url", "origin", "../local-only-origin.git"],
+    );
+    let out = run_diskm(
+        &[
+            "worktree-archive",
+            "--root",
+            wt.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--clean",
+        ],
+        &[
+            ("WORKTREE_APPROVED", "1"),
+            ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
+        ],
+        None,
+    );
+    assert_eq!(find_wt(&out, &wt)["reason"], "remote_not_github");
+    assert!(wt.exists());
+}
+
+#[test]
+fn archive_rejects_lfs_without_verified_objects() {
+    let root = temp_root("archive-lfs-unverified");
+    let state = root.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let (_origin, repo) = init_origin_and_repo(&root.0, "lfs-unverified");
+    fs::write(
+        repo.join(".gitattributes"),
+        "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    git(&repo, &["add", ".gitattributes"]);
+    git(&repo, &["commit", "-q", "-m", "lfs rule"]);
+    git(&repo, &["push", "-q", "origin", "main"]);
+    let wt = root.0.join("worktrees/lfs-unverified/wt");
+    add_worktree(&repo, &wt, "topic");
+    age_files(&wt, 10);
+    let out = run_diskm(
+        &[
+            "worktree-archive",
+            "--root",
+            wt.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--clean",
+        ],
+        &[
+            ("WORKTREE_APPROVED", "1"),
+            ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
+        ],
+        None,
+    );
+    assert_eq!(find_wt(&out, &wt)["reason"], "lfs_unverified");
+    assert!(wt.exists());
+}
+
+#[test]
+fn archive_rejects_redirected_origin_without_github_readback() {
+    let root = temp_root("redirected-origin");
+    let (_, repo) = init_origin_and_repo(&root.0, "redirected");
+    let wt = root.0.join("worktrees/redirected/wt");
+    add_worktree(&repo, &wt, "test-branch");
+    age_files(&wt, 10);
+    let state = root.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let report = run_diskm(
+        &[
+            "worktree-archive",
+            "--root",
+            wt.to_str().unwrap(),
+            "--clean",
+        ],
+        &[
+            ("WORKTREE_APPROVED", "1"),
+            ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
+            ("MOCK_GITHUB_ABSENT", "1"),
+        ],
+        None,
+    );
+    assert_eq!(find_wt(&report, &wt)["reason"], "github_unverified");
+    assert!(wt.is_dir());
+    fs::write(
+        wt.join("missing.bin"),
+        format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 11\n",
+            "0".repeat(64)
+        ),
+    )
+    .unwrap();
+    git(&wt, &["add", "missing.bin"]);
+    git(
+        &wt,
+        &["commit", "-m", "pointer without repository attributes"],
+    );
+    age_files(&wt, 10);
+    let report = run_diskm(
+        &[
+            "worktree-archive",
+            "--root",
+            wt.to_str().unwrap(),
+            "--clean",
+        ],
+        &[
+            ("WORKTREE_APPROVED", "1"),
+            ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
+        ],
+        None,
+    );
+    assert_eq!(find_wt(&report, &wt)["reason"], "lfs_unverified");
+    assert!(wt.is_dir());
+}
+
+#[test]
+fn archive_relative_root_removes_only_verified_checkout_and_respects_late_lease() {
+    let root = temp_root("relative-root");
+    let (_, repo) = init_origin_and_repo(&root.0, "relative");
+    let wt = root.0.join("caller/topic");
+    let other = repo.parent().unwrap().join("topic");
+    let cwd = root.0.join("caller/here");
+    fs::create_dir_all(&cwd).unwrap();
+    add_worktree(&repo, &wt, "first");
+    add_worktree(&repo, &other, "second");
+    fs::write(
+        wt.join("source.txt"),
+        "let marker = 'version https://git-lfs.github.com/spec/v1';",
+    )
+    .unwrap();
+    git(&wt, &["add", "source.txt"]);
+    git(&wt, &["commit", "-qm", "source literal"]);
+    age_files(&wt, 10);
+    let state = root.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut env = vec![
+        ("WORKTREE_APPROVED", "1"),
+        ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
+        ("MOCK_LATE_LEASE_PATH", wt.to_str().unwrap()),
+    ];
+    let args = ["worktree-archive", "--root", "../topic", "--clean"];
+    let report = run_diskm(&args, &env, Some(&cwd));
+    assert_eq!(report["worktrees"][0]["reason"], "held", "{report}");
+    assert!(wt.exists() && other.exists());
+    env.pop();
+    let lease = state.join("worktree_leases/mock-late.json");
+    let alias = root.0.join("alias");
+    std::os::unix::fs::symlink(wt.parent().unwrap(), &alias).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(&wt).unwrap();
+    let mut record = serde_json::json!({
+        "kind":"worktree","checkout_dev":m.dev(),"checkout_ino":m.ino(),
+        "owners":[{"pid":std::process::id()}]
+    });
+    fs::remove_file(&lease).unwrap();
+    let identity = record.to_string();
+    let mut late = env.clone();
+    late.push(("MOCK_LATE_IDENTITY", &identity));
+    let report = run_diskm(&args, &late, Some(&cwd));
+    assert_eq!(report["worktrees"][0]["reason"], "held", "{report}");
+    assert!(wt.exists());
+    for spelling in [
+        None,
+        Some(serde_json::Value::Null),
+        Some(serde_json::json!(123)),
+        Some(serde_json::json!(alias.join("topic"))),
+    ] {
+        if let Some(value) = spelling {
+            record["path"] = value;
+        }
+        fs::write(&lease, record.to_string()).unwrap();
+        let report = run_diskm(&args, &env, Some(&cwd));
+        assert_eq!(report["worktrees"][0]["reason"], "held", "{report}");
+        assert!(wt.exists());
+    }
+    fs::remove_file(lease).unwrap();
+    let report = run_diskm(&args, &env, Some(&cwd));
+    assert_eq!(report["worktrees"][0]["status"], "archived", "{report}");
+    assert_eq!(report["worktrees"][0]["path"], "../topic");
+    assert!(!wt.exists() && other.exists());
 }

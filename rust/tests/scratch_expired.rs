@@ -914,7 +914,7 @@ fn split_lifetimes_preserve_held_evidence() {
     let cutoff = age();
     fs::write(&status, b"completed").unwrap();
 
-    let mut run = clean_run(&fx, cutoff);
+    let run = clean_run(&fx, cutoff);
     let holds = serde_json::json!({
         master.to_str().unwrap(): "pr:https://example.test/delivery",
         evidence.to_str().unwrap(): "pr:https://example.test/evidence",
@@ -1673,6 +1673,51 @@ fn deleting_stage_with_a_new_hold_is_restored_then_kept() {
     sweep(&run).unwrap();
     let _ = fs::remove_file(&run.holds);
     assert!(restored && fx.root.join("held/f").exists() && !item.exists());
+}
+
+#[test]
+fn deleting_stage_registered_as_independent_media_is_restored() {
+    const CHILD: &str = "DISKM_RECOVERY_MEDIA_TEST_CHILD";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(root);
+        let scratch = root.join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        let fx = Fx {
+            root: scratch.clone(),
+        };
+        let (item, _) = stage(&fx, dead_pid(), "deleting", "media", true);
+        fs::write(
+            root.join("media-config.json"),
+            r#"{"scratch_independent_media_roots":["media"]}"#,
+        )
+        .unwrap();
+        let run = clean_run(&fx, age());
+        sweep(&run).unwrap();
+        assert!(scratch.join("media/f").is_file());
+        assert!(!item.exists());
+        return;
+    }
+
+    let root = std::env::temp_dir().join(format!("diskm-recovery-media-{}", now_ns()));
+    fs::create_dir_all(&root).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "deleting_stage_registered_as_independent_media_is_restored",
+        ])
+        .env(CHILD, &root)
+        .env("DISKM_REGISTRY_TEST_ROOT", &root)
+        .env("DISK_MAGICIAN_CONFIG", root.join("media-config.json"))
+        .env("HOME", &root)
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&root);
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -4033,6 +4078,71 @@ fn configured_candidate_container_is_judged_per_child() {
     );
 }
 
+#[test]
+fn independent_media_root_expires_loose_files_without_removing_its_container() {
+    const CHILD: &str = "DISKM_INDEPENDENT_MEDIA_TEST_CHILD";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(root);
+        let scratch = root.join("scratch");
+        let old = scratch.join("iso-gameplay/old.png");
+        let fresh = scratch.join("iso-gameplay/fresh.png");
+        let nested = scratch.join("iso-gameplay/review/old.png");
+        let cutoff = age();
+        fs::write(&fresh, b"fresh").unwrap();
+        fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        fs::write(&nested, b"nested entity").unwrap();
+
+        let mut run = Run::new(
+            &scratch,
+            fs::symlink_metadata(&scratch).unwrap().dev(),
+            cutoff,
+        );
+        run.deadline = far();
+        run.holds = root.join("holds.json");
+        let planned = plan(&run).unwrap();
+        assert!(planned.removals.is_empty());
+        assert!(scratch.join("iso-gameplay").is_dir());
+        assert!(old.is_file() && fresh.is_file() && nested.is_file());
+        if scratch.join("ISO-GAMEPLAY").is_dir() {
+            fs::write(
+                root.join("media-config.json"),
+                r#"{"scratch_independent_media_roots":["ISO-GAMEPLAY"]}"#,
+            )
+            .unwrap();
+            assert!(plan(&run).unwrap().removals.is_empty());
+        }
+        run.paths = vec![old.clone()];
+        assert!(plan(&run).is_err(), "expiry cannot select media files");
+        return;
+    }
+
+    let fx = Fx::new("independent-media-root");
+    fs::create_dir_all(fx.root.join("scratch/iso-gameplay")).unwrap();
+    fx.file("scratch/iso-gameplay/old.png");
+    fs::write(
+        fx.root.join("media-config.json"),
+        r#"{"scratch_independent_media_roots":["iso-gameplay"]}"#,
+    )
+    .unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "independent_media_root_expires_loose_files_without_removing_its_container",
+        ])
+        .env(CHILD, &fx.root)
+        .env("DISKM_REGISTRY_TEST_ROOT", &fx.root)
+        .env("DISK_MAGICIAN_CONFIG", fx.root.join("media-config.json"))
+        .env("HOME", &fx.root)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn mtime_of(path: &Path) -> i64 {
     let m = fs::symlink_metadata(path).unwrap();
     m.mtime() * 1_000_000_000 + m.mtime_nsec()
@@ -4737,7 +4847,7 @@ fn check_unknown_origin(folder: &str, leaf: &str) {
 }
 
 #[test]
-fn offloads_stale_auto_held_pr_evidence_and_records_gcs_uri() {
+fn stale_auto_held_pr_evidence_stays_local_even_when_a_backup_is_available() {
     let fx = Fx::new("offload-ok");
     let file = fx.file("evidence/old-run/report.png");
     let unit = fx.root.join("evidence/old-run");
@@ -4752,7 +4862,6 @@ fn offloads_stale_auto_held_pr_evidence_and_records_gcs_uri() {
             .to_string(),
     )
     .unwrap();
-    let uri = "gs://wa-test-evidence/agent-evidence-7d/expired-evidence/old-run-test/";
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(PathBuf, String)>::new()));
     let seen_hook = seen.clone();
     run.hooks.offload = Box::new(move |staged, name| {
@@ -4760,32 +4869,26 @@ fn offloads_stale_auto_held_pr_evidence_and_records_gcs_uri() {
             .lock()
             .unwrap()
             .push((staged.to_path_buf(), name.to_owned()));
-        Ok(uri.to_owned())
+        Ok("gs://wa-test-evidence/agent-evidence-7d/fixture/held/".to_owned())
     });
 
     let report = sweep(&run).unwrap();
     let _ = fs::remove_file(&run.holds);
-    assert!(!unit.exists(), "offloaded unit should be removed");
-    assert_eq!(seen.lock().unwrap().len(), 1);
-    assert_eq!(seen.lock().unwrap()[0].1, "old-run");
-    assert_eq!(report.offloaded.len(), 1);
-    assert_eq!(report.offloaded[0].0, unit);
-    assert_eq!(report.offloaded[0].2, uri);
-    assert!(report.removed.iter().any(|(p, _)| p == &unit));
-    let log_rows = rows(&fx);
-    assert_eq!(log_rows.len(), 1);
-    assert!(log_rows[0].contains(uri), "{}", log_rows[0]);
+    assert!(unit.is_dir(), "a backup does not release a held unit");
+    assert!(file.is_file());
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(report.offloaded.is_empty());
+    assert!(report.removed.is_empty());
+    assert!(rows(&fx).is_empty());
     let summary = report.summary();
-    assert_eq!(summary["offloaded"].as_array().unwrap().len(), 1);
-    assert_eq!(summary["offloaded"][0][2], uri);
+    assert!(summary["offloaded"].as_array().unwrap().is_empty());
     let entry = summary["units"]
         .as_array()
         .unwrap()
         .iter()
         .find(|u| u["path"] == unit.to_string_lossy().as_ref())
         .unwrap();
-    assert_eq!(entry["disposition"], "offloaded");
-    assert_eq!(entry["gcs_uri"], uri);
+    assert_eq!(entry["disposition"], "kept:protected-subtree:pr-evidence");
 }
 
 #[test]
@@ -4915,10 +5018,16 @@ fn offload_skipped_when_live_owner_or_open_file() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert!(live_file.exists() && open_file.exists());
     assert!(report.offloaded.is_empty());
-    assert!(report
-        .deferred
-        .iter()
-        .any(|(p, why)| p == &open_unit && why == "deferred:open-file"));
+    // Automatic evidence holds veto removal before any staging or open-file probe.
+    assert!(report.removed.is_empty());
+    assert!(
+        report
+            .kept
+            .get("kept:protected-subtree:pr-evidence")
+            .copied()
+            .unwrap_or_default()
+            >= 1
+    );
 }
 
 #[test]

@@ -83,7 +83,7 @@ fn lease(path: &Path, repo: &Path, branch: &str, meta: &fs::Metadata) -> io::Res
         meta.ino(),
         std::process::id()
     ));
-    job_receipt::create_once(&file, &serde_json::to_vec(&record)?)
+    scratch_lease::publish_lease(&file, &serde_json::to_vec(&record)?, None)
 }
 
 // Smaller files save no space, and skipping them keeps unsmudged LFS pointers out of the seed.

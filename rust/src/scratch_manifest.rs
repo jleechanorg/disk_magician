@@ -18,6 +18,30 @@ pub struct Manifest {
     entries: Vec<Entry>,
 }
 
+impl Manifest {
+    pub(crate) fn single_file_identity(
+        &self,
+        path: &Path,
+    ) -> io::Result<crate::scratch_file_transaction::FileIdentity> {
+        let [e] = self.entries.as_slice() else {
+            return Err(io::Error::other("expected one reviewed file"));
+        };
+        if e.kind != "regular_file" || e.path != path {
+            return Err(io::Error::other("media path mismatch"));
+        }
+        Ok(crate::scratch_file_transaction::FileIdentity {
+            device: e.dev,
+            inode: e.ino,
+            size: e.size,
+            link_count: 1,
+            modified_seconds: e.mtime_ns.div_euclid(NANOS_PER_SECOND),
+            modified_nanoseconds: e.mtime_ns.rem_euclid(NANOS_PER_SECOND),
+            changed_seconds: e.ctime_ns.div_euclid(NANOS_PER_SECOND),
+            changed_nanoseconds: e.ctime_ns.rem_euclid(NANOS_PER_SECOND),
+        })
+    }
+}
+
 #[derive(Serialize)]
 struct RootIdentity {
     path: PathBuf,
