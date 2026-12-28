@@ -14,7 +14,8 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
     let cmd = args
@@ -389,7 +390,8 @@ fn archive_one(
     if !found || lock {
         return Err("locked");
     }
-    if dirty_status(wt, deadline)? {
+    let dirty = dirty_status(wt, deadline)?;
+    if dirty && mode != 1 {
         return Err("dirty");
     }
     scan_tree(wt, cut, deadline)?;
@@ -421,13 +423,17 @@ fn archive_one(
         .and_then(OsStr::to_str)
         .ok_or("invalid_name")?;
     let tgt = sfx.map_or_else(|| name.to_owned(), |x| format!("{name}-{x}"));
-    let rref = format!("refs/heads/archive/{tgt}");
-    let tref = format!("refs/remotes/origin/archive/{tgt}");
-    let remote_err = "remote_error";
-    let source_head = git(wt, &["rev-parse", "--verify", "HEAD"])
-        .ok_or(remote_err)?
-        .trim()
-        .to_owned();
+    let mut rref = format!("refs/heads/archive/{tgt}");
+    let mut tref = format!("refs/remotes/origin/archive/{tgt}");
+    let remote_err = if dirty { "push_failed" } else { "remote_error" };
+    let source_head = if dirty {
+        wip_snapshot(wt, deadline)?
+    } else {
+        git(wt, &["rev-parse", "--verify", "HEAD"])
+            .ok_or(remote_err)?
+            .trim()
+            .to_owned()
+    };
     let ls = git(wt, &["ls-remote", "--heads", "origin", &rref]).ok_or(remote_err)?;
     let remote_exists = !ls.trim().is_empty();
     if remote_exists {
@@ -438,9 +444,19 @@ fn archive_one(
         .ok_or(remote_err)?;
     }
     let mut push = true;
-    if remote_exists && git(wt, &["merge-base", "--is-ancestor", "HEAD", &tref]).is_some() {
+    if dirty
+        && remote_exists
+        && git(wt, &["merge-base", "--is-ancestor", &tref, &source_head]).is_none()
+    {
+        rref.push_str(&format!("-wip-{}", &source_head[..7]));
+        tref.push_str(&format!("-wip-{}", &source_head[..7]));
+    } else if remote_exists
+        && git(wt, &["merge-base", "--is-ancestor", &source_head, &tref]).is_some()
+    {
         push = false;
-    } else if remote_exists && git(wt, &["merge-base", "--is-ancestor", &tref, "HEAD"]).is_none() {
+    } else if remote_exists
+        && git(wt, &["merge-base", "--is-ancestor", &tref, &source_head]).is_none()
+    {
         return Err("ref_collision");
     }
     if push {
@@ -500,6 +516,19 @@ fn archive_one(
     Ok(json!({"path": wt, "status": "archived", "reason": null, "ref": rref}))
 }
 
+fn is_env_template(n: &str) -> bool {
+    [
+        ".env.test",
+        ".env.schema",
+        ".example",
+        ".sample",
+        ".template",
+        ".dist",
+    ]
+    .iter()
+    .any(|s| n.ends_with(s))
+}
+
 fn is_secret_name(rel: &str) -> bool {
     let l = Path::new(rel)
         .file_name()
@@ -543,9 +572,76 @@ fn dirty_status(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
     Ok(dirty)
 }
 
+fn wip_snapshot(wt: &Path, deadline: Instant) -> Result<String, &'static str> {
+    use std::os::unix::fs::DirBuilderExt;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "diskm-wip-{}-{nanos}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|_| "snapshot_failed")?;
+    let idx = dir.join("index");
+    let env = [
+        ("GIT_INDEX_FILE", idx.as_os_str()),
+        ("GIT_AUTHOR_NAME", OsStr::new("diskm-archive")),
+        ("GIT_AUTHOR_EMAIL", OsStr::new("diskm-archive@localhost")),
+        ("GIT_COMMITTER_NAME", OsStr::new("diskm-archive")),
+        ("GIT_COMMITTER_EMAIL", OsStr::new("diskm-archive@localhost")),
+    ];
+    let run = |a: &[&str]| git_env(wt, a, &env, deadline).ok_or("snapshot_failed");
+    // Sparse worktrees refuse plain `add -A` on paths outside the checkout
+    // (exit 1, "outside of your sparse-checkout definition"), so the snapshot
+    // failed on every slimmed tree. --sparse stages the worktree change
+    // without resurrecting excluded content.
+    let res = (|| {
+        let git = |args: &[&str]| git_out(wt, args, deadline).ok_or("snapshot_failed");
+        let head = git(&["rev-parse", "--verify", "HEAD"])?;
+        let index = git(&["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+        // Keep sparse skip-worktree bits and preserve staged edits as a parent.
+        fs::copy(index.trim_end(), &idx).map_err(|_| "snapshot_failed")?;
+        let commit = |tree: &str, parent: &str, msg: &str| {
+            run(&[
+                "-c",
+                "commit.gpgsign=false",
+                "commit-tree",
+                tree.trim(),
+                "-p",
+                parent.trim(),
+                "-m",
+                msg,
+            ])
+        };
+        let staged = run(&["write-tree"])?;
+        let parent = if staged == git(&["rev-parse", "HEAD^{tree}"])? {
+            head
+        } else {
+            commit(&staged, &head, "diskm-archive staged snapshot")?
+        };
+        run(&["add", "-A", "--sparse", "--", "."])?;
+        let sha = commit(
+            &run(&["write-tree"])?,
+            &parent,
+            "diskm-archive WIP snapshot",
+        )?;
+        (!sha.trim().is_empty())
+            .then(|| sha.trim().to_owned())
+            .ok_or("snapshot_failed")
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    res
+}
+
 fn scan_tree(wt: &Path, cut: SystemTime, deadline: Instant) -> Result<(), &'static str> {
-    let (mut st, mut seen, mut rec) = (vec![wt.to_path_buf()], false, false);
-    while let Some(d) = st.pop() {
+    let (mut st, mut seen, mut rec) = (vec![(wt.to_path_buf(), false)], false, false);
+    while let Some((d, vendored)) = st.pop() {
         if Instant::now() >= deadline {
             return Err("deadline");
         }
@@ -562,19 +658,11 @@ fn scan_tree(wt: &Path, cut: SystemTime, deadline: Instant) -> Result<(), &'stat
                 }
                 return Err("nested_repo");
             }
+            let vendored = vendored || n == "node_modules";
             let p = e.path();
-            let safe_tpl = [
-                ".env.test",
-                ".env.schema",
-                ".example",
-                ".sample",
-                ".template",
-                ".dist",
-            ]
-            .iter()
-            .any(|s| n.ends_with(s));
-            if (n == ".env" || n.starts_with(".env."))
-                && !safe_tpl
+            if !vendored
+                && (n == ".env" || n.starts_with(".env."))
+                && !is_env_template(&n)
                 && !p
                     .strip_prefix(wt)
                     .ok()
@@ -587,7 +675,7 @@ fn scan_tree(wt: &Path, cut: SystemTime, deadline: Instant) -> Result<(), &'stat
             }
             let m = fs::symlink_metadata(&p).map_err(|_| "too_recent")?;
             if m.is_dir() && !m.file_type().is_symlink() {
-                st.push(p);
+                st.push((p, vendored));
             } else {
                 seen = true;
                 if m.modified().map_or(true, |t| t >= cut) {

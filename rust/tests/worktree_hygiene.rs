@@ -915,7 +915,7 @@ fn archive_allows_env_templates_and_tracked_env_and_ignores_unrelated_corrupt_le
 }
 
 #[test]
-fn archive_keeps_dirty_worktree_for_clean_and_push_only_modes() {
+fn archive_keeps_dirty_worktree_during_clean() {
     let root = temp_root("archive-dirty-held");
     let wt_root = root.0.join("worktrees");
     let state = root.0.join("state");
@@ -932,23 +932,19 @@ fn archive_keeps_dirty_worktree_for_clean_and_push_only_modes() {
     fs::write(wt.join("generated/required.bin"), [1_u8, 2, 3]).unwrap();
     let head = git(&wt, &["rev-parse", "HEAD"]).trim().to_owned();
 
-    for mode in ["--push-only", "--clean"] {
-        let args = vec![
+    {
+        let args = [
             "worktree-archive",
             "--root",
             wt_root.to_str().unwrap(),
             "--state-dir",
             state.to_str().unwrap(),
-            mode,
+            "--clean",
         ];
-        let env = if mode == "--clean" {
-            vec![
-                ("WORKTREE_APPROVED", "1"),
-                ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
-            ]
-        } else {
-            vec![("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap())]
-        };
+        let env = [
+            ("WORKTREE_APPROVED", "1"),
+            ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
+        ];
         let report = run_diskm(&args, &env, None);
         assert_eq!(find_wt(&report, &wt)["reason"], "dirty");
         assert!(wt.exists());
@@ -1019,8 +1015,22 @@ fn archive_dirty_fails_closed_on_missing_or_broken_remote() {
             ],
             None,
         );
-        assert_eq!(find_wt(&rep, &wt_missing)["reason"], "dirty");
-        assert_eq!(find_wt(&rep, &wt_broken)["reason"], "dirty");
+        assert_eq!(
+            find_wt(&rep, &wt_missing)["reason"],
+            if extra == "--clean" {
+                "dirty"
+            } else {
+                "push_failed"
+            }
+        );
+        assert_eq!(
+            find_wt(&rep, &wt_broken)["reason"],
+            if extra == "--clean" {
+                "dirty"
+            } else {
+                "push_failed"
+            }
+        );
     }
 
     for (wt, head, tag) in [
@@ -1171,4 +1181,122 @@ fn archive_dirty_fails_closed_on_nested_repo_and_submodule() {
     }
     assert!(wt_embedded.join("sub/inner.txt").exists());
     assert!(wt_submod.join("deps/sub/local.txt").exists());
+}
+
+#[test]
+fn archive_pushes_dirty_sparse_worktree_snapshot() {
+    let root = temp_root("archive-sparse-dirty");
+    let wt_root = root.0.join("worktrees");
+    let state = root.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let (origin, repo) = init_origin_and_repo(&root.0, "sparseproj");
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    fs::write(repo.join("docs/kept.md"), "kept\n").unwrap();
+    git(&repo, &["add", "docs/kept.md"]);
+    git(&repo, &["commit", "-q", "-m", "docs"]);
+    git(&repo, &["push", "-q", "origin", "main"]);
+
+    let wt = wt_root.join("sparseproj/wt-sparse");
+    add_worktree(&repo, &wt, "b-sparse");
+    git(
+        &wt,
+        &["sparse-checkout", "set", "--no-cone", "/*", "!/docs/"],
+    );
+    fs::write(wt.join("README.md"), "staged sparse\n").unwrap();
+    git(&wt, &["add", "README.md"]);
+    fs::write(wt.join("README.md"), "tracked edit sparse\n").unwrap();
+    fs::create_dir_all(wt.join("docs")).unwrap();
+    fs::write(wt.join("docs/new-note.md"), "untracked in sparse dir\n").unwrap();
+    age_files(&wt, 10);
+
+    let rep = run_diskm(
+        &[
+            "worktree-archive",
+            "--root",
+            wt.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--push-only",
+        ],
+        &[("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap())],
+        None,
+    );
+    let row = find_wt(&rep, &wt);
+    assert_eq!(row["status"], "pushed", "row: {row}");
+    assert_eq!(
+        git(
+            &origin,
+            &["show", "refs/heads/archive/wt-sparse:docs/new-note.md"]
+        ),
+        "untracked in sparse dir\n"
+    );
+    assert_eq!(
+        git(&origin, &["show", "refs/heads/archive/wt-sparse:README.md"]),
+        "tracked edit sparse\n"
+    );
+    assert_eq!(
+        git(
+            &origin,
+            &["show", "refs/heads/archive/wt-sparse^:README.md"]
+        ),
+        "staged sparse\n"
+    );
+    assert_eq!(
+        git(
+            &origin,
+            &["show", "refs/heads/archive/wt-sparse:docs/kept.md"]
+        ),
+        "kept\n"
+    );
+    assert_eq!(git(&wt, &["show", ":README.md"]), "staged sparse\n");
+    assert!(wt.exists());
+}
+
+#[test]
+fn archive_does_not_treat_vendored_node_modules_env_as_secret() {
+    let root = temp_root("archive-vendor-env");
+    let wt_root = root.0.join("worktrees");
+    let state = root.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let (_origin, repo) = init_origin_and_repo(&root.0, "vendorproj");
+    fs::write(repo.join(".gitignore"), "node_modules\n").unwrap();
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-q", "-m", "ignore node_modules"]);
+
+    let wt_vendor = wt_root.join("vendorproj/wt-vendor");
+    add_worktree(&repo, &wt_vendor, "b-vendor");
+    fs::create_dir_all(wt_vendor.join("node_modules/expo/fixtures")).unwrap();
+    fs::write(
+        wt_vendor.join("node_modules/expo/fixtures/.env"),
+        "FIXTURE=1\n",
+    )
+    .unwrap();
+
+    age_files(&wt_vendor, 10);
+
+    let wt_real = wt_root.join("vendorproj/wt-real");
+    add_worktree(&repo, &wt_real, "b-real");
+    fs::write(wt_real.join(".env.local"), "SECRET=1\n").unwrap();
+    age_files(&wt_real, 10);
+
+    let dry = run_diskm(
+        &[
+            "worktree-archive",
+            "--root",
+            wt_root.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+        ],
+        &[("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap())],
+        None,
+    );
+    assert_eq!(
+        find_wt(&dry, &wt_vendor)["status"],
+        "candidate",
+        "vendor row: {}",
+        find_wt(&dry, &wt_vendor)
+    );
+    assert_eq!(find_wt(&dry, &wt_real)["reason"], "dirty_secret");
 }
