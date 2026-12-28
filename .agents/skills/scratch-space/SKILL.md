@@ -5,71 +5,46 @@ description: Single source of truth for agent scratch, temporary files, disposab
 
 # Scratch Space (`/scratch-space`) — Single Source of Truth
 
-## Purpose (Ponytail / DRY / ZFC Invariant)
+## Managed disposable work
 
-Do **not** hardcode `/tmp/...`, `/private/tmp/...`, `/Volumes/diskm-scratch`, or `/home/jleechan/Scratch` across individual skills, prompts, or agent instruction files.
+Verify the registered Scratch mount before estimating peak allocation.
 
-All temporary, disposable build, test scratch, and evidence paths resolve dynamically through **one canonical interface** backed by `diskm` (`~/.config/disk-magician/config.json`) and exported by default in all shell/agent environments via `$DISKM_SCRATCH` and `$CLAUDE_CODE_TMPDIR`:
+```sh
+scratch=$(diskm volume path scratch) || exit 1
+diskm volume verify-mount "$scratch" || exit 1
+df -kP "$scratch"
+```
 
-0. **Default Environment Variables (Pre-exported in `~/.zshenv`, `~/.bashrc`, `~/.profile`, and `~/.claude/settings.json`)**
-   - `DISKM_SCRATCH`: Pre-set to the host's active Scratch volume (`/Volumes/diskm-scratch` on macOS, `/home/jleechan/Scratch` on Linux).
-   - `CLAUDE_CODE_TMPDIR`: Pre-set to `${DISKM_SCRATCH}/tmp` so Claude Code task scratchpads (`claude-*`) use the Scratch volume automatically by default.
+Set `purpose` and one positive byte budget for all workers and retries. Pass the
+real command as positional arguments. Expand output paths inside the child.
 
-1. **Repo-Scoped Build, Test & Evidence Directories (Managed Lease + Admission)**
-   Allocate one run per lifetime. A fresh status file or a held receipt can keep an entire run, including stale frames and checkouts. Give rebuildable intermediates and delivery evidence separate runs. Keep scheduled executables, configuration and persistent state in stable locations outside Scratch.
+```sh
+diskm run --repo "$PWD" --purpose "${purpose:?}" --kind build --budget-bytes "${bytes:?}" -- "$@"
+```
 
-   In a producer script that needs both runs, allocate both before writing output.
+Use `--kind evidence` for retained proof. Pass `OUTPUT_ROOT` explicitly to each
+writer. Stop on refusal. Never double-allocate or fall back to checkout, home
+caches, unmounted roots or system temp. Stop helpers, wait for children and
+complete handoff before exit. The supervisor finishes its own lease. On a host
+without run support only, follow the leased procedure in
+`~/.claude/SHARED-operations.md` § Workspace. A failed admission never qualifies.
 
-   ```bash
-   OUT_DIR="$(diskm scratch-new "$PWD" render --kind build)" || exit 1
-   if ! EVIDENCE_DIR="$(diskm scratch-new "$PWD" delivery --kind evidence)"; then
-     echo "Evidence allocation failed. Unused build run is $OUT_DIR" >&2
-     diskm scratch-finish "$OUT_DIR" abandoned || echo "Could not finish $OUT_DIR" >&2
-     exit 1
-   fi
-   # Write intermediates to "$OUT_DIR" and selected proof to "$EVIDENCE_DIR".
-   # After the last build writer exits and all required outputs are copied:
-   diskm scratch-finish "$OUT_DIR" completed || exit 1
-   # After publishing required evidence or verifying its hold:
-   diskm scratch-finish "$EVIDENCE_DIR" completed || exit 1
-   ```
+## Evidence handoff
 
-   - Any process of the same user can finish a run. Finish each independently when its writers are done. Use `abandoned` for unused runs.
-   - The directory-expiry pass judges each candidate as a unit. The `--outputs` pass judges recognized generated media, compiled objects, caches and logs by each file's content age and allocated size. A fresh sibling does not renew a stale file. Parent holds cover their subtrees, while a hold on one sibling leaves other files eligible.
-   - Even unfinished evidence can expire after the content floor if the owner has exited and no hold applies. Preserve required material in durable storage with appropriate access controls or verify an active evidence hold before releasing ownership. Never publish private delivery records to a public destination.
-   - Confirm a scheduled job runs independently of Scratch before retiring its original dependencies.
-   - Pass `--owner-pid <PID>` (a process of the same user) to bind the run to a long-lived producer; the run is then kept while that process lives.
-   - `diskm scratch-new --kind build|evidence` places new leased runs at `<Scratch>/runs/YYYYMMDD/<repo>/<purpose>-<owner pid>-<creation time in nanoseconds>/`. The lease records its kind and producer owner. Detached Git worktrees created with `--detach` stay under `~/.worktrees/<repo>/`. The ordinary cleanup floor is `CONTENT_FLOOR_HOURS` in `rust/src/time_windows.rs`. See the [operator playbook](../../../docs/operator-playbook.md#disposable-content-uses-the-default-content-floor) for cleanup policy and scoped overrides.
+For aggregate temporary evidence of 10 MB or more, stream sanitized content to
+`gs://wa-test-evidence/agent-evidence-7d/<repo>/<unique-run>/`. Stream frames
+directly to FFmpeg. Keep credentials, secrets and private sessions out. Verify
+privacy independently and confirm a seven-day Delete rule for the exact prefix
+with `gcloud storage buckets describe gs://wa-test-evidence --format='json(lifecycle_config)'`.
+Soft deletion and link expiry do not prove lifetime. Never change access or retention.
+Verify generation-pinned readback against the reviewed immutable bytes and checksum.
+Save the receipt before release. If unavailable, preserve required evidence and
+report the gap or use an approved alternative with its retention limits.
 
-2. **Ad-Hoc Helper Files, PR Bodies, Frame Dumps, Server Logs & Ephemeral Scripts**
-   ```bash
-   # Resolve the host's active Scratch root (or create/return a subdirectory inside it)
-   SCRATCH_ROOT="$(~/.claude/skills/scratch-space/scripts/scratch-dir.sh)"
-   SCRATCH_TMP="$(~/.claude/skills/scratch-space/scripts/scratch-dir.sh tmp)"
-   ```
-   - Example (`gh` PR/issue body file):
-     ```bash
-     BODY_FILE="$(~/.claude/skills/scratch-space/scripts/scratch-dir.sh gh)/pr_body_$$.md"
-     ```
-   - Example (ephemeral `mktemp` directory for video frames, clones, or probes):
-     ```bash
-     WORK_DIR="$(mktemp -d "$(~/.claude/skills/scratch-space/scripts/scratch-dir.sh tmp)/work.XXXXXX")"
-     ```
-   - Example (dev/test server logs):
-     ```bash
-     LOG_DIR="$(~/.claude/skills/scratch-space/scripts/scratch-dir.sh "logs/${REPO_NAME}/${BRANCH_NAME}")"
-     ```
+## Placement
 
-## What NOT to Put in Scratch
-
-- **Git worktrees**: Always use `~/.worktrees/<repo>/<name>` via `diskm worktree-new <repo-path> <branch>`. Never put git worktrees in Scratch or `/tmp`.
-- **Durable reports & roadmaps**: Keep in `~/roadmap/`.
-- **Mutable agent state, credentials & transcripts**: Keep in `$HOME` (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.config`).
-- **Global `TMPDIR`**: Never remap global `TMPDIR` or replace `/tmp`.
-
-## Host Provisioning Reference
-
-Operators provision or inspect the quota-bounded Scratch volume via `diskm`:
-- Provision (optional, recommended 200 GiB): `diskm setup --scratch [--quota-gb 200]`
-- Query active mountpoint: `diskm volume path scratch`
-- Check volume status: `diskm volume status scratch`
+Use `diskm scratch-temp-file "$PWD" "$purpose"` for a small standalone file,
+`diskm scratch-dir` for ad hoc paths and `diskm worktree-new` for worktrees
+under `~/.worktrees/<repo>/<name>`. Leave TMPDIR unchanged. Keep persistent
+state, profiles, credentials and scheduled executables outside Scratch.
+Publish durable reports to `~/roadmap`.
