@@ -148,6 +148,29 @@ fn read_history(
     candidates.retain(|candidate| candidate.scope == scope);
     let incompatible_samples = before_scope_filter - candidates.len();
 
+    if source == LEDGER_PATH {
+        let stale_hours = std::env::var("DISK_MAGICIAN_LEDGER_STALE_HOURS")
+            .ok()
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .filter(|hours| hours.is_finite() && *hours > 0.0)
+            .unwrap_or(crate::time_windows::LEDGER_STALE_HOURS);
+        let newest = candidates
+            .iter()
+            .map(|candidate| candidate.captured_epoch)
+            .max()
+            .unwrap_or(0);
+        if (unix_now() - newest) as f64 > stale_hours * 3600.0 {
+            return Ok(report_from_candidates(
+                source,
+                days,
+                HistoryAvailability::NoValidFloor,
+                candidates,
+                incompatible_samples,
+                Some("stale_ledger"),
+            ));
+        }
+    }
+
     candidates.sort_by(|left, right| {
         left.sample
             .disk_used_kb

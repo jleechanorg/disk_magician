@@ -1072,7 +1072,7 @@ fn why(plan: &diskm_shadow::scratch_expired::Plan, reason: &str) -> bool {
 }
 
 #[test]
-fn best_effort_push_pushes_feature_branch_then_deletes() {
+fn require_archive_push_pushes_feature_branch_then_deletes() {
     let fx = Fx::new("push-feature");
     let repo = fx.root.join("u/repo");
     init(&repo);
@@ -1096,7 +1096,7 @@ fn best_effort_push_pushes_feature_branch_then_deletes() {
 }
 
 #[test]
-fn best_effort_push_archives_main_and_detached_head_before_delete() {
+fn require_archive_push_archives_main_and_detached_head_before_delete() {
     let fx = Fx::new("push-archive");
     let repo_main = fx.root.join("u-main/repo");
     init(&repo_main);
@@ -1165,7 +1165,7 @@ fn best_effort_push_archives_main_and_detached_head_before_delete() {
 }
 
 #[test]
-fn best_effort_push_failure_or_missing_remote_still_deletes() {
+fn require_archive_push_failure_or_missing_remote_restores_and_defers() {
     let fx = Fx::new("push-fail");
     init(&fx.root.join("no-remote/repo"));
     let bad = fx.root.join("bad-remote/repo");
@@ -1174,16 +1174,42 @@ fn best_effort_push_failure_or_missing_remote_still_deletes() {
         &bad,
         &["remote", "add", "origin", "/nonexistent/nowhere.git"],
     );
+    let good = fx.root.join("good-remote/repo");
+    init(&good);
+    let bare = hosted(&fx, &good);
+    git(&good, &["checkout", "-qb", "feat/ok"]);
+    fs::write(good.join("g"), b"ok").unwrap();
+    git(&good, &["add", "g"]);
+    git(&good, &["commit", "-qm", "ok"]);
+    let head = git(&good, &["rev-parse", "HEAD"]).trim().to_owned();
 
     let cutoff = age();
     let report = sweep(&clean_run(&fx, cutoff)).unwrap();
-    assert_eq!(report.removed.len(), 2, "{:?}", report.deferred);
-    assert!(!fx.root.join("no-remote").exists());
-    assert!(!fx.root.join("bad-remote").exists());
+    let remote_head = git(&bare, &["rev-parse", "refs/heads/feat/ok"])
+        .trim()
+        .to_owned();
+    let _ = fs::remove_dir_all(&bare);
+
+    assert_eq!(report.removed.len(), 1, "{:?}", report.deferred);
+    assert_eq!(report.removed[0].0, fx.root.join("good-remote"));
+    assert!(!fx.root.join("good-remote").exists());
+    assert_eq!(remote_head, head);
+    assert!(fx.root.join("no-remote").exists());
+    assert!(fx.root.join("bad-remote").exists());
+    assert_eq!(report.deferred.len(), 2, "{:?}", report.deferred);
+    for unit in ["no-remote", "bad-remote"] {
+        assert!(
+            report.deferred.iter().any(|(path, why)| {
+                path == &fx.root.join(unit) && why == "deferred:restored:push-failed"
+            }),
+            "expected deferred:restored:push-failed for {unit}: {:?}",
+            report.deferred
+        );
+    }
 }
 
 #[test]
-fn best_effort_push_skips_clean_repo_with_zero_unpushed_commits() {
+fn require_archive_push_skips_clean_repo_with_zero_unpushed_commits() {
     let fx = Fx::new("push-clean");
     let repo = fx.root.join("u-clean/repo");
     init(&repo);
@@ -1200,6 +1226,39 @@ fn best_effort_push_skips_clean_repo_with_zero_unpushed_commits() {
     assert_eq!(report.removed.len(), 1, "{:?}", report.deferred);
     assert!(!fx.root.join("u-clean").exists());
     assert_eq!(refs.trim(), "refs/heads/main");
+}
+
+#[test]
+fn require_archive_push_skips_unborn_repo_and_fails_closed_on_corrupt_git() {
+    let fx = Fx::new("push-unborn-corrupt");
+    let empty = fx.root.join("u-empty/repo");
+    fs::create_dir_all(&empty).unwrap();
+    git(&empty, &["init", "-q", "-b", "main"]);
+
+    let corrupt_head = fx.root.join("u-corrupt-head/repo");
+    init(&corrupt_head);
+    fs::write(corrupt_head.join(".git/HEAD"), b"not a valid ref\n").unwrap();
+
+    let corrupt_config = fx.root.join("u-corrupt-config/repo");
+    init(&corrupt_config);
+    fs::write(corrupt_config.join(".git/config"), b"[core\n").unwrap();
+
+    let cutoff = age();
+    let report = sweep(&clean_run(&fx, cutoff)).unwrap();
+
+    assert_eq!(report.removed.len(), 1, "{:?}", report.deferred);
+    assert_eq!(report.removed[0].0, fx.root.join("u-empty"));
+    assert!(!fx.root.join("u-empty").exists());
+    for unit in ["u-corrupt-head", "u-corrupt-config"] {
+        assert!(fx.root.join(unit).exists(), "{unit} must not be deleted");
+        assert!(
+            report.deferred.iter().any(|(path, why)| {
+                path == &fx.root.join(unit) && why == "deferred:restored:push-failed"
+            }),
+            "expected deferred:restored:push-failed for {unit}: {:?}",
+            report.deferred
+        );
+    }
 }
 
 // ---- transaction, recovery and command line ----
@@ -1247,6 +1306,7 @@ fn stage(fx: &Fx, pid: u32, state: &str, original: &str, with_item: bool) -> (Pa
     }
     let info = fs::symlink_metadata(if with_item { &item } else { &fx.root }).unwrap();
     let intent = Intent {
+        build: false,
         state: state.into(),
         original: original.into(),
         device: info.dev(),
@@ -1444,6 +1504,39 @@ fn content_created_during_open_probe_restores_staged_tree() {
     sweep(&run).unwrap();
     assert!(fx.root.join("a/f").exists());
     assert!(fx.root.join("a/late").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mixed_case_holds_cover_the_original_before_and_after_staging() {
+    let fx = Fx::new("mixed-holds");
+    fx.file("build-123/artifact");
+    fx.file("build-1234/artifact");
+    let mut run = clean_run(&fx, age());
+    let spelling = fx.root.display().to_string();
+    let reference = format!(
+        "PR 🎯 `{}/Build-123/Artifact`",
+        spelling.to_ascii_uppercase()
+    );
+    let extracted =
+        diskm_shadow::evidence_holds::extract(&reference, &[(spelling.clone(), spelling)]);
+    let hold = extracted
+        .into_iter()
+        .next()
+        .expect("mixed-case PR reference");
+    assert_eq!(hold, fx.root.join("Build-123/Artifact"));
+    let data = serde_json::json!({hold.to_str().unwrap(): "pr"}).to_string();
+    fs::write(&run.holds, &data).unwrap();
+    let preview = plan(&run).unwrap();
+    assert_eq!(preview.removals, vec![fx.root.join("build-1234")]);
+    fs::write(&run.holds, "{}").unwrap();
+    let holds = run.holds.clone();
+    run.paths = vec![fx.root.join("build-123")];
+    run.hooks.after_stage = Box::new(move |_, _| fs::write(&holds, &data).unwrap());
+    let result = sweep(&run).unwrap();
+    assert!(result.removed.is_empty());
+    assert!(fx.root.join("build-123/artifact").is_file());
+    fs::remove_file(&run.holds).unwrap();
 }
 
 #[test]
@@ -1729,7 +1822,7 @@ fn clean_with_the_real_open_file_probe_removes_a_stale_folder() {
 }
 
 #[test]
-fn best_effort_push_ignores_external_gitfile() {
+fn require_archive_push_ignores_external_gitfile() {
     let fx = Fx::new("external-gitfile");
     let main = fx
         .root
@@ -2582,9 +2675,12 @@ fn unreadable_dir_is_deferred_and_does_not_blind_unrelated_candidates() {
     fx.file("locked/secret");
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
     let _guard = RestorePerms(vec![hidden, locked.clone()]);
-    init(&fx.root.join("stale-repo/repo"));
+    let stale_repo = fx.root.join("stale-repo/repo");
+    init(&stale_repo);
+    let bare = hosted(&fx, &stale_repo);
 
     let report = sweep(&clean_run(&fx, age())).unwrap();
+    let _ = fs::remove_dir_all(&bare);
 
     assert!(
         report
@@ -2692,6 +2788,15 @@ fn grouped_open_listing_fails_closed_for_either_prefix() {
     let original = fx.root.join("original");
     let staged = fx.root.join("staged");
     let paths = &[original.as_path(), staged.as_path()];
+    #[cfg(target_os = "macos")]
+    {
+        let other_case = original.display().to_string().to_ascii_uppercase();
+        let busy = fake_lsof(&fx, &format!("printf 'p91\\nfcwd\\nn{other_case}/leaf\\n'"));
+        assert!(open_paths_any_with(paths, &busy).unwrap());
+        let warning = fake_lsof(&fx, &format!(
+            "printf 'p91\\nn/other\\n'; printf 'lsof: WARNING: cannot stat() file system {other_case}\\n' >&2"));
+        assert!(open_paths_any_with(paths, &warning).is_err());
+    }
     for target in paths {
         let hit = fake_lsof(
             &fx,
@@ -3264,6 +3369,43 @@ fn per_user_temp_root_is_swept_beside_tmp() {
 }
 
 #[test]
+fn legacy_home_scratch_is_swept_beside_tmp() {
+    let (base, _) = user_tmp_fixture("home-scratch");
+    let stale = base.join("home-scratch/old-qa");
+    fs::create_dir_all(&stale).unwrap();
+    let three_hours = Duration::from_secs(3 * 3600);
+    fs::File::open(&stale)
+        .unwrap()
+        .set_modified(SystemTime::now() - three_hours)
+        .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_diskm"))
+        .args(["scratch-sweep", "--expired", "--root", "system-tmp"])
+        .args(["--min-hours", "1", "--clean", "--path"])
+        .arg(&stale)
+        .env("HOME", &base)
+        .env("DISK_MAGICIAN_STATE_DIR", &base)
+        .env("DISK_MAGICIAN_DELETION_LOG", base.join("deletions.log"))
+        .env(
+            "DISK_MAGICIAN_DARWIN_USER_TEMP_DIR_OVERRIDE",
+            base.join("user-tmp"),
+        )
+        .env(
+            "DISK_MAGICIAN_HOME_SCRATCH_OVERRIDE",
+            base.join("home-scratch"),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!stale.exists());
+    fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
 fn per_user_temp_root_is_indexed_under_its_own_key() {
     let (base, _) = user_tmp_fixture("per-user-index");
     let index = |root: &str| {
@@ -3489,6 +3631,7 @@ fn resumed_partial_deletion_logs_its_row_once() {
     let info = fs::symlink_metadata(&item).unwrap();
     let original = fx.root.join("part");
     let intent = Intent {
+        build: false,
         state: "deleting".into(),
         original: "part".into(),
         device: info.dev(),
@@ -3521,6 +3664,7 @@ fn unreadable_candidate_keeps_self_and_reports_source_without_blocking_lender() 
     let fx = Fx::new("unreadable-candidate");
     let lender = fx.root.join("lender/repo");
     init(&lender);
+    let bare = hosted(&fx, &lender);
     let hidden = fx.root.join("hidden");
     fx.file("hidden/secret");
     chmod(&hidden, 0o000);
@@ -3549,6 +3693,7 @@ fn unreadable_candidate_keeps_self_and_reports_source_without_blocking_lender() 
 
     let clean = clean_run(&fx, cutoff);
     let swept = apply(&clean, &plan(&clean).unwrap()).unwrap();
+    let _ = fs::remove_dir_all(&bare);
     assert!(
         swept
             .removed
@@ -4588,5 +4733,362 @@ fn check_unknown_origin(folder: &str, leaf: &str) {
         fs::remove_dir(&project).unwrap();
         apply(&run, &Default::default()).unwrap();
         assert_eq!(fs::read(&session).unwrap(), b"keep");
+    }
+}
+
+#[test]
+fn offloads_stale_auto_held_pr_evidence_and_records_gcs_uri() {
+    let fx = Fx::new("offload-ok");
+    let file = fx.file("evidence/old-run/report.png");
+    let unit = fx.root.join("evidence/old-run");
+    let old_ns = now_ns() - 13 * 3600 * 1_000_000_000;
+    set_mtime(&file, old_ns);
+    let cutoff = age();
+
+    let mut run = clean_run(&fx, cutoff);
+    fs::write(
+        &run.holds,
+        serde_json::json!({ unit.to_str().unwrap(): "auto:https://github.com/org/repo/pull/1" })
+            .to_string(),
+    )
+    .unwrap();
+    let uri = "gs://wa-test-evidence/agent-evidence-7d/expired-evidence/old-run-test/";
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(PathBuf, String)>::new()));
+    let seen_hook = seen.clone();
+    run.hooks.offload = Box::new(move |staged, name| {
+        seen_hook
+            .lock()
+            .unwrap()
+            .push((staged.to_path_buf(), name.to_owned()));
+        Ok(uri.to_owned())
+    });
+
+    let report = sweep(&run).unwrap();
+    let _ = fs::remove_file(&run.holds);
+    assert!(!unit.exists(), "offloaded unit should be removed");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert_eq!(seen.lock().unwrap()[0].1, "old-run");
+    assert_eq!(report.offloaded.len(), 1);
+    assert_eq!(report.offloaded[0].0, unit);
+    assert_eq!(report.offloaded[0].2, uri);
+    assert!(report.removed.iter().any(|(p, _)| p == &unit));
+    let log_rows = rows(&fx);
+    assert_eq!(log_rows.len(), 1);
+    assert!(log_rows[0].contains(uri), "{}", log_rows[0]);
+    let summary = report.summary();
+    assert_eq!(summary["offloaded"].as_array().unwrap().len(), 1);
+    assert_eq!(summary["offloaded"][0][2], uri);
+    let entry = summary["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["path"] == unit.to_string_lossy().as_ref())
+        .unwrap();
+    assert_eq!(entry["disposition"], "offloaded");
+    assert_eq!(entry["gcs_uri"], uri);
+}
+
+#[test]
+fn offload_failure_fails_closed_and_keeps_pr_evidence_unit() {
+    let fx = Fx::new("offload-fail");
+    let file = fx.file("evidence/fail-run/report.png");
+    let unit = fx.root.join("evidence/fail-run");
+    set_mtime(&file, now_ns() - 13 * 3600 * 1_000_000_000);
+    let cutoff = age();
+
+    let mut run = clean_run(&fx, cutoff);
+    fs::write(
+        &run.holds,
+        serde_json::json!({ unit.to_str().unwrap(): "auto:https://github.com/org/repo/pull/2" })
+            .to_string(),
+    )
+    .unwrap();
+    run.hooks.offload =
+        Box::new(|_, _| Err(std::io::Error::other("gcloud unavailable or upload failed")));
+
+    let report = sweep(&run).unwrap();
+    let _ = fs::remove_file(&run.holds);
+    assert_eq!(fs::read(&file).unwrap(), b"x");
+    assert!(report.removed.is_empty());
+    assert!(report.offloaded.is_empty());
+    assert!(rows(&fx).is_empty());
+    assert_eq!(
+        report.kept.get("kept:protected-subtree:pr-evidence"),
+        Some(&1)
+    );
+    let summary = report.summary();
+    let entry = summary["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["path"] == unit.to_string_lossy().as_ref())
+        .unwrap();
+    assert_eq!(entry["disposition"], "kept:protected-subtree:pr-evidence");
+}
+
+#[test]
+fn manual_hold_and_fresh_auto_hold_are_never_offloaded() {
+    let fx = Fx::new("offload-skip");
+    let manual_file = fx.file("evidence/manual-old/report.png");
+    let fresh_file = fx.file("evidence/auto-fresh/report.png");
+    let mixed_keep = fx.file("evidence/mixed-old/keep.png");
+    let mixed_auto = fx.file("evidence/mixed-old/auto.png");
+    let old_ns = now_ns() - 13 * 3600 * 1_000_000_000;
+    let fresh_ns = now_ns() - 3600 * 1_000_000_000;
+    set_mtime(&manual_file, old_ns);
+    set_mtime(&mixed_keep, old_ns);
+    set_mtime(&mixed_auto, old_ns);
+    set_mtime(&fresh_file, fresh_ns);
+    let cutoff = age();
+
+    let manual_unit = fx.root.join("evidence/manual-old");
+    let fresh_unit = fx.root.join("evidence/auto-fresh");
+    let mixed_unit = fx.root.join("evidence/mixed-old");
+    let mut run = clean_run(&fx, cutoff);
+    fs::write(
+        &run.holds,
+        serde_json::json!({
+            manual_unit.to_str().unwrap(): "manual:operator",
+            fresh_unit.to_str().unwrap(): "auto:https://github.com/org/repo/pull/3",
+            mixed_unit.to_str().unwrap(): "auto:https://github.com/org/repo/pull/4",
+            mixed_keep.to_str().unwrap(): "manual:pin",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_hook = calls.clone();
+    run.hooks.offload = Box::new(move |_, _| {
+        calls_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok("gs://should-not-happen/".into())
+    });
+
+    let report = sweep(&run).unwrap();
+    let _ = fs::remove_file(&run.holds);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(report.removed.is_empty());
+    assert!(report.offloaded.is_empty());
+    assert!(manual_file.exists() && fresh_file.exists() && mixed_keep.exists());
+    assert_eq!(
+        report.kept.get("kept:protected-subtree:pr-evidence"),
+        Some(&3)
+    );
+}
+
+#[test]
+fn offload_skipped_when_live_owner_or_open_file() {
+    let fx = Fx::new("offload-guards");
+    let live_file = fx.file("runs/2026-12-25/repo/live-run/report.png");
+    let open_file = fx.file("evidence/open-run/report.png");
+    let old_ns = now_ns() - 13 * 3600 * 1_000_000_000;
+    set_mtime(&live_file, old_ns);
+    set_mtime(&open_file, old_ns);
+    let cutoff = age();
+
+    let live_unit = fx.root.join("runs/2026-12-25/repo/live-run");
+    let open_unit = fx.root.join("evidence/open-run");
+    let mut run = clean_run(&fx, cutoff);
+    fs::write(
+        &run.holds,
+        serde_json::json!({
+            live_unit.to_str().unwrap(): "auto:https://github.com/org/repo/pull/5",
+            open_unit.to_str().unwrap(): "auto:https://github.com/org/repo/pull/6",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    run.hooks.lease = Box::new(|_, path, _| {
+        path.ends_with("live-run")
+            .then_some("kept:live-or-unknown-owner")
+    });
+    let open_target = open_unit.clone();
+    run.hooks.open = Box::new(move |paths, _| Ok(paths.contains(&open_target.as_path())));
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_hook = calls.clone();
+    run.hooks.offload = Box::new(move |_, _| {
+        calls_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok("gs://should-not-happen/".into())
+    });
+
+    let report = sweep(&run).unwrap();
+    let _ = fs::remove_file(&run.holds);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(live_file.exists() && open_file.exists());
+    assert!(report.offloaded.is_empty());
+    assert!(report
+        .deferred
+        .iter()
+        .any(|(p, why)| p == &open_unit && why == "deferred:open-file"));
+}
+
+#[test]
+fn offload_evidence_dir_verifies_lifecycle_excludes_secrets_and_fails_closed() {
+    let fx = Fx::new("offload-gcloud-stub");
+    let unit = fx.root.join("evidence/sample-run");
+    for rel in [
+        "report.png",
+        "sub/data.json",
+        ".env",
+        ".env.local",
+        "server.key",
+        "cert.pem",
+        "my_secret.txt",
+        "sub/credentials.json",
+        "secrets/token.txt",
+        ".envdir/config.txt",
+        ".GIT/HEAD",
+    ] {
+        let p = unit.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, b"content").unwrap();
+    }
+    let log = fx.root.join("gcloud.log");
+    let stub = fx.root.join("fake-gcloud");
+    let script = format!(
+        "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$2\" = \"buckets\" ]; then\n  if [ \"${{BAD_LIFECYCLE:-0}}\" = \"1\" ]; then\n    echo '{{\"lifecycle_config\":{{\"rule\":[]}}}}'\n  else\n    echo '{{\"lifecycle_config\":{{\"rule\":[{{\"action\":{{\"type\":\"Delete\"}},\"condition\":{{\"age\":7,\"matchesPrefix\":[\"agent-evidence-7d/\"]}}}}]}}}}'\n  fi\n  exit 0\nfi\nif [ \"${{FAIL_CP:-0}}\" = \"1\" ]; then\n  echo 'upload error' >&2\n  exit 1\nfi\nexit 0\n",
+        log.display()
+    );
+    fs::write(&stub, script).unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // 1. Bad lifecycle fails closed before any upload.
+    std::env::set_var("BAD_LIFECYCLE", "1");
+    let bad = diskm_shadow::run_handoff::offload_evidence_dir_with(&unit, "sample-run", &stub);
+    std::env::remove_var("BAD_LIFECYCLE");
+    assert!(bad.is_err());
+    let text = fs::read_to_string(&log).unwrap();
+    assert!(!text.contains("storage cp"));
+
+    // 2. Upload failure fails closed.
+    fs::write(&log, "").unwrap();
+    std::env::set_var("FAIL_CP", "1");
+    let failed = diskm_shadow::run_handoff::offload_evidence_dir_with(&unit, "sample-run", &stub);
+    std::env::remove_var("FAIL_CP");
+    assert!(failed.is_err());
+
+    // 3. Valid lifecycle uploads only non-secret regular files with --if-generation-match=0.
+    fs::write(&log, "").unwrap();
+    let uri =
+        diskm_shadow::run_handoff::offload_evidence_dir_with(&unit, "sample-run", &stub).unwrap();
+    assert!(uri.starts_with("gs://wa-test-evidence/agent-evidence-7d/expired-evidence/sample-run-"));
+    assert!(uri.ends_with('/'));
+    let calls = fs::read_to_string(&log).unwrap();
+    assert!(calls.contains(
+        "storage buckets describe gs://wa-test-evidence --format=json(lifecycle_config)"
+    ));
+    assert!(calls.contains("--if-generation-match=0"));
+    assert!(calls.contains("report.png"));
+    assert!(calls.contains("sub/data.json"));
+    for secret in [
+        ".env",
+        "server.key",
+        "cert.pem",
+        "my_secret.txt",
+        "credentials.json",
+        "secrets/token.txt",
+        ".envdir/config.txt",
+        ".GIT/HEAD",
+    ] {
+        assert!(
+            !calls.contains(secret),
+            "secret leaked into upload: {secret}\n{calls}"
+        );
+    }
+
+    // 4. Symlink evidence root and empty/symlink-only dir fail closed.
+    let link_root = fx.root.join("evidence/link-root");
+    std::os::unix::fs::symlink(&unit, &link_root).unwrap();
+    assert!(
+        diskm_shadow::run_handoff::offload_evidence_dir_with(&link_root, "link-root", &stub)
+            .is_err()
+    );
+    let empty_dir = fx.root.join("evidence/empty-dir");
+    fs::create_dir_all(&empty_dir).unwrap();
+    assert!(
+        diskm_shadow::run_handoff::offload_evidence_dir_with(&empty_dir, "empty-dir", &stub)
+            .is_err()
+    );
+}
+
+#[test]
+fn cargo_db_hash_artifacts_are_not_protected_data() {
+    let fx = Fx::new("cargo-db-hash");
+    let mut macho = [0u8; 32];
+    macho[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+    macho[12..16].copy_from_slice(&1u32.to_le_bytes());
+
+    let cargo_artifacts = [
+        "rules_movement-5afee9c3db039173.dbcfe30a3q98woolk8pez98z4.1wcvwnu.rcgu.o",
+        "foo.dbm0e5j5.rcgu.o",
+        "foo.db123.o",
+        "foo.dbcfe.d",
+        "foo.dbcfe.rmeta",
+        "foo.db3abc.rcgu.o",
+    ];
+    let target = fx.root.join("cargo-target");
+    for name in cargo_artifacts {
+        let p = target.join(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let bytes: &[u8] = if name.ends_with(".rcgu.o") {
+            &macho
+        } else {
+            b"artifact"
+        };
+        fs::write(&p, bytes).unwrap();
+    }
+
+    let (_, trash_files, _) = trash_paths(&fx, TrashLayout::Mac);
+    let trash_unit = trash_files.join("cargo-trash");
+    for name in cargo_artifacts {
+        let p = trash_unit.join(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, b"artifact").unwrap();
+        past_session_floor(&p);
+    }
+
+    let protected = [
+        "app.db",
+        "app.db-wal",
+        "app.db-shm",
+        "app.db-journal",
+        "app.db.bak",
+        "app.db3",
+        "app.db3-wal",
+        "app.db3.bak",
+        "state.sqlite",
+        "state.sqlite3",
+        "state.sqlite-wal",
+        "state.sqlite-shm",
+        "state.sqlite-journal",
+        "state.sqlite.bak",
+        "MEMORY.md",
+        "foo.dbx.db-wal",
+    ];
+    for name in protected {
+        let p = trash_files.join(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, b"protected").unwrap();
+        past_session_floor(&p);
+    }
+
+    let cutoff = age();
+    let mut run = Run::new(&fx.root, fx.device(), cutoff);
+    run.paths = vec![target.clone()];
+    let target_report = sweep(&run).unwrap();
+    assert_eq!(
+        target_report.would_remove,
+        vec![target.clone()],
+        "kept={:?}",
+        target_report.kept
+    );
+
+    let trash_report = sweep(&clean_run(&fx, cutoff)).unwrap();
+    assert!(
+        !trash_unit.exists(),
+        "trash cargo dir kept: {:?}",
+        trash_report.kept
+    );
+    for name in protected {
+        assert!(trash_files.join(name).exists(), "must preserve {name}");
     }
 }

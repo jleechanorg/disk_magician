@@ -7,6 +7,9 @@ use std::time::Duration;
 /// Content-inactivity floor for disposable cleanup, in hours
 /// (operator decision 2026-11-22). `--min-hours` overrides it per invocation.
 pub const CONTENT_FLOOR_HOURS: u32 = 12;
+/// Inactivity floor after finish for verified `--kind build` runs (operator
+/// decision 2026-12-26, lowered from 2h).
+pub const COMPLETED_BUILD_HOURS: u32 = 1;
 
 /// The floor for one run: `DISK_MAGICIAN_CONTENT_FLOOR_HOURS` when it parses to a
 /// sane hour count, otherwise `CONTENT_FLOOR_HOURS`. `--min-hours` still wins
@@ -70,20 +73,30 @@ pub const GIT_REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// Shared by all pane queries for one sweep report (operator request, Dec 15).
 pub const RECORDER_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-/// Default `worktree-archive` floor (operator decision 2026-12-08).
-pub const WORKTREE_ARCHIVE_FLOOR_HOURS: u32 = 24;
+/// Default `worktree-archive` uses the shared disposable-content floor.
+pub const WORKTREE_ARCHIVE_FLOOR_HOURS: u32 = CONTENT_FLOOR_HOURS;
 pub const WORKTREE_HYGIENE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Standing retention floor for agent session-store pruning, in days
-/// (operator decision 2026-12-03: only files strictly older than this floor are eligible).
-pub const SESSION_STORE_FLOOR_DAYS: u32 = 90;
-pub const SESSION_PRUNE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// (operator decision 2026-12-24, lowered from 90: only files strictly older than this
+/// floor are eligible).
+pub const SESSION_STORE_FLOOR_DAYS: u32 = 30;
+/// Default retention for enumerated Gemini-generated text and media artifacts.
+pub const GEMINI_ARTIFACT_FLOOR_DAYS: u32 = 7;
+pub const SESSION_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// Receipts older than this are reported stale by cleanup-health.
+pub const CLEANUP_HEALTH_RECEIPT_STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+/// Allow small clock differences between a host and its receipt producer.
+pub const CLEANUP_HEALTH_CLOCK_SKEW_TOLERANCE: Duration = Duration::from_secs(5 * 60);
+pub const CLEANUP_HEALTH_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Every window above, by placeholder name.
 pub fn listing() -> Vec<(&'static str, Duration)> {
     let hours = |h: u32| Duration::from_secs(u64::from(h) * 3600);
     vec![
         ("CONTENT_FLOOR", hours(CONTENT_FLOOR_HOURS)),
+        ("COMPLETED_BUILD_FLOOR", hours(COMPLETED_BUILD_HOURS)),
         ("SCAN_DEADLINE", SCAN_DEADLINE),
         ("INDEX_REFRESH_DEADLINE", INDEX_REFRESH_DEADLINE),
         ("PREVIEW_CHECK_WINDOW", PREVIEW_CHECK_WINDOW),
@@ -120,6 +133,19 @@ pub fn listing() -> Vec<(&'static str, Duration)> {
             "SESSION_STORE_FLOOR",
             Duration::from_secs(u64::from(SESSION_STORE_FLOOR_DAYS) * 86_400),
         ),
+        (
+            "GEMINI_ARTIFACT_FLOOR",
+            Duration::from_secs(u64::from(GEMINI_ARTIFACT_FLOOR_DAYS) * 86_400),
+        ),
         ("SESSION_PRUNE_INTERVAL", SESSION_PRUNE_INTERVAL),
+        (
+            "CLEANUP_HEALTH_RECEIPT_STALE_AFTER",
+            CLEANUP_HEALTH_RECEIPT_STALE_AFTER,
+        ),
+        (
+            "CLEANUP_HEALTH_CLOCK_SKEW_TOLERANCE",
+            CLEANUP_HEALTH_CLOCK_SKEW_TOLERANCE,
+        ),
+        ("CLEANUP_HEALTH_INTERVAL", CLEANUP_HEALTH_INTERVAL),
     ]
 }

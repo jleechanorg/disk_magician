@@ -1,127 +1,104 @@
 ---
 name: diskm-emergency
-description: Run emergency cleanup in parallel with ongoing work on Mac and jeff-ubuntu. Check cmux owners and remove eligible temp and Scratch directories oldest first until each filesystem has 25% free or candidates run out.
+description: Run emergency cleanup on Mac and jeff-ubuntu while other work continues.
 ---
 
 # Emergency disk cleanup
 
-Keep the caller’s main task running. Start a background lane for inventory and
-qualification on each host, subject to available resources. Keep sends and
-approval-dependent actions in the primary session. Track the workers through
-completion. Do not ask anyone to pause or start a second fleet broadcast.
+Follow the two-layer policy in [AGENTS.md](../../../AGENTS.md). This skill
+supplies the emergency workflow; it does not change timer behavior or cleaner
+capabilities. Check installed binaries and receipts before claiming automation.
 
-Resolve repository links from the real location of this file. Read the
-[repository rules](../../../AGENTS.md), [canonical cleaner](../../../.agents/skills/diskm/SKILL.md),
-[attribution procedure](../../../skills/disk-root-cause/SKILL.md) and
-[operator playbook](../../../docs/operator-playbook.md). Use only the installed
-`diskm` dispatcher for removal. Never install a scheduled job from this skill.
-
-## Establish the target
-
-Accept an optional integer percentage from 1 through 99. The explicit argument
-takes precedence over `DISKM_EMERGENCY_FREE_PCT`, which defaults to 25 when
-unset. Reject invalid input before sending messages or applying changes.
-A target alone grants no deletion or messaging authority. Respect the operator’s
-scope and any applicable approval for the same action, targets and outcome.
+Keep the caller's main work running. Qualify independent hosts concurrently
+when CPU, memory, disk and cleaner locks allow it. Keep one cleaner per host at
+a time. Never install timers or change the retention floor here.
 
 | Host | Temp root | Registered Scratch |
 | --- | --- | --- |
 | Mac | `/private/tmp` | `/Volumes/diskm-scratch` |
-| `ssh jeff-ubuntu` | `/tmp` | `/home/jleechan/Scratch` |
+| jeff-ubuntu | `/tmp` | `/home/jleechan/Scratch` |
 
-Verify the registered path with `diskm scratch-dir` on each host. Verify root
-identity and mount before every apply. Skip mismatches. Exclude the Mac user
-temp directory, home caches, session stores and every other root.
+## Set the target
 
-Run `df -kP "$root"` for each root. Use the capacity and available columns
-in KiB. A root meets the goal when `available * 100 >= capacity * percent`.
-Check each root independently. A healthy sibling never ends the other sweep.
-Refresh both after each deletion because APFS free space is shared and the
-Linux Scratch image consumes root space. Never add their free-space deltas.
+Use the explicit percentage, then DISKM_EMERGENCY_FREE_PCT, then 25.
+Reject non-integers and values outside 1–99. Test each root independently
+using available KiB × 100 ≥ capacity KiB × target percent. Do not stop
+both roots when only one is healthy. Exclude the Mac user temp directory.
+Keep active work running. Use existing inbox replies and do not rebroadcast.
 
-## Establish who is using each path
+## Read the live state
 
-1. Read fleet health, existing reclaim reports, recent deletion receipts and
-   growth history. Inventory all windows with `cmux tree --all --json`.
-2. Before classifying or contacting each terminal, capture full history headlessly.
-   Read deep history first, then the last 15 lines. Never select or focus a surface.
-   Follow the shared two-sample rule before making an idle judgment.
+Start direct read-only inventory immediately on each host. Follow the
+[filesystem procedure](../../../skills/disk-root-cause/SKILL.md). Include
+user temp and outside-root paths for diagnosis only. Never wait for a ledger
+or limit inventory to what the cleaner recognizes. Check mount identity,
+leases, owner replies, holds, working directories and open handles. Record
+unknowns. Check the installed cleaner's root and policy before any apply.
+Keep a separate list of large items the cleaner could not classify.
 
-   ```bash
-   cmux capture-pane --workspace "$ws" --surface "$sf" --scrollback --lines 1500
-   ```
+## Classify before removal
 
-3. When authorized, ask every verified live agent prompt once. Skip shells,
-   browsers, drafts, dialogs, the caller and ambiguous targets. Do not force
-   input. Send one line and one Enter, then recapture to confirm acceptance.
-   If the exact text stays in a busy Codex composer showing `tab to queue message`, use Tab once to queue it. Never resend blindly. Check for replies again before deletion.
+Follow the [age and unit matrix](../../../AGENTS.md#two-layers-for-operator-directed-cleanup).
+Preview whole builds with `diskm scratch-sweep --expired --path ABS`.
+For worktrees use `diskm worktree-archive --root ABS` and verify a non-default
+GitHub archive branch by remote readback. Refuse incomplete preservation.
+For a completed managed temp file use
+`diskm scratch-sweep --root system-tmp --path ABS` without expiry mode.
+For independent supported files preview `diskm scratch-sweep --outputs --path ABS`.
+Do not use a build member as an independent file. Unsupported files stay put.
 
-   ```bash
-   cmux send --workspace "$ws" --surface "$sf" "Keep working. Which exact paths and processes on Mac or Ubuntu must I preserve? Reply here without deleting anything." &&
-     cmux send-key --workspace "$ws" --surface "$sf" enter
-   ```
+### Private backup before release
 
-4. On both hosts correlate replies, workspace paths, SSH and tmux panes with
-   process working directories, command arguments, open files and lease records.
-   Keep absolute paths intact. Inspect probe errors and avoid logging secrets.
-   An unreadable surface is unverified. Silence or a missing owner never proves
-   inactivity. Preserve anything whose use remains uncertain.
+Copy only authorized, sanitized evidence. Check effective bucket access and
+object visibility separately from lifecycle. Reject public read access for
+private evidence. Verify the matching age-seven Delete rule for temporary
+evidence. A durable private destination needs separate authorization.
+Never change bucket settings. Do not upload credentials, private sessions,
+user data, unreviewed archives or entire folders.
 
-   ```bash
-   set -o pipefail
-   lsof -nP -Fpcn | awk '/^n\// {print substr($0,2)}'
-   ```
+Bind review to length and SHA-256. Verify immutable bytes before sending,
+then upload from that buffer or a sealed snapshot with create-only semantics.
+Read the exact object generation back, compare length and SHA-256, and save
+the URI, generation, digest and source identity. Recheck the original before
+release and on resume. Missing or expired proof keeps the source. For a
+held file, record backup only and preserve the local original.
 
-5. Normalize paths separately on each host, including the Mac /tmp alias.
-   Preserve the union of reported and observed use throughout this run.
-   Reject equality and overlap in **both directions**, comparing path components.
-   A file open inside a candidate protects its entire parent unit.
+## Apply and verify
 
-## Qualify and apply one directory at a time
+For the free-space pass, qualify one exact path at a time using the matching
+mode and registered root. Fence new producers through staging and commit. Keep the candidate if the
+cleaner cannot exclude concurrent acquisition. Check identity, age, owner, lease, open files,
+holds, mount and cleaner lock immediately before apply. Never use a whole-root
+sweep, broad glob, unreviewed recursive upload or substitute item. Stop on
+incomplete coverage or any mismatch. Preserve every boundary and report its
+reason.
 
-Use the configured content floor. Compare `diskm time-windows` with
-[time_windows.rs](../../../rust/src/time_windows.rs). Report discrepancies and
-keep the installed floor unless a per-run override is authorized.
+During the capacity pass use the same exact preview mode and path with
+`--clean` only after every check passes. Recheck free space after each unit.
 
-- Inventory only complete, canonical whole-directory candidates under the four
-  roots. Follow the registered containers and run layout in AGENTS.md. Preserve
-  hidden infrastructure, ballast, unsafe paths, links across boundaries, other
-  owners, shared files, active or unknown leases, holds and live work.
-- Check descendants for databases, memory, sessions, secrets, PR evidence,
-  dirty or unpushed repositories and dependent worktrees. Keep any match or
-  incomplete check. An expired sweep alone does not enforce these exclusions.
-- Order units by oldest newest regular-file modification time, ignoring Git
-  metadata only for ranking. Break ties by absolute path. Do not use parent
-  mtime. Record incomplete or truncated coverage.
-- For each remaining unit, refresh use, age, holds, path identity, concurrent
-  cleaner state and free space. Stop on that root as soon as it meets the goal.
-  Never run overlapping cleaners. Set `kind` to `scratch` or `system-tmp`.
-  Require a nonempty validated absolute directory in `candidate`. Preview
-  the **single path** and require it to be the only would-remove entry, with
-  complete coverage and no deferral.
+The oldest-quarter pass is separate from the capacity pass. Freeze a complete
+per-host inventory of eligible independent loose files and completed managed
+temp files. Report unmanaged temp as excluded. Count regular files once per
+device/inode. Gaps, unchecked paths or truncation stop that host's quarter
+pass. Select exactly `floor(N/4)`, oldest mtime first, then normalized path.
+Never replace a blocked slot. Persist the selection before the first apply.
 
-  ```bash
-  diskm scratch-sweep --expired --root "${kind:?}" --path "${candidate:?}"
-  ```
+For each selected file, create a retained single-file `diskm scratch-manifest`
+using `--before-epoch CUTOFF --path ABS` and the matching root. Match device, inode, size,
+mtime_ns and ctime_ns against the inventory. Pin the manifest SHA-256. Keep manifest and resume state outside both
+roots. Recheck identity and digest immediately before applying only that
+manifest-bound relative path with
+`diskm scratch-target-apply --manifest FILE --manifest-sha256 SHA --resume-state STATE --target-used-bytes 1 --path REL`.
+An exit of 75 may mean queue exhaustion. Verify the actual removal receipt,
+log and absence. Reconcile staged or uncertain outcomes before retry. Resume from its
+checkpoint without re-freezing or supplying a new path. Report selected,
+removed and withheld counts separately. Verify receipts, deletion log, path
+absence and `df -kP`.
 
-- Recheck the same conditions and approval immediately before applying.
-  Use identical age options for both calls. Never drop the path filter.
-  Run only the following apply for that candidate, then remeasure.
+Inspect configured paths outside the cleanup roots read-only and report their
+age, apparent size, allocation and holds. Do not remove them through this skill.
+Report per-filesystem headroom, concurrent growth, exact removals, reasons for
+holds, scan gaps and whether the requested target was reached.
 
-  ```bash
-  diskm scratch-sweep --expired --root "${kind:?}" --path "${candidate:?}" --clean
-  df -kP "$root"
-  ```
-
-- Check the terminal receipt, deletion log and path absence. On refusal record
-  the reason and continue with independent candidates. Follow the repository
-  override procedure for applicable live `DELETION APPROVED` instructions,
-  recording scope in the receipt. Never bypass mount or command safety.
-  Check Linux discard and configured trim status if root space lags.
-
-## Report
-
-Write a dated report in `~/roadmap/` and return counts of contacts, replies
-and unverified surfaces, exclusions, per-root before/after capacity, logged
-bytes removed or none, and whether the goal was met. Name any shortfall and
-its cause. Keep concurrent writes separate from logged removals.
+Write a dated roadmap report with owner contacts, replies, unverified surfaces,
+per-root before and after KiB, holds, log totals, gaps and remaining shortfall.

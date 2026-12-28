@@ -1,0 +1,9 @@
+[Unit]
+Description=Disk Magician cleanup health schedule
+
+[Timer]
+OnBootSec=@CLEANUP_HEALTH_INTERVAL_SECONDS@s
+OnUnitActiveSec=@CLEANUP_HEALTH_INTERVAL_SECONDS@s
+
+[Install]
+WantedBy=timers.target

@@ -1,10 +1,12 @@
 //! Hourly removal of Scratch folders whose newest content is past the floor.
 
 use crate::scan::{created_epoch_nanos as born, time_epoch_nanos as epoch_ns};
+#[cfg(target_os = "macos")]
+pub use crate::scratch_file_transaction::owner_clear;
 use crate::scratch_file_transaction::rename_noreplace;
 pub use crate::scratch_file_transaction::{
     open_paths, open_paths_any, open_paths_any_with, open_paths_any_with_timeout,
-    open_pids_in_proc, run_capture,
+    open_pids_in_proc, open_pids_in_proc_batch, run_capture,
 };
 use crate::scratch_lease::{self, BundleKind, LegacyLease, OwnerProcessState};
 use crate::time_windows::GIT_REMOTE_PROBE_TIMEOUT;
@@ -23,6 +25,7 @@ pub struct Observation {
     owner: Option<u32>,
     trash_dirs: std::collections::HashSet<u64>,
     protected_data: bool,
+    rust_object_collision: bool,
     pub newest: i64,
     pub newest_file: i64,
     pub start: i64,  // wall clock when the walk began
@@ -128,32 +131,42 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
                 continue;
             }
         };
-        if found.owner.is_some() {
+        if !found.protected_data {
+            // A rustc codegen object can collide with a `.db` extension name.
+            // Only explicit build release distinguishes verified Mach-O objects.
+            let object = found.owner.is_none()
+                && info.is_file()
+                && !name.starts_with('.')
+                && name.ends_with(".rcgu.o")
+                && crate::session_prune::has_db_ext(&name.to_ascii_lowercase())
+                && mach_object(&path);
+            found.rust_object_collision |= object;
+            let path = PathBuf::from(path.as_os_str().to_ascii_lowercase());
             let mut stores = crate::session_prune::STORES.iter();
-            found.protected_data |= protected_data(name)
+            found.protected_data = (protected_data(name) && !object)
+                || (found.owner.is_none() && name.eq_ignore_ascii_case(".git"))
                 || stores.any(|s| path.ends_with(s))
                 || path.ends_with(".codex/log")
                 || path.ends_with(".gemini/antigravity-cli/conversations");
-            if info.is_dir() {
-                found.trash_dirs.insert(info.ino());
-            }
         }
-        match name {
-            _ if found.owner.is_some_and(|uid| uid != info.uid()) => {
+        if let Some(uid) = found.owner {
+            if uid != info.uid() {
                 g.push(format!("{}: foreign owner", path.display()));
                 continue;
             }
-            ".git" if found.owner.is_none() => {
-                if info.is_dir() {
-                    found.repos.push(path);
-                }
-                continue;
+            if info.is_dir() {
+                found.trash_dirs.insert(info.ino());
             }
-            "HEAD" if !info.is_dir() => bare[0] = true,
-            "objects" if info.is_dir() || info.is_symlink() => bare[1] = true,
-            "refs" if info.is_dir() || info.is_symlink() => bare[2] = true,
-            _ => {}
+        } else if name == ".git" {
+            if info.is_dir() {
+                found.repos.push(path);
+            }
+            continue;
         }
+        let directory = info.is_dir() || info.is_symlink();
+        bare[0] |= name.eq_ignore_ascii_case("HEAD") && !info.is_dir();
+        bare[1] |= name.eq_ignore_ascii_case("objects") && directory;
+        bare[2] |= name.eq_ignore_ascii_case("refs") && directory;
         let changed = mtime(&info).max(nanos(info.ctime(), info.ctime_nsec()));
         found.newest = found.newest.max(changed);
         found.digest = found.digest.wrapping_add(sig(&path, &info));
@@ -195,9 +208,10 @@ fn git_cap(dir: &Path, args: &[&str], deadline: Instant) -> Option<(bool, String
     ))
 }
 
-/// Best-effort push of any unpushed commits inside `repos` before removing the
-/// staged unit. Never aborts deletion on failure or missing/offline remotes.
-fn best_effort_push(repos: &[PathBuf], original: &Path, deadline: Instant) {
+/// Push any unpushed commits inside `repos` before removing the staged unit.
+/// Returns `false` if any repo with unpushed commits has no remote or fails to
+/// push (or its commit state cannot be verified), blocking deletion.
+fn require_archive_push(repos: &[PathBuf], original: &Path, deadline: Instant) -> bool {
     let leaf = original.file_name().unwrap_or_default();
     let name = leaf.to_str().unwrap_or("unit");
     let invalid = |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '_' | '-');
@@ -206,17 +220,22 @@ fn best_effort_push(repos: &[PathBuf], original: &Path, deadline: Instant) {
     let unit = if clean.is_empty() { "unit" } else { clean };
     for dir in repos {
         let pending = ["rev-list", "--count", "HEAD", "--not", "--remotes"];
-        if !matches!(git_cap(dir,&pending,deadline),Some((true,n)) if n!="0") {
-            continue;
+        match git_cap(dir, &pending, deadline) {
+            Some((true, n)) if n == "0" => continue,
+            Some((true, _)) => {}
+            _ => match git_cap(dir, &["rev-list", "--all", "--count"], deadline) {
+                Some((true, n)) if n == "0" => continue,
+                _ => return false,
+            },
         }
         let Some((true, remotes)) = git_cap(dir, &["remote"], deadline) else {
-            continue;
+            return false;
         };
         let origin = remotes.lines().find(|r| *r == "origin");
         let Some(remote) = origin.or_else(|| remotes.lines().find(|r| !r.is_empty())) else {
-            continue;
+            return false;
         };
-        let pushed = match git_cap(dir, &["symbolic-ref", "--short", "HEAD"], deadline) {
+        let mut pushed = match git_cap(dir, &["symbolic-ref", "--short", "HEAD"], deadline) {
             Some((true, b)) if !b.is_empty() && b != "main" && b != "master" => {
                 let refspec = format!("HEAD:refs/heads/{b}");
                 git_cap(dir, &["push", "--no-verify", remote, &refspec], deadline)
@@ -225,18 +244,23 @@ fn best_effort_push(repos: &[PathBuf], original: &Path, deadline: Instant) {
             _ => false,
         };
         if !pushed {
-            if let Some((true, sha)) = git_cap(dir, &["rev-parse", "--short", "HEAD"], deadline) {
-                if !sha.is_empty() {
+            pushed = match git_cap(dir, &["rev-parse", "--short", "HEAD"], deadline) {
+                Some((true, sha)) if !sha.is_empty() => {
                     let refspec = format!("HEAD:refs/heads/diskm-archive/{unit}-{sha}");
-                    let _ = git_cap(dir, &["push", "--no-verify", remote, &refspec], deadline);
+                    git_cap(dir, &["push", "--no-verify", remote, &refspec], deadline)
+                        .is_some_and(|(ok, _)| ok)
                 }
-            }
+                _ => false,
+            };
+        }
+        if !pushed {
+            return false;
         }
     }
+    true
 }
 
-/// A run is protected when its recorded owner may still be running,
-/// whatever kind or completion state it records.
+/// Default protection outside the verified completed-build exception.
 pub fn lease_protects(_kind: &BundleKind, owner: &OwnerProcessState) -> Option<&'static str> {
     use OwnerProcessState::{Live, Unavailable};
     matches!(owner, Live | Unavailable).then_some("kept:live-or-unknown-owner")
@@ -272,6 +296,7 @@ pub struct Hooks {
     pub after_stage: Box<dyn Fn(&Path, &Path)>,
     pub crash: Box<dyn Fn(&str) -> bool>,
     pub before_observe: Option<fn(&Path)>,
+    pub offload: Box<dyn Fn(&Path, &str) -> io::Result<String>>,
 }
 
 impl Default for Hooks {
@@ -282,6 +307,9 @@ impl Default for Hooks {
             after_stage: Box::new(|_, _| {}),
             crash: Box::new(|_| false),
             before_observe: None,
+            offload: Box::new(|p, u| {
+                crate::run_handoff::offload_evidence_dir_with(p, u, Path::new("gcloud"))
+            }),
         }
     }
 }
@@ -292,6 +320,8 @@ pub struct Run {
     pub device: u64,
     /// Content newer than this (nanoseconds since the epoch) is fresh.
     pub cutoff: i64,
+    pub build_cutoff: Option<i64>,
+    pub release_build: bool,
     pub clean: bool,
     pub deadline: Instant,
     pub log: PathBuf,
@@ -305,10 +335,13 @@ pub struct Run {
 impl Run {
     pub fn new(root: &Path, device: u64, cutoff: i64) -> Self {
         Self {
-            root: root.to_path_buf(),
+            // Use one spelling for probe byte prefixes and staged lease keys.
+            root: root.components().collect(),
             paths: Vec::new(),
             device,
             cutoff,
+            build_cutoff: None,
+            release_build: false,
             clean: false,
             deadline: Instant::now() + crate::time_windows::EXPIRED_SWEEP_DEADLINE,
             log: PathBuf::new(),
@@ -364,7 +397,8 @@ fn probe_open(run: &Run, paths: &[&Path]) -> io::Result<bool> {
 #[derive(Default)]
 pub struct Plan {
     pub removals: Vec<PathBuf>,
-    pub metadata: BTreeMap<PathBuf, u64>, // digest as planned; any later change defers
+    pub metadata: BTreeMap<PathBuf, (u64, bool)>, // digest and required completed lease
+    pub offload: BTreeMap<PathBuf, u64>,          // >12h auto-PR-held units -> expected digest
     pub kept: Vec<(PathBuf, String)>,
     pub timed_out: bool,
     pub units: Vec<Value>,
@@ -373,13 +407,39 @@ pub struct Plan {
     pub holder_pids: BTreeMap<PathBuf, Vec<u32>>,
 }
 
-fn read_holds(path: &Path) -> io::Result<Vec<PathBuf>> {
+// Staging moves the original, so the hold must also match without canonicalization.
+pub(crate) fn held_under(path: &Path, parent: &Path) -> bool {
+    let folded = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    path.starts_with(parent)
+        || (cfg!(target_os = "macos") && folded(path).starts_with(folded(parent)))
+}
+
+fn read_hold_entries(path: &Path) -> io::Result<BTreeMap<PathBuf, String>> {
     if existing(path)?.is_none() {
-        return Ok(Vec::new());
+        return Ok(BTreeMap::new());
     }
     let bytes = fs::read(path)?;
-    let m: BTreeMap<PathBuf, String> = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-    Ok(m.into_keys().collect())
+    serde_json::from_slice(&bytes).map_err(io::Error::other)
+}
+
+fn auto_hold_only(holds: &BTreeMap<PathBuf, String>, path: &Path) -> bool {
+    let matching: Vec<_> = holds
+        .iter()
+        .filter(|(h, _)| held_under(path, h) || held_under(h, path))
+        .collect();
+    !matching.is_empty()
+        && matching
+            .iter()
+            .all(|(_, v)| v.starts_with(crate::evidence_holds::AUTO))
+}
+
+fn offload_cutoff_ns(run: &Run) -> i64 {
+    let floor = i64::from(crate::time_windows::CONTENT_FLOOR_HOURS) * 3600 * 1_000_000_000;
+    run.cutoff.min(
+        epoch_ns(SystemTime::now())
+            .unwrap_or(0)
+            .saturating_sub(floor),
+    )
 }
 
 fn sorted_children(dir: &Path) -> io::Result<Vec<PathBuf>> {
@@ -540,6 +600,20 @@ fn collision_base(name: &str) -> &str {
     name.trim_end_matches(|c: char| c.is_ascii_digit() || ". ()".contains(c))
 }
 
+fn mach_object(path: &Path) -> bool {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut header = [0; 16];
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok()
+        && header[..4] == [0xcf, 0xfa, 0xed, 0xfe]
+        && header[12..] == 1u32.to_le_bytes()
+}
+
 fn protected_data(name: &str) -> bool {
     let base = collision_base(name).to_ascii_lowercase();
     base == "memory" || base.ends_with(".jsonl") || crate::session_prune::protected_data(&base)
@@ -580,8 +654,71 @@ fn disposable_origin(run: &Run, parent: &Path, entry: &str, content: i64) -> Opt
     Some(valid && !origin.split('/').any(|s| s == ".." || sensitive(s)))
 }
 
+fn content_time(seen: &Observation) -> i64 {
+    if seen.tally.files[0] > 0 {
+        seen.tally.content
+    } else {
+        seen.newest.max(seen.newest_file)
+    }
+}
+
+// None uses ordinary retention. A verified build's grace period also
+// applies when its files already qualify for ordinary expiry.
+fn completed_build_ready(
+    run: &Run,
+    original: &Path,
+    actual: &Path,
+    seen: &Observation,
+) -> Option<bool> {
+    let cutoff = run
+        .build_cutoff
+        .filter(|_| cfg!(any(target_os = "linux", target_os = "macos")))?;
+    let rel = original.strip_prefix(run.root.join("runs")).ok()?;
+    if !seen.complete
+        || seen.protected_data
+        || (seen.rust_object_collision && !run.release_build)
+        || !seen.repos.is_empty()
+        || rel.components().count() != 3
+    {
+        return None;
+    }
+    let staged = (original != actual).then_some(actual);
+    let bundle = scratch_lease::lookup_bundle_at(original, &run.root, staged).ok()?;
+    let finish = bundle.finish.as_ref()?;
+    let id = bundle.lease.bundle_id.to_ascii_lowercase();
+    let abandoned_ok = finish.outcome == scratch_lease::FinishOutcome::Abandoned
+        && !run.release_build
+        && bundle.owner_process_state == OwnerProcessState::Exited;
+    if !matches!(bundle.lease.kind, BundleKind::Build)
+        || (finish.outcome != scratch_lease::FinishOutcome::Completed && !abandoned_ok)
+        || id.contains("backup")
+        || id.contains("archive")
+    {
+        return None;
+    }
+    // Child ctime catches restored mtimes. The staged root contributes
+    // only its mtime because the cleaner itself changed its ctime.
+    if finish.finished_epoch_nanos >= cutoff || seen.newest.max(seen.newest_file) >= cutoff {
+        return Some(false);
+    }
+    match bundle.owner_process_state {
+        #[cfg(target_os = "macos")]
+        OwnerProcessState::Live if !run.release_build => {
+            Some(owner_clear(bundle.lease.owner.pid, actual, run.deadline))
+        }
+        OwnerProcessState::Exited => Some(true),
+        _ => None,
+    }
+}
+
 /// Recheck leases and Trash entry identity at discovery and after staging.
 fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Option<&'static str> {
+    if seen.rust_object_collision && !run.release_build {
+        return Some("protected-data");
+    }
+    if run.release_build && completed_build_ready(run, original, actual, seen) != Some(true) {
+        return Some("not-completed-exited-build");
+    }
     let rel = original.strip_prefix(&run.root).ok()?;
     if in_trash(run, original) {
         let parent = original.parent()?;
@@ -636,6 +773,9 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
     let Ok(info) = fs::symlink_metadata(actual) else {
         return (is_run || is_tmp).then_some("deferred:lease-unavailable");
     };
+    if let Some(ready) = completed_build_ready(run, original, actual, seen) {
+        return (!ready).then_some("build-not-ready");
+    }
     ((is_run && info.is_dir()) || (is_tmp && info.is_file()))
         .then(|| (run.hooks.lease)(&run.root, original, actual))
         .flatten()
@@ -646,15 +786,17 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
 /// `full` adds the checks that matter only when removal is on the table.
 fn protection(
     run: &Run,
-    holds: &[PathBuf],
+    holds: &BTreeMap<PathBuf, String>,
     path: &Path,
     full: bool,
     seen: &Observation,
+    allow_auto_hold: bool,
 ) -> Option<(String, bool)> {
-    if holds.iter().any(|held| path.starts_with(held)) {
+    let skip_pr = allow_auto_hold && auto_hold_only(holds, path);
+    if !skip_pr && holds.keys().any(|held| held_under(path, held)) {
         return Some(("pr-evidence".into(), true));
     }
-    let nested = full && holds.iter().any(|h| h.starts_with(path));
+    let nested = !skip_pr && full && holds.keys().any(|h| held_under(h, path));
     lease_of(run, path, path, seen)
         .map(|r| (r.into(), true))
         .or_else(|| nested.then(|| ("pr-evidence".into(), false)))
@@ -665,7 +807,7 @@ fn protection(
 /// descended into.
 fn judge(
     run: &Run,
-    holds: &[PathBuf],
+    holds: &BTreeMap<PathBuf, String>,
     plan: &mut Plan,
     path: PathBuf,
     obs: Observation,
@@ -674,10 +816,23 @@ fn judge(
         plan.kept.push((path, "deferred:vanished".into()));
         return Ok(());
     }
-    let (t, m) = (&obs.tally, obs.newest.max(obs.newest_file)); // age: file mtime
-    let stale =
-        obs.complete && m < obs.start && [m, t.content][usize::from(t.files[0] > 0)] < run.cutoff;
-    let held = protection(run, holds, &path, stale, &obs);
+    let build = completed_build_ready(run, &path, &path, &obs) == Some(true);
+    let stale = obs.complete
+        && obs.newest.max(obs.newest_file) < obs.start
+        && (build || content_time(&obs) < run.cutoff);
+    let held = protection(run, holds, &path, stale, &obs, false);
+    if run.clean
+        && !run.system_tmp
+        && run.home_cache_candidates.is_none()
+        && !in_trash(run, &path)
+        && stale
+        && content_time(&obs) < offload_cutoff_ns(run)
+        && held.as_ref().is_some_and(|(r, _)| r == "pr-evidence")
+        && auto_hold_only(holds, &path)
+        && lease_of(run, &path, &path, &obs).is_none()
+    {
+        plan.offload.insert(path.clone(), obs.digest);
+    }
     if stale && held.is_none() {
         if let Err(reason) = run.validate_home(&path, &path) {
             plan.kept.push((path, reason.into()));
@@ -706,7 +861,7 @@ fn judge(
             }
             Some(Err(error)) => format!("deferred:probe-error:{error}"),
             _ => {
-                plan.metadata.insert(path.clone(), obs.digest);
+                plan.metadata.insert(path.clone(), (obs.digest, build));
                 plan.removals.push(path);
                 return Ok(());
             }
@@ -751,7 +906,7 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
         inspect(path, device, observe_deadline, cutoff, owner)
     });
     let observe_timed_out = Instant::now() >= observe_deadline;
-    let holds = read_holds(&run.holds)?;
+    let holds = read_hold_entries(&run.holds)?;
     let mut plan = Plan::default();
     let mut removal_bytes = BTreeMap::new();
     for path in incomplete_containers {
@@ -805,6 +960,8 @@ pub struct Intent {
     pub inode: u64,
     #[serde(default)]
     pub parent_identity: Option<(u64, u64)>,
+    #[serde(default)]
+    pub build: bool,
     pub newest: i64,
     pub bytes: u64,
     pub row: String,
@@ -813,6 +970,7 @@ pub struct Intent {
 #[derive(Default)]
 pub struct Report {
     pub removed: Vec<(PathBuf, u64)>,
+    pub offloaded: Vec<(PathBuf, u64, String)>,
     pub would_remove: Vec<PathBuf>,
     pub deferred: Vec<(PathBuf, String)>,
     pub kept: BTreeMap<String, usize>,
@@ -842,6 +1000,11 @@ impl Report {
         };
         let t = |p: &Path| p.to_string_lossy().into_owned();
         let rem: Vec<_> = self.removed.iter().map(|(p, b)| json!([t(p), b])).collect();
+        let off: Vec<_> = self
+            .offloaded
+            .iter()
+            .map(|(p, b, u)| json!([t(p), b, u]))
+            .collect();
         let wr: Vec<_> = self.would_remove.iter().map(|p| json!(t(p))).collect();
         let reasons = self.deferred.iter();
         let def = reasons.clone().map(|(p, w)| json!([t(p), w])).collect();
@@ -870,7 +1033,8 @@ impl Report {
         let (recorders, probe) = crate::recorder::orphaned(&units, _deadline);
         #[cfg(not(target_os = "linux"))]
         let (recorders, probe) = (Vec::new(), "unsupported");
-        json!({"removed": cap("removed", rem), "would_remove": cap("would_remove", wr),
+        json!({"removed": cap("removed", rem), "offloaded": cap("offloaded", off),
+            "would_remove": cap("would_remove", wr),
             "deferred": cap("deferred", def), "interrupted": cap("interrupted", int),
             "units": cap("units", units), "kept": self.kept, "timed_out": self.timed_out,
             "blocked_bytes_by_reason": blocked, "blocked_gib_by_reason": gib,
@@ -929,9 +1093,18 @@ fn make_writable(path: &Path) -> io::Result<()> {
 
 type Verdict = Result<Vec<PathBuf>, String>;
 
-fn staged_ok(run: &Run, item: &Path, intent: &Intent) -> io::Result<Verdict> {
+fn staged_ok(
+    run: &Run,
+    item: &Path,
+    intent: &Intent,
+    allow_auto_hold: bool,
+) -> io::Result<Verdict> {
     let original = run.root.join(&intent.original);
-    let seen = match staged_observation(run, item, &original, intent, None)? {
+    // Bind both probes and the last walk to the same lease and completion.
+    // The final read is metadata only. Never launch a process after it.
+    let read = || scratch_lease::bundle_data(&original, &run.root, Some(item)).ok();
+    let receipt = intent.build.then(read);
+    let seen = match staged_observation(run, item, &original, intent, None, allow_auto_hold)? {
         Ok(seen) => seen,
         Err(reason) => return Ok(Err(reason)),
     };
@@ -947,7 +1120,20 @@ fn staged_ok(run: &Run, item: &Path, intent: &Intent) -> io::Result<Verdict> {
         let detail = reason.split_once(':').map_or(reason, |(_, s)| s);
         return Ok(Err(detail.into()));
     }
-    let after = staged_observation(run, item, &original, intent, Some(seen.digest))?;
+    if intent.build && completed_build_ready(run, &original, item, &seen) != Some(true) {
+        return Ok(Err("completed-lease-changed".into()));
+    }
+    let after = staged_observation(
+        run,
+        item,
+        &original,
+        intent,
+        Some(seen.digest),
+        allow_auto_hold,
+    )?;
+    if receipt.is_some_and(|old| !matches!(old, Some((_, Some(_)))) || read() != old) {
+        return Ok(Err("completed-lease-changed".into()));
+    }
     Ok(after.map(|seen| seen.repos))
 }
 
@@ -957,6 +1143,7 @@ fn staged_observation(
     original: &Path,
     intent: &Intent,
     expected_digest: Option<u64>,
+    allow_auto_hold: bool,
 ) -> io::Result<Result<Observation, String>> {
     let info = fs::symlink_metadata(item)?;
     if in_trash(run, original)
@@ -980,14 +1167,21 @@ fn staged_observation(
     if seen.newest_file.max(seen.newest * staged) > intent.newest {
         return Ok(Err("fresh-content".into()));
     }
-    let holds = read_holds(&run.holds)?;
-    let touches = |h: &PathBuf| original.starts_with(h) || h.starts_with(original);
-    if holds.iter().any(touches) {
+    let holds = read_hold_entries(&run.holds)?;
+    let touches = |h: &PathBuf| held_under(original, h) || held_under(h, original);
+    if holds.iter().any(|(h, v)| {
+        touches(h) && !(allow_auto_hold && v.starts_with(crate::evidence_holds::AUTO))
+    }) {
         return Ok(Err("hold".into()));
     }
-    if let Some(reason) = lease_of(run, original, item, &seen) {
-        let short = reason.split_once(':').map_or(reason, |(_, s)| s);
-        return Ok(Err(format!("lease-{short}")));
+    if allow_auto_hold && content_time(&seen) >= offload_cutoff_ns(run) {
+        return Ok(Err("fresh-content".into()));
+    }
+    if !intent.build {
+        if let Some(reason) = lease_of(run, original, item, &seen) {
+            let short = reason.split_once(':').map_or(reason, |(_, s)| s);
+            return Ok(Err(format!("lease-{short}")));
+        }
     }
     Ok(Ok(seen))
 }
@@ -1012,7 +1206,14 @@ fn crashed(run: &Run, point: &str) -> io::Result<()> {
 
 /// Delete the staged item, then make the receipt durable, then drop the
 /// intent. Replaying skips a row already in the log.
-fn finish(run: &Run, s: &Path, ip: &Path, i: &mut Intent, r: &mut Report) -> io::Result<()> {
+fn finish(
+    run: &Run,
+    s: &Path,
+    ip: &Path,
+    i: &mut Intent,
+    gcs_uri: Option<&str>,
+    r: &mut Report,
+) -> io::Result<()> {
     let item = s.join("item");
     if let Some(info) = existing(&item)? {
         if i.state != "deleting" {
@@ -1025,7 +1226,13 @@ fn finish(run: &Run, s: &Path, ip: &Path, i: &mut Intent, r: &mut Report) -> io:
                 .replace('\n', "\\n");
             let nonce = s.file_name().unwrap_or_default().to_string_lossy();
             let kb = i.bytes.div_ceil(1024);
-            i.row = format!("{timestamp}\tdiskm-expired\tremove\t{kb}\t{path}\t{nonce}\n");
+            i.row = match gcs_uri {
+                Some(uri) => {
+                    let uri = uri.replace(['\t', '\r', '\n'], " ");
+                    format!("{timestamp}\tdiskm-expired\tremove\t{kb}\t{path}\t{uri}\t{nonce}\n")
+                }
+                None => format!("{timestamp}\tdiskm-expired\tremove\t{kb}\t{path}\t{nonce}\n"),
+            };
             i.state = "deleting".into();
             write_intent(ip, i)?;
         }
@@ -1103,15 +1310,18 @@ struct Staged {
 
 fn stage_unit(
     run: &Run,
-    plan: &Plan,
+    meta: Option<&(u64, bool)>,
     path: &Path,
+    allow_auto_hold: bool,
     report: &mut Report,
 ) -> io::Result<Option<Staged>> {
     let owner = trash_owner(run, path);
     let seen = inspect(path, run.device, run.deadline, run.cutoff, owner);
-    let holds = read_holds(&run.holds)?;
-    let stale = seen.complete && plan.metadata.get(path) == Some(&seen.digest);
-    let prot = protection(run, &holds, path, true, &seen);
+    let holds = read_hold_entries(&run.holds)?;
+    let build = completed_build_ready(run, path, path, &seen) == Some(true);
+    let fresh_offload = allow_auto_hold && content_time(&seen) >= offload_cutoff_ns(run);
+    let stale = seen.complete && meta == Some(&(seen.digest, build)) && !fresh_offload;
+    let prot = protection(run, &holds, path, true, &seen, allow_auto_hold);
     let gone = || existing(path).map(|found| found.is_none());
     let vanished = || (path.into(), "deferred:vanished".into());
     if let Some(why) = match prot.as_ref().map(|(r, _)| r.as_str()) {
@@ -1156,11 +1366,21 @@ fn stage_unit(
         device: info.dev(),
         inode: info.ino(),
         parent_identity: identity,
+        build,
         newest: seen.newest,
         bytes: 0,
         row: String::new(),
     };
-    let unheld = !guarded || protection(run, &read_holds(&run.holds)?, path, true, &seen).is_none();
+    let unheld = !guarded
+        || protection(
+            run,
+            &read_hold_entries(&run.holds)?,
+            path,
+            true,
+            &seen,
+            allow_auto_hold,
+        )
+        .is_none();
     // Check for concurrent payload restores before publishing our own intent.
     write_intent(&intent_path, &intent)?;
     let item = stage.join("item");
@@ -1269,12 +1489,12 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
             return Err(io::Error::other("foreign Trash transaction"));
         }
         let cause = if present && intent.state == "deleting" {
-            staged_ok(run, &item, &intent)?.err()
+            staged_ok(run, &item, &intent, false)?.err()
         } else {
             Some("interrupted-stage".into())
         };
         if intent.state == "deleting" && (!present || cause.is_none()) {
-            finish(run, &stage, &intent_path, &mut intent, report)?;
+            finish(run, &stage, &intent_path, &mut intent, None, report)?;
         } else if present {
             let c = cause.unwrap_or_default();
             restore(run, &stage, &intent_path, &intent, &c, report)?;
@@ -1296,6 +1516,9 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
         ..Report::default()
     };
     for (path, reason) in &plan.kept {
+        if run.clean && plan.offload.contains_key(path) {
+            continue;
+        }
         if !run.clean && reason.starts_with("deferred:") {
             report.deferred.push((path.clone(), reason.clone()));
         } else {
@@ -1309,33 +1532,89 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
         report.would_remove = plan.removals.clone();
         return Ok(report);
     }
-    for path in &plan.removals {
+    let queue = plan
+        .removals
+        .iter()
+        .map(|p| (p, false))
+        .chain(plan.offload.keys().map(|p| (p, true)));
+    for (path, is_offload) in queue {
+        let keep_pr = |r: &mut Report| {
+            let why = "kept:protected-subtree:pr-evidence";
+            *r.kept.entry(why.into()).or_default() += 1;
+            let k = path.to_string_lossy();
+            if let Some(u) = r.units.iter_mut().find(|u| u["path"] == k.as_ref()) {
+                u["disposition"] = json!(why);
+            }
+        };
         if Instant::now() >= run.deadline {
             report.timed_out = true;
-            break;
+            if is_offload {
+                keep_pr(&mut report);
+                continue;
+            } else {
+                break;
+            }
         }
-        let mut u = match stage_unit(run, plan, path, &mut report) {
+        let meta = if is_offload {
+            plan.offload.get(path).map(|&d| (d, false))
+        } else {
+            plan.metadata.get(path).copied()
+        };
+        let mut u = match stage_unit(run, meta.as_ref(), path, is_offload, &mut report) {
             Ok(Some(u)) => u,
             Ok(None) => continue,
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && in_trash(run, path) => {
-                let reason = "deferred:incomplete".into();
-                report.deferred.push((path.clone(), reason));
+            Err(e)
+                if !is_offload
+                    && e.kind() == io::ErrorKind::PermissionDenied
+                    && in_trash(run, path) =>
+            {
+                report
+                    .deferred
+                    .push((path.clone(), "deferred:incomplete".into()));
                 continue;
             }
             Err(e) => return Err(e),
         };
         let (s, p, item) = (&u.stage, &u.intent_path, u.stage.join("item"));
-        match staged_ok(run, &item, &u.intent).unwrap_or_else(|e| Err(format!("check-error:{e}"))) {
+        match staged_ok(run, &item, &u.intent, is_offload)
+            .unwrap_or_else(|e| Err(format!("check-error:{e}")))
+        {
             Ok(_) if Instant::now() >= run.deadline => {
                 report.timed_out = true;
                 restore(run, s, p, &u.intent, "deadline", &mut report)?;
             }
-            Ok(repos) => {
-                if run.home_cache_candidates.is_none() && !in_trash(run, path) {
-                    best_effort_push(&repos, &u.intent.original, run.deadline);
-                }
-                finish(run, s, p, &mut u.intent, &mut report)?;
+            Ok(repos)
+                if run.home_cache_candidates.is_none()
+                    && !in_trash(run, path)
+                    && !require_archive_push(&repos, &u.intent.original, run.deadline) =>
+            {
+                restore(run, s, p, &u.intent, "push-failed", &mut report)?;
             }
+            Ok(_) if is_offload => match (run.hooks.offload)(
+                &item,
+                path.file_name().and_then(|n| n.to_str()).unwrap_or("unit"),
+            ) {
+                Ok(uri) => {
+                    finish(run, s, p, &mut u.intent, Some(&uri), &mut report)?;
+                    report
+                        .offloaded
+                        .push((path.clone(), u.intent.bytes, uri.clone()));
+                    let k = path.to_string_lossy();
+                    if let Some(unit) = report.units.iter_mut().find(|u| u["path"] == k.as_ref()) {
+                        (unit["disposition"], unit["gcs_uri"], unit["eligible_bytes"]) =
+                            (json!("offloaded"), json!(uri), json!(u.intent.bytes));
+                    }
+                }
+                Err(_) if rename_noreplace(&item, path).is_ok() => {
+                    fs::remove_file(p)?;
+                    let _ = fs::remove_dir(s);
+                    keep_pr(&mut report);
+                }
+                Err(_) => report
+                    .deferred
+                    .push((path.clone(), "deferred:restore-blocked".into())),
+            },
+            Ok(_) => finish(run, s, p, &mut u.intent, None, &mut report)?,
             Err(c) => restore(run, s, p, &u.intent, &c, &mut report)?,
         }
     }
@@ -1359,8 +1638,23 @@ pub fn run(
     let deadline = Instant::now() + options.deadline;
     *precondition =
         json!({"root":root,"min_hours":options.min_hours,"expired":true,"paths":options.paths});
+    let release_build = options.build_hours == 0;
+    if release_build {
+        if options.paths.is_empty() || options.system_tmp || options.home_godot_cache {
+            return Err(io::Error::other(
+                "early build release needs exact Scratch paths",
+            ));
+        }
+        precondition["operator_approval"] = json!("DELETION APPROVED");
+    }
     let cutoff = crate::preview::current_cutoff(options.min_hours)? * 1_000_000_000;
     let run = Run {
+        release_build,
+        build_cutoff: if options.system_tmp || options.home_godot_cache {
+            None
+        } else {
+            Some(crate::preview::current_cutoff(options.build_hours)? * 1_000_000_000)
+        },
         clean: options.clean,
         system_tmp: options.system_tmp,
         home_cache_candidates: options

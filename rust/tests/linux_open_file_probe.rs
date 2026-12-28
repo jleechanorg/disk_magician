@@ -1,4 +1,4 @@
-use diskm_shadow::scratch_expired::{open_pids_in_proc, sweep, Run};
+use diskm_shadow::scratch_expired::{open_pids_in_proc, open_pids_in_proc_batch, sweep, Run};
 use std::fs;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -115,6 +115,41 @@ fn proc_scan_detects_cwd_root_exe_and_maps() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn proc_scan_batch_detects_multiple_targets_in_single_pass() {
+    let proc = TempTree::new("batch");
+    let p_multi = proc.pid_dir(10);
+    symlink("/scratch/cand/a", p_multi.join("fd/3")).unwrap();
+    symlink("/scratch/cand/b (deleted)", p_multi.join("fd/4")).unwrap();
+    let p_cwd = proc.pid_dir(20);
+    symlink("/scratch/cand/c/sub", p_cwd.join("cwd")).unwrap();
+    let p_map = proc.pid_dir(30);
+    fs::write(
+        p_map.join("maps"),
+        "7f0000-7f1000 r--p 00000000 08:01 1234 /scratch/cand/d\n",
+    )
+    .unwrap();
+    let p_noise = proc.pid_dir(40);
+    symlink("/scratch/cand/a2", p_noise.join("fd/3")).unwrap();
+    symlink("/elsewhere", p_noise.join("cwd")).unwrap();
+
+    let targets = [
+        Path::new("/scratch/cand/a"),
+        Path::new("/scratch/cand/b"),
+        Path::new("/scratch/cand/c"),
+        Path::new("/scratch/cand/d"),
+        Path::new("/scratch/cand/free"),
+    ];
+    let got = open_pids_in_proc_batch(&proc.root, &targets).unwrap();
+    assert_eq!(got, vec![vec![10], vec![10], vec![20], vec![30], vec![]]);
+    assert!(open_pids_in_proc_batch(&proc.root, &[]).unwrap().is_empty());
+    assert!(
+        open_pids_in_proc_batch(&proc.root, &[Path::new("/scratch/cand/a"), Path::new("")])
+            .is_err()
+    );
+    assert!(open_pids_in_proc_batch(Path::new("/nonexistent/diskm-proc"), &targets).is_err());
 }
 
 #[test]
@@ -285,6 +320,7 @@ fn real_linux_expired_sweep_parity_with_controls_and_terminal_receipt() {
     fs::create_dir_all(ev_dir.join("evidence")).unwrap();
     fs::write(ev_dir.join("evidence/proof.txt"), b"keep").unwrap();
 
+    let bare = state.root.join("origin.git");
     for args in [
         &["init", "-q"][..],
         &["config", "user.email", "test@example.com"],
@@ -299,6 +335,17 @@ fn real_linux_expired_sweep_parity_with_controls_and_terminal_receipt() {
             .unwrap()
             .success());
     }
+    assert!(Command::new("git")
+        .args(["init", "-q", "--bare", bare.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["remote", "add", "origin", bare.to_str().unwrap()])
+        .current_dir(&git_dir)
+        .status()
+        .unwrap()
+        .success());
 
     let mut fd_child = Command::new("sh")
         .args([
@@ -355,7 +402,7 @@ fn real_linux_expired_sweep_parity_with_controls_and_terminal_receipt() {
     );
     assert!(
         !git_dir.exists(),
-        "unpushed git dir must be removed after best-effort push"
+        "unpushed git dir must be removed after required archive push"
     );
     assert_eq!(report.removed.len(), 2);
     let mut removed: Vec<_> = report.removed.iter().map(|(p, _)| p.clone()).collect();
