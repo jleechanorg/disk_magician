@@ -1,7 +1,7 @@
 use crate::preview::{possible_dated_run, registered_scratch};
 use crate::scan::{self, ScanOptions};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, Metadata};
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -264,6 +264,38 @@ pub(crate) fn qualify_under_roots(
         .iter()
         .any(|(path, _, _)| path.as_path() == Path::new("/private/tmp"))
         && fs::canonicalize("/tmp").is_ok_and(|path| path == Path::new("/private/tmp"));
+    #[cfg(not(target_os = "macos"))]
+    let batch_clear = BTreeMap::<&Path, crate::scratch_file_transaction::FileIdentity>::new();
+    #[cfg(target_os = "macos")]
+    let mut batch_clear = BTreeMap::new();
+    #[cfg(target_os = "macos")]
+    if let Some(root) = &policy_root {
+        use crate::scratch_file_transaction::{scoped_lsof, FileIdentity};
+        let device = fs::symlink_metadata(root)?.dev();
+        // Leave half of ARG_MAX for environment and argument overhead even for PATH_MAX names.
+        let arg_max = unsafe { libc::sysconf(libc::_SC_ARG_MAX) }.max(0) as usize;
+        for chunk in paths.chunks((arg_max / (2 * libc::PATH_MAX as usize)).max(1)) {
+            if Instant::now() >= probe_deadline {
+                break;
+            }
+            let candidates: Vec<_> = chunk
+                .iter()
+                .filter_map(|p| {
+                    crate::preview::check_path(root, p, device)
+                        .is_none()
+                        .then_some(())?;
+                    let m = fs::symlink_metadata(p).ok()?;
+                    (m.is_file() && m.mtime() < cutoff_epoch_seconds && m.nlink() == 1)
+                        .then(|| (p.as_path(), FileIdentity::read(&m)))
+                })
+                .collect();
+            let names: Vec<_> = candidates.iter().map(|(p, _)| *p).collect();
+            // Mixed results (including exit 1 with PIDs) and errors need exact probes.
+            if names.len() > 1 && matches!(scoped_lsof(&names, probe_deadline), Ok(None)) {
+                batch_clear.extend(candidates);
+            }
+        }
+    }
     let entries = scan::parallel(paths, Some(jobs), |path| {
         #[cfg(target_os = "macos")]
         let aliased = path_alias
@@ -289,6 +321,7 @@ pub(crate) fn qualify_under_roots(
                     *device,
                     cutoff_epoch_seconds,
                     probe_deadline,
+                    batch_clear.get(path.as_path()).copied(),
                 )
             } else {
                 "kept:native-file-only"
