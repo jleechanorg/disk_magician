@@ -124,6 +124,11 @@ for the exact-file protocol, recovery and limits of the installed implementation
   restore metadata and shared containers. Never mutate a different owner’s
   files or treat absence of a process alone as permission to delete.
 
+- Lossless compression of idle session logs (macOS `afsctool`; `ditto` needs `--noclone` and skips files over 20 MB) is an optional technique, never automatic deletion.
+- Partial clones (`git clone --filter=blob:none`) may replace a duplicate checkout only after the same verify-before-delete proof as worktree removal.
+- `~/project_worldai_2d/.git/worldai-assets` is protected shared assets and must never be cleaned. Manual preserves go in `evidence-holds.json` with a `manual:` prefix.
+- Alert silence must be time-limited and must never suppress `pressure_unresolved` or CRITICAL guardian failures. Mac alert silence has been active since 2026-07-14; only Jeffrey can decide to unmute.
+
 - Allocate worktrees via `diskm worktree-new`. Launch disposable builds, tests,
   renders and agent workers through `diskm run --repo "$PWD" --purpose
   "$purpose" --kind build --budget-bytes "$bytes" -- COMMAND ...` when the
