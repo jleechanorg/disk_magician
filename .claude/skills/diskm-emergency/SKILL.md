@@ -141,23 +141,26 @@ keep the installed floor unless a per-run override is authorized.
   incomplete check. An expired sweep alone does not enforce these exclusions.
 - Verify GitHub archive refs by remote readback and HEAD ancestry. Keep any
   unverified worktree. Report missing backups separately from successful pushes.
-- After the requested free-space pass, freeze one complete inventory of eligible,
-  unused individual disposable files per host across its registered temp and
-  Scratch roots. For each host, select exactly `floor(N/4)` from that snapshot,
-  where `N` is its eligible-file count. Sort by file modification time, oldest
-  first, then normalized absolute path for ties. Do not substitute a directory
-  candidate or another item if a selected file fails its immediate exact-path
-  recheck. Report selected, removed, and withheld counts separately. If either
-  host's inventory is incomplete, the quota is unverified and no quarter-pass
-  deletion starts on that host. A complete snapshot requires fresh diskm
-  output and system-temp previews with no gaps, truncation or unchecked paths.
-  Count only individually addressable regular files, once per device and inode.
-  Withhold changed identities. Never fall back to whole-directory deletion.
-  Run this extra pass even when the capacity target was met.
-- For the capacity pass only, order directory units by oldest newest regular-file modification time,
-  ignoring Git metadata only for ranking. Order individual output files by
-  allocated size, largest first. Do not use parent mtime as file age. Record
-  incomplete or truncated coverage.
+- After capacity reclamation, freeze a complete inventory per host. `N` counts
+  eligible unused build outputs and completed managed temp files from matching
+  `diskm` modes. Report unmanaged and ordinary temp files as excluded.
+  Count each regular file once per device/inode. Gaps, unchecked paths or truncation stop that
+  host's pass. Select `floor(N/4)`, oldest mtime then normalized path. Keep that
+  list fixed. Hold failed rechecks without substitution. Report selected, removed
+  and withheld counts.
+- Create and retain one manifest per selected file using
+  `diskm scratch-manifest --before-epoch CUTOFF --path ABS` with preview cutoff,
+  adding `--root system-tmp` for managed temp. Check device, inode, size, mtime_ns,
+  and ctime_ns against inventory. Pin the manifest SHA-256 at creation. Keep
+  manifest and separate resume file outside both roots. Recheck identity and digest, then apply
+  its relative path with `diskm scratch-target-apply --manifest FILE --manifest-sha256 SHA
+  --resume-state STATE --target-used-bytes 1 --path REL`. Resume an interrupted
+  checkpoint without `--path` or a new manifest. Any mismatch or missing receipt
+  withholds the slot. Never re-freeze, substitute or delete a directory here.
+  Run the pass even when the capacity target was met.
+- For capacity, rank directories by oldest newest regular-file mtime, ignoring
+  Git metadata, and individual outputs by allocated size descending. Do not rank
+  by parent mtime. Report incomplete or truncated coverage.
 - In addition, use `diskm` read-only scans to inventory relevant reclaimable
   files and directories outside the four cleanup roots, including configured
   home and repository roots. Report them with age, apparent and allocated size,
@@ -182,18 +185,16 @@ keep the installed floor unless a per-run override is authorized.
   diskm scratch-sweep "${mode[@]}" --path "${candidate:?}"
   ```
 
-- After a passing preview, recheck all conditions and approval. Apply only
-  the identical mode and exact path with `--clean` appended. Remeasure with
-  `df -kP "$root"`. Stop on any mismatch, missing receipt or failed check.
-
-- Check the terminal receipt, deletion log and path absence. On refusal record
-  the reason and continue with independent candidates. Follow the repository
+- Recheck approval and all conditions after preview. Only the capacity pass
+  appends `--clean` to the exact preview. For the quarter use only the pinned
+  manifest above. Verify receipt, deletion log, absence and `df -kP "$root"`.
+  Stop on uncertain outcomes. Record confirmed refusals and continue only
+  with independent candidates. Follow the repository
   override procedure for applicable live `DELETION APPROVED` instructions,
   recording scope in the receipt. Never bypass mount or command safety.
   Check Linux discard and configured trim status if root space lags.
 
 ## Report
-Write a dated report in `~/roadmap/` and return counts of contacts, replies
-and unverified surfaces, exclusions, per-root before/after capacity, logged
-bytes removed or none, and whether the goal was met. Name any shortfall and
-its cause. Keep concurrent writes separate from logged removals.
+Write a dated `~/roadmap/` report with contacts, replies, unverified surfaces,
+exclusions, root capacity before/after, logged bytes removed, goal status,
+shortfall cause, and concurrent writes separate from logged removals.
