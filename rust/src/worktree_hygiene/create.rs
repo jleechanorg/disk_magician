@@ -77,12 +77,19 @@ fn lease(path: &Path, repo: &Path, branch: &str, meta: &fs::Metadata) -> io::Res
     let record = json!({"path":path,"repo":repo,"branch":branch,"kind":"worktree",
         "creator":"worktree-new","pending":false,"owner":owner,"owners":owners,
         "checkout_dev":meta.dev(),"checkout_ino":meta.ino()});
-    let file = dir.join(format!(
-        "native-{}-{}-{}.json",
-        meta.dev(),
-        meta.ino(),
-        std::process::id()
-    ));
+    // The lease store is keyed by sha256(realpath(path))[:16]: every C14
+    // verdict rejects a file stored under any other name, so the legacy
+    // native-<dev>-<ino>-<pid>.json name silently disabled removal for every
+    // worktree created by worktree-new.
+    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    use sha2::{Digest, Sha256};
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(target.as_os_str().as_encoded_bytes())
+    );
+    let file = dir.join(format!("{}.json", &digest[..16]));
+    // create_once fails with AlreadyExists when a lease for the same path is
+    // already present (e.g. an adopted record); the existing authority stands.
     scratch_lease::publish_lease(&file, &serde_json::to_vec(&record)?, None)
 }
 
