@@ -393,6 +393,30 @@ pub(crate) fn remove_batch_with_probe(
             continue;
         }
         let stage_item = Path::new(e.item.stage_name).join("item");
+        // Ownership probes can wait. Bind the parent, staged inode and
+        // reviewed bytes after those probes, while the hold lock is held.
+        let _guard = if e.item.media {
+            match crate::scratch_target::staged_media_guard(
+                root,
+                e.item.relative,
+                &root.join(&stage_item),
+                operation_deadline,
+            ) {
+                Ok(lock) => Some(lock),
+                Err(reason) => {
+                    outcomes[e.index] = Some(restore_or_recover(
+                        &anchor,
+                        e,
+                        Outcome::DeferredCheck {
+                            reason: reason.into(),
+                        },
+                    ));
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         let meta = (verify_parent(root, e.item.relative, &e.parent).is_ok()
             && verify_parent(root, &stage_item, &e.private).is_ok())
         .then(|| staged_meta_matches(&e.private, e.item.expected))
@@ -418,28 +442,6 @@ pub(crate) fn remove_batch_with_probe(
                 continue;
             }
         }
-        let _guard = if e.item.media {
-            match crate::scratch_target::staged_media_guard(
-                root,
-                e.item.relative,
-                &root.join(&stage_item),
-                operation_deadline,
-            ) {
-                Ok(lock) => Some(lock),
-                Err(reason) => {
-                    outcomes[e.index] = Some(restore_or_recover(
-                        &anchor,
-                        e,
-                        Outcome::DeferredCheck {
-                            reason: reason.into(),
-                        },
-                    ));
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
         let allocated_bytes = meta.blocks().saturating_mul(512);
         if unsafe { libc::unlinkat(e.private.as_raw_fd(), c"item".as_ptr(), 0) } != 0 {
             let err = io::Error::last_os_error();

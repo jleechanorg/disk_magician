@@ -806,18 +806,18 @@ pub(crate) fn lease_at(
             }
             continue;
         };
-        if moved.is_none() && Path::new(recorded) != original {
-            continue;
-        }
-        // A record naming this exact checkout is a veto even when its
-        // ownership fields are incomplete. Treat it strictly so malformed
-        // live-owner records cannot disappear from a final archive check.
-        let record_strict = strict
-            || (moved.is_none()
-                && Path::new(recorded) == original
-                && record["kind"].as_str() == Some("worktree"));
         let dev = record["checkout_dev"].as_u64();
         let ino = record["checkout_ino"].as_u64();
+        // Directory aliases must not hide ownership. Match by identity even
+        // after a rename, and preserve malformed records naming this checkout.
+        if moved.is_none()
+            && Path::new(recorded) != original
+            && !(ino == Some(metadata.ino()) && dev == Some(metadata.dev()))
+            && !fs::canonicalize(recorded).is_ok_and(|p| p == original)
+        {
+            continue;
+        }
+        let record_strict = strict || moved.is_none();
         if let Some((dirs, _)) = moved {
             // A replacement at the old name is not proof of identity. A
             // legacy Scratch record without an inode must retain its owner vote.

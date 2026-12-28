@@ -864,7 +864,15 @@ fn private_manifest_cannot_be_replayed_without_a_new_upload() {
 fn private_staged_media_restores_on_late_veto() {
     use crate::scratch_file_transaction::{self, BatchItem, FileIdentity, Outcome};
     let _lock = TEST_ENV_LOCK.lock().unwrap();
-    for veto in ["hold", "lease", "cwd", "none"] {
+    for veto in [
+        "hold",
+        "lease",
+        "cwd",
+        "locked",
+        "replacement",
+        "open",
+        "none",
+    ] {
         let base = temp_base("late-veto");
         let root = base.join("scratch");
         let dir = root.join("media");
@@ -888,15 +896,25 @@ fn private_staged_media_restores_on_late_veto() {
             reviewed_sha256: Some(&digest),
         };
         let mut child = None;
+        let mut lock = None;
+        let mut opened = None;
         let result = scratch_file_transaction::remove_batch_with_probe(
             &root,
             (meta.dev(), meta.ino()),
             &[item],
             None,
             |_| Ok(()),
-            |_, _| {
+            |paths, _| {
                 assert!(!path.exists());
                 match veto {
+                    "locked" | "replacement" => {
+                        lock = Some(crate::evidence_holds::UpdateLock::acquire(&state)?);
+                        if veto == "replacement" {
+                            fs::rename(paths[0], dir.join("retained.png"))?;
+                        }
+                        fs::write(paths[0], b"modified")?;
+                    }
+                    "open" => opened = Some(File::open(paths[0])?),
                     "hold" => fs::write(
                         state.join("evidence-holds.json"),
                         json!({path.to_str().unwrap():"late"}).to_string(),
@@ -925,7 +943,14 @@ fn private_staged_media_restores_on_late_veto() {
                 matches!(outcomes[0], Outcome::DeferredCheck { .. }),
                 "{veto}: {outcomes:?}"
             );
-            assert_eq!(fs::read(&path).unwrap(), b"original");
+            let changed = matches!(veto, "locked" | "replacement");
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                if changed { b"modified" } else { b"original" }
+            );
+            if veto == "replacement" {
+                assert_eq!(fs::read(dir.join("retained.png")).unwrap(), b"original");
+            }
         }
     }
 }

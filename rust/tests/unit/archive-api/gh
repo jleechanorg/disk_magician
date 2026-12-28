@@ -4,7 +4,7 @@ test "$1" = api && test "$2" = --hostname && test "$3" = github.com
 test -z "${MOCK_GITHUB_ABSENT:-}"
 if test -n "${MOCK_LATE_LEASE_PATH:-}"; then
   mkdir -p "${DISK_MAGICIAN_STATE_DIR}/worktree_leases"
-  printf '{"path":"%s","kind":"worktree","owners":[{"pid":%s}]}' \
+  printf '{"path":"%s","owners":[{"pid":%s}]}' \
     "$MOCK_LATE_LEASE_PATH" "$PPID" \
     > "${DISK_MAGICIAN_STATE_DIR}/worktree_leases/mock-late.json"
 fi

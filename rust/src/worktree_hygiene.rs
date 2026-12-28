@@ -738,12 +738,9 @@ fn lfs_unverified(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
             .args([
                 "grep",
                 "-q",
-                "-x",
-                "-F",
+                "-E",
                 "-e",
-                "version https://git-lfs.github.com/spec/v1",
-                "-e",
-                "version https://hawser.github.com/spec/v1",
+                "^version https://(git-lfs|hawser)[.]github[.]com/spec/v1[[:space:]]*$",
                 "HEAD",
                 "--",
             ])

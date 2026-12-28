@@ -1470,6 +1470,13 @@ fn archive_relative_root_removes_only_verified_checkout_and_respects_late_lease(
     fs::create_dir_all(&cwd).unwrap();
     add_worktree(&repo, &wt, "first");
     add_worktree(&repo, &other, "second");
+    fs::write(
+        wt.join("source.txt"),
+        "let marker = 'version https://git-lfs.github.com/spec/v1';",
+    )
+    .unwrap();
+    git(&wt, &["add", "source.txt"]);
+    git(&wt, &["commit", "-qm", "source literal"]);
     age_files(&wt, 10);
     let state = root.0.join("state");
     fs::create_dir_all(&state).unwrap();
@@ -1484,7 +1491,16 @@ fn archive_relative_root_removes_only_verified_checkout_and_respects_late_lease(
     assert_eq!(report["worktrees"][0]["reason"], "held", "{report}");
     assert!(wt.exists() && other.exists());
     env.pop();
-    fs::remove_file(state.join("worktree_leases/mock-late.json")).unwrap();
+    let lease = state.join("worktree_leases/mock-late.json");
+    let alias = root.0.join("alias");
+    std::os::unix::fs::symlink(wt.parent().unwrap(), &alias).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(&wt).unwrap();
+    fs::write(&lease,serde_json::json!({"path":alias.join("topic"),"kind":"worktree","checkout_dev":m.dev(),"checkout_ino":m.ino(),"owners":[{"pid":std::process::id()}]}).to_string()).unwrap();
+    let report = run_diskm(&args, &env, Some(&cwd));
+    assert_eq!(report["worktrees"][0]["reason"], "held", "{report}");
+    assert!(wt.exists());
+    fs::remove_file(lease).unwrap();
     let report = run_diskm(&args, &env, Some(&cwd));
     assert_eq!(report["worktrees"][0]["status"], "archived", "{report}");
     assert!(!wt.exists() && other.exists());

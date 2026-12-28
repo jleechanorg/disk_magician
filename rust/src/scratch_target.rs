@@ -1096,12 +1096,23 @@ pub(crate) fn staged_media_guard(
     deadline: Option<std::time::Instant>,
 ) -> Result<crate::evidence_holds::UpdateLock, &'static str> {
     let state = crate::job_receipt::state_dir(None).map_err(|_| "deferred:evidence-holds")?;
-    let lock = crate::evidence_holds::UpdateLock::acquire_before(&state, deadline)
-        .map_err(|_| "deferred:evidence-holds")?;
+    let lock =
+        crate::evidence_holds::UpdateLock::acquire_before(&state, Some(std::time::Instant::now()))
+            .map_err(|_| "deferred:evidence-holds")?;
     let home = std::env::var_os("HOME").ok_or("deferred:home-unavailable")?;
     let roots = crate::scratch_expired::independent_media_roots(Path::new(&home), root)
         .map_err(|_| "deferred:independent-media-config")?;
     check_ownership(root, relative, &roots, Some(staged))?;
+    // The batch probe preceded the ownership checks. Reject any later
+    // opener before binding the final inode and bytes.
+    let open = scratch_file_transaction::open_file_processes_batch_until(
+        &[staged],
+        scratch_file_transaction::bounded_probe_deadline(deadline),
+    )
+    .map_err(|_| "deferred:open-probe")?;
+    if open.len() != 1 || !open[0].is_empty() {
+        return Err("deferred:open-file");
+    }
     Ok(lock)
 }
 
