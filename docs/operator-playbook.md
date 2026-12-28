@@ -6,8 +6,8 @@ Start with the [repository instructions](../AGENTS.md). Use this playbook for th
 
 ## One operational entry point — `diskm` (hard)
 
-Drive all disk operations through the Disk Magician CLI: diagnosis, history,
-status, cleanup, safety checks, and scheduled maintenance. Reuse an existing
+Start scans directly on the filesystem using the [attribution skill](../skills/disk-root-cause/SKILL.md).
+Use the Disk Magician CLI for cleanup, safety checks and scheduled maintenance. Reuse an existing
 subcommand first. If a capability is missing, extend the same CLI and test its
 dispatch, safety gates, and outcomes; never invent an ad-hoc runner, parallel
 workflow, or separately operated script. Existing scripts are implementation
@@ -407,7 +407,7 @@ Under the 2026-12-03 standing operator rule (floor lowered on 2026-12-24), `disk
 ## Investigation methodology — fleet, existing ledger, floor/buckets, bounded audit
 
 Check the host schedule and receipts before attributing a missed cleanup.
-Read `diskm reclaim-ledger --read-existing` first. Missing, stale or partial
+Use `diskm reclaim-ledger --read-existing` only for optional historical context. Missing, stale or partial
 reports are a measurement gap. Never extrapolate old directory sizes to today.
 Use [the history commands](../.agents/skills/diskm/SKILL.md) with the actual
 state repository. Report the lowest observed used bytes across seven and
@@ -537,7 +537,7 @@ The snapshot job alone cannot refresh the directory ledger. If history says
 and check for a separate frontier collector. A partial scan is diagnostic
 only. Never label an observed capacity delta as directory growth.
 
-For a native history sample, run `diskm frontier --state-dir <runtime-state-dir>`
+For an optional native directory history sample, run `diskm frontier --state-dir <runtime-state-dir>`
 without an alternate root, then run the existing `diskm state-commit --repo
 <backup-repo> --state-dir <runtime-state-dir>` workflow. Check
 `diskm history --state-dir <backup-repo> --days 7 --json` for the observed
@@ -577,11 +577,12 @@ that are missing from it.
    **uv-tool-packaged copy** at
    `~/.local/share/uv/tools/disk-magician/.../disk_magician/`, built from
    `src/disk_magician/` — NOT the repo root files.
-2. The snapshot, frontier-nightly, pressure-sweep, tmp-scratch, Claude-state,
-   Codex-vacuum, and residual-drilldown templates use the installed `diskm`
-   entry point. Other
-   jobs still use **repo-root scripts** (`@REPO_ROOT@` substitution); inspect
-   `diskm status --json` for their actual installed paths.
+2. Verify the loaded jobs and last successful receipts on each host.
+   The native snapshot collector records capacity only. A separate complete
+   inventory is required for directory history. Do not assume a nightly
+   frontier collector exists because a legacy template mentions it.
+
+Historical Python packaging only, not the native deployment procedure:
 
 After changing root scripts: run `scripts/sync_package_tree.sh` (use
 `--check` in review), **bump the version in pyproject.toml** (uv caches

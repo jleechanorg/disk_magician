@@ -28,17 +28,13 @@ Keep active work running. Use existing inbox replies and do not rebroadcast.
 
 ## Read the live state
 
-Read `diskm time-windows`, `df -kP`, machine snapshots, recent receipts and
-deletion logs. Confirm mount identity with `diskm scratch-dir`. Inspect the
-current cmux tree and relevant recent owner messages. A silent or unreadable
-owner is unknown. Correlate active owners, leases, working directories, open
-files and evidence holds. Preserve reported and observed use. Never add the
-free-space values of roots that share a filesystem.
-
-If the user expressly asks for an independent inspection without `diskm`, use
-read-only `df`, `du`, `find`, `stat` and `lsof` as requested. Report partial
-scans and errors. Those tools may identify and measure files, but do not apply
-deletions. Removal still uses the canonical cleaner.
+Start direct read-only inventory immediately on each host. Follow the
+[filesystem procedure](../../../skills/disk-root-cause/SKILL.md). Include
+user temp and outside-root paths for diagnosis only. Never wait for a ledger
+or limit inventory to what the cleaner recognizes. Check mount identity,
+leases, owner replies, holds, working directories and open handles. Record
+unknowns. Check the installed cleaner's root and policy before any apply.
+Keep a separate list of large items the cleaner could not classify.
 
 ## Classify before removal
 

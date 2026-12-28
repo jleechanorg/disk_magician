@@ -5,7 +5,9 @@ description: Run a background emergency disk cleanup on Mac and jeff-ubuntu.
 # /diskm-emergency [percent]
 
 Follow the [two-layer emergency cleanup skill](../.claude/skills/diskm-emergency/SKILL.md)
-while other work continues. Verify owners, leases, holds and cleaner capability.
+while other work continues. Scan both hosts directly before applying cleaner
+filters. Treat builds and worktrees as indivisible and loose evidence by file.
+Verify owners, leases, holds and cleaner capability.
 Reclaim exact qualified paths through `diskm`; keep active or uncertain work.
 Run the separate frozen oldest-quarter pass only with complete coverage and
 identity-bound manifests. Inspect paths outside cleanup roots read-only.

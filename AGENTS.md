@@ -8,10 +8,12 @@ Keep `AGENTS.md` <= 200 lines and < 24,000 bytes (extract overflow detail into r
 then reclaim the verified set when authorized.** Prioritize build and test
 outputs, caches, finished-run logs, and completed scratch artifacts.
 
-- **Find.** Check the whole requested Scratch volume, host temp, managed
-  worktrees, and relevant roots from the machine's reclaim ledger and deletion
-  history. Follow stale children inside mixed-age trees. Measure file content
-  age, ignoring Git metadata as a worktree activity signal.
+- **Find.** Start a direct, read-only filesystem inventory on each host.
+  Measure all requested mounts, temporary directories, Scratch, home,
+  worktrees and other local storage. Never restrict discovery to the cleaner's
+  registered paths, known suffixes, leases or last published ledger. Include
+  large files, mixed-age trees and space that cannot be reclaimed.
+
 - **Report.** Give exact paths, age, provenance, safety verdict, and estimated
   allocation. Distinguish allocated bytes from apparent size. Include largest
   files examined, any inaccessible frontier, and every omitted or unchecked
@@ -37,9 +39,12 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
 
 ### Two layers for operator-directed cleanup
 
-Use the installed content cutoff from `diskm time-windows`. Its source is
-`CONTENT_FLOOR_HOURS` in `rust/src/time_windows.rs`. The two layers below
-define the requested policy. Verify runtime support before applying it.
+Identify the entity before age or pressure. A build inside a worktree belongs to that worktree. A worktree, repository or build
+is never a bag of disposable files. Even an old screenshot inside a build
+stays with the build. Independent captures in a loose evidence directory
+can move or expire separately. If membership is unclear, report the gap.
+Use `CONTENT_FLOOR_HOURS` in `rust/src/time_windows.rs` as the default.
+The operator rules below do not imply the running cleaner supports each case.
 
 | Unit | Younger, only under pressure | At or beyond cutoff |
 | --- | --- | --- |
@@ -62,21 +67,23 @@ for the exact-file protocol, recovery and limits of the installed implementation
   `disk-magician` name uses the same implementation. No hand deletion, ad-hoc
   cleaner, or second operational dispatcher. Use the canonical worktree
   cleaners and their existing approval and source-preservation checks.
-- Start with parallel zero-`du` triage. Read `df`, fleet health on macOS, the
-  existing reclaim ledger, and recent growth history. Read machine findings
-  and recent deletion receipts. Check 7- and 30-day floors, bucket deltas,
-  ledger freshness, and producer rate before a deeper walk. Use the fallbacks
-  in the playbook when ledger coverage is missing. Qualify independent cleanup
-  lanes in parallel subject to resource and ownership checks.
+- Measure actual allocated and apparent bytes with `df -kP`, `du`, file
+  metadata and open-handle checks. Count hard links once per filesystem,
+  distinguish APFS private bytes from shared extents, and never add a
+  loop-mounted image to its own contents. Report both older bytes inside
+  each entity and the distinct amount eligible as a complete unit.
+- Run history and scheduler checks alongside direct inspection. Neither
+  `diskm` nor a fresh history sample is required for a scan. Use the
+  [attribution skill](skills/disk-root-cause/SKILL.md) for details.
+
 - Itemise every real directory at or above **100 MiB**, including equality,
   until each measured leaf is a file or a directory strictly below the limit.
   Measure Git, source, and session trees read-only. Report symlinks as link
   leaves. Name any unfinished path and mark coverage incomplete. Never infer
   that there are zero candidates from parent mtime or aggregate size.
-- Default disposable cleanup uses the content-inactivity floor `CONTENT_FLOOR_HOURS` in `rust/src/time_windows.rs`. Every default time window is defined only in that file; scheduler templates, docs and other code refer to it and refer to that source for defaults.
+- Default disposable cleanup uses the content-inactivity floor `CONTENT_FLOOR_HOURS` in `rust/src/time_windows.rs`. Keep numeric defaults in that file.
   A lower floor must be explicitly selected for the invocation through a
-  supported override. Use the canonical worktree recency helpers. Age by
-  itself grants neither deletion authority nor proof of safe removal.
+  supported override. Use the canonical worktree recency helpers. Check exact scope and holds before applying a change.
 - Preserve live or unknown owners, active leases, open files, live working
   directories, AO-owned worktrees, secrets, unmeasurable paths, dirty or
   unpushed work, and evidence still referenced by an open PR. Never delete

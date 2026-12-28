@@ -1,10 +1,13 @@
 ---
 name: disk-audit
-description: Use when checking local disk capacity, investigating disk growth, or reviewing safe cleanup candidates.
+description: Entry point for a live filesystem inventory and growth attribution.
 ---
 
-# Disk audit compatibility entrypoint
+# Disk audit
 
-Read and follow `../disk-root-cause/SKILL.md` in full before taking action.
-
-Follow fleet check -> `diskm reclaim-ledger --read-existing` -> floor/buckets -> bounded `diskm audit`, after the resource gate. Audit prints fleet and ledger before concurrent deeper lanes; missing/unreadable/stale is not no growth. Never delete anything without explicit user approval.
+Follow [disk-root-cause](../disk-root-cause/SKILL.md). The first pass is direct,
+read-only filesystem inspection: `df`, mounts, bounded directory and individual
+file allocation, timestamps and open holders. Run independent roots in
+parallel when resources allow. Add compatible snapshot history afterward.
+Report incomplete paths and never infer zero use from failed or stale data.
+Use `diskm` for any cleaner qualification or removal.

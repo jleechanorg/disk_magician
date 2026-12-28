@@ -12,12 +12,17 @@ distinguishes policy from current native behavior.
 
 ## Measure both hosts in parallel
 
-1. Check `df -kP` for each affected mount. Compare `diskm scratch-dir` with the
-   registered mount. Mac Data and Scratch can share free space. The Linux
-   Scratch image consumes root space. Never add the two figures.
-2. Read `diskm time-windows`, `diskm reclaim-ledger --read-existing` and recent
-   receipts in `~/.disk_magician_state/receipts`. Check launchd or systemd for
-   actual starts and results. An installed timer is not proof of reclamation.
+1. Start with direct [filesystem inspection](../../../skills/disk-root-cause/SKILL.md).
+   Run `df -kP` on affected mounts, then bounded per-root walks using native
+   tools. Include paths outside managed roots. Rank allocated bytes, show
+   apparent size, newest content, old-file subtotal, producer and open use.
+   Parent age and old-file totals alone cannot qualify a whole build.
+2. In parallel check launchd or systemd and existing receipts, if available.
+   Distinguish discovered, eligible, held, unsupported and removed. A zero
+   candidate count is not a disk inventory. Only consult the native CLI for
+   optional history, policy checks and scoped action. Skip it entirely for
+   direct-only inspection requests.
+
 3. Set `state` to the host's backup repository. Read both history scopes.
    Use the available samples for that filesystem only.
 
