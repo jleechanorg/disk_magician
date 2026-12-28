@@ -105,6 +105,8 @@ pub(crate) fn remove_exact(
         relative,
         expected,
         stage_name,
+        media: false,
+        reviewed_sha256: None,
     };
     let mut outcomes = remove_batch(root, root_identity, &[item], operation_deadline, |b| {
         if let Some(&(_, id)) = b.first() {
@@ -121,6 +123,8 @@ pub(crate) struct BatchItem<'a> {
     pub(crate) relative: &'a Path,
     pub(crate) expected: FileIdentity,
     pub(crate) stage_name: &'a OsStr,
+    pub(crate) media: bool,
+    pub(crate) reviewed_sha256: Option<&'a str>,
 }
 
 struct Staged<'a> {
@@ -132,7 +136,7 @@ struct Staged<'a> {
     stage: CString,
     parent_id: (u64, u64),
     stage_id: (u64, u64),
-    captured: bool,
+    captured: Option<FileIdentity>,
 }
 
 /// Remove nominated single-link regular files using one open-file scan per batch.
@@ -211,7 +215,7 @@ fn stage_one<'a>(
         stage,
         parent_id: (pm.dev(), pm.ino()),
         stage_id: (sm.dev(), sm.ino()),
-        captured: false,
+        captured: None,
     }))
 }
 
@@ -338,13 +342,32 @@ pub(crate) fn remove_batch_with_probe(
             ));
             continue;
         }
-        if staged_meta_matches(&e.private, e.item.expected).is_some() {
-            e.captured = true;
-        } else {
+        // Finish the expensive read before the final producer and opener
+        // checks. Carry the post-rename identity, including ctime, to commit.
+        let Some(meta) = staged_meta_matches(&e.private, e.item.expected) else {
             outcomes[e.index] = Some(restore_or_recover(&anchor, e, Outcome::RestoredMismatch));
+            continue;
+        };
+        if let Some(digest) = e.item.reviewed_sha256 {
+            let verified = (|| -> io::Result<bool> {
+                use sha2::{Digest, Sha256};
+                let mut file = open_regular(e.private.as_raw_fd(), c"item")?;
+                let before = FileIdentity::read(&meta);
+                let mut hash = Sha256::new();
+                io::copy(&mut file, &mut hash)?;
+                Ok(format!("{:x}", hash.finalize()) == digest
+                    && FileIdentity::read(&file.metadata()?) == before
+                    && staged_meta_matches(&e.private, e.item.expected)
+                        .is_some_and(|m| FileIdentity::read(&m) == before))
+            })();
+            if !matches!(verified, Ok(true)) {
+                outcomes[e.index] = Some(restore_or_recover(&anchor, e, Outcome::RestoredMismatch));
+                continue;
+            }
         }
+        e.captured = Some(FileIdentity::read(&meta));
     }
-    let captured: Vec<_> = staged.iter().filter(|e| e.captured).collect();
+    let captured: Vec<_> = staged.iter().filter(|e| e.captured.is_some()).collect();
     if captured.is_empty() {
         let _ = anchor.sync_all();
         return Ok(outcomes
@@ -389,10 +412,35 @@ pub(crate) fn remove_batch_with_probe(
             continue;
         }
         let stage_item = Path::new(e.item.stage_name).join("item");
+        // The source name is detached. Keep the hold lock through commit
+        // and reject any change since hashing, including same-size rewrites.
+        let _guard = if e.item.media {
+            match crate::scratch_target::staged_media_guard(
+                root,
+                e.item.relative,
+                &root.join(&stage_item),
+                operation_deadline,
+            ) {
+                Ok(lock) => Some(lock),
+                Err(reason) => {
+                    outcomes[e.index] = Some(restore_or_recover(
+                        &anchor,
+                        e,
+                        Outcome::DeferredCheck {
+                            reason: reason.into(),
+                        },
+                    ));
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         let meta = (verify_parent(root, e.item.relative, &e.parent).is_ok()
             && verify_parent(root, &stage_item, &e.private).is_ok())
         .then(|| staged_meta_matches(&e.private, e.item.expected))
-        .flatten();
+        .flatten()
+        .filter(|m| Some(FileIdentity::read(m)) == e.captured);
         let Some(meta) = meta else {
             outcomes[e.index] = Some(restore_or_recover(&anchor, e, Outcome::RestoredMismatch));
             continue;
@@ -1132,6 +1180,14 @@ pub fn run_capture(
     input: Option<String>,
     limit: Duration,
 ) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    capture_bytes(command, input.map(String::into_bytes), limit)
+}
+
+pub(crate) fn capture_bytes(
+    command: &mut Command,
+    input: Option<Vec<u8>>,
+    limit: Duration,
+) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     command
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -1143,7 +1199,7 @@ pub fn run_capture(
         .process_group(0);
     let mut child = command.spawn()?;
     if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
-        std::thread::spawn(move || stdin.write_all(text.as_bytes()));
+        std::thread::spawn(move || stdin.write_all(&text));
     }
     let (sender, receiver) = std::sync::mpsc::channel();
     let drain = |stream: Option<Box<dyn Read + Send>>, is_stdout: bool| {

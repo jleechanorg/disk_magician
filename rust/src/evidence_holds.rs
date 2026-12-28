@@ -22,7 +22,7 @@ const SEARCH_LIMIT: u64 = 1000;
 
 pub type Holds = BTreeMap<PathBuf, String>;
 
-/// Serializes updates to the shared hold map across refreshes and run owners.
+/// Serializes hold updates and producer lease publication with final cleanup.
 pub(crate) struct UpdateLock(fs::File);
 
 impl UpdateLock {

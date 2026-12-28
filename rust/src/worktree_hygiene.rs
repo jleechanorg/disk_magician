@@ -225,7 +225,20 @@ fn git_env(d: &Path, a: &[&str], env: &[(&str, &OsStr)], deadline: Instant) -> O
         return None;
     }
     let mut cmd = Command::new("git");
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+    ] {
+        cmd.env_remove(key);
+    }
     cmd.arg("-C").arg(d).args(a).envs(env.iter().copied());
+    cmd.env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_GRAFT_FILE", "/dev/null");
     let (st, out, _) = run_capture(&mut cmd, None, timeout).ok()?;
     st.success()
         .then(|| String::from_utf8_lossy(&out).into_owned())
@@ -347,8 +360,19 @@ fn archive_one(
     deadline: Instant,
 ) -> Result<Value, &'static str> {
     let git = |dir: &Path, args: &[&str]| git_out(dir, args, deadline);
-    let canon = fs::canonicalize(wt).unwrap_or_else(|_| wt.to_path_buf());
-    let s = wt.to_string_lossy();
+    // Resolve caller-relative discovery paths once. Every later Git operation,
+    // including removal, must name the same checkout that was inspected.
+    let canon = fs::canonicalize(wt).map_err(|_| "not_linked")?;
+    let s = canon.to_str().ok_or("not_linked")?.to_owned();
+    let reported_path = wt;
+    let wt = canon.as_path();
+    use std::os::unix::fs::MetadataExt;
+    let identity = || {
+        fs::symlink_metadata(wt)
+            .map(|m| (m.dev(), m.ino()))
+            .map_err(|_| "changed_after_push")
+    };
+    let initial = identity()?;
     if s.contains("/.ao/")
         || s.contains("/.ao-")
         || fs::symlink_metadata(wt.join(".ao-owner")).is_ok()
@@ -391,6 +415,9 @@ fn archive_one(
         return Err("locked");
     }
     let dirty = dirty_status(wt, deadline)?;
+    if dirty && mode != 1 {
+        return Err("dirty");
+    }
     scan_tree(wt, cut, deadline)?;
     if !matches!(live_cwd_in(&canon), Ok(false)) {
         return Err("open_files");
@@ -410,10 +437,14 @@ fn archive_one(
         });
     }
     if mode == 0 {
-        return Ok(json!({"path": wt, "status": "candidate", "reason": null}));
+        return Ok(json!({"path": reported_path, "status": "candidate", "reason": null}));
     }
     if mode == 2 && !app {
         return Err("missing_approval");
+    }
+    let repository = github_origin(wt, deadline).ok_or("remote_not_github")?;
+    if lfs_unverified(wt, deadline)? {
+        return Err("lfs_unverified");
     }
     let name = wt
         .file_name()
@@ -421,8 +452,17 @@ fn archive_one(
         .ok_or("invalid_name")?;
     let tgt = sfx.map_or_else(|| name.to_owned(), |x| format!("{name}-{x}"));
     let mut rref = format!("refs/heads/archive/{tgt}");
-    let tref = format!("refs/remotes/origin/archive/{tgt}");
+    let mut tref = format!("refs/remotes/origin/archive/{tgt}");
     let remote_err = if dirty { "push_failed" } else { "remote_error" };
+    let source_head = if dirty {
+        wip_snapshot(wt, deadline)?
+    } else {
+        git(wt, &["rev-parse", "--verify", "HEAD"])
+            .ok_or(remote_err)?
+            .trim()
+            .to_owned()
+    };
+    check_private_refs(wt, &source_head, deadline)?;
     let ls = git(wt, &["ls-remote", "--heads", "origin", &rref]).ok_or(remote_err)?;
     let remote_exists = !ls.trim().is_empty();
     if remote_exists {
@@ -433,32 +473,72 @@ fn archive_one(
         .ok_or(remote_err)?;
     }
     let mut push = true;
-    let target_obj = if dirty {
-        let sha = wip_snapshot(wt, deadline)?;
-        if remote_exists && git(wt, &["merge-base", "--is-ancestor", &tref, &sha]).is_none() {
-            rref = format!("refs/heads/archive/{tgt}-wip-{}", &sha[..sha.len().min(7)]);
-        }
-        sha
-    } else if remote_exists && git(wt, &["merge-base", "--is-ancestor", "HEAD", &tref]).is_some() {
+    if dirty
+        && remote_exists
+        && git(wt, &["merge-base", "--is-ancestor", &tref, &source_head]).is_none()
+    {
+        rref.push_str(&format!("-wip-{}", &source_head[..7]));
+        tref.push_str(&format!("-wip-{}", &source_head[..7]));
+    } else if remote_exists
+        && git(wt, &["merge-base", "--is-ancestor", &source_head, &tref]).is_some()
+    {
         push = false;
-        "HEAD".to_owned()
-    } else if remote_exists && git(wt, &["merge-base", "--is-ancestor", &tref, "HEAD"]).is_none() {
+    } else if remote_exists
+        && git(wt, &["merge-base", "--is-ancestor", &tref, &source_head]).is_none()
+    {
         return Err("ref_collision");
-    } else {
-        "HEAD".to_owned()
-    };
+    }
     if push {
-        git(wt, &["push", "origin", &format!("{target_obj}:{rref}")]).ok_or("push_failed")?;
+        git(wt, &["push", "origin", &format!("{source_head}:{rref}")]).ok_or("push_failed")?;
     }
+    // A successful local push only proves the command returned success. Bind
+    // deletion to a read-back of this exact ref and the unchanged source HEAD.
+    let remote_sha = git(wt, &["ls-remote", "--heads", "origin", &rref])
+        .and_then(|out| {
+            let mut rows = out.lines().filter_map(|line| {
+                let (sha, reference) = line.split_once('\t')?;
+                (reference == rref).then_some(sha)
+            });
+            let sha = rows.next()?.to_owned();
+            rows.next().is_none().then_some(sha)
+        })
+        .ok_or("remote_error")?;
+    git(
+        wt,
+        &["fetch", "--no-tags", "origin", &format!("{rref}:{tref}")],
+    )
+    .ok_or("remote_error")?;
+    if git(wt, &["rev-parse", "--verify", &tref])
+        .as_deref()
+        .map(str::trim)
+        != Some(remote_sha.as_str())
+        || git(wt, &["merge-base", "--is-ancestor", &source_head, &tref]).is_none()
+    {
+        return Err("remote_mismatch");
+    }
+    verify_github_ref(wt, &repository, &rref, &remote_sha, deadline)?;
     if mode == 1 {
-        return Ok(json!({"path": wt, "status": "pushed", "reason": null, "ref": rref}));
+        return Ok(json!({"path": reported_path, "status": "pushed", "reason": null, "ref": rref}));
     }
+    // Recheck mutable local vetoes after all network operations.
+    let state = job_receipt::state_dir(None).map_err(|_| "held")?;
+    let _lock = crate::evidence_holds::UpdateLock::acquire_before(&state, Some(deadline))
+        .map_err(|_| "held")?;
+    let current = job_receipt::read_json_if_exists(&state.join("evidence-holds.json"), 16 << 20);
+    archive_one(wt, cut, 0, false, None, &current, deadline)?;
+    if git(wt, &["rev-parse", "--verify", "HEAD"])
+        .as_deref()
+        .map(str::trim)
+        != Some(source_head.as_str())
+    {
+        return Err("changed_after_push");
+    }
+    check_private_refs(wt, &source_head, deadline)?;
     let m = main.ok_or("remove_failed")?;
-    let mut rm = vec!["worktree", "remove", "--", &s];
-    if dirty {
-        rm.insert(2, "--force");
+    if identity()? != initial || !ok_lease(wt) {
+        return Err("changed_after_push");
     }
-    git(&m, &rm).ok_or("remove_failed")?;
+    git(&m, &["worktree", "remove", "--", &s]).ok_or("remove_failed")?;
     if let (Ok(log), Ok(ts)) = (
         deletion_log_path(),
         job_receipt::timestamp(SystemTime::now()),
@@ -472,7 +552,7 @@ fn archive_one(
             false,
         );
     }
-    Ok(json!({"path": wt, "status": "archived", "reason": null, "ref": rref}))
+    Ok(json!({"path": reported_path, "status": "archived", "reason": null, "ref": rref}))
 }
 
 fn is_env_template(n: &str) -> bool {
@@ -503,6 +583,17 @@ fn is_secret_name(rel: &str) -> bool {
 }
 
 fn dirty_status(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
+    if git_out(wt, &["ls-files", "-v", "-z"], deadline)
+        .ok_or("dirty")?
+        .split('\0')
+        .any(|e| {
+            e.as_bytes().first().is_some_and(|b| b.is_ascii_lowercase())
+                || e.strip_prefix("S ")
+                    .is_some_and(|p| wt.join(p).try_exists().unwrap_or(true))
+        })
+    {
+        return Err("hidden_index");
+    }
     if git_out(wt, &["ls-files", "--stage"], deadline)
         .ok_or("dirty")?
         .lines()
@@ -510,12 +601,17 @@ fn dirty_status(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
     {
         return Err("nested_repo");
     }
-    let out = git_out(wt, &["status", "--porcelain", "-uall", "-z"], deadline).ok_or("dirty")?;
+    let out = git_out(
+        wt,
+        &["status", "--porcelain", "--ignored=matching", "-uall", "-z"],
+        deadline,
+    )
+    .ok_or("dirty")?;
     let (mut parts, mut dirty) = (out.split('\0').filter(|e| !e.is_empty()), false);
     while let Some(entry) = parts.next() {
-        dirty = true;
         let path = entry.get(3..).filter(|_| entry.len() >= 4).ok_or("dirty")?;
-        if path.ends_with('/') {
+        dirty = true;
+        if path.ends_with('/') && !entry.starts_with("!!") {
             return Err("nested_repo");
         }
         let rename = matches!(entry.as_bytes().first(), Some(b'R' | b'C'));
@@ -524,6 +620,140 @@ fn dirty_status(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
         }
     }
     Ok(dirty)
+}
+
+fn check_private_refs(wt: &Path, source_head: &str, deadline: Instant) -> Result<(), &'static str> {
+    let local_refs = git_out(
+        wt,
+        // Shared branches survive removal; only worktree-private refs disappear.
+        &[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/worktree/",
+            "refs/bisect/",
+            "refs/rewritten/",
+        ],
+        deadline,
+    )
+    .ok_or("remote_error")?;
+    if local_refs.lines().filter(|sha| !sha.is_empty()).any(|sha| {
+        git_out(
+            wt,
+            &["merge-base", "--is-ancestor", sha, source_head],
+            deadline,
+        )
+        .is_none()
+    }) {
+        return Err("unarchived_local_ref");
+    }
+    Ok(())
+}
+
+fn github_origin(wt: &Path, deadline: Instant) -> Option<String> {
+    let remote = git_out(wt, &["remote", "get-url", "--all", "origin"], deadline)?;
+    if remote.lines().count() != 1
+        || git_out(
+            wt,
+            &["remote", "get-url", "--push", "--all", "origin"],
+            deadline,
+        )? != remote
+    {
+        return None;
+    }
+    let url = remote.trim();
+    let path = url
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.strip_prefix("git@github.com:"))?;
+    let repo = path.strip_suffix(".git").unwrap_or(path);
+    let valid = |p: &str| {
+        !p.is_empty()
+            && p != "."
+            && p != ".."
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    let (org, name) = repo.split_once('/')?;
+    (valid(org) && valid(name)).then(|| repo.to_owned())
+}
+
+fn verify_github_ref(
+    wt: &Path,
+    repo: &str,
+    reference: &str,
+    expected: &str,
+    deadline: Instant,
+) -> Result<(), &'static str> {
+    let head = reference.strip_prefix("refs/heads/").ok_or("invalid_ref")?;
+    let encoded: String = head
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"/-._".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    let endpoint = format!("repos/{repo}/git/ref/heads/{encoded}");
+    let (status, bytes, _) = run_capture(
+        Command::new("gh")
+            .current_dir(wt)
+            .args(["api", "--hostname", "github.com", &endpoint]),
+        None,
+        deadline.saturating_duration_since(Instant::now()),
+    )
+    .map_err(|_| "github_unverified")?;
+    let v: Value = serde_json::from_slice(&bytes).map_err(|_| "github_unverified")?;
+    if !status.success()
+        || v["ref"] != reference
+        || v["object"]["type"] != "commit"
+        || v["object"]["sha"] != expected
+    {
+        return Err("github_unverified");
+    }
+    Ok(())
+}
+
+fn lfs_unverified(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
+    let Some(attributes) = git_out(
+        wt,
+        &["ls-files", "-z", "--", ":(glob)**/.gitattributes"],
+        deadline,
+    ) else {
+        return Err("dirty");
+    };
+    for name in attributes.split('\0').filter(|name| !name.is_empty()) {
+        let Some(text) = git_out(wt, &["show", &format!("HEAD:{name}")], deadline) else {
+            return Err("dirty");
+        };
+        if text.lines().any(|line| line.contains("filter=lfs")) {
+            return Ok(true);
+        }
+    }
+    // Match stored pointer blobs independently of local attribute sources.
+    let (status, _, _) = run_capture(
+        Command::new("git")
+            .arg("-C")
+            .arg(wt)
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .args([
+                "grep",
+                "-q",
+                "-E",
+                "-e",
+                "^version https://(git-lfs|hawser)[.]github[.]com/spec/v1[[:space:]]*$",
+                "HEAD",
+                "--",
+            ])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_INDEX_FILE"),
+        None,
+        deadline.saturating_duration_since(Instant::now()),
+    )
+    .map_err(|_| "lfs_unverified")?;
+    Ok(status.code() != Some(1))
 }
 
 fn wip_snapshot(wt: &Path, deadline: Instant) -> Result<String, &'static str> {

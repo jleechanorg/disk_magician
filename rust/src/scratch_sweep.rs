@@ -268,6 +268,20 @@ fn sweep(
         if !output_followup(options) {
             return Ok((report, complete));
         }
+        let mut private_ok = true;
+        if options.clean {
+            match private_pass(state, &root, device, end) {
+                Ok(rows) if !rows.is_empty() => {
+                    private_ok = !rows.iter().any(|r| r.get("error").is_some());
+                    report["private_media"] = json!(rows);
+                }
+                Err(e) => {
+                    private_ok = false;
+                    report["private_media"] = json!({"error":e.to_string()});
+                }
+                _ => {}
+            }
+        }
         let remaining = end.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             report["outputs"] = json!({"status":"deadline"});
@@ -284,10 +298,10 @@ fn sweep(
             Err(error) => (json!({"status":"error","error":error.to_string()}), false),
         };
         report["outputs"] = files;
-        if !done && complete {
+        if (!done || !private_ok) && complete {
             report["status"] = json!("partial");
         }
-        return Ok((report, complete && done));
+        return Ok((report, complete && done && private_ok));
     }
     let operation_deadline = Instant::now() + options.deadline;
     // Keep one third of the job window for staging/removal/finalization. A
@@ -463,41 +477,14 @@ fn sweep(
         });
         return Ok((result, file_pass && plan_complete && recovered));
     };
-    let state = state.canonicalize()?;
-    if state.starts_with(&root) {
-        return Err(io::Error::other("sweep state must be outside Scratch"));
-    }
-    let work = state.join("sweeps");
-    fs::create_dir_all(&work)?;
-    let nonce = started
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?
-        .as_nanos();
-    let attempt = work.join(format!("{}-{nonce}", std::process::id()));
-    DirBuilder::new().mode(0o700).create(&attempt)?;
-    let manifest_path = attempt.join("manifest.json");
-    let resume = attempt.join("resume.json");
-    let bytes = serde_json::to_vec(&manifest)?;
-    let digest = format!("{:x}", Sha256::digest(&bytes));
-    write_durable(&manifest_path, &bytes)?;
-    write_durable(
-        &attempt.join("request.json"),
-        &serde_json::to_vec(&json!({"manifest_sha256":digest,"target_used_bytes":target_used}))?,
-    )?;
-    File::open(&attempt)?.sync_all()?;
-    File::open(&work)?.sync_all()?;
-    File::open(&state)?.sync_all()?;
-    let applied = scratch_target::apply_with_deadline(
-        &manifest_path,
-        &digest,
-        &resume,
+    let (applied, attempt) = apply_manifest(
+        state,
+        &root,
+        &manifest,
         target_used,
-        scratch_target::Selection {
-            paths: &[],
-            all_entries: true,
-        },
+        started,
+        operation_deadline,
         None,
-        Some(operation_deadline),
     )?;
     let retry = applied.pending_paths.iter().map(|path| root.join(path));
     advance_queue(checkpoint.as_deref(), &paths, checked, retry)?;
@@ -516,6 +503,156 @@ fn sweep(
         applied.target_reached
     };
     Ok((result, complete && recovered))
+}
+
+fn apply_manifest(
+    state: &Path,
+    root: &Path,
+    manifest: &scratch_manifest::Manifest,
+    target_used: u64,
+    started: SystemTime,
+    operation_deadline: Instant,
+    receipt: Option<&Value>,
+) -> io::Result<(scratch_target::Report, PathBuf)> {
+    let state = state.canonicalize()?;
+    if state.starts_with(root) {
+        return Err(io::Error::other("sweep state must be outside Scratch"));
+    }
+    let work = state.join("sweeps");
+    fs::create_dir_all(&work)?;
+    let nonce = started
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_nanos();
+    let attempt = work.join(format!("{}-{nonce}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&attempt)?;
+    let manifest_path = attempt.join("manifest.json");
+    let resume = attempt.join("resume.json");
+    let proof = receipt.and_then(|r| r["sha256"].as_str());
+    let bytes = if let Some(sha) = proof {
+        let mut v = serde_json::to_value(manifest)?;
+        v["private_sha256"] = json!(sha);
+        serde_json::to_vec(&v)?
+    } else {
+        serde_json::to_vec(manifest)?
+    };
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    if let Some(record) = receipt {
+        write_durable(
+            &attempt.join("private-upload.json"),
+            &serde_json::to_vec(record)?,
+        )?;
+    }
+    write_durable(&manifest_path, &bytes)?;
+    write_durable(
+        &attempt.join("request.json"),
+        &serde_json::to_vec(&json!({"manifest_sha256":digest,"target_used_bytes":target_used}))?,
+    )?;
+    File::open(&attempt)?.sync_all()?;
+    File::open(&work)?.sync_all()?;
+    File::open(&state)?.sync_all()?;
+    let applied = scratch_target::apply_with_deadline(
+        &manifest_path,
+        &digest,
+        &resume,
+        target_used,
+        scratch_target::Selection {
+            paths: &[],
+            all_entries: true,
+            reviewed_sha256: proof,
+        },
+        None,
+        Some(operation_deadline),
+    )?;
+    Ok((applied, attempt))
+}
+
+// AGENTS.md: young loose evidence requires a verified private copy before removal.
+fn private_pass(state: &Path, root: &Path, device: u64, end: Instant) -> io::Result<Vec<Value>> {
+    let home = PathBuf::from(
+        std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME unavailable"))?,
+    );
+    let config = volume_config::configuration(&home)?;
+    let Some(raw) = config.get("scratch_private_media_offload") else {
+        return Ok(vec![]);
+    };
+    let policy: crate::run_handoff::PrivateMedia = serde_json::from_value(raw.clone())?;
+    let roots = crate::scratch_expired::independent_media_roots(&home, root)?;
+    let mut rows = vec![];
+    let expired = preview::current_cutoff(crate::time_windows::CONTENT_FLOOR_HOURS)?;
+    for (rel, digest) in &policy.reviewed {
+        if Instant::now() >= end {
+            rows.push(json!({"error":"deadline"}));
+            break;
+        }
+        let path = root.join(rel);
+        if !path.exists() {
+            continue;
+        }
+        if !roots.iter().any(|r| path.starts_with(r))
+            || rel.is_absolute()
+            || !disposable_output(rel)
+        {
+            rows.push(json!({"path":rel,"error":"not independent media"}));
+            continue;
+        }
+        if capacity_target(root, device, &mut json!({}))?.is_none() {
+            break;
+        }
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.mtime() < expired) {
+            continue;
+        }
+        let one = || -> io::Result<Value> {
+            scratch_target::check_build_lease_with_media_roots(root, rel, &roots)
+                .map_err(io::Error::other)?;
+            let now = preview::current_cutoff(0)?;
+            let paths = std::slice::from_ref(&path);
+            let check = qualify_queue(
+                paths,
+                root,
+                now,
+                scan::ScanOptions {
+                    deadline: end.saturating_duration_since(Instant::now()),
+                    max_entries: usize::MAX,
+                },
+                1,
+                true,
+            )?;
+            let q = check
+                .filter(|q| q.complete && q.entries.len() == 1)
+                .ok_or_else(|| io::Error::other("incomplete private media qualification"))?;
+            if q.entries[0].verdict != "remove" {
+                return Ok(json!({"path":rel,"status":"kept"}));
+            }
+            let manifest = scratch_manifest::create_sweep_manifest(paths, now, false, false)?
+                .ok_or_else(|| io::Error::other("unqualified media"))?;
+            let identity = manifest.single_file_identity(rel)?;
+            let pinned = policy.upload(root, rel, Path::new("gcloud"), end, identity)?;
+            let Some(target) = capacity_target(root, device, &mut json!({}))? else {
+                return Ok(
+                    json!({"path":rel,"sha256":digest,"object":pinned,"status":"kept:pressure-cleared"}),
+                );
+            };
+            let mut record = json!({"path":rel,"sha256":digest,"object":pinned});
+            let (result, attempt) = apply_manifest(
+                state,
+                root,
+                &manifest,
+                target,
+                SystemTime::now(),
+                end,
+                Some(&record),
+            )?;
+            record["attempt"] = json!(attempt);
+            if !result.complete || !result.pending_paths.is_empty() || result.recovery.is_some() {
+                record["error"] = json!("incomplete private media application");
+            }
+            record["apply"] = serde_json::to_value(&result)?;
+            Ok(record)
+        };
+        rows.push(one().unwrap_or_else(|e| json!({"path":rel,"error":e.to_string()})));
+    }
+    Ok(rows)
 }
 
 /// Qualifies the queue batch by batch until it is exhausted or the deadline passes.
@@ -694,14 +831,24 @@ pub fn discover(
     checkpoint: Option<&Path>,
     mode: &Options,
 ) -> io::Result<(Vec<PathBuf>, bool, Vec<scan::ScanGap>)> {
+    let scan_started = Instant::now();
     let runs = root.join("runs");
-    let identity = match fs::symlink_metadata(&runs) {
-        Ok(metadata) if metadata.is_dir() && metadata.dev() == device => (device, metadata.ino()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok((Vec::new(), true, Vec::new()));
-        }
+    let runs_metadata = match fs::symlink_metadata(&runs) {
+        Ok(metadata) if metadata.is_dir() && metadata.dev() == device => Some(metadata),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         _ => return Err(io::Error::other("invalid native runs directory")),
     };
+    let identity = (
+        device,
+        runs_metadata.as_ref().map_or_else(
+            || fs::symlink_metadata(root).map(|metadata| metadata.ino()),
+            |metadata| Ok(metadata.ino()),
+        )?,
+    );
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::other("HOME unavailable for independent-media roots"))?;
+    let independent_roots = crate::scratch_expired::independent_media_roots(&home, root)?;
     let mut previous = Vec::new();
     let mut report = if let Some(path) = checkpoint {
         let mut saved =
@@ -721,13 +868,16 @@ pub fn discover(
         };
         let mut targets: Vec<_> = deferred
             .iter()
-            .filter(|gap| retryable(gap))
+            .filter(|gap| retryable(gap) && Path::new(&gap.path).starts_with(&runs))
             .map(|gap| PathBuf::from(&gap.path))
             .collect();
         targets.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
         targets.dedup();
         let scan_result = if targets.is_empty() {
-            scan::scan(&runs, options).map(|report| (report, Vec::new()))
+            match &runs_metadata {
+                Some(_) => scan::scan(&runs, options).map(|report| (report, Vec::new())),
+                None => Ok((empty_runs_report(&runs), Vec::new())),
+            }
         } else {
             preview::scan_frontiers(&runs, device, &targets, options.deadline)
         };
@@ -746,14 +896,81 @@ pub fn discover(
         }
         report
     } else {
-        match scan::scan(&runs, options) {
-            Ok(report) => report,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok((Vec::new(), true, Vec::new()));
-            }
-            Err(error) => return Err(error),
+        match &runs_metadata {
+            Some(_) => match scan::scan(&runs, options) {
+                Ok(report) => report,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok((Vec::new(), true, Vec::new()));
+                }
+                Err(error) => return Err(error),
+            },
+            None => empty_runs_report(&runs),
         }
     };
+    {
+        let mut scanned: Vec<PathBuf> = Vec::new();
+        for declared in &independent_roots {
+            let canonical = match crate::scratch_expired::scan_media_root(root, declared, device) {
+                Ok(path) => path,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    report.complete = false;
+                    report.gaps.push(scan::ScanGap {
+                        path: declared.display().to_string(),
+                        path_bytes_hex: None,
+                        kind: scan::ScanGapKind::NotScanned,
+                        message: e.to_string(),
+                    });
+                    continue;
+                }
+            };
+            if scanned.iter().any(|p| canonical.starts_with(p)) {
+                continue;
+            }
+            scanned.push(canonical.clone());
+            let independent_root = &canonical;
+            let remaining = options.deadline.saturating_sub(scan_started.elapsed());
+            if remaining.is_zero() {
+                report.complete = false;
+                report.gaps.push(scan::ScanGap {
+                    path: independent_root.display().to_string(),
+                    path_bytes_hex: None,
+                    kind: scan::ScanGapKind::Deadline,
+                    message: "independent-media scan deadline exceeded".into(),
+                });
+                break;
+            }
+            let resume: Vec<_> = previous
+                .iter()
+                .filter(|g| {
+                    g.kind == scan::ScanGapKind::Deadline
+                        && g.path_bytes_hex.is_none()
+                        && Path::new(&g.path).starts_with(independent_root)
+                })
+                .map(|g| PathBuf::from(&g.path))
+                .collect();
+            let independent = if resume.is_empty() || resume.contains(independent_root) {
+                scan::scan(
+                    independent_root,
+                    scan::ScanOptions {
+                        deadline: remaining,
+                        max_entries: options.max_entries,
+                    },
+                )?
+            } else {
+                preview::scan_frontiers(independent_root, device, &resume, remaining)?.0
+            };
+            report.complete &= independent.complete;
+            report.gaps.extend(independent.gaps);
+            report
+                .files
+                .extend(independent.files.into_iter().filter(|file| {
+                    file.kind == scan::FileKind::File
+                        && disposable_output(Path::new(&file.path))
+                        && Path::new(&file.path).starts_with(independent_root)
+                }));
+        }
+    }
     let mut old: Vec<_> = report
         .files
         .into_iter()
@@ -769,7 +986,6 @@ pub fn discover(
             .cmp(&b.modified_epoch_seconds)
             .then_with(|| a.path.cmp(&b.path))
     });
-    let mut leases = HashMap::new();
     let mut paths = Vec::new();
     for row in old {
         if row.path_bytes_hex.is_some() {
@@ -777,20 +993,27 @@ pub fn discover(
             continue;
         }
         let path = PathBuf::from(row.path);
-        let lease = path
+        if !independent_roots
+            .iter()
+            .any(|independent_root| path.starts_with(independent_root))
+        {
+            *holds.entry("kept:atomic-build").or_default() += 1;
+            continue;
+        }
+        if !path.starts_with(root) {
+            *holds.entry("kept:outside-scratch").or_default() += 1;
+            continue;
+        }
+        let relative = path
             .strip_prefix(root)
-            .map_err(|_| "kept:outside-scratch")
-            .and_then(|relative| scratch_target::build_bundle(root, relative))
-            .and_then(|bundle| {
-                *leases
-                    .entry(bundle.clone())
-                    .or_insert_with(|| scratch_target::check_completed_build(root, &bundle))
-            });
-        match lease {
+            .map_err(|_| io::Error::other("independent media path escaped Scratch"))?;
+        match scratch_target::check_build_lease_with_media_roots(root, relative, &independent_roots)
+        {
             Ok(()) => paths.push(path),
             Err(reason) => *holds.entry(reason).or_default() += 1,
         }
     }
+    paths.dedup();
     prune_queue(root, device, &mut paths, holds);
     // Persist the actual processing order. Resuming must never promote retries
     // ahead of unchecked paths or fail advance_queue's identity check.
@@ -802,6 +1025,20 @@ pub fn discover(
         preview::write_checkpoint(path, &(identity, &report.gaps, &paths))?;
     }
     Ok((paths, report.complete && !truncated, report.gaps))
+}
+
+fn empty_runs_report(root: &Path) -> scan::ScanReport {
+    scan::ScanReport {
+        root: root.display().to_string(),
+        root_bytes_hex: None,
+        threshold_bytes: 0,
+        complete: true,
+        apparent_bytes: 0,
+        allocated_bytes: 0,
+        files: Vec::new(),
+        directories: Vec::new(),
+        gaps: Vec::new(),
+    }
 }
 
 /// Drops queued files whose directory is gone, a repository or otherwise kept.

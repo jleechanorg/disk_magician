@@ -217,6 +217,8 @@ fn remove_batch_with_probe_scans_once_and_restores_held_files() {
     }
     let items: Vec<BatchItem<'_>> = (0..4)
         .map(|i| BatchItem {
+            media: false,
+            reviewed_sha256: None,
             relative: Path::new(&names[i]),
             expected: ids[i],
             stage_name: OsStr::new(&stages[i]),
@@ -299,6 +301,8 @@ fn remove_batch_with_probe_scans_once_and_restores_held_files() {
     }
     let err_items: Vec<BatchItem<'_>> = (0..2)
         .map(|i| BatchItem {
+            media: false,
+            reviewed_sha256: None,
             relative: Path::new(&err_names[i]),
             expected: err_ids[i],
             stage_name: OsStr::new(&err_stages[i]),
@@ -338,6 +342,8 @@ fn remove_batch_with_probe_scans_once_and_restores_held_files() {
     }
     let short_items: Vec<BatchItem<'_>> = (0..2)
         .map(|i| BatchItem {
+            media: false,
+            reviewed_sha256: None,
             relative: Path::new(&short_names[i]),
             expected: short_ids[i],
             stage_name: OsStr::new(&short_stages[i]),
@@ -797,4 +803,192 @@ fn retire_cleans_orphaned_root_stage_after_same_uuid_dev_change_and_fails_closed
     );
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn private_payload_changed_before_staging_is_restored() {
+    use crate::scratch_file_transaction::{self, BatchItem, FileIdentity, Outcome};
+    let base = temp_base("private-change");
+    let root = base.join("scratch");
+    fs::create_dir_all(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    let root = root.canonicalize().unwrap();
+    let meta = fs::metadata(&root).unwrap();
+    let path = root.join("capture.png");
+    fs::write(&path, b"original").unwrap();
+    let initial = fs::metadata(&path).unwrap();
+    let digest = format!("{:x}", Sha256::digest(b"original"));
+    let stage = format!(".diskm-remove-{}-root-private", std::process::id());
+    let item = BatchItem {
+        relative: Path::new("capture.png"),
+        expected: FileIdentity::read(&initial),
+        stage_name: OsStr::new(&stage),
+        media: false,
+        reviewed_sha256: Some(&digest),
+    };
+    let result = scratch_file_transaction::remove_batch_with_probe(
+        &root,
+        (meta.dev(), meta.ino()),
+        &[item],
+        None,
+        |_| {
+            fs::write(&path, b"new-data")?;
+            File::open(&path)?.set_modified(initial.modified()?)?;
+            Ok(())
+        },
+        |_, _| Ok(vec![vec![]]),
+    )
+    .unwrap();
+    assert!(matches!(result[0], Outcome::RestoredMismatch));
+    assert_eq!(fs::read(&path).unwrap(), b"new-data");
+}
+
+#[test]
+fn private_manifest_cannot_be_replayed_without_a_new_upload() {
+    let base = temp_base("private-replay");
+    let (path, resume, _, _, files) = setup_temp_manifest(&base, 1);
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest["private_sha256"] = json!("old-verified-proof");
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let err = apply(&path, &digest, &resume, 1, &[], true, None)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("fresh qualification"), "{err}");
+    assert!(files[0].exists());
+}
+
+#[test]
+fn private_staged_media_restores_on_late_veto() {
+    use crate::scratch_file_transaction::{self, BatchItem, FileIdentity, Outcome};
+    let _lock = TEST_ENV_LOCK.lock().unwrap();
+    for veto in [
+        "hold",
+        "lease",
+        "cwd",
+        "rewrite",
+        "locked",
+        "replacement",
+        "open",
+        "none",
+    ] {
+        let base = temp_base("late-veto");
+        let root = base.join("scratch");
+        let dir = root.join("media");
+        let path = dir.join("capture.png");
+        let state = base.join("state");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(state.join("worktree_leases")).unwrap();
+        let config = base.join("config.json");
+        fs::write(&config, br#"{"scratch_independent_media_roots":["media"]}"#).unwrap();
+        let _config = EnvGuard::set("DISK_MAGICIAN_CONFIG", &config);
+        let _state = EnvGuard::set("DISK_MAGICIAN_STATE_DIR", &state);
+        fs::write(&path, b"original").unwrap();
+        let meta = fs::metadata(&root).unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"original"));
+        let stage = format!(".diskm-remove-{}-root-private", std::process::id());
+        let item = BatchItem {
+            relative: Path::new("media/capture.png"),
+            expected: FileIdentity::read(&fs::metadata(&path).unwrap()),
+            stage_name: OsStr::new(&stage),
+            media: true,
+            reviewed_sha256: Some(&digest),
+        };
+        let mut child = None;
+        let mut lock = None;
+        let mut opened = None;
+        let result = scratch_file_transaction::remove_batch_with_probe(
+            &root,
+            (meta.dev(), meta.ino()),
+            &[item],
+            None,
+            |_| Ok(()),
+            |paths, _| {
+                assert!(!path.exists());
+                match veto {
+                    // The probe runs after hashing and before commit.
+                    "rewrite" => fs::write(paths[0], b"modified")?,
+                    "locked" | "replacement" => {
+                        lock = Some(crate::evidence_holds::UpdateLock::acquire(&state)?);
+                        if veto == "replacement" {
+                            fs::rename(paths[0], dir.join("retained.png"))?;
+                        }
+                        fs::write(paths[0], b"modified")?;
+                    }
+                    "open" => opened = Some(File::open(paths[0])?),
+                    "hold" => fs::write(
+                        state.join("evidence-holds.json"),
+                        json!({path.to_str().unwrap():"late"}).to_string(),
+                    )?,
+                    "lease" => {
+                        let m = fs::metadata(&dir)?;
+                        fs::write(state.join("worktree_leases/new.json"),json!({"path":dir,"checkout_dev":m.dev(),"checkout_ino":m.ino(),"kind":"worktree","owners":[{"pid":std::process::id()}]}).to_string())?;
+                    }
+                    "cwd" => {
+                        child = Some(Command::new("sleep").arg("15").current_dir(&dir).spawn()?)
+                    }
+                    _ => {}
+                }
+                Ok(vec![vec![]])
+            },
+        );
+        if let Some(mut c) = child {
+            let _ = c.kill();
+            c.wait().unwrap();
+        }
+        let outcomes = result.unwrap();
+        if veto == "none" {
+            assert!(!path.exists(), "{outcomes:?}");
+        } else {
+            assert!(
+                matches!(
+                    outcomes[0],
+                    Outcome::DeferredCheck { .. } | Outcome::RestoredMismatch
+                ),
+                "{veto}: {outcomes:?}"
+            );
+            let changed = matches!(veto, "locked" | "replacement" | "rewrite");
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                if changed { b"modified" } else { b"original" }
+            );
+            if veto == "replacement" {
+                assert_eq!(fs::read(dir.join("retained.png")).unwrap(), b"original");
+            }
+        }
+    }
+}
+
+#[test]
+fn private_media_guard_excludes_producer_after_ancestor_scan() {
+    let _env = TEST_ENV_LOCK.lock().unwrap();
+    let base = temp_base("producer-fence");
+    let root = base.join("scratch");
+    let dir = root.join("media/review");
+    let state = base.join("state");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(state.join("worktree_leases")).unwrap();
+    let config = base.join("config.json");
+    fs::write(&config, br#"{"scratch_independent_media_roots":["media"]}"#).unwrap();
+    let _config = EnvGuard::set("DISK_MAGICIAN_CONFIG", &config);
+    let _state = EnvGuard::set("DISK_MAGICIAN_STATE_DIR", &state);
+    let rel = Path::new("media/review/capture.png");
+    let staged = root.join("staged");
+    fs::write(&staged, b"unchanged").unwrap();
+    let m = fs::metadata(&dir).unwrap();
+    let lease = state.join("worktree_leases/covering.json");
+    let bytes=serde_json::to_vec(&json!({"path":dir,"checkout_dev":m.dev(),"checkout_ino":m.ino(),"kind":"worktree","owners":[{"pid":std::process::id()}]})).unwrap();
+    let guard = staged_media_guard(&root, rel, &staged, None).unwrap();
+    // All ancestors have been inspected. A new lease cannot become active
+    // during the protected commit interval, even for an unchanged file.
+    let publish = || scratch_lease::publish_lease(&lease, &bytes, Some(std::time::Instant::now()));
+    let err = std::thread::scope(|scope| scope.spawn(publish).join().unwrap().unwrap_err());
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert!(!lease.exists());
+    drop(guard);
+    publish().unwrap();
+    assert!(staged_media_guard(&root, rel, &staged, None).is_err());
+    assert_eq!(fs::read(staged).unwrap(), b"unchanged");
 }

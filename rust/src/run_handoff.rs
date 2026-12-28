@@ -1,5 +1,6 @@
 //! Explicit, single-file publication of sanitized run evidence.
 
+use crate::scratch_file_transaction::FileIdentity;
 use serde_json::Value;
 use std::fs;
 use std::io;
@@ -31,6 +32,266 @@ fn command_json(gcloud: &Path, args: &[&str]) -> io::Result<Value> {
     serde_json::from_slice(&output.stdout).map_err(io::Error::other)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PrivateMedia {
+    bucket: String,
+    prefix: String,
+    #[serde(default)]
+    durable: bool,
+    audience_sha256: String,
+    pub reviewed: std::collections::BTreeMap<PathBuf, String>,
+}
+
+impl PrivateMedia {
+    pub(crate) fn upload(
+        &self,
+        root: &Path,
+        relative: &Path,
+        gcloud: &Path,
+        end: std::time::Instant,
+        expected: FileIdentity,
+    ) -> io::Result<String> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let valid = |s: &str| valid_slug(s) && s != "." && s != "..";
+        if !valid(&self.bucket)
+            || !self.prefix.split('/').all(valid)
+            || relative
+                .components()
+                .any(|p| !matches!(p, Component::Normal(_)))
+        {
+            return Err(invalid("invalid private media target"));
+        }
+        let path = root.join(relative);
+        if path.canonicalize()? != path {
+            return Err(invalid("media path changed"));
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 || FileIdentity::read(&meta) != expected {
+            return Err(invalid("invalid media identity"));
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(usize::try_from(meta.len()).map_err(io::Error::other)?)
+            .map_err(io::Error::other)?;
+        (&file).take(meta.len()).read_to_end(&mut bytes)?;
+        if FileIdentity::read(&file.metadata()?) != expected {
+            return Err(invalid("reviewed media changed during read"));
+        }
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        if bytes.len() as u64 != meta.len() || self.reviewed.get(relative) != Some(&digest) {
+            return Err(invalid("media differs from reviewed SHA-256"));
+        }
+        let call = |args: &[&str], input| {
+            let time = end.saturating_duration_since(std::time::Instant::now());
+            if time.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "media deadline"));
+            }
+            crate::scratch_file_transaction::capture_bytes(
+                Command::new(gcloud).args(args),
+                input,
+                time,
+            )
+        };
+        let bucket = format!("gs://{}", self.bucket);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos();
+        let name = format!("{}/{digest}-{nonce}", self.prefix);
+        let check_bucket = || -> io::Result<()> {
+            let (status, out, _) = call(
+                &["storage", "buckets", "describe", &bucket,
+                 "--format=json(public_access_prevention,uniform_bucket_level_access,lifecycle_config)"],
+                None,
+            )?;
+            let info: Value = serde_json::from_slice(&out)?;
+            if !status.success()
+                || info["public_access_prevention"] != "enforced"
+                || info["uniform_bucket_level_access"] != true
+                || !private_retention(&info, &name, self.durable)
+            {
+                return Err(invalid("private bucket access or retention unverified"));
+            }
+            Ok(())
+        };
+        check_bucket()?;
+        // The operator pins the reviewed IAM bindings, including inheritance.
+        let check_audience = || -> io::Result<()> {
+            let json = |args: &[&str]| -> io::Result<Value> {
+                let (status, out, _) = call(args, None)?;
+                if !status.success() {
+                    return Err(invalid("cannot verify private audience"));
+                }
+                serde_json::from_slice(&out).map_err(io::Error::other)
+            };
+            let project = json(&[
+                "storage",
+                "buckets",
+                "describe",
+                &bucket,
+                "--raw",
+                "--format=json(projectNumber)",
+            ])?;
+            let id = project["projectNumber"]
+                .as_str()
+                .ok_or_else(|| invalid("missing project number"))?;
+            let parents = json(&["projects", "get-ancestors", id, "--format=json"])?;
+            let folders = json(&[
+                "storage",
+                "managed-folders",
+                "list",
+                &bucket,
+                "--format=json",
+            ])?;
+            if folders.as_array().is_none_or(|a| !a.is_empty()) {
+                return Err(invalid("unverified managed folder grants"));
+            }
+            let mut policy = vec![json(&[
+                "storage",
+                "buckets",
+                "get-iam-policy",
+                &bucket,
+                "--format=json(bindings)",
+            ])?];
+            let chain = parents
+                .as_array()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| invalid("missing project hierarchy"))?;
+            if chain[0]["type"] != "project" {
+                return Err(invalid("invalid project hierarchy"));
+            }
+            for parent in chain {
+                let id = parent["id"]
+                    .as_str()
+                    .ok_or_else(|| invalid("missing ancestor"))?;
+                let bindings = match parent["type"].as_str() {
+                    Some("project") => {
+                        json(&["projects", "get-iam-policy", id, "--format=json(bindings)"])?
+                    }
+                    Some("folder") => json(&[
+                        "resource-manager",
+                        "folders",
+                        "get-iam-policy",
+                        id,
+                        "--format=json(bindings)",
+                    ])?,
+                    Some("organization") => json(&[
+                        "organizations",
+                        "get-iam-policy",
+                        id,
+                        "--format=json(bindings)",
+                    ])?,
+                    _ => return Err(invalid("unknown ancestor")),
+                };
+                policy.push(bindings);
+            }
+            if !policy.iter().all(|v| v["bindings"].is_array())
+                || audience_hash(&bucket, &parents, &policy)? != self.audience_sha256
+            {
+                return Err(invalid("private audience changed or not reviewed"));
+            }
+            Ok(())
+        };
+        check_audience()?;
+        let object = format!("{bucket}/{name}");
+        // A generation that predates this handoff could already be expiring.
+        let (created, _, _) = call(
+            &["storage", "cp", "--if-generation-match=0", "-", &object],
+            Some(bytes),
+        )?;
+        if !created.success() {
+            return Err(invalid("fresh upload not confirmed"));
+        }
+        let (status, out, _) = call(
+            &[
+                "storage",
+                "objects",
+                "describe",
+                &object,
+                "--format=json(generation,size)",
+            ],
+            None,
+        )?;
+        let obj: Value = serde_json::from_slice(&out)?;
+        let number = |v: &Value| v.as_u64().or_else(|| v.as_str()?.parse().ok());
+        let generation = number(&obj["generation"])
+            .filter(|g| *g > 0)
+            .ok_or_else(|| invalid("invalid object generation"))?;
+        if !status.success() || number(&obj["size"]) != Some(meta.len()) {
+            return Err(invalid("object size mismatch"));
+        }
+        let pinned = format!("{object}#{generation}");
+        let (status, out, _) = call(&["storage", "cat", &pinned], None)?;
+        if !status.success() || format!("{:x}", Sha256::digest(&out)) != digest {
+            return Err(invalid("private object readback mismatch"));
+        }
+        check_audience()?;
+        check_bucket()?;
+        Ok(pinned)
+    }
+}
+
+fn audience_hash(bucket: &str, parents: &Value, policies: &[Value]) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(bucket, parents, policies))?)
+    ))
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/private_offload.rs"]
+mod private_offload_tests;
+
+// A filtered or overlapping Delete rule cannot prove the required retention.
+fn private_retention(info: &Value, name: &str, durable: bool) -> bool {
+    let config = &info["lifecycle_config"];
+    if config.is_null() {
+        return durable;
+    }
+    let Some(rules) = config["rule"].as_array() else {
+        return false;
+    };
+    let mut covered = false;
+    for rule in rules {
+        if rule["action"]["type"] != "Delete" {
+            continue;
+        }
+        let Some(c) = rule["condition"].as_object() else {
+            return false;
+        };
+        if let Some(prefixes) = c.get("matchesPrefix") {
+            let Some(prefixes) = prefixes.as_array() else {
+                return false;
+            };
+            if prefixes.is_empty() || prefixes.iter().any(|p| !p.is_string()) {
+                return false;
+            }
+            if !prefixes
+                .iter()
+                .any(|p| name.starts_with(p.as_str().unwrap()))
+            {
+                continue;
+            }
+        }
+        if durable
+            || c.get("age").and_then(Value::as_u64) != Some(7)
+            || c.keys().any(|k| k != "age" && k != "matchesPrefix")
+        {
+            return false;
+        }
+        covered = true;
+    }
+    durable || covered
+}
+
 fn verify_lifecycle(gcloud: &Path) -> io::Result<()> {
     let bucket = format!("gs://{BUCKET}");
     let args = [
@@ -49,6 +310,9 @@ fn verify_lifecycle(gcloud: &Path) -> io::Result<()> {
 }
 
 fn has_seven_day_delete_rule(v: &Value) -> bool {
+    seven_day_prefix(v, "agent-evidence-7d/")
+}
+fn seven_day_prefix(v: &Value, expected: &str) -> bool {
     v.pointer("/lifecycle_config/rule")
         .and_then(Value::as_array)
         .is_some_and(|rules| {
@@ -56,11 +320,9 @@ fn has_seven_day_delete_rule(v: &Value) -> bool {
                 let action = rule.pointer("/action/type").and_then(Value::as_str);
                 let condition = &rule["condition"];
                 let age = condition["age"].as_u64();
-                let prefix = condition["matchesPrefix"].as_array().is_some_and(|values| {
-                    values
-                        .iter()
-                        .any(|p| p.as_str() == Some("agent-evidence-7d/"))
-                });
+                let prefix = condition["matchesPrefix"]
+                    .as_array()
+                    .is_some_and(|values| values.iter().any(|p| p.as_str() == Some(expected)));
                 action == Some("Delete") && age == Some(7) && prefix
             })
         })

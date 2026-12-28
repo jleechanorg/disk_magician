@@ -36,6 +36,8 @@ struct Manifest {
     root: Root,
     before_epoch_seconds: i64,
     entries: Vec<Entry>,
+    #[serde(default)]
+    private_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -140,6 +142,7 @@ pub struct Report {
 pub(crate) struct Selection<'a> {
     pub(crate) paths: &'a [String],
     pub(crate) all_entries: bool,
+    pub(crate) reviewed_sha256: Option<&'a str>,
 }
 
 fn read_manifest(path: &Path, digest: &str) -> io::Result<Manifest> {
@@ -495,6 +498,7 @@ pub fn apply(
         resume_path,
         target_used_bytes,
         Selection {
+            reviewed_sha256: None,
             paths: selected_paths,
             all_entries,
         },
@@ -596,6 +600,16 @@ pub(crate) fn apply_with_deadline(
         }
         other => other,
     };
+    // Private authorization is single-use. Only the scheduled caller holding
+    // a live upload proof may start it. Recovery may restore but never retry.
+    if manifest.private_sha256.as_deref() != selection.reviewed_sha256
+        || (manifest.private_sha256.is_some()
+            && (existing_state.is_some() || manifest.entries.len() != 1))
+    {
+        return Err(io::Error::other(
+            "private handoff requires fresh qualification and upload",
+        ));
+    }
     let initial_paths = if existing_state.is_none() {
         Some(selected_manifest_paths(
             &manifest,
@@ -702,7 +716,12 @@ pub(crate) fn apply_with_deadline(
             let entry = entries
                 .get(path.as_str())
                 .ok_or_else(|| io::Error::other("checkpoint path is missing from the manifest"))?;
-            match cleanup_policy(&state.root, entry, manifest.before_epoch_seconds) {
+            match cleanup_policy(
+                &state.root,
+                entry,
+                manifest.before_epoch_seconds,
+                selection.reviewed_sha256.is_some(),
+            ) {
                 Err(reason) => {
                     if reason.starts_with("deferred:") {
                         state.pending_paths.push_back(path.clone());
@@ -757,6 +776,9 @@ pub(crate) fn apply_with_deadline(
                 relative: Path::new(p),
                 expected: *e,
                 stage_name: OsStr::new(s),
+                media: !scratch_lease::is_temp_root(&root.path)
+                    && !Path::new(p).starts_with("runs"),
+                reviewed_sha256: selection.reviewed_sha256,
             })
             .collect();
         let (mut bound, mut bind_failed) = (vec![None; batch.len()], false);
@@ -1047,7 +1069,60 @@ fn restored_entry_metadata(root: &Root, relative: &str) -> io::Result<fs::Metada
 }
 
 pub(crate) fn check_build_lease(root: &Path, relative: &Path) -> Result<(), &'static str> {
-    let bundle = build_bundle(root, relative)?;
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or("deferred:home-unavailable")?;
+    let media_roots = if scratch_lease::is_temp_root(root) {
+        Vec::new()
+    } else {
+        crate::scratch_expired::independent_media_roots(&home, root)
+            .map_err(|_| "deferred:independent-media-config")?
+    };
+    check_build_lease_with_media_roots(root, relative, &media_roots)
+}
+
+pub(crate) fn check_build_lease_with_media_roots(
+    root: &Path,
+    relative: &Path,
+    media_roots: &[PathBuf],
+) -> Result<(), &'static str> {
+    check_ownership(root, relative, media_roots, None)
+}
+
+pub(crate) fn staged_media_guard(
+    root: &Path,
+    relative: &Path,
+    staged: &Path,
+    deadline: Option<std::time::Instant>,
+) -> Result<crate::evidence_holds::UpdateLock, &'static str> {
+    let state = crate::job_receipt::state_dir(None).map_err(|_| "deferred:evidence-holds")?;
+    let lock =
+        crate::evidence_holds::UpdateLock::acquire_before(&state, Some(std::time::Instant::now()))
+            .map_err(|_| "deferred:evidence-holds")?;
+    let home = std::env::var_os("HOME").ok_or("deferred:home-unavailable")?;
+    let roots = crate::scratch_expired::independent_media_roots(Path::new(&home), root)
+        .map_err(|_| "deferred:independent-media-config")?;
+    // The batch probe preceded the ownership checks. Reject any later
+    // opener before binding the final inode and bytes.
+    let open = scratch_file_transaction::open_file_processes_batch_until(
+        &[staged],
+        scratch_file_transaction::bounded_probe_deadline(deadline),
+    )
+    .map_err(|_| "deferred:open-probe")?;
+    if open.len() != 1 || !open[0].is_empty() {
+        return Err("deferred:open-file");
+    }
+    check_ownership(root, relative, &roots, Some(staged))?;
+    Ok(lock)
+}
+
+fn check_ownership(
+    root: &Path,
+    relative: &Path,
+    media_roots: &[PathBuf],
+    staged: Option<&Path>,
+) -> Result<(), &'static str> {
+    let path = root.join(relative);
     let state = crate::job_receipt::state_dir(None).map_err(|_| "deferred:evidence-holds")?;
     let holds = read_json_if_exists::<std::collections::HashMap<PathBuf, String>>(
         &state.join("evidence-holds.json"),
@@ -1057,11 +1132,125 @@ pub(crate) fn check_build_lease(root: &Path, relative: &Path) -> Result<(), &'st
     if holds.is_some_and(|holds| {
         holds
             .keys()
-            .any(|held| root.join(relative).starts_with(held))
+            .any(|held| crate::scratch_expired::held_under(&path, held))
     }) {
         return Err("kept:pr-evidence");
     }
+    // A process can use the directory between opening individual captures.
+    // A failed process-table scan is not evidence that the directory is idle.
+    if let Some(media_root) = media_roots.iter().find(|r| path.starts_with(r)) {
+        match scratch_lease::live_cwd_in(media_root) {
+            Ok(false) => {}
+            Ok(true) => return Err("kept:live-working-directory"),
+            Err(_) => return Err("deferred:working-directory-check"),
+        }
+        // A legacy or pending producer lease may cover the directory even
+        // when no process currently has the particular capture open.
+        for ancestor in path.ancestors().take_while(|p| *p != root) {
+            match scratch_lease::legacy_lease(ancestor, staged.filter(|_| ancestor == path), true) {
+                Ok(None) => {}
+                Ok(Some(_)) => return Err("kept:live-or-unknown-owner"),
+                Err(_) => return Err("deferred:lease-unavailable"),
+            }
+        }
+        let check_path = if staged.is_some() {
+            path.parent().ok_or("kept:independent-media-escape")?
+        } else {
+            &path
+        };
+        let canonical = check_path
+            .canonicalize()
+            .map_err(|_| "deferred:identity-unavailable")?;
+        if !canonical.starts_with(media_root) {
+            return Err("kept:independent-media-escape");
+        }
+        let mut current = root.to_path_buf();
+        for component in check_path
+            .strip_prefix(root)
+            .map_err(|_| "kept:independent-media-escape")?
+            .components()
+        {
+            if !matches!(component, Component::Normal(_)) {
+                return Err("kept:independent-media-escape");
+            }
+            current.push(component);
+            let part =
+                fs::symlink_metadata(&current).map_err(|_| "deferred:identity-unavailable")?;
+            if part.file_type().is_symlink() || part.dev() != root_dev_for_media(root)? {
+                return Err("kept:independent-media-escape");
+            }
+            if part.is_dir() {
+                for marker in [".git", "CACHEDIR.TAG"] {
+                    match fs::symlink_metadata(current.join(marker)) {
+                        Ok(_) => return Err("kept:independent-media-repository"),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(_) => return Err("deferred:independent-media-repository"),
+                    }
+                }
+            }
+        }
+        let meta = fs::symlink_metadata(staged.unwrap_or(&path))
+            .map_err(|_| "deferred:identity-unavailable")?;
+        let root_dev = root_dev_for_media(root)?;
+        if !meta.is_file() || meta.dev() != root_dev {
+            return Err("kept:independent-media-identity");
+        }
+        if meta.nlink() != 1 {
+            return Err("kept:hardlink");
+        }
+        if !matches!(
+            path.extension()
+                .and_then(OsStr::to_str)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some(
+                "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "webp"
+                    | "gif"
+                    | "mp4"
+                    | "mov"
+                    | "webm"
+                    | "mkv"
+                    | "wav"
+                    | "mp3"
+                    | "flac"
+            )
+        ) {
+            return Err("kept:independent-media-type");
+        }
+        if meta.uid() != unsafe { libc::geteuid() }
+            || !crate::scratch_sweep::disposable_output(relative)
+        {
+            return Err("kept:independent-media-identity");
+        }
+        return Ok(());
+    }
+    if staged.is_some() {
+        return Err("kept:independent-media-config");
+    }
+    let bundle = build_bundle(root, relative)?;
+    if bundle != root.join(relative) {
+        match scratch_lease::lookup_bundle_under_root(&bundle, root) {
+            Ok(verified) if matches!(verified.lease.kind, BundleKind::Build) => {
+                return Err("kept:atomic-build");
+            }
+            Ok(verified) if matches!(verified.lease.kind, BundleKind::TempFile) => {}
+            Ok(_) => return Err("kept:protected-bundle-kind"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err("kept:atomic-build");
+            }
+            Err(_) => return Err("deferred:lease-unavailable"),
+        }
+    }
     check_completed_build(root, &bundle)
+}
+
+fn root_dev_for_media(root: &Path) -> Result<u64, &'static str> {
+    fs::symlink_metadata(root)
+        .map(|metadata| metadata.dev())
+        .map_err(|_| "deferred:root-unavailable")
 }
 
 pub(crate) fn build_bundle(root: &Path, relative: &Path) -> Result<PathBuf, &'static str> {
@@ -1150,7 +1339,12 @@ fn check_legacy_build(bundle: &Path) -> Result<(), &'static str> {
     }
 }
 
-fn cleanup_policy(root: &Root, entry: &Entry, cutoff: i64) -> Result<FileIdentity, &'static str> {
+fn cleanup_policy(
+    root: &Root,
+    entry: &Entry,
+    cutoff: i64,
+    verified: bool,
+) -> Result<FileIdentity, &'static str> {
     if entry.kind != "regular_file" {
         return Err("kept:native-file-only");
     }
@@ -1165,6 +1359,14 @@ fn cleanup_policy(root: &Root, entry: &Entry, cutoff: i64) -> Result<FileIdentit
         });
     }
     check_build_lease(&root.path, relative)?;
+    let cutoff = if !verified && !scratch_lease::is_temp_root(&root.path) {
+        cutoff.min(
+            crate::preview::current_cutoff(crate::time_windows::CONTENT_FLOOR_HOURS)
+                .map_err(|_| "deferred:clock")?,
+        )
+    } else {
+        cutoff
+    };
     let metadata = match restored_entry_metadata(root, &entry.path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Err("already-absent"),

@@ -5,7 +5,7 @@ use diskm_shadow::{preview, scan, scratch_manifest, scratch_sweep, scratch_targe
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, FileTimes};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -234,15 +234,21 @@ fn queue_bytes(paths: &[PathBuf]) -> u64 {
         .sum()
 }
 
+fn set_modified(path: &Path, modified: SystemTime) {
+    let file = fs::File::open(path).unwrap();
+    file.set_times(FileTimes::new().set_modified(modified))
+        .unwrap();
+}
+
 #[test]
 fn one_run_qualifies_every_batch_within_its_deadline() {
-    let fixture = fixture("batches", 5);
+    let (fixture, _config) = independent_fixture("batches", 5);
     assert_eq!(verdicts(&fixture, &fixture.paths, false), ["remove"; 5]);
 }
 
 #[test]
 fn explicit_paths_stay_one_batch() {
-    let fixture = fixture("explicit", 5);
+    let (fixture, _config) = independent_fixture("explicit", 5);
     assert_eq!(verdicts(&fixture, &fixture.paths, true), ["remove"; 2]);
 }
 
@@ -271,7 +277,7 @@ fn expired_qualification_budget_does_not_start_another_batch() {
 /// and the held files are still kept whenever they come round again.
 #[test]
 fn rescan_resumes_past_a_held_prefix() {
-    let fixture = fixture("held-prefix", 3);
+    let (fixture, _config) = independent_fixture("held-prefix", 3);
     let links = fixture.base.join("links");
     fs::create_dir_all(&links).unwrap();
     for (index, path) in fixture.paths[..2].iter().enumerate() {
@@ -351,7 +357,7 @@ fn small_discovery_queue_is_kept_whole() {
 /// reach the removable file.
 #[test]
 fn stale_queue_head_cannot_starve_qualification() {
-    let fixture = fixture("stale-head", 1);
+    let (fixture, _config) = independent_fixture("stale-head", 1);
     let run = fixture.paths[0].parent().unwrap();
     let repo = run.join("checkout");
     fs::create_dir_all(repo.join(".git")).unwrap();
@@ -397,6 +403,33 @@ impl Drop for EnvRestore {
     }
 }
 
+/// File-level tests use a declared loose-media root, never a child of a build.
+fn independent_fixture(name: &str, files: usize) -> (Fixture, EnvRestore) {
+    let mut fixture = fixture(name, 0);
+    let media = fixture.root.join("media");
+    fs::create_dir_all(&media).unwrap();
+    fixture.paths = (0..files)
+        .map(|index| {
+            let path = media.join(format!("file-{index}.png"));
+            fs::write(&path, b"old media").unwrap();
+            path
+        })
+        .collect();
+    fixture.cutoff = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 1;
+    let config = fixture.base.join("config.json");
+    fs::write(
+        &config,
+        serde_json::to_vec(&json!({"scratch_independent_media_roots": ["media"]})).unwrap(),
+    )
+    .unwrap();
+    let restore = EnvRestore::set("DISK_MAGICIAN_CONFIG", &config);
+    (fixture, restore)
+}
+
 #[test]
 fn pressure_sweep_skips_vanished_files_without_crashing() {
     let _guard = STATE_ENV
@@ -412,6 +445,8 @@ fn pressure_sweep_skips_vanished_files_without_crashing() {
         dir
     })
     .unwrap();
+    // Match a private user temp directory even with a group-writable umask.
+    fs::set_permissions(&user_tmp, fs::Permissions::from_mode(0o700)).unwrap();
     let state = base.join("state");
     fs::create_dir_all(state.join("worktree_leases")).unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
@@ -522,28 +557,27 @@ fn pressure_sweep_skips_vanished_files_without_crashing() {
 }
 
 #[test]
-fn stale_render_in_mixed_build_obeys_file_holds_and_recent_activity() {
-    let mut f = fixture("mixed-outputs", 1);
-    let run = f.paths[0].parent().unwrap();
-    let old = run.join("old.mp4");
-    let held = run.join("held.mp4");
-    let recent = run.join("recent.mp4");
-    let code = run.join("source.rs");
+fn stale_loose_media_obeys_file_holds_and_individual_mtime() {
+    let (mut f, _config) = independent_fixture("mixed-outputs", 2);
+    let old = f.paths[0].clone();
+    let held = f.paths[1].clone();
+    let recent = f.root.join("media/recent.png");
+    let code = f.root.join("media/source.rs");
     let bytes = vec![7u8; 11 * 1024 * 1024];
     for p in [&old, &held, &code] {
         fs::write(p, &bytes).unwrap();
     }
+    let now = SystemTime::now();
+    f.cutoff = now.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 - 12 * 60 * 60;
+    set_modified(&old, now - Duration::from_secs(24 * 60 * 60));
+    set_modified(&held, now - Duration::from_secs(24 * 60 * 60));
+    fs::write(&recent, &bytes).unwrap();
+    set_modified(&recent, now);
     fs::write(
         f.base.join("state/evidence-holds.json"),
         serde_json::to_vec(&json!({held.to_str().unwrap(): "manual:test"})).unwrap(),
     )
     .unwrap();
-    std::thread::sleep(Duration::from_secs(2));
-    f.cutoff = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
-    fs::write(&recent, &bytes).unwrap();
     let mut paths = vec![code.clone(), old.clone(), held.clone(), recent.clone()];
     scratch_sweep::prioritize_outputs(&mut paths);
     assert_eq!(paths.last(), Some(&code));
@@ -581,33 +615,20 @@ fn outputs_mode_cannot_select_expiration_large_only_or_temp() {
 
 #[test]
 fn persisted_priority_survives_a_held_head_and_resumes_at_the_tail() {
-    let f = fixture("priority-resume", 1);
-    let run = f.paths[0].parent().unwrap();
-    let held = run.join("z-held.mp4");
-    let second = run.join("a-ready.log");
+    let (f, _config) = independent_fixture("priority-resume", 0);
+    let run = f.root.join("media");
+    let held = run.join("z-held.png");
+    let second = run.join("a-ready.png");
     fs::write(&held, vec![9u8; 12 * 1024 * 1024]).unwrap();
     fs::write(&second, vec![8u8; 11 * 1024 * 1024]).unwrap();
-    fs::write(
-        f.base.join("state/evidence-holds.json"),
-        serde_json::to_vec(&json!({held.to_str().unwrap(): "manual:test"})).unwrap(),
-    )
-    .unwrap();
-    std::thread::sleep(Duration::from_secs(2));
-    let cutoff = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
-    for options in [
-        scratch_sweep::Options::default(),
-        scratch_sweep::Options {
-            large_files: true,
-            ..scratch_sweep::Options::default()
-        },
-        scratch_sweep::Options {
-            outputs: true,
-            ..scratch_sweep::Options::default()
-        },
-    ] {
+    let now = SystemTime::now();
+    set_modified(&held, now - Duration::from_secs(24 * 60 * 60));
+    set_modified(&second, now - Duration::from_secs(24 * 60 * 60));
+    let cutoff = now.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 - 12 * 60 * 60;
+    for options in [scratch_sweep::Options {
+        outputs: true,
+        ..scratch_sweep::Options::default()
+    }] {
         let large = options.large_files;
         let cp = f
             .base
@@ -629,7 +650,7 @@ fn persisted_priority_survives_a_held_head_and_resumes_at_the_tail() {
             .0
         };
         let first = read();
-        assert_eq!(first.len(), if options.outputs || large { 2 } else { 3 });
+        assert_eq!(first.len(), 2);
         assert_eq!(first[0], held);
         assert_eq!(first[1], second);
         scratch_sweep::advance_queue(Some(&cp), &first, 1, std::iter::once(held.clone())).unwrap();
@@ -640,32 +661,18 @@ fn persisted_priority_survives_a_held_head_and_resumes_at_the_tail() {
 }
 
 #[test]
-fn outputs_queue_keeps_individual_stale_files_in_mixed_builds() {
-    let f = fixture("individual-outputs", 1);
-    let run = f.paths[0].parent().unwrap();
-    let held = run.join("held.mp4");
-    let small = run.join("small.png");
-    let source = run.join("source.rs");
-    let recent = run.join("recent.webp");
-    fs::write(&held, vec![3u8; 11 * 1024 * 1024]).unwrap();
-    fs::write(&small, vec![4u8; 128 * 1024]).unwrap();
-    fs::write(&source, vec![5u8; 128 * 1024]).unwrap();
-    fs::write(
-        f.base.join("state/evidence-holds.json"),
-        serde_json::to_vec(&json!({held.to_str().unwrap(): "manual:test"})).unwrap(),
-    )
-    .unwrap();
-    std::thread::sleep(Duration::from_secs(2));
-    let cutoff = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
-    fs::write(&recent, vec![6u8; 128 * 1024]).unwrap();
+fn output_selection_never_splits_a_build_run() {
+    let (f, _config) = independent_fixture("individual-outputs", 1);
+    let image = f.paths[0].clone();
+    let build_image = f.root.join("runs/20261101/repo/build-done/old-build.png");
+    fs::write(&build_image, b"old build media").unwrap();
+    let cutoff = f.cutoff;
     let cp = f.base.join("state/queue-outputs.json");
     let options = scratch_sweep::Options {
         outputs: true,
         ..scratch_sweep::Options::default()
     };
+    let mut holds = BTreeMap::new();
     let paths = scratch_sweep::discover(
         &f.root,
         fs::metadata(&f.root).unwrap().dev(),
@@ -674,20 +681,81 @@ fn outputs_queue_keeps_individual_stale_files_in_mixed_builds() {
             deadline: Duration::from_secs(20),
             max_entries: usize::MAX,
         },
-        &mut BTreeMap::new(),
+        &mut holds,
         Some(&cp),
         &options,
     )
     .unwrap()
     .0;
-    assert!(paths.contains(&held));
-    assert!(paths.contains(&small));
-    assert!(!paths.contains(&source));
-    assert!(!paths.contains(&recent));
+    assert_eq!(paths, vec![image]);
+    assert!(!paths.contains(&build_image));
+    assert!(holds.get("kept:atomic-build").is_some());
     assert!(scratch_sweep::output_followup(&scratch_sweep::Options {
         expired: true,
         ..options
     }));
+}
+
+#[test]
+fn independent_media_root_selects_old_files_by_own_mtime_and_respects_holds() {
+    let (f, _config) = independent_fixture("independent-media", 0);
+    let media = f.root.join("media");
+    fs::create_dir_all(&media).unwrap();
+    let old = media.join("old.jpg");
+    let held = media.join("held.png");
+    let code = media.join("source.rs");
+    let fresh = media.join("fresh.jpg");
+    fs::write(&old, vec![1u8; 256 * 1024]).unwrap();
+    fs::write(&held, vec![2u8; 512 * 1024]).unwrap();
+    fs::write(&code, b"source must stay").unwrap();
+    let build_image = f.root.join("runs/20261101/repo/build-done/old-build.png");
+    fs::write(&build_image, b"finished build output").unwrap();
+    let now = SystemTime::now();
+    set_modified(&old, now - Duration::from_secs(24 * 60 * 60));
+    set_modified(&held, now - Duration::from_secs(24 * 60 * 60));
+    set_modified(&build_image, now - Duration::from_secs(24 * 60 * 60));
+    let cutoff = now.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 - 12 * 60 * 60;
+    fs::write(&fresh, vec![3u8; 128 * 1024]).unwrap();
+    set_modified(&fresh, now);
+    fs::write(
+        f.base.join("state/evidence-holds.json"),
+        serde_json::to_vec(&json!({held.to_str().unwrap(): "manual:test"})).unwrap(),
+    )
+    .unwrap();
+    let config = f.base.join("config.json");
+    fs::write(
+        &config,
+        serde_json::to_vec(&json!({"scratch_independent_media_roots": ["media"]})).unwrap(),
+    )
+    .unwrap();
+    let _config = EnvRestore::set("DISK_MAGICIAN_CONFIG", &config);
+    let cp = f.base.join("state/queue-independent-media.json");
+    let options = scratch_sweep::Options {
+        outputs: true,
+        ..scratch_sweep::Options::default()
+    };
+    let mut holds = BTreeMap::new();
+    let paths = scratch_sweep::discover(
+        &f.root,
+        fs::metadata(&f.root).unwrap().dev(),
+        cutoff,
+        scan::ScanOptions {
+            deadline: Duration::from_secs(20),
+            max_entries: usize::MAX,
+        },
+        &mut holds,
+        Some(&cp),
+        &options,
+    )
+    .unwrap()
+    .0;
+
+    assert_eq!(paths, vec![old]);
+    assert!(!paths.contains(&held));
+    assert!(!paths.contains(&fresh));
+    assert!(!paths.contains(&code));
+    assert!(holds.get("kept:atomic-build").is_some());
+    assert!(holds.get("kept:pr-evidence").is_some());
 }
 
 #[test]
@@ -766,7 +834,7 @@ fn directory_timeout_reserves_time_for_independent_file_expiry() {
 
 #[test]
 fn qualification_checks_every_member_of_a_mixed_open_batch() {
-    let f = fixture("mixed-open", 4);
+    let (f, _config) = independent_fixture("mixed-open", 4);
     let held = fs::File::open(&f.paths[1]).unwrap();
     assert_eq!(
         verdicts(&f, &f.paths, false),
@@ -778,11 +846,38 @@ fn qualification_checks_every_member_of_a_mixed_open_batch() {
 
 #[test]
 fn clear_batch_does_not_override_a_hardlink_or_recent_file() {
-    let f = fixture("mixed-protection", 4);
+    let (mut f, _config) = independent_fixture("mixed-protection", 4);
     fs::hard_link(&f.paths[1], f.base.join("held-link")).unwrap();
+    let now = SystemTime::now();
+    f.cutoff = now.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 - 12 * 60 * 60;
+    for path in &f.paths[..3] {
+        set_modified(path, now - Duration::from_secs(24 * 60 * 60));
+    }
     fs::write(&f.paths[3], b"fresh").unwrap();
+    set_modified(&f.paths[3], now);
     assert_eq!(
         verdicts(&f, &f.paths, false),
         ["remove", "kept:hardlink", "remove", "kept:recent-activity"]
     );
+}
+
+#[test]
+fn media_keeps_live_cwd_and_legacy_lease() {
+    let (f, _config) = independent_fixture("cwd-lease", 1);
+    let dir = f.root.join("media");
+    let mut child = Command::new("sleep")
+        .arg("60")
+        .current_dir(&dir)
+        .spawn()
+        .unwrap();
+    let result = verdicts(&f, &f.paths, true);
+    let _ = child.kill();
+    child.wait().unwrap();
+    assert_eq!(result, ["kept:live-working-directory"]);
+    let m = fs::metadata(&dir).unwrap();
+    let lease = f.base.join("state/worktree_leases/media.json");
+    fs::write(&lease,json!({"path":dir,"kind":"build","checkout_dev":m.dev(),"checkout_ino":m.ino(),"owners":[{"pid":std::process::id()}]}).to_string()).unwrap();
+    assert_ne!(verdicts(&f, &f.paths, true), ["remove"]);
+    fs::write(&lease, json!({"path":dir,"kind":"build"}).to_string()).unwrap();
+    assert_ne!(verdicts(&f, &f.paths, true), ["remove"]);
 }
