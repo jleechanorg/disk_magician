@@ -1,6 +1,6 @@
 ---
 name: diskm-emergency
-description: Run emergency cleanup in parallel with ongoing work on Mac and jeff-ubuntu. Check cmux owners and remove eligible temp and Scratch directories oldest first until each filesystem has 25% free or candidates run out.
+description: Run emergency cleanup in parallel with ongoing work on Mac and jeff-ubuntu. Check cmux owners and run the capacity pass, then remove the oldest quarter of remaining eligible files and inspect outside roots.
 ---
 
 # Emergency disk cleanup
@@ -30,7 +30,7 @@ scope and any applicable approval for the same action, targets and outcome.
 | `ssh jeff-ubuntu` | `/tmp` | `/home/jleechan/Scratch` |
 
 Verify the registered path with `diskm scratch-dir` on each host. Verify root
-identity and mount before every apply. Skip mismatches. Exclude the Mac user
+identity and mount before every apply. Skip mismatches. For removal exclude the Mac user
 temp directory, home caches, session stores and every other root.
 
 Run `df -kP "$root"` for each root. Use the capacity and available columns
@@ -102,7 +102,7 @@ source in place and report it as held.
   directory, a checkout, or an evidence bundle whose contents have not each
   been reviewed.
 - Verify the uploaded object's size and checksum against the local file, then
-  obtain its generation and verify the same `object#generation`. Record the
+  read back that exact `object#generation` and match SHA-256 and size. Record the
   object URI with generation, byte size, and checksum in the durable run
   receipt before any local cleanup. If upload or verification fails, keep the
   local source and its hold. Do not claim a verified handoff.
@@ -126,7 +126,6 @@ source in place and report it as held.
   one verified file as proof of a multi-file transfer.
 
 ## Qualify and apply one target at a time
-
 Use the configured content floor. Compare `diskm time-windows` with
 [time_windows.rs](../../../rust/src/time_windows.rs). Report discrepancies and
 keep the installed floor unless a per-run override is authorized.
@@ -140,42 +139,62 @@ keep the installed floor unless a per-run override is authorized.
 - Check descendants for databases, memory, sessions, secrets, PR evidence,
   dirty or unpushed repositories and dependent worktrees. Keep any match or
   incomplete check. An expired sweep alone does not enforce these exclusions.
-- Order directory units by oldest newest regular-file modification time,
-  ignoring Git metadata only for ranking. Order individual output files by
-  allocated size, largest first. Do not use parent mtime as file age. Record
-  incomplete or truncated coverage.
+- Verify GitHub archive refs by remote readback and HEAD ancestry. Keep any
+  unverified worktree. Report missing backups separately from successful pushes.
+- After capacity reclamation, freeze a complete inventory per host. `N` counts
+  eligible unused build outputs and completed managed temp files from matching
+  `diskm` modes. Report unmanaged and ordinary temp files as excluded.
+  Count each regular file once per device/inode. Gaps, unchecked paths or truncation stop that
+  host's pass. Select `floor(N/4)`, oldest mtime then normalized path. Keep that
+  list fixed. Hold failed rechecks without substitution. Report selected, removed
+  and withheld counts.
+- Create and retain one manifest per selected file using
+  `diskm scratch-manifest --before-epoch CUTOFF --path ABS` with preview cutoff,
+  adding `--root system-tmp` for managed temp. Check device, inode, size, mtime_ns,
+  and ctime_ns against inventory. Pin the manifest SHA-256 at creation. Keep
+  manifest and separate resume file outside both roots. Recheck identity and digest, then apply
+  its relative path with `diskm scratch-target-apply --manifest FILE --manifest-sha256 SHA
+  --resume-state STATE --target-used-bytes 1 --path REL`. Resume an interrupted
+  checkpoint without `--path` or a new manifest. Any mismatch or missing receipt
+  withholds the slot. Never re-freeze, substitute or delete a directory here.
+  Run the pass even when the capacity target was met.
+- For capacity, rank directories by oldest newest regular-file mtime, ignoring
+  Git metadata, and individual outputs by allocated size descending. Do not rank
+  by parent mtime. Report incomplete or truncated coverage.
+- In addition, use `diskm` read-only scans to inventory relevant reclaimable
+  files and directories outside the four cleanup roots, including configured
+  home and repository roots. Report them with age, apparent and allocated size,
+  and holds. This discovery does not authorize removal outside the four roots.
 - For each remaining unit, refresh use, age, holds, path identity, concurrent
-  cleaner state and free space. Stop on that root as soon as it meets the goal.
+  cleaner state and free space. Stop the capacity pass on roots meeting the goal.
   Never run overlapping cleaners. Set `kind` to `scratch` or `system-tmp`.
   Require a nonempty validated absolute path in `candidate`. Preview the
   **single path** and require it to be the sole eligible file (or sole would-remove unit), with
   complete coverage and no deferral.
+- Select one mode per candidate. For a managed temp file, require a completed
+  lease and use the non-expired mode in both passes. Never retry a rejected
+  file as a directory. Reserve directory mode for the capacity pass only.
 
   ```bash
-  # Individual managed build output
-  diskm scratch-sweep --outputs --path "${candidate:?}"
-  # For an exact expired unit instead, use --expired --root "$kind" --path "$candidate".
+  case "$type" in
+    temp-file) mode=(--root system-tmp) ;;
+    build-output) mode=(--outputs) ;;
+    directory) mode=(--expired --root "${kind:?}") ;;
+    *) exit 1 ;;
+  esac
+  diskm scratch-sweep "${mode[@]}" --path "${candidate:?}"
   ```
 
-- Recheck the same conditions and approval immediately before applying.
-  Use identical age options for both calls. Never drop the path filter.
-  Run only the following apply for that candidate, then remeasure.
-
-  ```bash
-  # Use the same mode and path as the successful preview.
-  diskm scratch-sweep --outputs --path "${candidate:?}" --clean
-  df -kP "$root"
-  ```
-
-- Check the terminal receipt, deletion log and path absence. On refusal record
-  the reason and continue with independent candidates. Follow the repository
+- Recheck approval and all conditions after preview. Only the capacity pass
+  appends `--clean` to the exact preview. For the quarter use only the pinned
+  manifest above. Verify receipt, deletion log, absence and `df -kP "$root"`.
+  Stop on uncertain outcomes. Record confirmed refusals and continue only
+  with independent candidates. Follow the repository
   override procedure for applicable live `DELETION APPROVED` instructions,
   recording scope in the receipt. Never bypass mount or command safety.
   Check Linux discard and configured trim status if root space lags.
 
 ## Report
-
-Write a dated report in `~/roadmap/` and return counts of contacts, replies
-and unverified surfaces, exclusions, per-root before/after capacity, logged
-bytes removed or none, and whether the goal was met. Name any shortfall and
-its cause. Keep concurrent writes separate from logged removals.
+Write a dated `~/roadmap/` report with contacts, replies, unverified surfaces,
+exclusions, root capacity before/after, logged bytes removed, goal status,
+shortfall cause, and concurrent writes separate from logged removals.
