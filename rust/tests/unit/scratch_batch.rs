@@ -881,6 +881,7 @@ fn private_staged_media_restores_on_late_veto() {
         let state = base.join("state");
         fs::create_dir_all(&dir).unwrap();
         fs::create_dir_all(state.join("worktree_leases")).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
         let config = base.join("config.json");
         fs::write(&config, br#"{"scratch_independent_media_roots":["media"]}"#).unwrap();
         let _config = EnvGuard::set("DISK_MAGICIAN_CONFIG", &config);
@@ -970,6 +971,7 @@ fn private_media_guard_excludes_producer_after_ancestor_scan() {
     let state = base.join("state");
     fs::create_dir_all(&dir).unwrap();
     fs::create_dir_all(state.join("worktree_leases")).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     let config = base.join("config.json");
     fs::write(&config, br#"{"scratch_independent_media_roots":["media"]}"#).unwrap();
     let _config = EnvGuard::set("DISK_MAGICIAN_CONFIG", &config);
@@ -991,4 +993,69 @@ fn private_media_guard_excludes_producer_after_ancestor_scan() {
     publish().unwrap();
     assert!(staged_media_guard(&root, rel, &staged, None).is_err());
     assert_eq!(fs::read(staged).unwrap(), b"unchanged");
+}
+
+#[test]
+fn ordinary_media_preview_and_apply_agree_on_age_overrides() {
+    let _env = TEST_ENV_LOCK.lock().unwrap();
+    let base = temp_base("age-override");
+    let root = base.join("scratch");
+    let path = root.join("media/capture.png");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let config = base.join("config.json");
+    fs::write(&config, br#"{"scratch_independent_media_roots":["media"]}"#).unwrap();
+    let _config = EnvGuard::set("DISK_MAGICIAN_CONFIG", &config);
+    let _state = EnvGuard::set("DISK_MAGICIAN_STATE_DIR", &base.join("state"));
+    let r = fs::metadata(&root).unwrap();
+    let root = Root {
+        path: root,
+        dev: r.dev(),
+        ino: r.ino(),
+    };
+    let floor = crate::time_windows::CONTENT_FLOOR_HOURS;
+    for (age, requested, eligible) in [
+        (floor - 1, 1, false),
+        (floor + 1, 1, true),
+        (floor + 1, floor + 2, false),
+    ] {
+        fs::write(&path, b"capture").unwrap();
+        File::open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(u64::from(age) * 3600))
+            .unwrap();
+        let m = fs::metadata(&path).unwrap();
+        let entry = Entry {
+            path: "media/capture.png".into(),
+            kind: "regular_file".into(),
+            dev: Some(m.dev()),
+            ino: Some(m.ino()),
+            size: Some(m.size()),
+            mtime_ns: Some(m.mtime() * 1_000_000_000 + m.mtime_nsec()),
+            ctime_ns: Some(m.ctime() * 1_000_000_000 + m.ctime_nsec()),
+        };
+        let cutoff = crate::preview::current_cutoff(requested).unwrap();
+        let report = crate::scratch_sweep::qualify_queue(
+            std::slice::from_ref(&path),
+            &root.path,
+            ordinary_cutoff(cutoff).unwrap(),
+            crate::scan::ScanOptions {
+                deadline: Duration::from_secs(30),
+                max_entries: usize::MAX,
+            },
+            1,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            report.entries[0].verdict == "remove",
+            eligible,
+            "{}",
+            report.entries[0].verdict
+        );
+        assert_eq!(
+            cleanup_policy(&root, &entry, cutoff, false).is_ok(),
+            eligible
+        );
+    }
 }

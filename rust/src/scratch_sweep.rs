@@ -17,6 +17,7 @@ struct Discovery(
     (u64, u64),
     Vec<scan::ScanGap>,
     #[serde(default)] Vec<PathBuf>,
+    #[serde(default)] Vec<(PathBuf, u64)>,
 );
 
 pub type Holds = BTreeMap<&'static str, usize>;
@@ -330,7 +331,12 @@ fn sweep(
         ));
     };
 
-    let cutoff = preview::current_cutoff(options.min_hours)?;
+    let requested = preview::current_cutoff(options.min_hours)?;
+    let cutoff = if options.system_tmp || options.home_godot_cache {
+        requested
+    } else {
+        scratch_target::ordinary_cutoff(requested)?
+    };
     let scan_options = scan::ScanOptions {
         deadline: options.deadline,
         max_entries: usize::MAX,
@@ -849,10 +855,41 @@ pub fn discover(
         .map(PathBuf::from)
         .ok_or_else(|| io::Error::other("HOME unavailable for independent-media roots"))?;
     let independent_roots = crate::scratch_expired::independent_media_roots(&home, root)?;
+    let mut report = empty_runs_report(&runs);
+    let mut roots = Vec::new();
+    if runs_metadata.is_some() {
+        roots.push(runs.clone());
+    }
+    for declared in &independent_roots {
+        match crate::scratch_expired::scan_media_root(root, declared, device) {
+            Ok(path) => {
+                if !roots.iter().any(|p| path.starts_with(p)) {
+                    roots.push(path);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                report.complete = false;
+                report.gaps.push(scan::ScanGap {
+                    path: declared.display().to_string(),
+                    path_bytes_hex: None,
+                    kind: scan::ScanGapKind::NotScanned,
+                    message: e.to_string(),
+                });
+            }
+        }
+    }
+    // A new enrollment or replacement directory invalidates both queued
+    // paths and frontiers, including those from older checkpoint formats.
+    let media_ids = roots
+        .iter()
+        .filter(|p| **p != runs)
+        .map(|p| Ok((p.clone(), fs::symlink_metadata(p)?.ino())))
+        .collect::<io::Result<Vec<_>>>()?;
     let mut previous = Vec::new();
-    let mut report = if let Some(path) = checkpoint {
-        let mut saved =
-            preview::load_checkpoint::<Discovery>(path)?.filter(|saved| saved.0 == identity);
+    if let Some(path) = checkpoint {
+        let mut saved = preview::load_checkpoint::<Discovery>(path)?
+            .filter(|saved| saved.0 == identity && saved.3 == media_ids);
         if let Some(saved) = saved.as_mut().filter(|saved| !saved.2.is_empty()) {
             prune_queue(root, device, &mut saved.2, holds);
             mode.select_files(&mut saved.2);
@@ -861,115 +898,58 @@ pub fn discover(
                 return Ok((saved.2.clone(), saved.1.is_empty(), saved.1.clone()));
             }
         }
-        let deferred = saved.map(|saved| saved.1).unwrap_or_default();
-        previous.clone_from(&deferred);
-        let retryable = |gap: &scan::ScanGap| {
-            gap.path_bytes_hex.is_none() && gap.kind == scan::ScanGapKind::Deadline
-        };
-        let mut targets: Vec<_> = deferred
-            .iter()
-            .filter(|gap| retryable(gap) && Path::new(&gap.path).starts_with(&runs))
-            .map(|gap| PathBuf::from(&gap.path))
-            .collect();
-        targets.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
-        targets.dedup();
-        let scan_result = if targets.is_empty() {
-            match &runs_metadata {
-                Some(_) => scan::scan(&runs, options).map(|report| (report, Vec::new())),
-                None => Ok((empty_runs_report(&runs), Vec::new())),
-            }
-        } else {
-            preview::scan_frontiers(&runs, device, &targets, options.deadline)
-        };
-        let (mut report, _) = match scan_result {
-            Ok(found) => found,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok((Vec::new(), true, Vec::new()));
-            }
-            Err(error) => return Err(error),
-        };
-        if !targets.is_empty() {
-            report
-                .gaps
-                .extend(deferred.into_iter().filter(|gap| !retryable(gap)));
-            report.complete &= report.gaps.is_empty();
-        }
-        report
-    } else {
-        match &runs_metadata {
-            Some(_) => match scan::scan(&runs, options) {
-                Ok(report) => report,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Ok((Vec::new(), true, Vec::new()));
-                }
-                Err(error) => return Err(error),
-            },
-            None => empty_runs_report(&runs),
-        }
+        previous = saved.map(|saved| saved.1).unwrap_or_default();
+    }
+    // Resume deadline frontiers first and carry other gaps forward, so one
+    // lasting error cannot restart every pass from the first root. Once no
+    // frontier remains, the next pass rediscovers everything.
+    let frontier = |g: &scan::ScanGap| {
+        g.kind == scan::ScanGapKind::Deadline
+            && g.path_bytes_hex.is_none()
+            && roots.iter().any(|r| Path::new(&g.path).starts_with(r))
     };
-    {
-        let mut scanned: Vec<PathBuf> = Vec::new();
-        for declared in &independent_roots {
-            let canonical = match crate::scratch_expired::scan_media_root(root, declared, device) {
-                Ok(path) => path,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => {
-                    report.complete = false;
-                    report.gaps.push(scan::ScanGap {
-                        path: declared.display().to_string(),
-                        path_bytes_hex: None,
-                        kind: scan::ScanGapKind::NotScanned,
-                        message: e.to_string(),
-                    });
-                    continue;
-                }
-            };
-            if scanned.iter().any(|p| canonical.starts_with(p)) {
-                continue;
-            }
-            scanned.push(canonical.clone());
-            let independent_root = &canonical;
-            let remaining = options.deadline.saturating_sub(scan_started.elapsed());
-            if remaining.is_zero() {
-                report.complete = false;
-                report.gaps.push(scan::ScanGap {
-                    path: independent_root.display().to_string(),
-                    path_bytes_hex: None,
-                    kind: scan::ScanGapKind::Deadline,
-                    message: "independent-media scan deadline exceeded".into(),
-                });
-                break;
-            }
-            let resume: Vec<_> = previous
-                .iter()
-                .filter(|g| {
-                    g.kind == scan::ScanGapKind::Deadline
-                        && g.path_bytes_hex.is_none()
-                        && Path::new(&g.path).starts_with(independent_root)
-                })
-                .map(|g| PathBuf::from(&g.path))
-                .collect();
-            let independent = if resume.is_empty() || resume.contains(independent_root) {
-                scan::scan(
-                    independent_root,
-                    scan::ScanOptions {
-                        deadline: remaining,
-                        max_entries: options.max_entries,
-                    },
-                )?
-            } else {
-                preview::scan_frontiers(independent_root, device, &resume, remaining)?.0
-            };
-            report.complete &= independent.complete;
-            report.gaps.extend(independent.gaps);
-            report
-                .files
-                .extend(independent.files.into_iter().filter(|file| {
-                    file.kind == scan::FileKind::File
-                        && disposable_output(Path::new(&file.path))
-                        && Path::new(&file.path).starts_with(independent_root)
-                }));
+    let retry = previous.iter().any(frontier);
+    for boundary in &roots {
+        let mut targets: Vec<_> = previous
+            .iter()
+            .filter(|g| frontier(g))
+            .map(|g| PathBuf::from(&g.path))
+            .filter(|p| p.starts_with(boundary))
+            .collect();
+        if retry && targets.is_empty() {
+            continue;
         }
+        targets.sort();
+        targets.dedup();
+        targets.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+        let deadline = options.deadline.saturating_sub(scan_started.elapsed());
+        let found = if !retry || targets.contains(boundary) {
+            scan::scan(
+                boundary,
+                scan::ScanOptions {
+                    deadline,
+                    ..options
+                },
+            )?
+        } else {
+            preview::scan_frontiers(boundary, device, &targets, deadline)?.0
+        };
+        report.complete &= found.complete;
+        report.gaps.extend(found.gaps);
+        report.files.extend(found.files.into_iter().filter(|file| {
+            *boundary == runs
+                || (file.kind == scan::FileKind::File
+                    && disposable_output(Path::new(&file.path))
+                    && Path::new(&file.path).starts_with(boundary))
+        }));
+    }
+    if retry {
+        for gap in previous.iter().filter(|g| !frontier(g)) {
+            if !(report.gaps.iter()).any(|g| g.path == gap.path && g.kind == gap.kind) {
+                report.gaps.push(gap.clone());
+            }
+        }
+        report.complete &= report.gaps.is_empty();
     }
     let mut old: Vec<_> = report
         .files
@@ -1022,7 +1002,7 @@ pub fn discover(
     let budget = preview::CHECKPOINT_MAX_BYTES / 2;
     let truncated = bound_queue(&mut paths, &previous, &mut report.gaps, budget);
     if let Some(path) = checkpoint {
-        preview::write_checkpoint(path, &(identity, &report.gaps, &paths))?;
+        preview::write_checkpoint(path, &(identity, &report.gaps, &paths, media_ids))?;
     }
     Ok((paths, report.complete && !truncated, report.gaps))
 }

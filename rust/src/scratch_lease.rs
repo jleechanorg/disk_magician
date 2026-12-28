@@ -754,6 +754,35 @@ pub(crate) fn legacy_lease(
     lease_at(bundle, staged.unwrap_or(bundle), strict, None)
 }
 
+fn any_native_lease(
+    check_budget: impl Fn() -> io::Result<()>,
+    mut matches: impl FnMut(&BundleLease) -> io::Result<bool>,
+) -> io::Result<bool> {
+    for entry in fs::read_dir(records(RECORDS_DIR)?)? {
+        check_budget()?;
+        let path = entry?.path();
+        let name = path.file_name().unwrap_or_default().as_encoded_bytes();
+        let hidden = name.starts_with(b".");
+        if hidden || !name.ends_with(b".json") || name.ends_with(b".finished.json") {
+            continue;
+        }
+        let bytes = crate::job_receipt::read_bounded(&path, 1 << 20)?;
+        let lease: BundleLease = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        if matches(&lease)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+// The recorded device number can change on remount; `root` is the current volume.
+pub(crate) fn moved_bundle(root: &Path, dirs: &std::collections::HashSet<u64>) -> io::Result<bool> {
+    any_native_lease(
+        || Ok(()),
+        |lease| Ok(lease.root == root && dirs.contains(&lease.inode)),
+    )
+}
+
 /// A trashed directory has lost its original pathname. Check every recorded
 /// identity, including older matching leases, before considering it disposable.
 pub(crate) fn lease_at(
@@ -767,24 +796,14 @@ pub(crate) fn lease_at(
     let timeout = || io::Error::other("lease scan deadline");
     let within_budget = || (!expired()).then_some(()).ok_or_else(timeout);
     if let Some((dirs, _)) = moved {
-        for entry in fs::read_dir(records(RECORDS_DIR)?)? {
-            within_budget()?;
-            let path = entry?.path();
-            let name = path.file_name().unwrap_or_default().as_encoded_bytes();
-            let hidden = name.starts_with(b".");
-            if hidden || !name.ends_with(b".json") || name.ends_with(b".finished.json") {
-                continue;
-            }
-            let bytes = crate::job_receipt::read_bounded(&path, 1 << 20)?;
-            let lease: BundleLease = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-            // Like record_path, rely on the current volume and inode after remount.
+        if any_native_lease(within_budget, |lease| {
             if !dirs.contains(&lease.inode) {
-                continue;
+                return Ok(false);
             }
             let state = owner_process_state(&lease.owner);
-            if crate::scratch_expired::lease_protects(&lease.kind, &state).is_some() {
-                return Ok(Some(LegacyLease::Build { owner_live: true }));
-            }
+            Ok(crate::scratch_expired::lease_protects(&lease.kind, &state).is_some())
+        })? {
+            return Ok(Some(LegacyLease::Build { owner_live: true }));
         }
     }
     let directory = crate::job_receipt::state_dir(None)?.join("worktree_leases");

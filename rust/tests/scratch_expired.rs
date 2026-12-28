@@ -23,9 +23,13 @@ struct Fx {
 
 impl Fx {
     fn new(name: &str) -> Fx {
-        let root = fs::canonicalize(std::env::temp_dir())
-            .unwrap()
-            .join(format!("diskm-expired-{name}-{}", std::process::id()));
+        let root = fs::canonicalize(
+            std::env::var_os("OUTPUT_ROOT")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir),
+        )
+        .unwrap()
+        .join(format!("diskm-expired-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         Fx { root }
@@ -1698,7 +1702,10 @@ fn deleting_stage_registered_as_independent_media_is_restored() {
         return;
     }
 
-    let root = std::env::temp_dir().join(format!("diskm-recovery-media-{}", now_ns()));
+    let root = std::env::var_os("OUTPUT_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("diskm-recovery-media-{}", now_ns()));
     fs::create_dir_all(&root).unwrap();
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
