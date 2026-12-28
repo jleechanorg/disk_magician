@@ -775,14 +775,11 @@ fn any_native_lease(
     Ok(false)
 }
 
-pub(crate) fn moved_bundle(
-    root: &Path,
-    device: u64,
-    dirs: &std::collections::HashSet<u64>,
-) -> io::Result<bool> {
+// The recorded device number can change on remount; `root` is the current volume.
+pub(crate) fn moved_bundle(root: &Path, dirs: &std::collections::HashSet<u64>) -> io::Result<bool> {
     any_native_lease(
         || Ok(()),
-        |lease| Ok(lease.root == root && lease.device == device && dirs.contains(&lease.inode)),
+        |lease| Ok(lease.root == root && dirs.contains(&lease.inode)),
     )
 }
 

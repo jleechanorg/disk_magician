@@ -1194,7 +1194,7 @@ fn check_ownership(
         let meta = fs::symlink_metadata(staged.unwrap_or(&path))
             .map_err(|_| "deferred:identity-unavailable")?;
         let root_dev = root_dev_for_media(root)?;
-        if scratch_lease::moved_bundle(root, root_dev, &directories)
+        if scratch_lease::moved_bundle(root, &directories)
             .map_err(|_| "deferred:lease-unavailable")?
         {
             return Err("kept:atomic-build");

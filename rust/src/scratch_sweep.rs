@@ -900,19 +900,21 @@ pub fn discover(
         }
         previous = saved.map(|saved| saved.1).unwrap_or_default();
     }
-    // Only a deadline-only checkpoint describes a complete set of remaining
-    // frontiers. A truncated queue or other gap requires fresh discovery.
-    let retry = !previous.is_empty()
-        && previous.iter().all(|g| {
-            g.kind == scan::ScanGapKind::Deadline
-                && g.path_bytes_hex.is_none()
-                && roots.iter().any(|r| Path::new(&g.path).starts_with(r))
-        });
-    for boundary in roots {
+    // Resume deadline frontiers first and carry other gaps forward, so one
+    // lasting error cannot restart every pass from the first root. Once no
+    // frontier remains, the next pass rediscovers everything.
+    let frontier = |g: &scan::ScanGap| {
+        g.kind == scan::ScanGapKind::Deadline
+            && g.path_bytes_hex.is_none()
+            && roots.iter().any(|r| Path::new(&g.path).starts_with(r))
+    };
+    let retry = previous.iter().any(frontier);
+    for boundary in &roots {
         let mut targets: Vec<_> = previous
             .iter()
+            .filter(|g| frontier(g))
             .map(|g| PathBuf::from(&g.path))
-            .filter(|p| p.starts_with(&boundary))
+            .filter(|p| p.starts_with(boundary))
             .collect();
         if retry && targets.is_empty() {
             continue;
@@ -921,25 +923,33 @@ pub fn discover(
         targets.dedup();
         targets.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
         let deadline = options.deadline.saturating_sub(scan_started.elapsed());
-        let found = if !retry || targets.contains(&boundary) {
+        let found = if !retry || targets.contains(boundary) {
             scan::scan(
-                &boundary,
+                boundary,
                 scan::ScanOptions {
                     deadline,
                     ..options
                 },
             )?
         } else {
-            preview::scan_frontiers(&boundary, device, &targets, deadline)?.0
+            preview::scan_frontiers(boundary, device, &targets, deadline)?.0
         };
         report.complete &= found.complete;
         report.gaps.extend(found.gaps);
         report.files.extend(found.files.into_iter().filter(|file| {
-            boundary == runs
+            *boundary == runs
                 || (file.kind == scan::FileKind::File
                     && disposable_output(Path::new(&file.path))
-                    && Path::new(&file.path).starts_with(&boundary))
+                    && Path::new(&file.path).starts_with(boundary))
         }));
+    }
+    if retry {
+        for gap in previous.iter().filter(|g| !frontier(g)) {
+            if !(report.gaps.iter()).any(|g| g.path == gap.path && g.kind == gap.kind) {
+                report.gaps.push(gap.clone());
+            }
+        }
+        report.complete &= report.gaps.is_empty();
     }
     let mut old: Vec<_> = report
         .files

@@ -894,7 +894,7 @@ fn relocated_native_build_keeps_nested_media_and_allows_loose_sibling() {
     fs::set_permissions(&leases, fs::Permissions::from_mode(0o700)).unwrap();
     let record = json!({"schema_version":1,"bundle_id":"native","kind":"build",
         "filepath":run,"root":f.root,"repository":f.base,"owner":{"pid":1,"uid":m.uid(),"started":"old","command":"test"},
-        "created_epoch_nanos":1,"device":m.dev(),"inode":m.ino(),"filesystem_times_observed_epoch_nanos":1});
+        "created_epoch_nanos":1,"device":m.dev() + 1,"inode":m.ino(),"filesystem_times_observed_epoch_nanos":1});
     fs::write(leases.join("native.json"), record.to_string()).unwrap();
     let moved = f.root.join("media/moved");
     fs::rename(&run, &moved).unwrap();
@@ -953,7 +953,23 @@ fn deadline_restarts_each_media_frontier_without_replaying_completed_roots() {
     fs::write(&cp, saved.to_string()).unwrap();
     let (paths, complete, gaps) = discover(Duration::from_secs(30));
     assert!(complete, "{gaps:?}");
+    assert_eq!(paths, [pending.clone()]);
+    // A lasting read error elsewhere must not force a restart from the first root.
+    let mut mixed: Vec<scan::ScanGap> = serde_json::from_value(saved[1].clone()).unwrap();
+    mixed.push(scan::ScanGap {
+        path: f.root.join("media/unreadable").display().to_string(),
+        path_bytes_hex: None,
+        kind: scan::ScanGapKind::ReadDirectory,
+        message: "denied".into(),
+    });
+    saved[1] = json!(mixed);
+    fs::write(&cp, saved.to_string()).unwrap();
+    let (paths, complete, carried) = discover(Duration::from_secs(30));
+    assert!(!complete);
     assert_eq!(paths, [pending]);
+    assert!(carried
+        .iter()
+        .any(|g| g.kind == scan::ScanGapKind::ReadDirectory));
     // A replacement at a completed root needs fresh discovery.
     fs::rename(f.root.join("media"), f.root.join("previous")).unwrap();
     fs::create_dir(f.root.join("media")).unwrap();
