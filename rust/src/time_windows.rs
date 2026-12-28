@@ -153,3 +153,6 @@ pub fn listing() -> Vec<(&'static str, Duration)> {
         ("CLEANUP_HEALTH_INTERVAL", CLEANUP_HEALTH_INTERVAL),
     ]
 }
+
+/// Per-directory ceiling for frontier enumeration, clipped by the scan deadline.
+pub const READ_DIR_BUDGET: Duration = Duration::from_secs(2);
