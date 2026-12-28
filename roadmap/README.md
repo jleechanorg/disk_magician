@@ -1,6 +1,7 @@
 # disk_magician roadmap
 
 ## Recent activity (by day)
+- [2026-12-28](activity/2026-12-28.md) — Mac Data ~37 GiB free after a morning low; `worldai-assets` held; PRs #521-#523 merged; rules PR for disk_magician-j4sh encodes four lessons.
 - [2026-12-24](activity/2026-12-24.md) — Two-host disk cleanup and launchd restart.
 - [2026-12-21](activity/2026-12-21.md) — Two-host Gemini artifact cleanup.
 - [2026-12-19](activity/2026-12-19.md) — Worker output placement and temporary Git pack growth.

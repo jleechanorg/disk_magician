@@ -421,6 +421,10 @@ For a blocked recording, check the reported holder PIDs with `ps` and
 `lsof`, then confirm its owner and tmux pane before acting. A missing
 pane alone does not establish abandonment.
 
+Alert silence must be time-limited and must never suppress `pressure_unresolved` or
+CRITICAL guardian failures. Mac alert silence has been active since 2026-07-14; only
+Jeffrey can decide to unmute it.
+
 ## Standing agent session-store retention
 
 The accepted redesign requires ordinary conversation history to remain local
@@ -489,6 +493,21 @@ committing snapshot history, installing/repairing launchd jobs). All other
 global safety rules still apply unchanged: never-delete list, force-push
 approval, merge gates and worktree approvals.
 
+## Optional lossless compression and partial clones (2026-12-28)
+
+Compression and partial clones are reclaim techniques, not deletion rules. They keep
+every file they touch and never override the session-store or Never-delete rules below.
+
+- **Idle session logs.** On macOS, `afsctool` is the compression tool. `ditto` needs
+  `--noclone` and skips files over 20 MB, so larger files need `afsctool`. Compression
+  is optional. Check that the file is closed and that it reads back unchanged before
+  and after. Never remove a log as a side effect of compressing it.
+- **Duplicate checkouts and clones.** A partial clone (`git clone --filter=blob:none`)
+  can replace a duplicate full checkout. Remove the full copy only after the same
+  verify-before-delete proof as worktree removal: every commit is on `origin`, ignored
+  files, LFS objects and local refs are accounted for, and the partial clone has been
+  verified. Push failures block removal.
+
 ## Never-delete list (hard)
 
 `~/.codex/state*.sqlite`, `~/.codex/log`, `~/.gemini/antigravity-cli/conversations`,
@@ -497,6 +516,7 @@ conversation file within `SESSION_STORE_FLOOR_DAYS`. Only the enumerated Gemini 
 older than `SESSION_STORE_FLOOR_DAYS` inside the six explicit roots are handled only
 by the standing `diskm session-prune --clean` rule (operator decision 2026-12-03).
 `evidence-holds.json` keeps any file it covers.
+`~/project_worldai_2d/.git/worldai-assets` is protected shared assets and must never be cleaned. Manual preserves are written to `evidence-holds.json` with a `manual:` prefix.
 Route ALL deletions through this repo's scripts/native commands so their mtime and
 safety filters apply — no hand-`rm` of session/worktree state.
 
