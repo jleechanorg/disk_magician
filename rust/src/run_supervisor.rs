@@ -141,20 +141,36 @@ pub(crate) fn supervise(command: &mut Command, root: &Path, budget: u64) -> io::
 }
 
 fn allocated_tree(root: &Path) -> io::Result<u64> {
+    measure_tree(root, |_| {})
+}
+
+fn measure_tree(root: &Path, mut before_listing: impl FnMut(&Path)) -> io::Result<u64> {
     let mut total = 0u64;
     let mut pending = vec![root.to_path_buf()];
     while let Some(path) = pending.pop() {
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) => meta,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if path != root && error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
         if meta.file_type().is_symlink() {
             continue;
         }
         if meta.is_dir() {
-            for entry in fs::read_dir(&path)? {
-                pending.push(entry?.path());
+            before_listing(&path);
+            // Test fixtures and compiler output may disappear after stat.
+            // Losing the lease root itself must still stop the producer.
+            let entries = match fs::read_dir(&path) {
+                Ok(entries) => entries,
+                Err(e) if path != root && e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            for entry in entries {
+                match entry {
+                    Ok(entry) => pending.push(entry.path()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                }
             }
         } else if meta.is_file() {
             #[cfg(unix)]
@@ -183,3 +199,7 @@ fn stop_owned_group(pid: u32) {
     #[cfg(not(unix))]
     let _ = pid;
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/run_supervisor.rs"]
+mod tests;

@@ -290,7 +290,13 @@ previous build and verify the next scheduled receipt after any change.
 Treat worktrees and build runs as whole units. Configure only directories
 containing disposable independent captures in `scratch_independent_media_roots`.
 Use relative Scratch paths outside `runs`. The normal age pass can remove
-eligible old files in these roots without a backup. Never register shared
+eligible old files in these roots without a backup. For ordinary Scratch
+file sweeps, a shorter `--min-hours` cannot lower `CONTENT_FLOOR_HOURS`.
+Preview and apply both honor longer windows. A native build renamed into
+a media root still belongs to its lease and stays whole. Interrupted scans
+resume within each root. Changing the media roots invalidates the queue.
+
+Never register shared
 workspace, source, profile or mixed-use directories. Register only closed
 handoff directories. Any producer that might resume must publish its covering
 lease under the state directory's `evidence-holds.lock` before entering or

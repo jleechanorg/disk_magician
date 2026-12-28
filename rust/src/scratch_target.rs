@@ -1164,6 +1164,7 @@ fn check_ownership(
         if !canonical.starts_with(media_root) {
             return Err("kept:independent-media-escape");
         }
+        let mut directories = std::collections::HashSet::new();
         let mut current = root.to_path_buf();
         for component in check_path
             .strip_prefix(root)
@@ -1180,6 +1181,7 @@ fn check_ownership(
                 return Err("kept:independent-media-escape");
             }
             if part.is_dir() {
+                directories.insert(part.ino());
                 for marker in [".git", "CACHEDIR.TAG"] {
                     match fs::symlink_metadata(current.join(marker)) {
                         Ok(_) => return Err("kept:independent-media-repository"),
@@ -1192,6 +1194,11 @@ fn check_ownership(
         let meta = fs::symlink_metadata(staged.unwrap_or(&path))
             .map_err(|_| "deferred:identity-unavailable")?;
         let root_dev = root_dev_for_media(root)?;
+        if scratch_lease::moved_bundle(root, root_dev, &directories)
+            .map_err(|_| "deferred:lease-unavailable")?
+        {
+            return Err("kept:atomic-build");
+        }
         if !meta.is_file() || meta.dev() != root_dev {
             return Err("kept:independent-media-identity");
         }
@@ -1339,6 +1346,13 @@ fn check_legacy_build(bundle: &Path) -> Result<(), &'static str> {
     }
 }
 
+// A younger requested age requires the separate verified private-copy path.
+pub(crate) fn ordinary_cutoff(requested: i64) -> io::Result<i64> {
+    Ok(requested.min(crate::preview::current_cutoff(
+        crate::time_windows::CONTENT_FLOOR_HOURS,
+    )?))
+}
+
 fn cleanup_policy(
     root: &Root,
     entry: &Entry,
@@ -1360,10 +1374,7 @@ fn cleanup_policy(
     }
     check_build_lease(&root.path, relative)?;
     let cutoff = if !verified && !scratch_lease::is_temp_root(&root.path) {
-        cutoff.min(
-            crate::preview::current_cutoff(crate::time_windows::CONTENT_FLOOR_HOURS)
-                .map_err(|_| "deferred:clock")?,
-        )
+        ordinary_cutoff(cutoff).map_err(|_| "deferred:clock")?
     } else {
         cutoff
     };

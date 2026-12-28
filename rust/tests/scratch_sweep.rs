@@ -881,3 +881,84 @@ fn media_keeps_live_cwd_and_legacy_lease() {
     fs::write(&lease, json!({"path":dir,"kind":"build"}).to_string()).unwrap();
     assert_ne!(verdicts(&f, &f.paths, true), ["remove"]);
 }
+
+#[test]
+fn relocated_native_build_keeps_nested_media_and_allows_loose_sibling() {
+    let (f, _config) = independent_fixture("moved-build", 1);
+    let run = f.root.join("runs/20261101/repo/native");
+    fs::create_dir_all(run.join("images")).unwrap();
+    fs::write(run.join("images/render.png"), b"build").unwrap();
+    let m = fs::metadata(&run).unwrap();
+    let leases = f.base.join("state/scratch-runs");
+    fs::create_dir(&leases).unwrap();
+    fs::set_permissions(&leases, fs::Permissions::from_mode(0o700)).unwrap();
+    let record = json!({"schema_version":1,"bundle_id":"native","kind":"build",
+        "filepath":run,"root":f.root,"repository":f.base,"owner":{"pid":1,"uid":m.uid(),"started":"old","command":"test"},
+        "created_epoch_nanos":1,"device":m.dev(),"inode":m.ino(),"filesystem_times_observed_epoch_nanos":1});
+    fs::write(leases.join("native.json"), record.to_string()).unwrap();
+    let moved = f.root.join("media/moved");
+    fs::rename(&run, &moved).unwrap();
+    let capture = moved.join("images/render.png");
+    assert_eq!(
+        verdicts(&f, &[capture.clone(), f.paths[0].clone()], false),
+        ["kept:atomic-build", "remove"]
+    );
+    assert_eq!(fs::read(capture).unwrap(), b"build");
+}
+
+#[test]
+fn deadline_restarts_each_media_frontier_without_replaying_completed_roots() {
+    let (f, _config) = independent_fixture("media-frontiers", 1);
+    let other = f.root.join("other");
+    fs::create_dir_all(other.join("pending")).unwrap();
+    let pending = other.join("pending/image.png");
+    fs::write(&pending, b"pending").unwrap();
+    fs::write(
+        f.base.join("config.json"),
+        br#"{"scratch_independent_media_roots":["media","other"]}"#,
+    )
+    .unwrap();
+    let cp = f.base.join("state/checkpoint.json");
+    let m = fs::metadata(f.root.join("runs")).unwrap();
+    let discover = |deadline| {
+        scratch_sweep::discover(
+            &f.root,
+            m.dev(),
+            i64::MAX,
+            scan::ScanOptions {
+                deadline,
+                max_entries: usize::MAX,
+            },
+            &mut BTreeMap::new(),
+            Some(&cp),
+            &scratch_sweep::Options {
+                outputs: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let (_, complete, mut gaps) = discover(Duration::ZERO);
+    assert!(!complete);
+    assert_eq!(gaps.len(), 3);
+    let (paths, complete, gaps2) = discover(Duration::from_secs(30));
+    assert!(complete, "{gaps2:?}");
+    assert!(paths.contains(&pending) && paths.contains(&f.paths[0]));
+    // Simulate a later interruption after runs and the first root completed.
+    gaps.retain(|g| Path::new(&g.path) == other);
+    gaps[0].path = other.join("pending").display().to_string();
+    let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&cp).unwrap()).unwrap();
+    saved[1] = json!(gaps);
+    saved[2] = json!([]);
+    fs::write(&cp, saved.to_string()).unwrap();
+    let (paths, complete, gaps) = discover(Duration::from_secs(30));
+    assert!(complete, "{gaps:?}");
+    assert_eq!(paths, [pending]);
+    // A replacement at a completed root needs fresh discovery.
+    fs::rename(f.root.join("media"), f.root.join("previous")).unwrap();
+    fs::create_dir(f.root.join("media")).unwrap();
+    let new = f.root.join("media/new.png");
+    fs::write(&new, b"new").unwrap();
+    fs::write(&cp, saved.to_string()).unwrap();
+    assert!(discover(Duration::from_secs(30)).0.contains(&new));
+}
