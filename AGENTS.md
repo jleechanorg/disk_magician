@@ -49,7 +49,7 @@ The operator rules below do not imply the running cleaner supports each case.
 | Unit | Younger, only under pressure | At or beyond cutoff |
 | --- | --- | --- |
 | Finished disposable build | Reclaim whole after the completed-build minimum | Reclaim whole |
-| Released clean worktree | Verify a GitHub archive before whole removal | Same GitHub proof and whole removal |
+| Clean worktree, no local changes | Verify its commit on GitHub, then remove whole after `CLEAN_WORKTREE_FLOOR_HOURS` | Same GitHub proof and whole removal |
 | Independent media or evidence | Verify a private GCS copy before removing the exact file | Expire disposable files individually by mtime |
 
 Use newest meaningful content for atomic units. Never remove their children
@@ -112,8 +112,9 @@ for the exact-file protocol, recovery and limits of the installed implementation
   Explicit `--min-days` restores the session floor for all files.
   Keep transcripts, scratch files and other stores on their normal schedule.
 - The installed expiry job uses `EXPIRED_SWEEP_INTERVAL`, and pressure
-  reclamation is a separate job. The native worktree archive inherits
-  the content floor. Its scheduler cadence does not set the cutoff.
+  reclamation is a separate job. The native worktree archive uses
+  `CLEAN_WORKTREE_FLOOR_HOURS` for a worktree with no local changes and the
+  content floor for the rest. Its scheduler cadence does not set the cutoff.
   Read the [operator playbook](docs/operator-playbook.md#native-cleaner-boundaries)
   for actual cleanup units and differences from the requested policy.
   Do not assume a timer implements a new rule because this page changed.

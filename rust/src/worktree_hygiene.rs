@@ -125,8 +125,16 @@ fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
             time_windows::resolved_content_floor_hours()
                 .max(time_windows::WORKTREE_ARCHIVE_FLOOR_HOURS),
         ));
-        let seconds = u64::from(age) * if hours { 3_600 } else { 86_400 };
-        let cut = SystemTime::now() - Duration::from_secs(seconds);
+        // An explicit or raised floor applies to every worktree.
+        let clean_age = if floor.is_none() && age == time_windows::WORKTREE_ARCHIVE_FLOOR_HOURS {
+            time_windows::CLEAN_WORKTREE_FLOOR_HOURS
+        } else {
+            age
+        };
+        let now = SystemTime::now();
+        let unit = if hours { 3_600 } else { 86_400 };
+        let [cut, clean_cut] =
+            [age, clean_age].map(|n| now - Duration::from_secs(u64::from(n) * unit));
         let holds = job_receipt::read_json_if_exists::<BTreeMap<PathBuf, String>>(
             &state.join("evidence-holds.json"),
             16 << 20,
@@ -135,12 +143,25 @@ fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
         let rows: Vec<Value> = wts
             .iter()
             .map(|wt| {
-                archive_one(wt, cut, mode, app, sfx.as_deref(), &holds, deadline)
-                    .unwrap_or_else(|r| json!({"path": wt, "status": "skipped", "reason": r}))
+                archive_one(
+                    wt,
+                    [cut, clean_cut],
+                    mode,
+                    app,
+                    sfx.as_deref(),
+                    &holds,
+                    deadline,
+                )
+                .unwrap_or_else(|r| json!({"path": wt, "status": "skipped", "reason": r}))
             })
             .collect();
         let m = ["dry_run", "push_only", "clean"][mode];
-        json!({"mode": m, (if hours { "min_hours" } else { "min_days" }): age, "worktrees": rows})
+        let [key, clean_key] = if hours {
+            ["min_hours", "clean_min_hours"]
+        } else {
+            ["min_days", "clean_min_days"]
+        };
+        json!({"mode": m, key: age, clean_key: clean_age, "worktrees": rows})
     };
     let timed_out = Instant::now() >= deadline;
     report["timed_out"] = json!(timed_out);
@@ -339,7 +360,7 @@ fn slim_one(
 
 fn archive_one(
     wt: &Path,
-    cut: SystemTime,
+    [cut, clean_cut]: [SystemTime; 2],
     mode: usize,
     app: bool,
     sfx: Option<&str>,
@@ -391,7 +412,7 @@ fn archive_one(
         return Err("locked");
     }
     let dirty = dirty_status(wt, deadline)?;
-    scan_tree(wt, cut, deadline)?;
+    scan_tree(wt, if dirty { cut } else { clean_cut }, deadline)?;
     if !matches!(live_cwd_in(&canon), Ok(false)) {
         return Err("open_files");
     }

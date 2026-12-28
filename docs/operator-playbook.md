@@ -445,6 +445,10 @@ governs operator choices. The deployed mechanisms differ in these ways.
   not equivalent to owner release or verified private preservation. Never
   assume a lifecycle rule proves privacy. A public object viewer grant rules
   out private content. Do not invoke automatic offload on sensitive evidence.
+- A worktree with no local changes counts as untouched (operator decision
+  2026-12-27). Native archival puts its commit on GitHub, then removes it after
+  `CLEAN_WORKTREE_FLOOR_HOURS`. Open files, live owners, holds and locks still
+  keep it. An explicit `--min-hours` or `--min-days` applies to every worktree.
 - Native worktree archival may snapshot dirty content and force removal
   after publication. Exclude dirty worktrees from operator-directed cleanup.
   Inspect status and eligibility first. A preview does not test the push.
