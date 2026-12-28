@@ -158,7 +158,9 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> 
                 };
             }
             Some("--min-hours") if command == "preview" => {
-                min_hours = positive(&mut args, "--min-hours")?;
+                min_hours = time_windows::validate_automatic_min_hours(
+                    positive(&mut args, "--min-hours")?,
+                )?;
             }
             Some("--max-candidates") if command == "preview" => {
                 max_candidates = Some(positive(&mut args, "--max-candidates")?);
@@ -282,7 +284,9 @@ fn parse_scratch_sweep(
             Some("--expired") if !home_godot_cache => options.expired = true,
             Some("--root") if !home_godot_cache => options.system_tmp = parse_temp_root(&mut args)?,
             Some("--min-hours") => {
-                options.min_hours = positive(&mut args, "--min-hours")?;
+                options.min_hours = time_windows::validate_automatic_min_hours(
+                    positive(&mut args, "--min-hours")?,
+                )?;
                 options.build_hours = options.min_hours.max(time_windows::COMPLETED_BUILD_HOURS);
             }
             Some("--max-candidates") if !home_godot_cache => {

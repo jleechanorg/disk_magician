@@ -110,7 +110,7 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
         .map_err(io::Error::other)?
         .as_nanos();
     let id = std::env::var("DISKM_JOB_ID").unwrap_or_else(|_| format!("run-{pid}-{nonce}"));
-    let _reservation = match run_admission::reserve(&mount, &id, budget) {
+    let mut reservation = match run_admission::reserve(&mount, &id, budget) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("diskm run: {e}");
@@ -168,7 +168,14 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
         .env("DISKM_MANAGED_RUN", "1")
         .env("DISKM_BUDGET_BYTES", budget.to_string())
         .env("CARGO_TARGET_DIR", root.join("target"));
-    let outcome = match run_supervisor::supervise(&mut cmd, &root, budget) {
+    let outcome = match run_supervisor::supervise(
+        &mut cmd,
+        &root,
+        budget,
+        &id,
+        &mut reservation,
+        kind == "build",
+    ) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("diskm run: {e}");

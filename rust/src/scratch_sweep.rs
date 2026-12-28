@@ -194,7 +194,21 @@ fn run_root(options: &Options) -> io::Result<(Value, bool)> {
     let started = SystemTime::now();
     let state = job_receipt::state_dir(None)?;
     let mut precondition = Value::Null;
-    let result = sweep(&state, options, started, &mut precondition);
+    let scheduled = options.clean
+        && !options.expired
+        && !options.system_tmp
+        && !options.home_godot_cache
+        && !options.file_mode()
+        && options.paths.is_empty()
+        && matches!(
+            std::env::var("DISK_MAGICIAN_TRIGGER").as_deref(),
+            Ok("timer" | "scratch-pressure-timer")
+        );
+    let result = if scheduled {
+        pressure_tick(&state, options, started, &mut precondition)
+    } else {
+        sweep(&state, options, started, &mut precondition)
+    };
     let reason;
     let (postcondition, completion) = match &result {
         Ok((report, true)) => (report.clone(), job_receipt::Completion::Success),
@@ -221,6 +235,67 @@ fn run_root(options: &Options) -> io::Result<(Value, bool)> {
         json!({"committed":false,"pushed":false,"status":"local_only"}),
     )?;
     result
+}
+
+// Scheduled pressure reuses hourly eligibility, including whole builds.
+// The manual pressure preview remains local to its requested scope.
+fn pressure_tick(
+    state: &Path,
+    options: &Options,
+    started: SystemTime,
+    precondition: &mut Value,
+) -> io::Result<(Value, bool)> {
+    let before = crate::pressure::sample()?;
+    let due = before["percent"].as_f64().is_some_and(|p| p >= 70.0);
+    let result = if due {
+        sweep(
+            state,
+            &Options {
+                expired: true,
+                ..options.clone()
+            },
+            started,
+            precondition,
+        )
+    } else {
+        Ok((json!({"status":"below_trigger","removed":0}), true))
+    };
+    let mut sample = if due {
+        crate::pressure::sample()?
+    } else {
+        before.clone()
+    };
+    let host = std::process::Command::new("hostname").output()?;
+    if !host.status.success() {
+        return Err(io::Error::other("hostname unavailable"));
+    }
+    sample["host"] = json!(String::from_utf8_lossy(&host.stdout).trim());
+    *precondition = json!({"capacity":before,"sweep":precondition.take()});
+    let (mut report, mut done) = result.unwrap_or_else(|e| {
+        (
+            json!({"status":"sweep_failed","error":e.to_string()}),
+            false,
+        )
+    });
+    if sample["incomplete"] == true {
+        report["capacity_gap"] = sample.clone();
+        done = false;
+    }
+    crate::intervention::measure(state, &mut sample, done)?;
+    let incident = crate::incident::observe(state, &sample)?;
+    if incident["collect"] == true {
+        if let Err(error) = crate::snapshot::incident(state) {
+            report["snapshot_error"] = json!(error.to_string());
+            done = false;
+        }
+    }
+    if sample["percent"].as_f64().is_some_and(|p| p >= 90.0) {
+        report["status"] = json!("pressure_unresolved");
+        done = false;
+    }
+    report["incident"] = incident;
+    report["capacity"] = sample;
+    Ok((report, done))
 }
 
 fn sweep(
@@ -271,7 +346,7 @@ fn sweep(
         }
         let mut private_ok = true;
         if options.clean {
-            match private_pass(state, &root, device, end) {
+            match private_pass(state, &root, options.min_hours, end) {
                 Ok(rows) if !rows.is_empty() => {
                     private_ok = !rows.iter().any(|r| r.get("error").is_some());
                     report["private_media"] = json!(rows);
@@ -574,7 +649,7 @@ fn apply_manifest(
 }
 
 // AGENTS.md: young loose evidence requires a verified private copy before removal.
-fn private_pass(state: &Path, root: &Path, device: u64, end: Instant) -> io::Result<Vec<Value>> {
+fn private_pass(state: &Path, root: &Path, min_hours: u32, end: Instant) -> io::Result<Vec<Value>> {
     let home = PathBuf::from(
         std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME unavailable"))?,
     );
@@ -585,7 +660,7 @@ fn private_pass(state: &Path, root: &Path, device: u64, end: Instant) -> io::Res
     let policy: crate::run_handoff::PrivateMedia = serde_json::from_value(raw.clone())?;
     let roots = crate::scratch_expired::independent_media_roots(&home, root)?;
     let mut rows = vec![];
-    let expired = preview::current_cutoff(crate::time_windows::CONTENT_FLOOR_HOURS)?;
+    let observed = SystemTime::now();
     for (rel, digest) in &policy.reviewed {
         if Instant::now() >= end {
             rows.push(json!({"error":"deadline"}));
@@ -602,16 +677,21 @@ fn private_pass(state: &Path, root: &Path, device: u64, end: Instant) -> io::Res
             rows.push(json!({"path":rel,"error":"not independent media"}));
             continue;
         }
-        if capacity_target(root, device, &mut json!({}))?.is_none() {
-            break;
-        }
-        if fs::symlink_metadata(&path).is_ok_and(|m| m.mtime() < expired) {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                rows.push(json!({"path":rel,"error":error.to_string()}));
+                continue;
+            }
+        };
+        if !independent_evidence_backup_window(&meta, observed) {
             continue;
         }
         let one = || -> io::Result<Value> {
             scratch_target::check_build_lease_with_media_roots(root, rel, &roots)
                 .map_err(io::Error::other)?;
-            let now = preview::current_cutoff(0)?;
+            let now = preview::current_cutoff(min_hours)?;
             let paths = std::slice::from_ref(&path);
             let check = qualify_queue(
                 paths,
@@ -634,17 +714,12 @@ fn private_pass(state: &Path, root: &Path, device: u64, end: Instant) -> io::Res
                 .ok_or_else(|| io::Error::other("unqualified media"))?;
             let identity = manifest.single_file_identity(rel)?;
             let pinned = policy.upload(root, rel, Path::new("gcloud"), end, identity)?;
-            let Some(target) = capacity_target(root, device, &mut json!({}))? else {
-                return Ok(
-                    json!({"path":rel,"sha256":digest,"object":pinned,"status":"kept:pressure-cleared"}),
-                );
-            };
             let mut record = json!({"path":rel,"sha256":digest,"object":pinned});
             let (result, attempt) = apply_manifest(
                 state,
                 root,
                 &manifest,
-                target,
+                1,
                 SystemTime::now(),
                 end,
                 Some(&record),
@@ -659,6 +734,18 @@ fn private_pass(state: &Path, root: &Path, device: u64, end: Instant) -> io::Res
         rows.push(one().unwrap_or_else(|e| json!({"path":rel,"error":e.to_string()})));
     }
     Ok(rows)
+}
+
+/// R4: independent loose evidence from four through 48 hours requires a
+/// verified private seven-day copy before the existing staged removal path.
+pub fn independent_evidence_backup_window(meta: &fs::Metadata, observed: SystemTime) -> bool {
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    let Ok(age) = observed.duration_since(modified) else {
+        return false;
+    };
+    age >= Duration::from_secs(4 * 60 * 60) && age <= Duration::from_secs(48 * 60 * 60)
 }
 
 /// Qualifies the queue batch by batch until it is exhausted or the deadline passes.

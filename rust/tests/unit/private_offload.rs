@@ -19,6 +19,7 @@ fn private_offload_checks_policy_and_pinned_readback() {
         bucket: "private".into(),
         prefix: "proof".into(),
         durable: false,
+        retention_days: 7,
         audience_sha256: audience_hash(
             "gs://private",
             &serde_json::json!([{"type":"project","id":"test"}]),
@@ -83,17 +84,19 @@ fn private_offload_live_canary() {
     let policy = PrivateMedia {
         bucket: std::env::var("DISKM_PRIVATE_TEST_BUCKET").unwrap(),
         prefix: "disk-magician/verification".to_string(),
-        durable: true,
+        durable: false,
+        retention_days: 60,
         audience_sha256: std::env::var("DISKM_PRIVATE_TEST_AUDIENCE").unwrap(),
         reviewed: [(rel.to_owned(), format!("{:x}", Sha256::digest(bytes)))].into(),
     };
     let pinned = policy
-        .upload(
+        .upload_retention(
             &root,
             rel,
             Path::new("gcloud"),
             Instant::now() + crate::time_windows::SCAN_DEADLINE,
             FileIdentity::read(&fs::metadata(root.join(rel)).unwrap()),
+            60,
         )
         .unwrap();
     assert!(pinned.contains('#'));
@@ -104,10 +107,10 @@ fn private_offload_live_canary() {
 fn private_retention_rejects_filtered_or_earlier_expiry() {
     use serde_json::json;
     let mut info = json!({"lifecycle_config":{"rule":[{"action":{"type":"Delete"},"condition":{"age":7,"matchesPrefix":["proof/"]}}]}});
-    assert!(private_retention(&info, "proof/file", false));
-    assert!(!private_retention(&info, "proof/file", true));
+    assert!(private_retention(&info, "proof/file", false, 7));
+    assert!(!private_retention(&info, "proof/file", true, 7));
     info["lifecycle_config"]["rule"][0]["condition"]["matchesSuffix"] = json!([".zip"]);
-    assert!(!private_retention(&info, "proof/file", false));
+    assert!(!private_retention(&info, "proof/file", false, 7));
     info["lifecycle_config"]["rule"][0]["condition"]
         .as_object_mut()
         .unwrap()
@@ -116,7 +119,10 @@ fn private_retention_rejects_filtered_or_earlier_expiry() {
         .as_array_mut()
         .unwrap()
         .push(json!({"action":{"type":"Delete"},"condition":{"age":1}}));
-    assert!(!private_retention(&info, "proof/file", false));
+    assert!(!private_retention(&info, "proof/file", false, 7));
+    let sixty = json!({"lifecycle_config":{"rule":[{"action":{"type":"Delete"},"condition":{"age":60,"matchesPrefix":["proof/"]}}]}});
+    assert!(private_retention(&sixty, "proof/file", false, 60));
+    assert!(!private_retention(&sixty, "proof/file", false, 7));
 }
 
 #[test]
@@ -139,6 +145,7 @@ fn reviewed_bytes_in_swapped_directory_do_not_authorize_original() {
         bucket: "private".into(),
         prefix: "proof".into(),
         durable: false,
+        retention_days: 7,
         audience_sha256: audience_hash(
             "gs://private",
             &serde_json::json!([{"type":"project","id":"test"}]),

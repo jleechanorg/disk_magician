@@ -8,6 +8,7 @@ use crate::time_windows::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::Digest;
 use std::collections::HashSet;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -41,6 +42,8 @@ struct Counts {
     artifact_freed_bytes: u64,
     protected_skipped: u64,
     unreadable: u64,
+    recovery_required: u64,
+    recovery_verified: u64,
 }
 
 #[derive(Serialize)]
@@ -63,6 +66,7 @@ struct Ctx {
     artifact_cutoff: Option<SystemTime>,
     holds: Option<crate::evidence_holds::Holds>,
     intent_dir: PathBuf,
+    session_backup: Option<crate::run_handoff::PrivateMedia>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -472,6 +476,9 @@ fn run(args: &[OsString]) -> io::Result<Value> {
         artifact_cutoff,
         holds: job_receipt::read_json_if_exists(&state.join("evidence-holds.json"), 16 << 20)?,
         intent_dir,
+        session_backup: crate::volume_config::session_private_media(&home)
+            .ok()
+            .flatten(),
     };
 
     let (mut totals, mut stores) = (Counts::default(), Vec::new());
@@ -609,6 +616,8 @@ fn run(args: &[OsString]) -> io::Result<Value> {
         totals.artifact_freed_bytes += c.artifact_freed_bytes;
         totals.protected_skipped += c.protected_skipped;
         totals.unreadable += c.unreadable;
+        totals.recovery_required += c.recovery_required;
+        totals.recovery_verified += c.recovery_verified;
         stores.push(StoreReport {
             root,
             exists,
@@ -935,9 +944,57 @@ fn remove_closed(
                 ctx.timed_out = true;
                 break;
             }
+            let mut recovery_uri = None;
+            if !artifact {
+                c.recovery_required += 1;
+                let Some(policy) = ctx.session_backup.as_ref() else {
+                    c.protected_skipped += 1;
+                    continue;
+                };
+                let source = root.join(rel);
+                let Ok(meta) = fs::symlink_metadata(&source) else {
+                    c.unreadable += 1;
+                    continue;
+                };
+                let identity = crate::scratch_file_transaction::FileIdentity::read(&meta);
+                match policy.upload_retention(
+                    root,
+                    rel,
+                    Path::new("gcloud"),
+                    ctx.deadline,
+                    identity,
+                    60,
+                ) {
+                    Ok(uri) => recovery_uri = Some(uri),
+                    Err(_) => {
+                        c.protected_skipped += 1;
+                        continue;
+                    }
+                }
+            }
             if let Some(item) = stage_verified(
                 root_fd, store_rel, root, rel, *bytes, *ino, *artifact, ctx, c,
             ) {
+                if let Some(uri) = recovery_uri {
+                    let expected = ctx
+                        .session_backup
+                        .as_ref()
+                        .and_then(|p| p.reviewed.get(rel));
+                    let bytes = fs::read(&item.stage_path);
+                    let digest = bytes.ok().map(|b| format!("{:x}", sha2::Sha256::digest(b)));
+                    if expected != digest.as_ref() || uri.is_empty() {
+                        restore_staged(&item, root_fd, c);
+                        c.protected_skipped += 1;
+                        continue;
+                    }
+                    let receipt = item.intent_path.with_extension("private.json");
+                    if create_once(&receipt, uri.as_bytes()).is_err() {
+                        restore_staged(&item, root_fd, c);
+                        c.unreadable += 1;
+                        continue;
+                    }
+                    c.recovery_verified += 1;
+                }
                 staged.push(item);
             }
         }

@@ -232,8 +232,9 @@ fn archive_removes_clean_worktrees_after_four_hours_but_not_changed_ones() {
         &[("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap())],
         None,
     );
-    // Unsaved work is still copied to origin only after the full 12 hours.
-    assert_eq!(find_wt(&push, &edited)["reason"], "too_recent", "{push}");
+    // A push-only archive never releases a dirty worktree.
+    assert_eq!(find_wt(&push, &edited)["status"], "pushed", "{push}");
+    assert!(edited.exists());
     // The unpushed commit reached origin before its folder went.
     let saved = git(&origin, &["rev-parse", "refs/heads/archive/unpushed"]);
     assert_eq!(saved.trim(), sha);
@@ -292,12 +293,9 @@ fn archive_supports_the_twelve_hour_content_floor() {
         ],
         None,
     );
-    assert_eq!(central_default["min_hours"], 12);
-    assert_eq!(central_default["clean_min_hours"], 4);
+    assert_eq!(central_default["min_hours"], 4);
     assert_eq!(find_wt(&central_default, &wt_old)["status"], "candidate");
-    // Clean, so the shorter default applies.
     assert_eq!(find_wt(&central_default, &wt_recent)["status"], "candidate");
-    assert_eq!(dry["clean_min_hours"], 12, "an explicit floor covers all");
 
     let longer_default = run_diskm(
         &[
@@ -337,7 +335,7 @@ fn archive_supports_the_twelve_hour_content_floor() {
         .args([
             "worktree-archive",
             "--min-hours",
-            "11",
+            "3",
             "--root",
             wt_root.to_str().unwrap(),
         ])

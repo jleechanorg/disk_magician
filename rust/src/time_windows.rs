@@ -5,20 +5,33 @@
 use std::time::Duration;
 
 /// Content-inactivity floor for disposable cleanup, in hours
-/// (operator decision 2026-11-22). `--min-hours` overrides it per invocation.
-pub const CONTENT_FLOOR_HOURS: u32 = 12;
-/// Inactivity floor after finish for verified `--kind build` runs (operator
-/// decision 2026-12-26, lowered from 2h).
-pub const COMPLETED_BUILD_HOURS: u32 = 1;
+/// (approved redesign 2026-12-28). `--min-hours` may raise it per invocation.
+pub const AUTOMATIC_CLEANUP_MIN_HOURS: u32 = 4;
+pub const CONTENT_FLOOR_HOURS: u32 = AUTOMATIC_CLEANUP_MIN_HOURS;
+/// Inactivity floor after finish for verified `--kind build` runs. The four-hour
+/// automatic minimum supersedes the prior shorter exception.
+pub const COMPLETED_BUILD_HOURS: u32 = CONTENT_FLOOR_HOURS;
+
+/// Absolute minimum for automatic disposable cleanup, including CLI overrides.
+/// Reject automatic cleanup windows below the operator-approved minimum.
+pub fn validate_automatic_min_hours(hours: u32) -> Result<u32, String> {
+    if hours < AUTOMATIC_CLEANUP_MIN_HOURS {
+        Err(format!(
+            "automatic cleanup minimum must be at least {AUTOMATIC_CLEANUP_MIN_HOURS} hours"
+        ))
+    } else {
+        Ok(hours)
+    }
+}
 
 /// The floor for one run: `DISK_MAGICIAN_CONTENT_FLOOR_HOURS` when it parses to a
-/// sane hour count, otherwise `CONTENT_FLOOR_HOURS`. `--min-hours` still wins
-/// because it is applied after this value seeds the option parser.
+/// sane hour count at or above the automatic minimum, otherwise
+/// `CONTENT_FLOOR_HOURS`. `--min-hours` may raise this value.
 pub fn resolved_content_floor_hours() -> u32 {
     std::env::var("DISK_MAGICIAN_CONTENT_FLOOR_HOURS")
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
-        .filter(|hours| (1..=8760).contains(hours))
+        .filter(|hours| (AUTOMATIC_CLEANUP_MIN_HOURS..=8760).contains(hours))
         .unwrap_or(CONTENT_FLOOR_HOURS)
 }
 
@@ -75,10 +88,7 @@ pub const GIT_REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const RECORDER_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Default `worktree-archive` uses the shared disposable-content floor.
 pub const WORKTREE_ARCHIVE_FLOOR_HOURS: u32 = CONTENT_FLOOR_HOURS;
-/// Shorter default for a worktree with no local changes (operator decision 2026-12-27).
-/// Archiving puts its commit on origin before removal.
-pub const CLEAN_WORKTREE_FLOOR_HOURS: u32 = 4;
-pub const WORKTREE_HYGIENE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+pub const WORKTREE_HYGIENE_INTERVAL: Duration = EXPIRED_SWEEP_INTERVAL;
 
 /// Standing retention floor for agent session-store pruning, in days
 /// (operator decision 2026-12-24, lowered from 90: only files strictly older than this
@@ -131,7 +141,6 @@ pub fn listing() -> Vec<(&'static str, Duration)> {
         ("GIT_REMOTE_PROBE_TIMEOUT", GIT_REMOTE_PROBE_TIMEOUT),
         ("RECORDER_PROBE_TIMEOUT", RECORDER_PROBE_TIMEOUT),
         ("WORKTREE_FLOOR", hours(WORKTREE_ARCHIVE_FLOOR_HOURS)),
-        ("CLEAN_WORKTREE_FLOOR", hours(CLEAN_WORKTREE_FLOOR_HOURS)),
         ("WORKTREE_HYGIENE_INTERVAL", WORKTREE_HYGIENE_INTERVAL),
         (
             "SESSION_STORE_FLOOR",

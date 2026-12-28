@@ -557,6 +557,32 @@ fn pressure_sweep_skips_vanished_files_without_crashing() {
 }
 
 #[test]
+fn independent_evidence_backup_window_includes_four_and_48_hours_only() {
+    use std::fs::{File, FileTimes};
+    use std::time::{Duration, SystemTime};
+
+    let root = std::env::var_os("OUTPUT_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("diskm-evidence-age-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("capture.png");
+    fs::write(&path, b"capture").unwrap();
+    let now = SystemTime::now();
+    for (hours, expected) in [(3, false), (4, true), (24, true), (48, true), (49, false)] {
+        File::open(&path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(now - Duration::from_secs(hours * 3600)))
+            .unwrap();
+        assert_eq!(
+            scratch_sweep::independent_evidence_backup_window(&fs::metadata(&path).unwrap(), now),
+            expected,
+            "age {hours}h"
+        );
+    }
+}
+
+#[test]
 fn stale_loose_media_obeys_file_holds_and_individual_mtime() {
     let (mut f, _config) = independent_fixture("mixed-outputs", 2);
     let old = f.paths[0].clone();

@@ -2,24 +2,49 @@
 set -euo pipefail
 
 usage() {
-  printf '%s\n' 'Usage: scripts/deploy_native.sh [--check]'
+  printf '%s\n' 'Usage: scripts/deploy_native.sh --budget-bytes BYTES [--check]'
 }
 
 mode=apply
-case "${1:-}" in
-  "") ;;
-  --check) mode=check ;;
-  -h|--help) usage; exit 0 ;;
-  *) usage >&2; exit 2 ;;
-esac
+budget_bytes=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --budget-bytes)
+      [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+      budget_bytes=$2
+      shift 2
+      ;;
+    --check)
+      mode=check
+      shift
+      ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+done
 
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 home=$(cd "$HOME" && pwd -P)
 platform=$(uname -s)
 case "$platform" in Darwin|Linux) ;; *) printf 'unsupported platform: %s\n' "$platform" >&2; exit 2 ;; esac
 
-build_root=$(diskm scratch-new "$repo" deploy-native-build --kind build)
-case "$build_root" in "$home"/Scratch/runs/*|/Volumes/diskm-scratch/runs/*) ;; *) printf 'unregistered build path: %s\n' "$build_root" >&2; exit 75 ;; esac
+if [ "${DISKM_DEPLOY_INNER:-0}" != 1 ]; then
+  case "$budget_bytes" in
+    ''|*[!0-9]*) usage >&2; printf '%s\n' 'a positive --budget-bytes value is required' >&2; exit 2 ;;
+  esac
+  case "$budget_bytes" in *[1-9]*) ;; *) printf '%s\n' 'a positive --budget-bytes value is required' >&2; exit 2 ;; esac
+  export DISKM_DEPLOY_INNER=1
+  run_args=(--budget-bytes "$budget_bytes")
+  if [ "$mode" = check ]; then run_args+=(--check); fi
+  exec diskm run --repo "$repo" --purpose deploy-native-build --kind build \
+    --budget-bytes "$budget_bytes" -- "$repo/scripts/deploy_native.sh" "${run_args[@]}"
+fi
+
+if [ "${DISKM_MANAGED_RUN:-}" != 1 ] || [ -z "${OUTPUT_ROOT:-}" ]; then
+  printf '%s\n' 'deployment build must run inside its managed diskm run lease' >&2
+  exit 75
+fi
+build_root=$OUTPUT_ROOT
 export CARGO_TARGET_DIR="$build_root/target"
 backups=()
 committed=0
@@ -74,7 +99,6 @@ finish() {
   if [ "$status" -ne 0 ] && [ "$committed" -eq 0 ] && [ -n "${backups[0]-}" ]; then rollback; fi
   for backup in ${backups[@]+"${backups[@]}"}; do rm -f "$backup"; done
   if [ -n "$signed_candidate" ]; then rm -f "$signed_candidate" "$bin_dir/.diskm.stable.$$"; fi
-  diskm scratch-finish "$build_root" "$([ "$status" -eq 0 ] && echo completed || echo abandoned)" >/dev/null 2>&1 || true
   exit "$status"
 }
 trap finish EXIT

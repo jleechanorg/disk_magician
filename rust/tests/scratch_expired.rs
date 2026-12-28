@@ -3374,9 +3374,9 @@ fn user_tmp_fixture(name: &str) -> (PathBuf, PathBuf) {
     let _ = fs::remove_dir_all(&base);
     let stale = base.join("user-tmp/stale-dir");
     fs::create_dir_all(&stale).unwrap();
-    let three_hours = Duration::from_secs(3 * 3600);
+    let five_hours = Duration::from_secs(5 * 3600);
     let dir = fs::File::open(&stale).unwrap();
-    dir.set_modified(SystemTime::now() - three_hours).unwrap();
+    dir.set_modified(SystemTime::now() - five_hours).unwrap();
     (base, stale)
 }
 
@@ -3386,7 +3386,7 @@ fn per_user_temp_root_is_swept_beside_tmp() {
     let sweep = |clean: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_diskm"));
         command.args(["scratch-sweep", "--expired", "--root", "system-tmp"]);
-        command.args(["--min-hours", "1", "--path"]).arg(&stale);
+        command.args(["--min-hours", "4", "--path"]).arg(&stale);
         command.args(["--clean"].iter().take(usize::from(clean)));
         command
             .env("HOME", &base)
@@ -3425,14 +3425,14 @@ fn legacy_home_scratch_is_swept_beside_tmp() {
     let (base, _) = user_tmp_fixture("home-scratch");
     let stale = base.join("home-scratch/old-qa");
     fs::create_dir_all(&stale).unwrap();
-    let three_hours = Duration::from_secs(3 * 3600);
+    let five_hours = Duration::from_secs(5 * 3600);
     fs::File::open(&stale)
         .unwrap()
-        .set_modified(SystemTime::now() - three_hours)
+        .set_modified(SystemTime::now() - five_hours)
         .unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_diskm"))
         .args(["scratch-sweep", "--expired", "--root", "system-tmp"])
-        .args(["--min-hours", "1", "--clean", "--path"])
+        .args(["--min-hours", "4", "--clean", "--path"])
         .arg(&stale)
         .env("HOME", &base)
         .env("DISK_MAGICIAN_STATE_DIR", &base)
@@ -3495,7 +3495,7 @@ fn lsof_var_alias_of_a_private_path_counts_as_open() {
 fn user_tmp_sweep(base: &Path, args: &[&Path], clean: bool) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_diskm"));
     command.args(["scratch-sweep", "--expired", "--root", "system-tmp"]);
-    command.args(["--min-hours", "1"]);
+    command.args(["--min-hours", "4"]);
     command.args(["--clean"].iter().take(usize::from(clean)));
     for path in args {
         command.arg("--path").arg(path);

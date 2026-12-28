@@ -1398,6 +1398,30 @@ fn cleanup_policy(
     if modified >= i128::from(cutoff) * 1_000_000_000 {
         return Err("kept:recent-activity");
     }
+    if !verified {
+        let home = std::env::var_os("HOME").ok_or("deferred:media-root-config")?;
+        let media_roots = crate::scratch_expired::independent_media_roots(
+            Path::new(&home),
+            &root.path,
+        )
+        .map_err(|_| "deferred:media-root-config")?;
+        if media_roots.iter().any(|media| {
+            media
+                .strip_prefix(&root.path)
+                .is_ok_and(|media_relative| relative.starts_with(media_relative))
+        }) {
+            let now = i128::from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|_| "deferred:clock")?
+                    .as_secs(),
+            );
+            let age = now.saturating_sub(i128::from(metadata.mtime()));
+            if age <= 48 * 3600 {
+                return Err("kept:private-backup-required");
+            }
+        }
+    }
     entry
         .file_identity()
         .map_err(|_| "deferred:identity-unavailable")

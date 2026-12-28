@@ -2,7 +2,7 @@
 
 use crate::{job_receipt, preview, scan, status};
 use scan::ScanGapKind::{self, Deadline, Metadata, ReadDirectory};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, Metadata as FsMeta};
 use std::os::unix::fs::MetadataExt;
@@ -189,18 +189,29 @@ fn walk(
     (app, alloc)
 }
 pub fn run(options: &Options) -> io::Result<(Value, bool)> {
-    let end = Instant::now().checked_add(options.deadline);
     let cwd = std::env::current_dir()?;
     let data = Path::new("/System/Volumes/Data");
     let mut root = cwd.join(options.root.as_deref().unwrap_or(Path::new("/")));
     if cfg!(target_os = "macos") && data.is_dir() && root == Path::new("/") {
         root = data.into();
     }
-    let metadata = fs::symlink_metadata(&root)?;
+    let cap = status::status(&root, None)?.capacity;
+    run_with_capacity(options, &root, cap)
+}
+
+/// Collect directory attribution using capacity captured by the caller.
+/// This lets incident sampling publish both observations from one capacity read.
+pub fn run_with_capacity(
+    options: &Options,
+    root: &Path,
+    cap: status::CapacityReport,
+) -> io::Result<(Value, bool)> {
+    let end = Instant::now().checked_add(options.deadline);
+    let cwd = std::env::current_dir()?;
+    let metadata = fs::symlink_metadata(root)?;
     if !metadata.is_dir() {
         return Err(io::Error::other("frontier root must be a directory"));
     }
-    let cap = status::status(&root, None)?.capacity;
     let host_out = Command::new("hostname").output()?.stdout;
     let host = std::str::from_utf8(&host_out)
         .map_err(io::Error::other)?
@@ -211,7 +222,7 @@ pub fn run(options: &Options) -> io::Result<(Value, bool)> {
     let captured_at = job_receipt::timestamp(SystemTime::now())?;
     let mut acc = Acc::default();
     let total_b = walk(
-        &root,
+        root,
         &metadata,
         (0, options.min_mb.saturating_mul(MIB), end),
         &Mutex::new(HashSet::new()),
@@ -248,8 +259,8 @@ pub fn run(options: &Options) -> io::Result<(Value, bool)> {
     let res_raw = i128::from(disk_used_kb) - i128::from(measured_total_kb);
     let gib = |b| b as f64 / 1_073_741_824.0;
     let report = json!({
-        "schema_version": 2, "mode": mode, "canonical": complete, "publication_kind": mode, "captured_at": captured_at, "root": pstr(&root), "hostname": host,
-        "scope": { "root": pstr(&root), "hostname": host, "mounted_at": cap.mounted_at, "filesystem": cap.filesystem },
+        "schema_version": 2, "mode": mode, "canonical": complete, "publication_kind": mode, "captured_at": captured_at, "root": pstr(root), "hostname": host,
+        "scope": { "root": pstr(root), "hostname": host, "mounted_at": cap.mounted_at, "filesystem": cap.filesystem },
         "min_mb": options.min_mb, "disk_total_kb": cap.total_bytes / 1024, "disk_used_kb": disk_used_kb, "disk_free_kb": cap.available_bytes / 1024,
         "disk_total_gb": gib(cap.total_bytes), "disk_used_gb": gib(cap.used_bytes), "disk_free_gb": gib(cap.available_bytes),
         "measured_total_kb": measured_total_kb, "entries": acc.0, "granularity_buckets": acc.1, "oversize_indivisible_files": acc.2,
@@ -266,7 +277,11 @@ pub fn run(options: &Options) -> io::Result<(Value, bool)> {
         wjson(cwd.join(out), &report)?;
     } else if let Some(sd) = &options.state_dir {
         let dir = cwd.join(sd).join("ledger");
-        wjson(cwd.join(sd).join(crate::history::LEDGER_PATH), &report)?;
+        // A partial walk is useful for diagnosis, but must not replace the
+        // last complete observation used by historical comparisons.
+        if complete {
+            wjson(cwd.join(sd).join(crate::history::LEDGER_PATH), &report)?;
+        }
         wjson(
             dir.join("topdown-5g.status.json"),
             &json!({"status": if complete { "published" } else { "partial" }, "reason": if complete { Value::Null } else { json!("incomplete_frontier_scan") }, "captured_at": captured_at, "mode": mode, "coverage_envelope": &report["coverage_envelope"]}),

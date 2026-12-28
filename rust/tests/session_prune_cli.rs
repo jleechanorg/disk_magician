@@ -181,7 +181,9 @@ fn preview_and_clean_only_remove_unprotected_files_older_than_30d() {
     assert!(clean_out.status.success(), "{:?}", clean_out);
     let clean: Value = serde_json::from_slice(&clean_out.stdout).unwrap();
     assert_eq!(clean["mode"], "clean");
-    assert_eq!(clean["totals"]["removed_files"], 6);
+    assert_eq!(clean["totals"]["removed_files"], 0);
+    assert_eq!(clean["totals"]["recovery_required"], 6);
+    assert_eq!(clean["totals"]["recovery_verified"], 0);
     assert!(clean["totals"]["freed_bytes"].as_u64().unwrap() > 0);
     assert!(clean["totals"]["protected_skipped"].as_u64().unwrap() >= 8);
 
@@ -193,7 +195,11 @@ fn preview_and_clean_only_remove_unprotected_files_older_than_30d() {
         &hermes_old,
         &pi_old,
     ] {
-        assert!(!p.exists(), "expected {} to be deleted", p.display());
+        assert!(
+            p.exists(),
+            "session needs verified private backup: {}",
+            p.display()
+        );
     }
     assert!(!home.join(".claude/projects/proj-a/subagents").exists());
     assert!(home.join(".hermes/sessions").is_dir());

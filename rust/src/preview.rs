@@ -391,6 +391,8 @@ fn live_preview(
 }
 
 pub(crate) fn current_cutoff(min_hours: u32) -> io::Result<i64> {
+    let min_hours = crate::time_windows::validate_automatic_min_hours(min_hours)
+        .map_err(io::Error::other)?;
     let now = i64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)

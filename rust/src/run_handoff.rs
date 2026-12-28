@@ -10,6 +10,10 @@ use std::process::Command;
 const BUCKET: &str = "wa-test-evidence";
 const PREFIX: &str = "agent-evidence-7d";
 
+fn default_retention_days() -> u32 {
+    7
+}
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
@@ -39,11 +43,17 @@ pub(crate) struct PrivateMedia {
     prefix: String,
     #[serde(default)]
     durable: bool,
+    #[serde(default = "default_retention_days")]
+    retention_days: u32,
     audience_sha256: String,
     pub reviewed: std::collections::BTreeMap<PathBuf, String>,
 }
 
 impl PrivateMedia {
+    pub(crate) fn retention_days(&self) -> u32 {
+        self.retention_days
+    }
+
     pub(crate) fn upload(
         &self,
         root: &Path,
@@ -51,6 +61,18 @@ impl PrivateMedia {
         gcloud: &Path,
         end: std::time::Instant,
         expected: FileIdentity,
+    ) -> io::Result<String> {
+        self.upload_retention(root, relative, gcloud, end, expected, 7)
+    }
+
+    pub(crate) fn upload_retention(
+        &self,
+        root: &Path,
+        relative: &Path,
+        gcloud: &Path,
+        end: std::time::Instant,
+        expected: FileIdentity,
+        required_days: u32,
     ) -> io::Result<String> {
         use sha2::{Digest, Sha256};
         use std::io::Read;
@@ -115,7 +137,7 @@ impl PrivateMedia {
             if !status.success()
                 || info["public_access_prevention"] != "enforced"
                 || info["uniform_bucket_level_access"] != true
-                || !private_retention(&info, &name, self.durable)
+                || !private_retention(&info, &name, self.durable, self.retention_days)
             {
                 return Err(invalid("private bucket access or retention unverified"));
             }
@@ -251,7 +273,7 @@ fn audience_hash(bucket: &str, parents: &Value, policies: &[Value]) -> io::Resul
 mod private_offload_tests;
 
 // A filtered or overlapping Delete rule cannot prove the required retention.
-fn private_retention(info: &Value, name: &str, durable: bool) -> bool {
+fn private_retention(info: &Value, name: &str, durable: bool, retention_days: u32) -> bool {
     let config = &info["lifecycle_config"];
     if config.is_null() {
         return durable;
@@ -282,7 +304,7 @@ fn private_retention(info: &Value, name: &str, durable: bool) -> bool {
             }
         }
         if durable
-            || c.get("age").and_then(Value::as_u64) != Some(7)
+            || c.get("age").and_then(Value::as_u64) != Some(u64::from(retention_days))
             || c.keys().any(|k| k != "age" && k != "matchesPrefix")
         {
             return false;

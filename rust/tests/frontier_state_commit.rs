@@ -1,7 +1,9 @@
+use diskm_shadow::frontier;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 struct Dir(PathBuf);
 
@@ -139,11 +141,13 @@ fn absent_or_partial_frontier_keeps_snapshot_publication_working() {
         "--state-dir",
         state.to_str().unwrap(),
     ]);
-    assert!(git(
-        &repo,
-        &["cat-file", "-e", "HEAD:snapshots/disk_snapshot.json"]
-    )
-    .is_empty());
+    assert!(
+        git(
+            &repo,
+            &["cat-file", "-e", "HEAD:snapshots/disk_snapshot.json"]
+        )
+        .is_empty()
+    );
     let absent = Command::new("git")
         .arg("-C")
         .arg(&repo)
@@ -151,6 +155,46 @@ fn absent_or_partial_frontier_keeps_snapshot_publication_working() {
         .status()
         .unwrap();
     assert!(!absent.success());
+}
+
+#[test]
+fn partial_capacity_attribution_preserves_last_complete_ledger() {
+    let root = temp("partial-preserves-ledger");
+    let state = root.0.join("state");
+    let scratch = root.0.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    fs::write(scratch.join("sample.txt"), "sample\n").unwrap();
+    let options = frontier::Options {
+        root: Some(scratch.clone()),
+        min_mb: 1,
+        deadline: Duration::from_secs(10),
+        output: None,
+        state_dir: Some(state.clone()),
+    };
+    let (complete, ok) = frontier::run(&options).unwrap();
+    assert!(ok);
+    let path = state.join("ledger/topdown-5g.json");
+    let saved = fs::read(&path).unwrap();
+    let cap = diskm_shadow::status::status(&scratch, None)
+        .unwrap()
+        .capacity;
+    let partial = frontier::run_with_capacity(
+        &frontier::Options {
+            deadline: Duration::ZERO,
+            ..options
+        },
+        &scratch,
+        cap,
+    )
+    .unwrap();
+    assert!(!partial.1);
+    assert_eq!(partial.0["mode"], "partial");
+    assert_eq!(fs::read(path).unwrap(), saved);
+    assert_eq!(complete["mode"], "complete");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&saved).unwrap()["mode"],
+        "complete"
+    );
 }
 
 #[test]
@@ -181,9 +225,11 @@ fn linked_frontier_source_is_not_followed_or_published() {
         .status()
         .unwrap();
     assert!(!exists.success());
-    assert!(git(
-        &repo,
-        &["cat-file", "-e", "HEAD:snapshots/disk_snapshot.json"]
-    )
-    .is_empty());
+    assert!(
+        git(
+            &repo,
+            &["cat-file", "-e", "HEAD:snapshots/disk_snapshot.json"]
+        )
+        .is_empty()
+    );
 }

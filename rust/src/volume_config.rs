@@ -82,3 +82,19 @@ fn packaged_configuration(executable: &Path, source_package: Option<&Path>) -> i
     }
     serde_json::from_str(include_str!("../../config.json.template")).map_err(io::Error::other)
 }
+
+/// Reviewed private destination for ordinary conversation recovery.
+pub(crate) fn session_private_media(
+    home: &Path,
+) -> io::Result<Option<crate::run_handoff::PrivateMedia>> {
+    let config = configuration(home)?;
+    let Some(raw) = config.get("session_private_media_offload") else {
+        return Ok(None);
+    };
+    let policy: crate::run_handoff::PrivateMedia =
+        serde_json::from_value(raw.clone()).map_err(io::Error::other)?;
+    if policy.retention_days() != 60 {
+        return Err(invalid("session recovery requires 60-day retention"));
+    }
+    Ok(Some(policy))
+}

@@ -3,6 +3,7 @@
 //! Authority: AGENTS.md workspace and method fidelity requires each job to
 //! have a positive byte budget and says concurrent writers share capacity.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
@@ -13,12 +14,88 @@ const SAFETY_RESERVE: u64 = 1024 * 1024 * 1024;
 
 pub(crate) struct Reservation {
     path: PathBuf,
-    _lock: File,
+    lock_file: File,
+    ledger_lock: File,
+}
+
+impl Reservation {
+    pub(crate) fn record_consumed(&mut self, consumed: u64, budget: u64) -> io::Result<()> {
+        lock(self.ledger_lock.as_raw_fd(), libc::LOCK_EX)?;
+        let result = (|| {
+            let temp = self
+                .path
+                .with_extension(format!("usage.tmp.{}", std::process::id()));
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&temp)?;
+            writeln!(file, "{budget}\n{consumed}")?;
+            file.sync_all()?;
+            fs::rename(temp, self.path.with_extension("usage"))
+        })();
+        lock(self.ledger_lock.as_raw_fd(), libc::LOCK_UN)?;
+        result
+    }
+}
+
+/// Return measured allocations for active reservations. Abandoned lock files
+/// are excluded and cleaned on the next serialized admission.
+pub(crate) fn live_allocations() -> io::Result<BTreeMap<String, u64>> {
+    let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME unavailable"))?;
+    let dir = PathBuf::from(home).join(".disk_magician_state/run-admission");
+    let ledger = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("ledger.lock"))?;
+    lock(ledger.as_raw_fd(), libc::LOCK_EX)?;
+    let mut active = BTreeMap::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(id) = name.split_once('.').map(|(id, _)| id) else {
+            continue;
+        };
+        if !name.ends_with(".lease") {
+            continue;
+        }
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(entry.path())
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if lock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB).is_ok() {
+            continue;
+        }
+        let mut text = String::new();
+        let mut reader = file;
+        reader.read_to_string(&mut text)?;
+        let budget = text
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| io::Error::other("corrupt active admission record"))?;
+        let consumed = read_consumed(&entry.path(), budget)?;
+        if consumed > budget {
+            return Err(io::Error::other("corrupt active admission record"));
+        }
+        active.insert(id.to_owned(), consumed);
+    }
+    lock(ledger.as_raw_fd(), libc::LOCK_UN)?;
+    Ok(active)
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_file(self.path.with_extension("usage"));
     }
 }
 
@@ -80,6 +157,9 @@ pub(crate) fn reserve(root: &Path, id: &str, budget: u64) -> io::Result<Reservat
         let Some(name) = name.to_str() else {
             return Err(io::Error::other("non-UTF8 admission entry"));
         };
+        if name.contains(".usage") {
+            continue;
+        }
         if !name.ends_with(".lease") || name.len() > 180 {
             return Err(io::Error::other("unexpected admission entry"));
         }
@@ -108,15 +188,32 @@ pub(crate) fn reserve(root: &Path, id: &str, budget: u64) -> io::Result<Reservat
         let mut reader = file;
         reader.seek(SeekFrom::Start(0))?;
         reader.read_to_string(&mut contents)?;
-        let amount = contents
+        let budget = contents
             .trim()
             .parse::<u64>()
             .map_err(|_| io::Error::other("corrupt active admission record"))?;
+        let consumed = read_consumed(&entry.path(), budget)?;
+        if consumed > budget {
+            return Err(io::Error::other("corrupt active admission record"));
+        }
+        let amount = budget - consumed;
         reserved = reserved
             .checked_add(amount)
             .ok_or_else(|| io::Error::other("admission overflow"))?;
     }
     let available = available_bytes(&root)?.min(available_bytes(&dir)?);
+    let capacity = capacity_bytes(&root)?;
+    let committed = capacity
+        .saturating_sub(available_bytes(&root)?)
+        .saturating_add(reserved)
+        .saturating_add(budget);
+    // Authority: approved redesign design D1 defers a disposable launch when
+    // its declared peak plus active reservations would reach 90% of a store.
+    if (committed as u128) * 100 >= (capacity as u128) * 90 {
+        return Err(io::Error::other(
+            "deferred: projected capacity reaches critical pressure (90%)",
+        ));
+    }
     let remaining = available
         .saturating_sub(SAFETY_RESERVE)
         .saturating_sub(reserved);
@@ -136,11 +233,38 @@ pub(crate) fn reserve(root: &Path, id: &str, budget: u64) -> io::Result<Reservat
     lock(lock_file.as_raw_fd(), libc::LOCK_EX)?;
     writeln!(lock_file, "{budget}")?;
     lock_file.sync_all()?;
-    drop(ledger_lock);
     Ok(Reservation {
         path,
-        _lock: lock_file,
+        lock_file,
+        ledger_lock,
     })
+}
+
+fn read_consumed(lease: &Path, budget: u64) -> io::Result<u64> {
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(lease.with_extension("usage"))
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut value = String::new();
+    file.read_to_string(&mut value)?;
+    let mut rows = value.lines();
+    let recorded_budget = rows
+        .next()
+        .and_then(|v| v.parse::<u64>().ok())
+        .ok_or_else(|| io::Error::other("corrupt consumption record"))?;
+    let consumed = rows
+        .next()
+        .and_then(|v| v.parse::<u64>().ok())
+        .ok_or_else(|| io::Error::other("corrupt consumption record"))?;
+    if recorded_budget != budget || consumed > budget || rows.next().is_some() {
+        return Err(io::Error::other("corrupt consumption record"));
+    }
+    Ok(consumed)
 }
 
 fn validate_dir(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
@@ -176,14 +300,26 @@ fn lock(fd: i32, operation: i32) -> io::Result<()> {
 }
 
 fn available_bytes(path: &Path) -> io::Result<u64> {
+    let stats = stats(path)?;
+    (stats.f_bavail as u128)
+        .checked_mul(stats.f_frsize as u128)
+        .and_then(|n| u64::try_from(n).ok())
+        .ok_or_else(|| io::Error::other("Scratch capacity overflow"))
+}
+
+fn capacity_bytes(path: &Path) -> io::Result<u64> {
+    let stats = stats(path)?;
+    (stats.f_blocks as u128)
+        .checked_mul(stats.f_frsize as u128)
+        .and_then(|n| u64::try_from(n).ok())
+        .ok_or_else(|| io::Error::other("Scratch capacity overflow"))
+}
+
+fn stats(path: &Path) -> io::Result<libc::statvfs> {
     let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
     let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    let stats = unsafe { stats.assume_init() };
-    (stats.f_bavail as u128)
-        .checked_mul(stats.f_frsize as u128)
-        .and_then(|n| u64::try_from(n).ok())
-        .ok_or_else(|| io::Error::other("Scratch capacity overflow"))
+    Ok(unsafe { stats.assume_init() })
 }

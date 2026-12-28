@@ -1,7 +1,7 @@
 //! Native capacity snapshot using the existing history fields.
 
 use crate::{job_receipt, preview, status};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -9,6 +9,36 @@ use std::time::SystemTime;
 
 pub fn collect(root: &Path) -> io::Result<Value> {
     format_sample(root, &status::status(root, None)?.capacity)
+}
+
+/// Capture one capacity sample and its directory attribution from the same
+/// capacity observation. A partial frontier updates its status sidecar but
+/// preserves the last complete ledger.
+pub fn incident(state: &Path) -> io::Result<()> {
+    let cwd = std::env::current_dir()?;
+    let data = Path::new("/System/Volumes/Data");
+    let mut root = cwd.join(Path::new("/"));
+    if cfg!(target_os = "macos") && data.is_dir() && root == Path::new("/") {
+        root = data.into();
+    }
+    let state = if state.is_absolute() {
+        state.to_path_buf()
+    } else {
+        cwd.join(state)
+    };
+    let capacity = status::status(&root, None)?.capacity;
+    let snapshot = format_sample(&root, &capacity)?;
+    fs::create_dir_all(state.join("snapshots"))?;
+    publish(&state.join("snapshots/disk_snapshot.json"), &snapshot)?;
+    let options = crate::frontier::Options {
+        root: Some(root.clone()),
+        min_mb: 5120,
+        deadline: crate::time_windows::SCAN_DEADLINE,
+        output: None,
+        state_dir: Some(state),
+    };
+    crate::frontier::run_with_capacity(&options, &root, capacity)?;
+    Ok(())
 }
 
 fn format_sample(root: &Path, capacity: &status::CapacityReport) -> io::Result<Value> {
@@ -77,12 +107,29 @@ pub fn run(
             fs::create_dir_all(state_dir.join("snapshots"))?;
         }
         publish(&output, &snapshot)?;
+        let frontier = crate::frontier::run_with_capacity(
+            &crate::frontier::Options {
+                root: Some(root.to_path_buf()),
+                min_mb: 5120,
+                deadline: crate::time_windows::SCAN_DEADLINE,
+                output: None,
+                state_dir: Some(state_dir.clone()),
+            },
+            root,
+            capacity,
+        );
+        let frontier = match frontier {
+            Ok((report, complete)) => {
+                json!({"status": if complete { "complete" } else { "partial" }, "report": report})
+            }
+            Err(error) => json!({"status":"unavailable","reason":error.to_string()}),
+        };
         phase = "local_only";
         let available_after = status::status(root, None)
             .ok()
             .map(|report| report.capacity.available_bytes);
         Ok(
-            json!({"snapshot":snapshot,"snapshot_path":output,"postcondition":{
+            json!({"snapshot":snapshot,"frontier":frontier,"snapshot_path":output,"postcondition":{
                 "available_bytes":available_after,"allocated_bytes":null,"freed_bytes":null
             }}),
         )

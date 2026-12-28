@@ -166,8 +166,7 @@ fn worktree_hygiene_windows_are_exposed_by_cli() {
     assert!(output.status.success(), "diskm time-windows failed");
     let windows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(windows["WORKTREE_FLOOR_SECONDS"], 43_200);
-    assert_eq!(windows["CLEAN_WORKTREE_FLOOR_SECONDS"], 14_400);
-    assert_eq!(windows["WORKTREE_HYGIENE_INTERVAL_SECONDS"], 21_600);
+    assert_eq!(windows["WORKTREE_HYGIENE_INTERVAL_SECONDS"], 3_600);
 }
 
 #[test]
@@ -391,10 +390,10 @@ fn content_floor_env_var_reaches_a_real_run() {
     };
     assert!(run(None).contains("CONTENT_FLOOR_SECONDS"));
     // Malformed and out-of-range values must not change the reported window.
-    for bad in ["bogus", "", "0", "99999", "-5"] {
+    for bad in ["bogus", "", "0", "1", "3", "99999", "-5"] {
         assert!(
-            run(Some(bad)).contains("43200"),
-            "value {bad:?} must fall back to 12 h"
+            run(Some(bad)).contains("14400"),
+            "value {bad:?} must fall back to 4 h"
         );
     }
 }
@@ -402,7 +401,7 @@ fn content_floor_env_var_reaches_a_real_run() {
 #[test]
 fn malformed_floor_env_falls_back_to_the_constant() {
     use diskm_shadow::time_windows::{resolved_content_floor_hours, CONTENT_FLOOR_HOURS};
-    for bad in ["", "bogus", "0", "99999"] {
+    for bad in ["", "bogus", "0", "1", "3", "99999"] {
         // SAFETY: single-threaded assertion helper; no other thread reads this var.
         std::env::set_var("DISK_MAGICIAN_CONTENT_FLOOR_HOURS", bad);
         assert_eq!(
@@ -414,6 +413,18 @@ fn malformed_floor_env_falls_back_to_the_constant() {
     std::env::set_var("DISK_MAGICIAN_CONTENT_FLOOR_HOURS", "6");
     assert_eq!(resolved_content_floor_hours(), 6);
     std::env::remove_var("DISK_MAGICIAN_CONTENT_FLOOR_HOURS");
+}
+
+#[test]
+fn automatic_cleanup_floor_is_absolute_and_override_can_only_raise_it() {
+    use diskm_shadow::time_windows::{
+        validate_automatic_min_hours, AUTOMATIC_CLEANUP_MIN_HOURS, CONTENT_FLOOR_HOURS,
+    };
+    assert_eq!(CONTENT_FLOOR_HOURS, 4);
+    assert_eq!(CONTENT_FLOOR_HOURS, AUTOMATIC_CLEANUP_MIN_HOURS);
+    assert!(validate_automatic_min_hours(3).is_err());
+    assert_eq!(validate_automatic_min_hours(4).unwrap(), 4);
+    assert_eq!(validate_automatic_min_hours(48).unwrap(), 48);
 }
 
 #[test]

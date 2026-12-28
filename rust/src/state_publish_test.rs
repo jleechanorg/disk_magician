@@ -1,6 +1,5 @@
 use super::*;
 use std::fs;
-use std::io::Write as _;
 
 /// Stands in for gitleaks where a test covers size, prefix or lease logic.
 fn clean(_: &Path, _: &[String]) -> io::Result<Result<(), &'static str>> {

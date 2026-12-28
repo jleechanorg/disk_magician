@@ -57,7 +57,14 @@ pub(crate) struct Outcome {
 /// Runs a command in a fresh process group and stops that group if its output
 /// tree exceeds the caller's byte budget. `root` must be the leased output
 /// directory selected by the caller.
-pub(crate) fn supervise(command: &mut Command, root: &Path, budget: u64) -> io::Result<Outcome> {
+pub(crate) fn supervise(
+    command: &mut Command,
+    root: &Path,
+    budget: u64,
+    id: &str,
+    reservation: &mut crate::run_admission::Reservation,
+    report_pressure: bool,
+) -> io::Result<Outcome> {
     if budget == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -85,6 +92,7 @@ pub(crate) fn supervise(command: &mut Command, root: &Path, budget: u64) -> io::
         .stderr(Stdio::inherit())
         .spawn()?;
     let mut peak = 0;
+    let mut last_pressure_poll = std::time::Instant::now() - Duration::from_secs(2);
     loop {
         #[cfg(unix)]
         {
@@ -108,6 +116,15 @@ pub(crate) fn supervise(command: &mut Command, root: &Path, budget: u64) -> io::
             }
         };
         peak = peak.max(current);
+        if let Err(error) = reservation.record_consumed(current, budget) {
+            eprintln!("diskm run: allocation accounting failed for {id}: {error}");
+        }
+        if report_pressure && last_pressure_poll.elapsed() >= Duration::from_secs(2) {
+            last_pressure_poll = std::time::Instant::now();
+            if let Err(error) = crate::intervention::poll(id, child.id(), current) {
+                eprintln!("diskm run: pressure observation failed for {id}: {error}");
+            }
+        }
         if current > budget {
             stop_owned_group(child.id());
             let _ = child.wait();
@@ -123,6 +140,9 @@ pub(crate) fn supervise(command: &mut Command, root: &Path, budget: u64) -> io::
             // Catch files written immediately before child exit.
             let final_size = allocated_tree(root)?;
             peak = peak.max(final_size);
+            if let Err(error) = reservation.record_consumed(final_size, budget) {
+                eprintln!("diskm run: final allocation accounting failed for {id}: {error}");
+            }
             if final_size > budget {
                 return Ok(Outcome {
                     status: 74,

@@ -1,0 +1,371 @@
+//! Durable per-host pressure incident state and notification deduplication.
+//!
+//! The configured sender is a JSON-lines subprocess adapter. It receives one
+//! request on stdin and returns a JSON acknowledgement on stdout; no shell is
+//! involved and no recipient is synthesized by this module.
+
+use serde_json::{json, Map, Value};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_STATE: u64 = 1 << 20;
+
+/// Update the host incident, return delivery outcomes and collection trigger.
+/// `sample` accepts percent/free_bytes and optional constraints, owners,
+/// surfaces, growth, largest_writers and adapter readiness/results.
+pub fn observe(state: &Path, sample: &Value) -> io::Result<Value> {
+    let host = safe_id(sample["host"].as_str().unwrap_or("unknown-host"))?;
+    let path = state.join("incidents").join(format!("{host}.json"));
+    fs::create_dir_all(path.parent().unwrap())?;
+    let lock_path = path.with_extension("lock");
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .open(&lock_path)?;
+    if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    observe_locked(state, &path, &host, sample)
+}
+
+fn observe_locked(state: &Path, path: &Path, host: &str, sample: &Value) -> io::Result<Value> {
+    let mut saved = read_state(path)?;
+    let percent = sample["percent"]
+        .as_f64()
+        .or_else(|| sample["percent"].as_u64().map(|x| x as f64))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "sample.percent is required"))?;
+    if !(0.0..=100.0).contains(&percent) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid pressure percent",
+        ));
+    }
+    let previous = saved["last_percent"].as_f64().unwrap_or(percent);
+    let high_water = saved["peak_stage"].as_u64().unwrap_or(0);
+    let stage = if percent >= 90.0 {
+        90
+    } else if percent >= 80.0 {
+        80
+    } else if percent >= 70.0 {
+        70
+    } else {
+        0
+    };
+    let collect = (stage >= 70 && stage > high_water)
+        || (previous >= 75.0
+            && percent < 75.0
+            && saved["active"].is_object()
+            && pools_recovered(&saved["active"], sample));
+    let mut actions = Vec::new();
+    if previous < 70.0 && percent >= 70.0 {
+        actions.push(json!({"kind":"sweep"}));
+    }
+    let mut active = saved["active"].as_object().cloned();
+    let mut pending = Vec::new();
+    let mut incident_id = active
+        .as_ref()
+        .and_then(|a| a.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    if let Some(recovered) = saved["recovered"].as_array_mut() {
+        for incident in recovered {
+            let id = incident["id"].as_str().unwrap_or_default().to_owned();
+            let old_pending = incident["pending"].as_array().cloned().unwrap_or_default();
+            let mut still_pending = Vec::new();
+            for item in old_pending {
+                let Some(recipient) = item["recipient"].as_str() else {
+                    continue;
+                };
+                let row = delivery(sample, &host, &id, "recovery", recipient)?;
+                if row["state"] == "pending" {
+                    still_pending.push(
+                        json!({"recipient":recipient,"severity":"recovery","reason":row["reason"]}),
+                    );
+                    pending.push(
+                        json!({"recipient":recipient,"severity":"recovery","reason":row["reason"]}),
+                    );
+                }
+            }
+            incident["pending"] = json!(still_pending);
+        }
+    }
+
+    if percent >= 80.0 && active.is_none() {
+        let id = format!("{}-{}", now_id(), host);
+        let mut incident = Map::new();
+        incident.insert("id".into(), json!(id));
+        incident.insert("peak_stage".into(), json!(stage));
+        incident.insert("started_at".into(), json!(timestamp()));
+        incident.insert("pools".into(), json!(incident_pools(sample)));
+        incident.insert("recipients".into(), json!({}));
+        active = Some(incident);
+        incident_id = Some(id);
+    }
+    if let Some(ref mut incident) = active {
+        let id = incident
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let old_peak = incident
+            .get("peak_stage")
+            .and_then(Value::as_u64)
+            .unwrap_or(80);
+        incident.insert("peak_stage".into(), json!(old_peak.max(stage)));
+        let pool_list = incident
+            .get_mut("pools")
+            .and_then(Value::as_array_mut)
+            .unwrap();
+        for pool in incident_pools(sample) {
+            if !pool_list.contains(&json!(pool)) {
+                pool_list.push(json!(pool));
+            }
+        }
+        if stage >= 80 {
+            let targets: Vec<(String, String)> = if stage >= 90 {
+                recipients(sample, "surfaces")
+                    .into_iter()
+                    .map(|r| (r, "90".into()))
+                    .chain(std::iter::once(("text".into(), "90".into())))
+                    .collect()
+            } else {
+                recipients(sample, "owners")
+                    .into_iter()
+                    .map(|r| (r, "80".into()))
+                    .collect()
+            };
+            for (recipient, severity) in targets {
+                let key = format!("{id}:{severity}:{recipient}");
+                let records = incident
+                    .get_mut("recipients")
+                    .and_then(Value::as_object_mut)
+                    .unwrap();
+                if let Some(old) = records.get(&key) {
+                    if old["state"] != "pending" {
+                        continue;
+                    }
+                }
+                let row = delivery(sample, &host, &id, &severity, &recipient)?;
+                if row["state"] == "pending" {
+                    pending.push(json!({"key":key,"recipient":recipient,"severity":severity,"reason":row["reason"]}));
+                }
+                records.insert(key, row);
+            }
+        }
+        incident_id = Some(id);
+        if previous >= 75.0 && percent < 75.0 && pools_recovered(&Value::Object(incident.clone()), sample) {
+            let reached: Vec<String> = incident
+                .get("recipients")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flat_map(|m| m.values())
+                .filter(|r| r["state"] == "delivered")
+                .filter_map(|r| r["recipient"].as_str().map(str::to_owned))
+                .collect();
+            let mut recovery = Vec::new();
+            let mut recovery_pending = Vec::new();
+            for recipient in reached {
+                let row = delivery(sample, &host, &id, "recovery", &recipient)?;
+                if row["state"] == "pending" {
+                    let item =
+                        json!({"recipient":recipient,"severity":"recovery","reason":row["reason"]});
+                    recovery_pending.push(item.clone());
+                    pending.push(item);
+                }
+                recovery.push(row);
+            }
+            actions.push(json!({"kind":"recovery","incident":id,"deliveries":recovery}));
+            saved["recovered"]
+                .as_array_mut()
+                .map(|a| a.push(json!({"id":id,"at":timestamp(),"pending":recovery_pending})));
+            active = None;
+            incident_id = None;
+        }
+    }
+    if stage >= 70 && stage > high_water {
+        actions.push(json!({"kind":"collect","stage":stage}));
+    }
+    if !pending.is_empty() {
+        actions.push(json!({"kind":"delivery_pending","items":pending}));
+    }
+    saved["last_percent"] = json!(percent);
+    saved["peak_stage"] = json!(if active.is_some() {
+        high_water.max(stage)
+    } else {
+        0
+    });
+    saved["active"] = active.map_or(Value::Null, Value::Object);
+    saved["updated_at"] = json!(timestamp());
+    append_receipt(state, host, &saved, &actions)?;
+    write_state(path, &saved)?;
+    Ok(
+        json!({"host":host,"incident":incident_id,"percent":percent,"free_bytes":sample["free_bytes"],"collect":collect,"actions":actions,"pending":pending,"state":saved}),
+    )
+}
+
+fn delivery(
+    sample: &Value,
+    host: &str,
+    incident: &str,
+    severity: &str,
+    recipient: &str,
+) -> io::Result<Value> {
+    let muted = sample["muted"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(recipient)));
+    if muted {
+        return Ok(json!({"recipient":recipient,"state":"pending","reason":"muted_by_user"}));
+    }
+    let key = format!("{incident}:{severity}:{recipient}");
+    if let Some(result) = sample["delivery_results"].get(&key) {
+        let delivered = result["status"] == "delivered" && result["delivery_id"].as_str().is_some();
+        return Ok(
+            json!({"recipient":recipient,"state":if delivered { "delivered" } else { "pending" },"delivery_id":result["delivery_id"],"reason":result["reason"]}),
+        );
+    }
+    let Some(exe) = std::env::var_os("DISKM_INCIDENT_SENDER") else {
+        return Ok(json!({"recipient":recipient,"state":"pending","reason":"sender_unavailable"}));
+    };
+    let mut child = match Command::new(exe)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => {
+            return Ok(
+                json!({"recipient":recipient,"state":"pending","reason":"sender_unavailable"}),
+            )
+        }
+    };
+    let request = json!({"operation":"deliver_or_reconcile","idempotency_key":format!("{incident}:{severity}:{recipient}"),"host":host,"incident":incident,"severity":severity,"destination":recipient,"message":message(sample, host, severity),"cmux_requirements":{"two_samples_lines":1500,"sample_gap_seconds":[20,30],"never_queue_busy_codex":true}});
+    serde_json::to_writer(child.stdin.as_mut().unwrap(), &request).map_err(io::Error::other)?;
+    child.stdin.take();
+    let output = child.wait_with_output()?;
+    if !output.status.success() || output.stdout.len() > 65536 {
+        return Ok(json!({"recipient":recipient,"state":"pending","reason":"sender_failed"}));
+    }
+    let ack: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    if ack["status"] == "delivered" && ack["delivery_id"].as_str().is_some() {
+        Ok(
+            json!({"recipient":recipient,"state":"delivered","delivery_id":ack["delivery_id"],"picked_up":ack["picked_up"],"owner_report":ack["owner_report"]}),
+        )
+    } else {
+        Ok(
+            json!({"recipient":recipient,"state":"pending","reason":ack["reason"].as_str().unwrap_or("unconfirmed_delivery")}),
+        )
+    }
+}
+
+fn message(sample: &Value, host: &str, severity: &str) -> String {
+    format!("{host} disk pressure {severity}%. {} bytes free. Growth: {}. Largest writers: {}. Release unused leases, clean disposable outputs with diskm, preserve work on GitHub and evidence in private GCS, then report bytes and blockers.", sample["free_bytes"].as_u64().map_or_else(|| "unknown".into(), |n| n.to_string()), sample["growth"].as_str().unwrap_or("unknown"), sample["largest_writers"].to_string())
+}
+fn recipients(sample: &Value, key: &str) -> Vec<String> {
+    sample[key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|x| safe_id(x).ok())
+        .collect()
+}
+fn pool_ids(sample: &Value) -> Vec<String> {
+    sample["constraints"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["path"].as_str())
+        .filter_map(|p| safe_id(p).ok())
+        .collect()
+}
+fn incident_pools(sample: &Value) -> Vec<String> {
+    let pools: Vec<String> = sample["constraints"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["percent"].as_f64().or_else(|| p["percent"].as_u64().map(|x| x as f64)).is_some_and(|n| n >= 80.0))
+        .filter_map(|p| p["path"].as_str())
+        .filter_map(|p| safe_id(p).ok())
+        .collect();
+    if pools.is_empty() && sample["constraints"].is_null() { vec!["host".into()] } else { pools }
+}
+fn pools_recovered(incident: &Value, sample: &Value) -> bool {
+    let Some(pools) = incident["pools"].as_array() else { return false; };
+    if pools.is_empty() { return false; }
+    let Some(constraints) = sample["constraints"].as_array() else {
+        return pools.len() == 1 && pools[0] == "host";
+    };
+    pools.iter().all(|pool| {
+        if pool == "host" { return false; }
+        constraints.iter().any(|row| {
+            row["path"].as_str().and_then(|p| safe_id(p).ok()).as_deref() == pool.as_str()
+                && row["percent"].as_f64().or_else(|| row["percent"].as_u64().map(|x| x as f64)).is_some_and(|n| n < 75.0)
+        })
+    })
+}
+fn safe_id(s: &str) -> io::Result<String> {
+    if s.is_empty() || s.len() > 200 || s.bytes().any(|b| b == 0 || b.is_ascii_control()) {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid incident identifier",
+        ))
+    } else {
+        Ok(s.replace('/', "_").replace('\\', "_"))
+    }
+}
+fn now_id() -> String {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .to_string()
+}
+fn timestamp() -> String {
+    crate::job_receipt::timestamp(SystemTime::now()).unwrap_or_else(|_| "unknown".into())
+}
+fn read_state(path: &Path) -> io::Result<Value> {
+    if !path.exists() {
+        return Ok(
+            json!({"schema_version":1,"last_percent":null,"peak_stage":0,"active":null,"recovered":[]}),
+        );
+    }
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len > MAX_STATE {
+        return Err(io::Error::other("incident state too large"));
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.read_to_end(&mut bytes)?;
+    serde_json::from_slice(&bytes).map_err(io::Error::other)
+}
+fn write_state(path: &Path, value: &Value) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    let temp = path.with_extension(format!("tmp-{}", now_id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    fs::rename(&temp, path)?;
+    File::open(path.parent().unwrap())?.sync_all()
+}
+fn append_receipt(state: &Path, host: &str, value: &Value, actions: &[Value]) -> io::Result<()> {
+    let directory = state.join("receipts").join("incidents").join(host);
+    fs::create_dir_all(&directory)?;
+    let mut bytes = serde_json::to_vec(
+        &json!({"at":timestamp(),"host":host,"active":value["active"],"actions":actions}),
+    )
+    .map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    crate::job_receipt::create_once(&directory.join(format!("{}.json", now_id())), &bytes)
+}
