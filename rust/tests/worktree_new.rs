@@ -371,3 +371,61 @@ fn archive_honors_a_live_owner_even_after_an_older_lease_for_the_same_identity()
     let rows: Value = serde_json::from_slice(&report.stdout).unwrap();
     assert_eq!(rows["worktrees"][0]["reason"], "held", "{rows}");
 }
+
+#[cfg(target_os = "macos")]
+fn physical_offset(path: &Path) -> i64 {
+    use std::os::fd::AsRawFd;
+    let file = fs::File::open(path).unwrap();
+    file.sync_all().unwrap();
+    let mut at: libc::log2phys = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_LOG2PHYS, &mut at) };
+    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+    at.l2p_devoffset
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn shares_unchanged_files_but_never_a_siblings_local_changes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = Fixture::new();
+    let repo = fx.repo();
+    fs::create_dir(repo.join("art")).unwrap();
+    for name in ["same", "edited", "older", "tool"] {
+        fs::write(repo.join("art").join(name), name.repeat(20_000)).unwrap();
+    }
+    fs::set_permissions(repo.join("art/tool"), PermissionsExt::from_mode(0o755)).unwrap();
+    fs::write(repo.join("large/data.bin"), "large".repeat(20_000)).unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "art"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    fs::write(repo.join("art/older"), "newer".repeat(20_000)).unwrap();
+    git(&repo, &["commit", "-qam", "newer art"]);
+    fs::write(repo.join("art/edited"), "local".repeat(20_000)).unwrap();
+    fs::write(repo.join("untracked"), "private".repeat(20_000)).unwrap();
+
+    let started = SystemTime::now();
+    let path = success(fx.run(&[
+        "worktree-new",
+        repo.to_str().unwrap(),
+        "shared",
+        "--base",
+        &base,
+    ]));
+
+    assert_eq!(git(&path, &["status", "--porcelain"]), "");
+    for name in ["same", "edited", "older", "tool"] {
+        let text = fs::read_to_string(path.join("art").join(name)).unwrap();
+        assert!(text == name.repeat(20_000), "{name} must match the commit");
+    }
+    assert!(!path.join("untracked").exists());
+    assert!(!path.join("large/data.bin").exists(), "sparse exclusion");
+    let same = path.join("art/same");
+    assert_eq!(
+        physical_offset(&same),
+        physical_offset(&repo.join("art/same"))
+    );
+    assert!(fs::metadata(&same).unwrap().modified().unwrap() >= started);
+    fs::write(&same, "mine").unwrap();
+    assert!(fs::read_to_string(repo.join("art/same")).unwrap() == "same".repeat(20_000));
+}
