@@ -291,7 +291,11 @@ Treat worktrees and build runs as whole units. Configure only directories
 containing disposable independent captures in `scratch_independent_media_roots`.
 Use relative Scratch paths outside `runs`. The normal age pass can remove
 eligible old files in these roots without a backup. Never register shared
-workspace, source, profile or mixed-use directories.
+workspace, source, profile or mixed-use directories. Register only closed
+handoff directories. Any producer that might resume must publish its covering
+lease under the state directory's `evidence-holds.lock` before entering or
+opening the directory. Native lease publishers take this same exclusive lock.
+Keep directories with uncoordinated writers out of the configured roots.
 
 For younger captures, the scheduled unscoped `scratch-sweep --expired --clean`
 checks the Scratch pressure threshold. Add this optional section to the same

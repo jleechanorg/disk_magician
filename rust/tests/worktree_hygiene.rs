@@ -1524,5 +1524,6 @@ fn archive_relative_root_removes_only_verified_checkout_and_respects_late_lease(
     fs::remove_file(lease).unwrap();
     let report = run_diskm(&args, &env, Some(&cwd));
     assert_eq!(report["worktrees"][0]["status"], "archived", "{report}");
+    assert_eq!(report["worktrees"][0]["path"], "../topic");
     assert!(!wt.exists() && other.exists());
 }

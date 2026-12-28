@@ -364,6 +364,7 @@ fn archive_one(
     // including removal, must name the same checkout that was inspected.
     let canon = fs::canonicalize(wt).map_err(|_| "not_linked")?;
     let s = canon.to_str().ok_or("not_linked")?.to_owned();
+    let reported_path = wt;
     let wt = canon.as_path();
     use std::os::unix::fs::MetadataExt;
     let identity = || {
@@ -436,7 +437,7 @@ fn archive_one(
         });
     }
     if mode == 0 {
-        return Ok(json!({"path": wt, "status": "candidate", "reason": null}));
+        return Ok(json!({"path": reported_path, "status": "candidate", "reason": null}));
     }
     if mode == 2 && !app {
         return Err("missing_approval");
@@ -517,7 +518,7 @@ fn archive_one(
     }
     verify_github_ref(wt, &repository, &rref, &remote_sha, deadline)?;
     if mode == 1 {
-        return Ok(json!({"path": wt, "status": "pushed", "reason": null, "ref": rref}));
+        return Ok(json!({"path": reported_path, "status": "pushed", "reason": null, "ref": rref}));
     }
     // Recheck mutable local vetoes after all network operations.
     let state = job_receipt::state_dir(None).map_err(|_| "held")?;
@@ -551,7 +552,7 @@ fn archive_one(
             false,
         );
     }
-    Ok(json!({"path": wt, "status": "archived", "reason": null, "ref": rref}))
+    Ok(json!({"path": reported_path, "status": "archived", "reason": null, "ref": rref}))
 }
 
 fn is_env_template(n: &str) -> bool {

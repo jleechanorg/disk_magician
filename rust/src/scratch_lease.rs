@@ -624,9 +624,10 @@ pub(crate) fn allocate(
     };
     let digest = Sha256::digest(path.as_os_str().as_bytes());
     let record = records.join(format!("{digest:x}.json"));
-    create_once(
+    publish_lease(
         &record,
         &serde_json::to_vec(&lease).map_err(io::Error::other)?,
+        None,
     )?;
     Ok(path.to_string_lossy().into_owned())
 }
@@ -724,6 +725,18 @@ pub(crate) enum LegacyLease {
     Build { owner_live: bool },
     Worktree { owner_live: bool },
     OtherKind,
+}
+
+/// Publish producer ownership under the same lock held from final media
+/// qualification through removal. A producer may only start after publication.
+pub(crate) fn publish_lease(
+    record: &Path,
+    bytes: &[u8],
+    deadline: Option<std::time::Instant>,
+) -> io::Result<()> {
+    let state = crate::job_receipt::state_dir(None)?;
+    let _guard = crate::evidence_holds::UpdateLock::acquire_before(&state, deadline)?;
+    create_once(record, bytes)
 }
 
 /// Reads native and legacy records in `worktree_leases/*.json`.

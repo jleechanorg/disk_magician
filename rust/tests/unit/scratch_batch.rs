@@ -960,3 +960,35 @@ fn private_staged_media_restores_on_late_veto() {
         }
     }
 }
+
+#[test]
+fn private_media_guard_excludes_producer_after_ancestor_scan() {
+    let _env = TEST_ENV_LOCK.lock().unwrap();
+    let base = temp_base("producer-fence");
+    let root = base.join("scratch");
+    let dir = root.join("media/review");
+    let state = base.join("state");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(state.join("worktree_leases")).unwrap();
+    let config = base.join("config.json");
+    fs::write(&config, br#"{"scratch_independent_media_roots":["media"]}"#).unwrap();
+    let _config = EnvGuard::set("DISK_MAGICIAN_CONFIG", &config);
+    let _state = EnvGuard::set("DISK_MAGICIAN_STATE_DIR", &state);
+    let rel = Path::new("media/review/capture.png");
+    let staged = root.join("staged");
+    fs::write(&staged, b"unchanged").unwrap();
+    let m = fs::metadata(&dir).unwrap();
+    let lease = state.join("worktree_leases/covering.json");
+    let bytes=serde_json::to_vec(&json!({"path":dir,"checkout_dev":m.dev(),"checkout_ino":m.ino(),"kind":"worktree","owners":[{"pid":std::process::id()}]})).unwrap();
+    let guard = staged_media_guard(&root, rel, &staged, None).unwrap();
+    // All ancestors have been inspected. A new lease cannot become active
+    // during the protected commit interval, even for an unchanged file.
+    let publish = || scratch_lease::publish_lease(&lease, &bytes, Some(std::time::Instant::now()));
+    let err = std::thread::scope(|scope| scope.spawn(publish).join().unwrap().unwrap_err());
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert!(!lease.exists());
+    drop(guard);
+    publish().unwrap();
+    assert!(staged_media_guard(&root, rel, &staged, None).is_err());
+    assert_eq!(fs::read(staged).unwrap(), b"unchanged");
+}
