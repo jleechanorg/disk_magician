@@ -1,6 +1,7 @@
 # disk_magician roadmap
 
 ## Recent activity (by day)
+- [2026-12-24](activity/2026-12-24.md) — Two-host disk cleanup and launchd restart.
 - [2026-12-21](activity/2026-12-21.md) — Two-host Gemini artifact cleanup.
 - [2026-12-19](activity/2026-12-19.md) — Worker output placement and temporary Git pack growth.
 - [2026-12-15](activity/2026-12-15.md) — Scratch creator attribution and lease lookup.
