@@ -2,6 +2,7 @@
 use super::{bad, load_cfg, sparse_args};
 use crate::{job_receipt, scratch_lease, status};
 use serde_json::json;
+use std::collections::HashMap;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -9,6 +10,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::SystemTime;
 
 fn git(dir: &Path, args: &[&str]) -> io::Result<String> {
     let out = Command::new("git")
@@ -84,6 +86,55 @@ fn lease(path: &Path, repo: &Path, branch: &str, meta: &fs::Metadata) -> io::Res
     job_receipt::create_once(&file, &serde_json::to_vec(&record)?)
 }
 
+// Smaller files save no space, and skipping them keeps unsmudged LFS pointers out of the seed.
+const SEED_MIN_BYTES: u64 = 4096;
+const SEED_DONORS: usize = 8;
+
+fn entries(dir: &Path) -> io::Result<HashMap<String, String>> {
+    let out = git(dir, &["ls-files", "-s", "-t", "-z"])?;
+    Ok(out
+        .split('\0')
+        .filter_map(|row| row.split_once('\t'))
+        .filter(|(meta, _)| meta.starts_with("H 100"))
+        .map(|(meta, path)| (path.to_owned(), meta.to_owned()))
+        .collect())
+}
+
+/// Clone unchanged tracked files from sibling checkouts, so APFS shares their blocks.
+/// The refresh hashes every clone. The caller's forced checkout replaces any that differ.
+fn seed(target: &Path, list: &str) -> io::Result<()> {
+    git(target, &["read-tree", "HEAD"])?;
+    let mut wanted = entries(target)?;
+    let dev = target.metadata()?.dev();
+    let donors = list
+        .split('\0')
+        .filter_map(|line| line.strip_prefix("worktree "))
+        .map(Path::new)
+        .filter(|dir| dir.metadata().is_ok_and(|m| m.dev() == dev));
+    for donor in donors.take(SEED_DONORS) {
+        // A bare or broken sibling has nothing to offer.
+        let Ok(have) = entries(donor) else { continue };
+        wanted.retain(|path, meta| {
+            let (from, to) = (donor.join(path), target.join(path));
+            let usable = have.get(path) == Some(meta)
+                && from
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() >= SEED_MIN_BYTES);
+            !(usable && clone_file(&from, &to).is_ok())
+        });
+    }
+    // Exits nonzero while small or changed files are still missing.
+    let _ = git(target, &["update-index", "-q", "--refresh"]);
+    Ok(())
+}
+
+fn clone_file(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to.parent().ok_or_else(|| bad("missing parent"))?)?;
+    fs::copy(from, to)?; // clonefile on APFS
+                         // A clone keeps the donor's mtime. Match a fresh checkout for builds and age checks.
+    fs::File::open(to)?.set_modified(SystemTime::now())
+}
+
 pub(super) fn run(args: &[OsString]) -> io::Result<ExitCode> {
     let (mut base, mut name) = (None, None);
     let mut positional = Vec::new();
@@ -147,7 +198,8 @@ pub(super) fn run(args: &[OsString]) -> io::Result<ExitCode> {
         } else {
             load_cfg(None)?.remove(key).unwrap_or_default()
         };
-    if !excludes.is_empty() {
+    let cloning = cfg!(target_os = "macos");
+    if cloning || !excludes.is_empty() {
         add.push("--no-checkout");
     }
     if exists(&local) {
@@ -190,16 +242,23 @@ pub(super) fn run(args: &[OsString]) -> io::Result<ExitCode> {
         }
         return Err(io::Error::other(format!("could not create {path}: {err}")));
     }
+    let incomplete =
+        |err| io::Error::other(format!("incomplete checkout retained at {path}: {err}"));
     if !excludes.is_empty() {
         let args = sparse_args(&excludes);
         git(
             &target,
             &args.iter().map(String::as_str).collect::<Vec<_>>(),
         )
-        .and_then(|_| git(&target, &["checkout", "--quiet"]))
-        .map_err(|err| {
-            io::Error::other(format!("incomplete checkout retained at {path}: {err}"))
-        })?;
+        .map_err(incomplete)?;
+    }
+    if cloning {
+        if let Err(err) = seed(&target, &list) {
+            eprintln!("diskm worktree-new: full checkout, could not share files: {err}");
+        }
+    }
+    if cloning || !excludes.is_empty() {
+        git(&target, &["checkout", "--force", "--quiet"]).map_err(incomplete)?;
     }
     println!("{path}");
     Ok(ExitCode::SUCCESS)
