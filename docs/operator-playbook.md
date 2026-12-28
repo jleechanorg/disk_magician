@@ -26,70 +26,19 @@ Compare receipts to the deletion log and concurrent free-space change.
 If no bytes qualify, report the actual holds, unsupported paths, gaps and
 producer growth. A zero exit alone cannot establish successful reclamation.
 
-## Agent Scratch placement (Mac and Linux) — optional quota-bounded Scratch volume
+## Agent Scratch placement
 
-Single source of truth: `.agents/skills/scratch-space/SKILL.md` (`~/.claude/skills/scratch-space/SKILL.md`).
-For disposable build output, test fixtures, ad-hoc helper files, and evidence on both macOS and Linux, resolve paths through `diskm` and standard scratch environment variables:
-- **Repo build & evidence directories**: Allocate via `diskm scratch-new <repo-path> <purpose> --kind build` (or `--kind evidence`).
-- **Ad-hoc helper files, logs & ephemeral scripts**: Resolve via `diskm scratch-dir [subpath]` (or `~/.claude/skills/scratch-space/scripts/scratch-dir.sh [subpath]`).
-- **Default environment variables**: Pre-exported in shells and agent environments: `DISKM_SCRATCH` (host Scratch volume root), `CLAUDE_CODE_TMPDIR` (`${DISKM_SCRATCH}/tmp`), `PYTEST_DEBUG_TEMPROOT`, and `BASH_ENV`.
-- **Dedicated Scratch volumes**:
-  - **macOS**: `/Volumes/diskm-scratch` (APFS quota-bounded volume, default/recommended 200 GiB).
-  - **Linux**: `~/Scratch` / `/home/<user>/Scratch` (sparse `ext4` quota-bounded volume mounted via `fuse2fs` or `native` loop mount, default/recommended 200 GiB).
-
-Before allocation, `diskm` checks `diskm volume path scratch` (using `~/.config/disk-magician/config.json`
-by default or `DISK_MAGICIAN_CONFIG`), falling back to `/tmp/<repo>/...` when no
-Scratch volume is provisioned. Let `scratch-new` perform admission and register
-the producer lease; add `--owner-pid PID` for the actual long-lived producer when
-needed. Consumers and detached children must retain their own existing producer
-leases.
-
-Users and operators setting up a workstation or CI host are encouraged to
-optionally partition/provision a dedicated Scratch volume via
-`diskm setup --scratch [--quota-gb 200]` (or interactively during `diskm setup`).
-On a fresh Linux host, run `sudo scripts/install_linux_scratch.sh` to create the
-sparse `ext4` image, register it for native `diskm`, and install the `/etc/fstab`
-entry with `discard` enabled so deleted Scratch blocks return to host `/`
-automatically without manual `sudo fstrim`.
-This isolates disposable agent and CI artifacts so they cannot exhaust host free
-space. The automatic Scratch quota defaults trigger at 70% usage and aim for
-50%. Conservative cleanup and safety holds can leave usage above the target.
-Automatic pruning preserves the 64 MiB `.diskm-ballast` emergency reserve,
-default content-floor recency, live-PID, and active-lease protections.
-
-Use the returned artifact directory rather than inventing paths under
-`/Volumes/diskm-scratch` or `~/Scratch`. A registered but unavailable, full or
-mismatched volume refuses new work; report that result without writing beneath an
-unmounted mountpoint or silently routing the same request to host temp. This opt-in
-is the exception to the general `/tmp` scratch-location rule, not an exception to
-admission, lease, identity or deletion safety.
-
-Git worktrees still use `~/.worktrees` through `diskm worktree-new`; tool profiles,
-transcripts, credentials and mutable state stay in their existing homes. Durable
-human-readable reports stay in `~/roadmap`; publish evidence that must survive
-reclaim through the established evidence path. Do not remap global `TMPDIR`,
-replace `/tmp`, move existing user data or treat Scratch as durable storage.
+Use the [Scratch procedure](../.agents/skills/scratch-space/SKILL.md) for mount
+verification, managed runs and evidence handoff. Quotas limit Scratch usage.
+The backing filesystem can still fill through other writers. Preserve the
+emergency reserve and verify both the quota and physical free space.
 
 ### Find a Scratch creator
 
-Use `diskm scratch-lease PATH` to look up the original allocation after a
-terminal closes. For example, in a repository on a host with registered Scratch,
-run these commands from a long-lived shell.
-
-```bash
-run=$(DISKM_CREATOR=build-worker diskm scratch-new "$PWD" compile --kind build --owner-pid "$$")
-diskm scratch-lease "$run"
-shared=$(DISKM_CREATOR=review-worker diskm scratch-dir "review-$$/notes")
-diskm scratch-lease "$shared"
-```
-
-The first lookup shows `lease.creator`. The owner PID still governs lease
-liveness. The second shows `creator`, `attribution: unverified` and `lease: null`.
-A swap between creating and opening a directory can associate the caller
-with a replacement. Check that field before
-assuming a successful lookup means the directory has a lease. Reopening a
-shared directory keeps the original creator. Direct `mkdir` bypasses this
-recording. Older leases can lack a creator.
+Use `diskm scratch-lease PATH` with the exact root from an admission receipt.
+Check the recorded producer and current liveness independently. Shared paths
+can have creator hints with no lease. A directory swap can invalidate attribution.
+Older leases may lack creator data.
 
 Use a short descriptive `DISKM_CREATOR` label. The default comes from the
 calling process. The working directory and available session hints help locate
@@ -410,7 +359,7 @@ signals a recorder or releases a hold on the strength of this diagnostic.
 
 For legacy Wyrm QA outputs on the Data volume, the optional `home_godot_cache_candidates` array in the active Disk Magician config enrolls exact import directories. Each entry has a `path` ending in the project's `.godot/imported` under `~/scratch/wyrm-*` and a `source_head` containing the full reviewed Git commit. An absent array enrolls no caches. Keep nested `.godot/.godot/imported`, checkout roots, historical replay evidence, recordings, and loose media outside the registry.
 
-Use `diskm home-godot-cache` for a preview. The Mac job calls `diskm home-godot-cache --clean` at `EXPIRED_SWEEP_INTERVAL`. It applies the configured content floor, verifies source and generated files and checks process use before removal. A missing cache may simply mean that the checkout has not been imported again. New disposable QA runs should allocate their output using `diskm scratch-new` on the execution host.
+Use `diskm home-godot-cache` for a preview. The Mac job calls `diskm home-godot-cache --clean` at `EXPIRED_SWEEP_INTERVAL`. It applies the configured content floor, verifies source and generated files and checks process use before removal. A missing cache may simply mean that the checkout has not been imported again. New disposable QA runs should use `diskm run` on the execution host and write only under its assigned `OUTPUT_ROOT`.
 
 ## Reading cleanup health
 
@@ -503,7 +452,7 @@ do NOT need `APPROVE DIR SWITCH` to edit, commit, or push in other repos when
 the work is disk-maintenance scoped (fixing a sweeper that lives elsewhere,
 committing snapshot history, installing/repairing launchd jobs). All other
 global safety rules still apply unchanged: never-delete list, force-push
-approval, merge gates, `WORKTREE_APPROVED` for young worktrees.
+approval, merge gates and worktree approvals.
 
 ## Never-delete list (hard)
 
@@ -528,7 +477,7 @@ isolated dedup test alone is insufficient because the destructive behavior can
 occur only when a second tool later writes through the alias.
 ## Strict ban on ad-hoc cleanup scripts (hard)
 
-Agents MUST NEVER write, execute, or substitute ad-hoc or temporary cleanup scripts (e.g. inline bash in /tmp or python one-liners) to prune worktrees, caches, or user data. ALL worktree cleanup operations MUST use established canonical scripts (`scripts/cleanup_worktrees.sh` or `scripts/worktree_hygiene.sh`) that strictly enforce the default content-floor recency gate. Writing ad-hoc scripts bypasses safety gates and is strictly banned.
+Do not write or run ad-hoc cleanup scripts. Use the canonical `diskm` cleaner so its ownership, content-age, preservation and deletion-log checks apply.
 
 ## Content age and worktree activity
 
@@ -547,8 +496,8 @@ only place the per-host ledger, snapshots and config copy exist.
 
 | | |
 |---|---|
-| Find it | `./disk_magician.sh state status` → prints path, commit count, remote |
-| For scripts | `python3 scripts/resolve_state_repo_path.py` (prints the winning path) |
+| Find it | `diskm history --state-dir DIR --days 7 --capacity --json` reads capacity history |
+| State selection | Resolve the host state directory from its installed configuration and verify the directory before querying it |
 | Linux (XDG default) | `$XDG_STATE_HOME/disk-magician` → `~/.local/state/disk-magician` |
 | Mac (grandfathered) | `~/.disk_magician_backup` |
 | Identity | `MACHINE` (hostname, created, tool) at the repo root |
@@ -617,47 +566,15 @@ that are missing from it.
    inventory is required for directory history. Do not assume a nightly
    frontier collector exists because a legacy template mentions it.
 
-Historical Python packaging only, not the native deployment procedure:
+The current native deployment entry point is `scripts/deploy_native.sh`. Verify the deployed binary and scheduled receipts before claiming production behavior.
 
-After changing root scripts: run `scripts/sync_package_tree.sh` (use
-`--check` in review), **bump the version in pyproject.toml** (uv caches
-wheels by version), then run `tools/deploy_uv_tool.sh` from a clean checkout
-exactly matching `origin/main`. The guard checks both CLI names and package
-hashes before atomically publishing `~/.disk_magician_state/deployed.json`.
-Verify the deployed tree and scheduled receipts before claiming production behavior
-(stale-deploy incident 2026-07-11: v2 code was committed for hours while
-production ran v1).
+## Identify the owning unit before considering age
 
-## Reclaim eligibility is per-file, never per-directory (hard)
-
-**A directory's "newest content mtime" is an AGGREGATE, and using it as the
-staleness test silently shelters stale data.** Measured 2026-11-03 on Jeff-Ubuntu:
-`Scratch/worldai_frontend/build` held **23.7 GiB of 39-41 h old Android build
-dirs** (`isolated-b506`, `isolated-cbdcd704`, `isolated-c68b06d`) plus a 6.9 GiB
-39 h-old `android-sdk` -- and the entire 35 GiB tree read as **"0 h old"** because
-one sibling (`isolated-02ea`) had been written minutes earlier. Consequence: a
-35 GiB build root was never eligible no matter which floor or trigger was set,
-and the operator's first instinct ("aren't there older files in there?") was
-right while the tool said no.
-
-Rules that follow, and that any new reclaim code must obey:
-
-- Evaluate eligibility **per child**, not on a parent aggregate. Enumerate
-  artifact-shaped descendants (`scratch_budget_artifact_children`, depth-bounded)
-  and judge each on **its own** newest-file age.
-- Cleanup candidate discovery may be name-scoped to build outputs, preserve Git
-  worktrees, and refuse symlink targets. Those are deletion protections only.
-  They do not permit measurement to stop early: read-only measurement must
-  descend real Git/source/session directories under the rule below.
-- Size reporting must sum **file sizes**, not stop at directory entries: `du` on a
-  parent cannot tell you that 23.7 of 35 GiB is stale while 7 GiB is live. The
-  measurement rule below is how this is applied and checked.
-- Do not special-case directory names in a hardcoded list to reach nested
-  content. The previous code had exactly that (`evidence|worldai_frontend|…` plus
-  a fixed extra depth) and it still could not reach `build/android-native-*/isolated-*`.
-- Tests live in `tests/test_scratch_budget_artifact_children.sh`: stale sibling
-  discovered beside a fresh one, `.git` tree not descended, symlink not followed,
-  ordinary directory ignored, depth bound respected.
+Follow the [atomic cleanup policy](../AGENTS.md#two-layers-for-operator-directed-cleanup).
+Measure every relevant child, including stale content in a live build. Only
+independent loose outputs expire individually. Qualify entire builds and
+worktrees using their newest meaningful content. A held child keeps the unit.
+See the [attribution procedure](../skills/disk-root-cause/SKILL.md) for coverage.
 
 ### Expired Scratch content: directory and file rules
 
@@ -839,12 +756,10 @@ contradicted it. Check them in this order before proposing a reclaim change:
   `diskm-scratch-reclaim.service` was pinned that way while its siblings ran
   `/home/jleechan/.local/bin/diskm`; deploys were invisible to it for days. If a
   merged fix "does nothing", compare `systemctl --user cat <unit>` against
-  `~/.disk_magician_state/deployed.json` before re-debugging the code.
-- **`deploy_uv_tool.sh` cannot run while `sync_package_tree.sh --check` fails.**
+  the installed binary and deployment receipt before re-debugging the code.
+- **The retired Python deployer required synchronized package files.**
   It requires a clean tree, `HEAD == origin/main`, *and* zero package-tree drift.
-  When root scripts are changed and merged without syncing `src/disk_magician`,
-  main itself is undeployable: fix is `scripts/sync_package_tree.sh` committed in
-  its own PR, then deploy.
+  This packaging flow is retired. Use the native deployment entry point.
 - **The Evidence Gate validator only reads text on the same line as the label.**
   `**Commands and results:**` followed by a fenced block on the next lines counts
   as an empty field (`placeholder or empty evidence field`). Put a sentence after

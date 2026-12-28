@@ -57,7 +57,7 @@ independently. A fresh sibling cannot refresh unrelated loose evidence.
 For held files, authorized sanitized backup is possible without local removal.
 Open use, uncertain ownership, explicit KEEP, protected data and open reviews
 preserve local material under both layers. Verify all needed worktree content,
-including ignored source, local refs and submodules. A push alone is
+including LFS, ignored source, local refs and submodules. A push alone is
 insufficient. Ignored files that tools recreate do not keep a clean worktree,
 and its LFS objects stay in the shared `.git`. See the [emergency procedure](.claude/skills/diskm-emergency/SKILL.md)
 for the exact-file protocol, recovery and limits of the installed implementation.
@@ -124,35 +124,12 @@ for the exact-file protocol, recovery and limits of the installed implementation
   restore metadata and shared containers. Never mutate a different owner’s
   files or treat absence of a process alone as permission to delete.
 
-- Allocate worktrees via `diskm worktree-new`. Launch disposable builds, tests,
-  renders and agent workers through `diskm run --repo "$PWD" --purpose
-  "$purpose" --kind build --budget-bytes "$bytes" -- COMMAND ...` when the
-  installed dispatcher supports it. Give workers and retries one explicit
-  positive shared budget, use the assigned `OUTPUT_ROOT` in every output flag,
-  and stop the launch if allocation fails. Until `diskm run` is installed,
-  check available space and retain a `diskm scratch-new <repo> <purpose>
-  --kind build` producer lease for each independent job. Verify the lease has
-  a live producer and resolves to the registered Scratch mount. Export
-  `OUTPUT_ROOT` and install an exit trap before starting. Stop owned helpers,
-  await child exit and evidence handoff, then finish the lease as completed or
-  abandoned on failure. Publish
-  evidence that must survive cleanup through the durable evidence route. Pass
-  each leased output path explicitly to workers and tools. Do not let them
-  fall back to home-directory or OS temporary paths. For temporary evidence,
-  especially files over 10 MB, prefer authorized GCS storage. Verify privacy separately from lifecycle. Verify that a
-  Delete rule with age 7 applies to the object prefix using
-  `gcloud storage buckets describe gs://BUCKET --format='json(lifecycle_config)'`. Soft-delete
-  duration and link expiry do not establish the object lifetime. Leave bucket
-  policy unchanged and exclude secrets.
-  Upload the exact reviewed immutable bytes and verify a generation-pinned readback.
-  Verify the uploaded object's checksum and save its receipt or link
-  before finishing the Scratch lease with `diskm scratch-finish`. If no
-  qualifying destination is available, use the approved evidence route
-   and report its retention limits.
-  Use `diskm scratch-dir` for ad hoc scratch paths. Keep writes on the
-  registered volume and preserve `.diskm-ballast`. Follow the playbook's
-  pressure and LRU rules only for the requested scope. A usage target supplies
-  neither approval nor an exception to the applicable safety checks.
+- Use [Scratch space](.agents/skills/scratch-space/SKILL.md) for all disposable work.
+  Allocate worktrees with `diskm worktree-new`. Launch disposable writers through
+  `diskm run` with one positive budget covering all workers and retries. Write
+  only under the assigned `OUTPUT_ROOT`. Stop on refusal. Follow the linked
+  evidence handoff before exit. Preserve `.diskm-ballast`. A usage target
+  supplies no deletion authority or exception to safety checks.
 
 ## Before operating or changing Disk Magician
 
@@ -164,7 +141,7 @@ for the exact-file protocol, recovery and limits of the installed implementation
   disposable workspace or evidence.
 - Read the applicable sections of the [operator playbook](docs/operator-playbook.md)
   for machine-local safety checks, state and ledger paths, approvals, and the
-  lightweight PR, package-sync, and deploy requirements. Check the installed
+  lightweight PR and native deploy requirements. Check the installed
   entry point and scheduler receipts before claiming a job works. Disk-maintenance
   work may cross repositories under the standing authorization in the playbook.
 
