@@ -154,6 +154,8 @@ for the exact-file protocol, recovery and limits of the installed implementation
 
 ## Before operating or changing Disk Magician
 
+- Whenever `origin/main` advances, reinstall that verified revision on the Mac and `jeff-ubuntu` without asking, then verify both installed binaries and scheduled jobs.
+
 - Use [diskm](.agents/skills/diskm/SKILL.md) for cleanup and
   [disk-root-cause](skills/disk-root-cause/SKILL.md) for disk attribution.
   Use [scratch-space](.agents/skills/scratch-space/SKILL.md) when allocating
