@@ -798,21 +798,20 @@ pub(crate) fn lease_at(
             Err(e) if strict && e.kind() != io::ErrorKind::NotFound => return Err(e),
             Err(_) => continue,
         };
-        // Only a record that clearly belongs to another path is skipped; with
-        // `strict`, one that may be this run's but is mistyped is an error.
-        let Some(recorded) = record["path"].as_str() else {
-            if strict {
+        // Path and inode are independent ownership signals. A malformed
+        // path must never suppress an otherwise matching identity.
+        let dev = record["checkout_dev"].as_u64();
+        let ino = record["checkout_ino"].as_u64();
+        let same_inode = ino == Some(metadata.ino()) && dev.is_none_or(|d| d == metadata.dev());
+        let Some(recorded) = record["path"].as_str().filter(|s| !s.is_empty()) else {
+            if strict || same_inode {
                 return Err(io::Error::other("legacy lease record has no usable path"));
             }
             continue;
         };
-        let dev = record["checkout_dev"].as_u64();
-        let ino = record["checkout_ino"].as_u64();
-        // Directory aliases must not hide ownership. Match by identity even
-        // after a rename, and preserve malformed records naming this checkout.
         if moved.is_none()
+            && !same_inode
             && Path::new(recorded) != original
-            && !(ino == Some(metadata.ino()) && dev == Some(metadata.dev()))
             && !fs::canonicalize(recorded).is_ok_and(|p| p == original)
         {
             continue;

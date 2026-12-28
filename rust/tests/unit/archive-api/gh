@@ -8,6 +8,9 @@ if test -n "${MOCK_LATE_LEASE_PATH:-}"; then
     "$MOCK_LATE_LEASE_PATH" "$PPID" \
     > "${DISK_MAGICIAN_STATE_DIR}/worktree_leases/mock-late.json"
 fi
+if test -n "${MOCK_LATE_IDENTITY:-}"; then
+  printf '%s' "$MOCK_LATE_IDENTITY" > "${DISK_MAGICIAN_STATE_DIR}/worktree_leases/mock-late.json"
+fi
 case "$4" in
   repos/disk-magician-tests/*/git/ref/heads/*) ref=${4##*/git/ref/heads/} ;;
   *) exit 1 ;;

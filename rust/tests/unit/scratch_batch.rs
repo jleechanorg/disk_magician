@@ -868,6 +868,7 @@ fn private_staged_media_restores_on_late_veto() {
         "hold",
         "lease",
         "cwd",
+        "rewrite",
         "locked",
         "replacement",
         "open",
@@ -907,6 +908,8 @@ fn private_staged_media_restores_on_late_veto() {
             |paths, _| {
                 assert!(!path.exists());
                 match veto {
+                    // The probe runs after hashing and before commit.
+                    "rewrite" => fs::write(paths[0], b"modified")?,
                     "locked" | "replacement" => {
                         lock = Some(crate::evidence_holds::UpdateLock::acquire(&state)?);
                         if veto == "replacement" {
@@ -940,10 +943,13 @@ fn private_staged_media_restores_on_late_veto() {
             assert!(!path.exists(), "{outcomes:?}");
         } else {
             assert!(
-                matches!(outcomes[0], Outcome::DeferredCheck { .. }),
+                matches!(
+                    outcomes[0],
+                    Outcome::DeferredCheck { .. } | Outcome::RestoredMismatch
+                ),
                 "{veto}: {outcomes:?}"
             );
-            let changed = matches!(veto, "locked" | "replacement");
+            let changed = matches!(veto, "locked" | "replacement" | "rewrite");
             assert_eq!(
                 fs::read(&path).unwrap(),
                 if changed { b"modified" } else { b"original" }

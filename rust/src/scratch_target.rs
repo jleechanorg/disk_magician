@@ -1102,7 +1102,6 @@ pub(crate) fn staged_media_guard(
     let home = std::env::var_os("HOME").ok_or("deferred:home-unavailable")?;
     let roots = crate::scratch_expired::independent_media_roots(Path::new(&home), root)
         .map_err(|_| "deferred:independent-media-config")?;
-    check_ownership(root, relative, &roots, Some(staged))?;
     // The batch probe preceded the ownership checks. Reject any later
     // opener before binding the final inode and bytes.
     let open = scratch_file_transaction::open_file_processes_batch_until(
@@ -1113,6 +1112,7 @@ pub(crate) fn staged_media_guard(
     if open.len() != 1 || !open[0].is_empty() {
         return Err("deferred:open-file");
     }
+    check_ownership(root, relative, &roots, Some(staged))?;
     Ok(lock)
 }
 

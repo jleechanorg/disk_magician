@@ -136,7 +136,7 @@ struct Staged<'a> {
     stage: CString,
     parent_id: (u64, u64),
     stage_id: (u64, u64),
-    captured: bool,
+    captured: Option<FileIdentity>,
 }
 
 /// Remove nominated single-link regular files using one open-file scan per batch.
@@ -215,7 +215,7 @@ fn stage_one<'a>(
         stage,
         parent_id: (pm.dev(), pm.ino()),
         stage_id: (sm.dev(), sm.ino()),
-        captured: false,
+        captured: None,
     }))
 }
 
@@ -342,13 +342,32 @@ pub(crate) fn remove_batch_with_probe(
             ));
             continue;
         }
-        if staged_meta_matches(&e.private, e.item.expected).is_some() {
-            e.captured = true;
-        } else {
+        // Finish the expensive read before the final producer and opener
+        // checks. Carry the post-rename identity, including ctime, to commit.
+        let Some(meta) = staged_meta_matches(&e.private, e.item.expected) else {
             outcomes[e.index] = Some(restore_or_recover(&anchor, e, Outcome::RestoredMismatch));
+            continue;
+        };
+        if let Some(digest) = e.item.reviewed_sha256 {
+            let verified = (|| -> io::Result<bool> {
+                use sha2::{Digest, Sha256};
+                let mut file = open_regular(e.private.as_raw_fd(), c"item")?;
+                let before = FileIdentity::read(&meta);
+                let mut hash = Sha256::new();
+                io::copy(&mut file, &mut hash)?;
+                Ok(format!("{:x}", hash.finalize()) == digest
+                    && FileIdentity::read(&file.metadata()?) == before
+                    && staged_meta_matches(&e.private, e.item.expected)
+                        .is_some_and(|m| FileIdentity::read(&m) == before))
+            })();
+            if !matches!(verified, Ok(true)) {
+                outcomes[e.index] = Some(restore_or_recover(&anchor, e, Outcome::RestoredMismatch));
+                continue;
+            }
         }
+        e.captured = Some(FileIdentity::read(&meta));
     }
-    let captured: Vec<_> = staged.iter().filter(|e| e.captured).collect();
+    let captured: Vec<_> = staged.iter().filter(|e| e.captured.is_some()).collect();
     if captured.is_empty() {
         let _ = anchor.sync_all();
         return Ok(outcomes
@@ -393,8 +412,8 @@ pub(crate) fn remove_batch_with_probe(
             continue;
         }
         let stage_item = Path::new(e.item.stage_name).join("item");
-        // Ownership probes can wait. Bind the parent, staged inode and
-        // reviewed bytes after those probes, while the hold lock is held.
+        // The source name is detached. Keep the hold lock through commit
+        // and reject any change since hashing, including same-size rewrites.
         let _guard = if e.item.media {
             match crate::scratch_target::staged_media_guard(
                 root,
@@ -420,28 +439,12 @@ pub(crate) fn remove_batch_with_probe(
         let meta = (verify_parent(root, e.item.relative, &e.parent).is_ok()
             && verify_parent(root, &stage_item, &e.private).is_ok())
         .then(|| staged_meta_matches(&e.private, e.item.expected))
-        .flatten();
+        .flatten()
+        .filter(|m| Some(FileIdentity::read(m)) == e.captured);
         let Some(meta) = meta else {
             outcomes[e.index] = Some(restore_or_recover(&anchor, e, Outcome::RestoredMismatch));
             continue;
         };
-        if let Some(digest) = e.item.reviewed_sha256 {
-            let verified = (|| -> io::Result<bool> {
-                use sha2::{Digest, Sha256};
-                let mut file = open_regular(e.private.as_raw_fd(), c"item")?;
-                let before = FileIdentity::read(&meta);
-                let mut hash = Sha256::new();
-                io::copy(&mut file, &mut hash)?;
-                Ok(format!("{:x}", hash.finalize()) == digest
-                    && FileIdentity::read(&file.metadata()?) == before
-                    && staged_meta_matches(&e.private, e.item.expected)
-                        .is_some_and(|m| FileIdentity::read(&m) == before))
-            })();
-            if !matches!(verified, Ok(true)) {
-                outcomes[e.index] = Some(restore_or_recover(&anchor, e, Outcome::RestoredMismatch));
-                continue;
-            }
-        }
         let allocated_bytes = meta.blocks().saturating_mul(512);
         if unsafe { libc::unlinkat(e.private.as_raw_fd(), c"item".as_ptr(), 0) } != 0 {
             let err = io::Error::last_os_error();

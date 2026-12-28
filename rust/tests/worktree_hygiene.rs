@@ -1496,10 +1496,31 @@ fn archive_relative_root_removes_only_verified_checkout_and_respects_late_lease(
     std::os::unix::fs::symlink(wt.parent().unwrap(), &alias).unwrap();
     use std::os::unix::fs::MetadataExt;
     let m = fs::metadata(&wt).unwrap();
-    fs::write(&lease,serde_json::json!({"path":alias.join("topic"),"kind":"worktree","checkout_dev":m.dev(),"checkout_ino":m.ino(),"owners":[{"pid":std::process::id()}]}).to_string()).unwrap();
-    let report = run_diskm(&args, &env, Some(&cwd));
+    let mut record = serde_json::json!({
+        "kind":"worktree","checkout_dev":m.dev(),"checkout_ino":m.ino(),
+        "owners":[{"pid":std::process::id()}]
+    });
+    fs::remove_file(&lease).unwrap();
+    let identity = record.to_string();
+    let mut late = env.clone();
+    late.push(("MOCK_LATE_IDENTITY", &identity));
+    let report = run_diskm(&args, &late, Some(&cwd));
     assert_eq!(report["worktrees"][0]["reason"], "held", "{report}");
     assert!(wt.exists());
+    for spelling in [
+        None,
+        Some(serde_json::Value::Null),
+        Some(serde_json::json!(123)),
+        Some(serde_json::json!(alias.join("topic"))),
+    ] {
+        if let Some(value) = spelling {
+            record["path"] = value;
+        }
+        fs::write(&lease, record.to_string()).unwrap();
+        let report = run_diskm(&args, &env, Some(&cwd));
+        assert_eq!(report["worktrees"][0]["reason"], "held", "{report}");
+        assert!(wt.exists());
+    }
     fs::remove_file(lease).unwrap();
     let report = run_diskm(&args, &env, Some(&cwd));
     assert_eq!(report["worktrees"][0]["status"], "archived", "{report}");
