@@ -334,8 +334,11 @@ Recovery can restore interrupted files. Retrying private removal requires
 new upload proof. The staged file must still match the reviewed digest.
 
 Worktree removal requires matching push and fetch destinations and a separate
-GitHub API ref check. Ignored files and unverified LFS content keep the checkout
-local. Inspect `private_media` and `outputs` separately. No configuration
+GitHub API ref check. Ignored files that tools recreate (`REBUILDABLE` in
+`rust/src/worktree_hygiene.rs`, such as `node_modules`, `target` and
+`__pycache__`) do not block removal. Any other ignored file keeps the checkout
+local. GitHub rejects a push whose LFS objects it lacks, so an accepted push
+covers LFS. Inspect `private_media` and `outputs` separately. No configuration
 means no private upload.
 A scoped preview with `--outputs --path ABSOLUTE_FILE` does not contact GCS.
 

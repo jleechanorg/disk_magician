@@ -464,9 +464,6 @@ fn archive_one(
         return Err("missing_approval");
     }
     let repository = github_origin(wt, deadline).ok_or("remote_not_github")?;
-    if lfs_unverified(wt, deadline)? {
-        return Err("lfs_unverified");
-    }
     let name = wt
         .file_name()
         .and_then(OsStr::to_str)
@@ -509,6 +506,8 @@ fn archive_one(
     {
         return Err("ref_collision");
     }
+    // LFS needs no separate check: GitHub rejects a push whose LFS objects it
+    // lacks, and local LFS objects live in the shared .git, not the worktree.
     if push {
         git(wt, &["push", "origin", &format!("{source_head}:{rref}")]).ok_or("push_failed")?;
     }
@@ -603,6 +602,26 @@ fn is_secret_name(rel: &str) -> bool {
         || ["credentials.json", "id_rsa", "id_ed25519"].contains(&l.as_str())
 }
 
+/// Ignored names that installs, builds and tools recreate. Any other ignored file
+/// may be the only copy, so it keeps the worktree.
+const REBUILDABLE: [&str; 15] = [
+    ".DS_Store",
+    ".expo",
+    ".godot",
+    ".gradle",
+    ".mypy_cache",
+    ".next",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".turbo",
+    ".venv",
+    "Pods",
+    "__pycache__",
+    "node_modules",
+    "target",
+    "venv",
+];
+
 fn dirty_status(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
     if git_out(wt, &["ls-files", "-v", "-z"], deadline)
         .ok_or("dirty")?
@@ -631,6 +650,9 @@ fn dirty_status(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
     let (mut parts, mut dirty) = (out.split('\0').filter(|e| !e.is_empty()), false);
     while let Some(entry) = parts.next() {
         let path = entry.get(3..).filter(|_| entry.len() >= 4).ok_or("dirty")?;
+        if entry.starts_with("!!") && path.split('/').any(|part| REBUILDABLE.contains(&part)) {
+            continue;
+        }
         dirty = true;
         if path.ends_with('/') && !entry.starts_with("!!") {
             return Err("nested_repo");
@@ -733,48 +755,6 @@ fn verify_github_ref(
         return Err("github_unverified");
     }
     Ok(())
-}
-
-fn lfs_unverified(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
-    let Some(attributes) = git_out(
-        wt,
-        &["ls-files", "-z", "--", ":(glob)**/.gitattributes"],
-        deadline,
-    ) else {
-        return Err("dirty");
-    };
-    for name in attributes.split('\0').filter(|name| !name.is_empty()) {
-        let Some(text) = git_out(wt, &["show", &format!("HEAD:{name}")], deadline) else {
-            return Err("dirty");
-        };
-        if text.lines().any(|line| line.contains("filter=lfs")) {
-            return Ok(true);
-        }
-    }
-    // Match stored pointer blobs independently of local attribute sources.
-    let (status, _, _) = run_capture(
-        Command::new("git")
-            .arg("-C")
-            .arg(wt)
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .args([
-                "grep",
-                "-q",
-                "-E",
-                "-e",
-                "^version https://(git-lfs|hawser)[.]github[.]com/spec/v1[[:space:]]*$",
-                "HEAD",
-                "--",
-            ])
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_COMMON_DIR")
-            .env_remove("GIT_INDEX_FILE"),
-        None,
-        deadline.saturating_duration_since(Instant::now()),
-    )
-    .map_err(|_| "lfs_unverified")?;
-    Ok(status.code() != Some(1))
 }
 
 fn wip_snapshot(wt: &Path, deadline: Instant) -> Result<String, &'static str> {

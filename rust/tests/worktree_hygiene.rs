@@ -1358,16 +1358,22 @@ fn archive_pushes_dirty_sparse_worktree_snapshot() {
 }
 
 #[test]
-fn archive_preserves_ignored_vendored_data_and_secrets() {
+fn archive_ignores_rebuildable_files_but_keeps_other_ignored_data() {
     let root = temp_root("archive-vendor-env");
     let wt_root = root.0.join("worktrees");
     let state = root.0.join("state");
     fs::create_dir_all(&state).unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     let (_origin, repo) = init_origin_and_repo(&root.0, "vendorproj");
-    fs::write(repo.join(".gitignore"), "node_modules\n").unwrap();
+    fs::write(repo.join(".gitignore"), "node_modules\nrenders\n").unwrap();
     git(&repo, &["add", ".gitignore"]);
     git(&repo, &["commit", "-q", "-m", "ignore node_modules"]);
+
+    let wt_render = wt_root.join("vendorproj/wt-render");
+    add_worktree(&repo, &wt_render, "b-render");
+    fs::create_dir_all(wt_render.join("renders")).unwrap();
+    fs::write(wt_render.join("renders/only-copy.png"), "render").unwrap();
+    age_files(&wt_render, 10);
 
     let wt_vendor = wt_root.join("vendorproj/wt-vendor");
     add_worktree(&repo, &wt_vendor, "b-vendor");
@@ -1378,11 +1384,6 @@ fn archive_preserves_ignored_vendored_data_and_secrets() {
     )
     .unwrap();
 
-    fs::write(
-        wt_vendor.join("node_modules/expo/local.js"),
-        "unique local edit",
-    )
-    .unwrap();
     age_files(&wt_vendor, 10);
 
     let wt_real = wt_root.join("vendorproj/wt-real");
@@ -1390,20 +1391,27 @@ fn archive_preserves_ignored_vendored_data_and_secrets() {
     fs::write(wt_real.join(".env.local"), "SECRET=1\n").unwrap();
     age_files(&wt_real, 10);
 
-    let dry = run_diskm(
+    let out = run_diskm(
         &[
             "worktree-archive",
             "--root",
             wt_root.to_str().unwrap(),
             "--state-dir",
             state.to_str().unwrap(),
+            "--clean",
         ],
-        &[("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap())],
+        &[
+            ("WORKTREE_APPROVED", "1"),
+            ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
+        ],
         None,
     );
-    assert_eq!(find_wt(&dry, &wt_vendor)["reason"], "dirty");
-    assert_eq!(find_wt(&dry, &wt_real)["reason"], "dirty_secret");
-    assert!(wt_vendor.join("node_modules/expo/fixtures/.env").exists());
+    assert_eq!(find_wt(&out, &wt_vendor)["status"], "archived", "{out}");
+    assert!(!wt_vendor.exists());
+    assert_eq!(find_wt(&out, &wt_render)["reason"], "dirty");
+    assert!(wt_render.join("renders/only-copy.png").exists());
+    assert_eq!(find_wt(&out, &wt_real)["reason"], "dirty_secret");
+    assert!(wt_real.join(".env.local").exists());
 }
 
 #[test]
@@ -1440,7 +1448,7 @@ fn archive_rejects_non_github_origin_without_removing_checkout() {
 }
 
 #[test]
-fn archive_rejects_lfs_without_verified_objects() {
+fn archive_accepts_lfs_worktree_once_github_has_the_commit() {
     let root = temp_root("archive-lfs-unverified");
     let state = root.0.join("state");
     fs::create_dir_all(&state).unwrap();
@@ -1472,14 +1480,14 @@ fn archive_rejects_lfs_without_verified_objects() {
         ],
         None,
     );
-    assert_eq!(find_wt(&out, &wt)["reason"], "lfs_unverified");
-    assert!(wt.exists());
+    assert_eq!(find_wt(&out, &wt)["status"], "archived", "{out}");
+    assert!(!wt.exists());
 }
 
 #[test]
 fn archive_rejects_redirected_origin_without_github_readback() {
     let root = temp_root("redirected-origin");
-    let (_, repo) = init_origin_and_repo(&root.0, "redirected");
+    let (origin, repo) = init_origin_and_repo(&root.0, "redirected");
     let wt = root.0.join("worktrees/redirected/wt");
     add_worktree(&repo, &wt, "test-branch");
     age_files(&wt, 10);
@@ -1515,6 +1523,12 @@ fn archive_rejects_redirected_origin_without_github_readback() {
         &wt,
         &["commit", "-m", "pointer without repository attributes"],
     );
+    // GitHub refuses a push whose LFS objects it does not have.
+    let hook = origin.join("hooks/pre-receive");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    git(&origin, &["config", "core.hooksPath", "hooks"]);
     age_files(&wt, 10);
     let report = run_diskm(
         &[
@@ -1529,7 +1543,7 @@ fn archive_rejects_redirected_origin_without_github_readback() {
         ],
         None,
     );
-    assert_eq!(find_wt(&report, &wt)["reason"], "lfs_unverified");
+    assert_eq!(find_wt(&report, &wt)["reason"], "push_failed");
     assert!(wt.is_dir());
 }
 

@@ -57,8 +57,9 @@ independently. A fresh sibling cannot refresh unrelated loose evidence.
 For held files, authorized sanitized backup is possible without local removal.
 Open use, uncertain ownership, explicit KEEP, protected data and open reviews
 preserve local material under both layers. Verify all needed worktree content,
-including LFS, ignored source, local refs and submodules. A push alone is
-insufficient. See the [emergency procedure](.claude/skills/diskm-emergency/SKILL.md)
+including ignored source, local refs and submodules. A push alone is
+insufficient. Ignored files that tools recreate never keep a clean worktree,
+and a push GitHub accepted covers its LFS objects. See the [emergency procedure](.claude/skills/diskm-emergency/SKILL.md)
 for the exact-file protocol, recovery and limits of the installed implementation.
 
 ### Operating safeguards
