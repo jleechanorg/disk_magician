@@ -95,7 +95,7 @@ pub(crate) fn measure(state: &Path, sample: &mut Value, completed: bool) -> io::
 
 // A supervisor retains its Child (and therefore PID ownership) until poll
 // returns. Never signal processes discovered from old receipts or OS listings.
-pub(crate) fn poll(id: &str, pid: u32, current: u64) -> io::Result<()> {
+pub(crate) fn poll(id: &str, pid: u32, current: u64, owned_stop: &mut bool) -> io::Result<()> {
     let state = job_receipt::state_dir(None)?;
     let Some(decision): Option<Value> =
         job_receipt::read_json_if_exists(&state.join("pressure-observation.json"), 1 << 20)?
@@ -114,10 +114,12 @@ pub(crate) fn poll(id: &str, pid: u32, current: u64) -> io::Result<()> {
         .join("managed-runs")
         .join(format!("pause-{owner}-{pid}.json"));
     let prior: Option<Value> = job_receipt::read_json_if_exists(&record, 4096)?;
-    let resume = prior
-        .as_ref()
-        .is_some_and(|p| p["id"] == id && p["status"] == "paused")
-        && decision["resume"] == true;
+    // A receipt alone cannot authorize a signal. Only the still-live supervisor
+    // holding the unreaped child knows that its STOP was successfully sent.
+    let resume = *owned_stop && decision["resume"] == true;
+    if *owned_stop && !resume {
+        return Ok(());
+    }
     let pause = decision["pause"] == id
         && decision["runs"][id]
             .as_u64()
@@ -133,6 +135,13 @@ pub(crate) fn poll(id: &str, pid: u32, current: u64) -> io::Result<()> {
         return Err(io::Error::other("owned process group unavailable"));
     }
     let stopped = group_stopped(pid)?;
+    if resume && !stopped {
+        *owned_stop = false;
+        return preview::write_checkpoint(
+            &record,
+            &json!({"owner":owner,"child":pid,"id":id,"at":at,"status":"resumed"}),
+        );
+    }
     if stopped != resume {
         return Err(io::Error::other("external stop or resume, reconcile owner"));
     }
@@ -144,6 +153,13 @@ pub(crate) fn poll(id: &str, pid: u32, current: u64) -> io::Result<()> {
     {
         return Ok(());
     }
+    if resume
+        && prior.as_ref().is_none_or(|p| {
+            p["id"] != id || !same_constraints(&p["constraints"], &capacity["constraints"])
+        })
+    {
+        return Err(io::Error::other("pressure pools changed, reconcile owner"));
+    }
     let save = |status: &str| {
         preview::write_checkpoint(
             &record,
@@ -154,10 +170,23 @@ pub(crate) fn poll(id: &str, pid: u32, current: u64) -> io::Result<()> {
     if unsafe { libc::kill(-pid, if resume { libc::SIGCONT } else { libc::SIGSTOP }) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    *owned_stop = pause;
     if group_stopped(pid)? != pause {
         return Err(io::Error::other("unconfirmed pressure action"));
     }
     save(if resume { "resumed" } else { "paused" })
+}
+
+fn same_constraints(old: &Value, new: &Value) -> bool {
+    old.as_array().is_some_and(|rows| {
+        !rows.is_empty()
+            && rows.iter().all(|c| {
+                new.as_array().is_some_and(|now| {
+                    now.iter()
+                        .any(|x| x["path"] == c["path"] && x["device"] == c["device"])
+                })
+            })
+    })
 }
 
 fn group_stopped(pid: i32) -> io::Result<bool> {

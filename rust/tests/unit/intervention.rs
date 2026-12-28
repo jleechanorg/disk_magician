@@ -14,3 +14,14 @@ fn growth_counts_unknown_bytes_and_rejects_new_or_shrinking_runs() {
     );
     assert_eq!(rank(&old, &now, 21)[0], (9, "".into()));
 }
+
+#[test]
+fn missing_or_changed_mount_does_not_authorize_resume() {
+    let pools = json!([{"path":"/","device":1},{"path":"/scratch","device":2}]);
+    assert!(same_constraints(&pools, &pools));
+    assert!(!same_constraints(&pools, &json!([{"path":"/","device":1}])));
+    assert!(!same_constraints(
+        &pools,
+        &json!([{"path":"/","device":1},{"path":"/scratch","device":3}])
+    ));
+}

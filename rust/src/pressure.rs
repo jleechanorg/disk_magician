@@ -47,7 +47,7 @@ pub fn sample() -> io::Result<Value> {
         }
         by_device.entry(meta.dev()).or_insert_with(|| {
             json!({
-                "path": path,
+                "path": path, "device":meta.dev(),
                 "capacity_bytes": capacity,
                 "free_bytes": stat.available_bytes,
                 "used_bytes": stat.used_bytes,

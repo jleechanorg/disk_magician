@@ -31,6 +31,7 @@ case "$1" in
       printf '%s\n' "deferred|nested_run|${*}" >> "$DISKM_RUN_LOG"
       exit 75
     fi
+    shift
     repo= purpose= kind= budget=
     while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
       case "$1" in

@@ -92,6 +92,7 @@ pub(crate) fn supervise(
         .stderr(Stdio::inherit())
         .spawn()?;
     let mut peak = 0;
+    let mut owned_stop = false;
     let mut last_pressure_poll = std::time::Instant::now() - Duration::from_secs(2);
     loop {
         #[cfg(unix)]
@@ -121,7 +122,8 @@ pub(crate) fn supervise(
         }
         if report_pressure && last_pressure_poll.elapsed() >= Duration::from_secs(2) {
             last_pressure_poll = std::time::Instant::now();
-            if let Err(error) = crate::intervention::poll(id, child.id(), current) {
+            if let Err(error) = crate::intervention::poll(id, child.id(), current, &mut owned_stop)
+            {
                 eprintln!("diskm run: pressure observation failed for {id}: {error}");
             }
         }

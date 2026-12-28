@@ -6,7 +6,7 @@ on:
       - rust/**
       - .github/workflows/rust-shadow.yml
   push:
-    branches: [main]
+    branches: [main, "verify/**"]
     paths:
       - rust/**
       - .github/workflows/rust-shadow.yml

@@ -2,12 +2,14 @@ name: Production LOC budget
 
 on:
   pull_request:
+  push:
+    branches: [main, "verify/**"]
 
 permissions:
   contents: read
 
 concurrency:
-  group: production-loc-${{ github.event.pull_request.number }}
+  group: production-loc-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -16,8 +18,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      BASE_SHA: ${{ github.event.pull_request.base.sha }}
-      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha || (github.ref == 'refs/heads/main' && github.event.before) || 'origin/main' }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:

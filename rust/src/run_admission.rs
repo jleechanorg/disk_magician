@@ -60,10 +60,13 @@ pub(crate) fn live_allocations(
 ) -> io::Result<BTreeMap<String, u64>> {
     let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME unavailable"))?;
     let dir = PathBuf::from(home).join(".disk_magician_state/run-admission");
+    validate_dir(&dir, &fs::symlink_metadata(&dir)?)?;
     let ledger = OpenOptions::new()
         .read(true)
         .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(dir.join("ledger.lock"))?;
+    validate_file(&ledger)?;
     lock(ledger.as_raw_fd(), libc::LOCK_EX)?;
     let mut active = BTreeMap::new();
     scan_records(&dir, false, |id, _, consumed, surface| {

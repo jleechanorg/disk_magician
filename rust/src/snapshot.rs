@@ -92,7 +92,7 @@ pub fn publish(path: &Path, snapshot: &Value) -> io::Result<()> {
 }
 
 /// Collect capacity, publish the snapshot locally, and record a native terminal
-/// receipt. The report remains partial because this command does not scan files.
+/// receipt. The scheduled pass also records directory coverage separately.
 pub fn run(
     root: &Path,
     state_dir_override: Option<&Path>,
