@@ -226,7 +226,10 @@ fn preview_and_clean_only_remove_unprotected_files_older_than_30d() {
     assert!(fs::symlink_metadata(&symlink_inside).is_ok());
 
     assert!(
-        !log.exists(),
+        !fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .any(|row| row.contains(".jsonl") || row.contains("old.txt")),
         "retained sessions do not emit deletion audit rows"
     );
     let receipts = fs::read_dir(state.join("receipts/session-prune"))
@@ -325,7 +328,7 @@ esac
             entry
                 .path()
                 .extension()
-                .is_some_and(|ext| ext == "private.json")
+                .is_some_and(|ext| ext == "recovery")
         })
         .collect::<Vec<_>>();
     assert_eq!(receipts.len(), 1);
@@ -1017,7 +1020,7 @@ fn holds_keep_claude_and_codex_sessions() {
 }
 
 #[test]
-fn db_hash_artifacts_are_pruned_while_real_db_extensions_stay_protected() {
+fn db_hash_artifacts_are_eligible_for_archive_while_real_db_extensions_stay_protected() {
     let home = make_temp_home("db-hash");
     let log = home.join("deletions.log");
     let state = home.join("state");
@@ -1069,9 +1072,14 @@ fn db_hash_artifacts_are_pruned_while_real_db_extensions_stay_protected() {
     );
     assert_eq!(out.status.code(), Some(0));
     let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(rep["totals"]["removed_files"], disposable.len() as u64);
+    assert_eq!(rep["totals"]["eligible_files"], disposable.len() as u64);
+    assert_eq!(rep["totals"]["recovery_required"], disposable.len() as u64);
+    assert_eq!(rep["totals"]["removed_files"], 0);
     for name in disposable {
-        assert!(!dir.join(name).exists(), "expected {name} to be pruned");
+        assert!(
+            dir.join(name).exists(),
+            "must preserve {name} until archived"
+        );
     }
     for name in protected {
         assert!(dir.join(name).exists(), "expected {name} to stay protected");

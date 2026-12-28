@@ -75,7 +75,7 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
 
     if let Some(recovered) = saved["recovered"].as_array_mut() {
         for incident in recovered.iter_mut() {
-            if percent >= 80.0 {
+            if percent >= 75.0 || sample["incomplete"] == true {
                 continue;
             }
             let id = incident["id"].as_str().unwrap_or_default().to_owned();
@@ -109,7 +109,10 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
         incident.insert("pools".into(), json!(incident_pools(sample)));
         incident.insert("recipients".into(), json!({}));
         active = Some(incident);
-        incident_id = Some(id.clone());
+        // Persist the idempotency key before the first transport call.
+        saved["active"] = json!(active);
+        crate::preview::write_checkpoint(path, &saved)?;
+        incident_id = Some(id);
     }
     if let Some(ref mut incident) = active {
         let id = incident
@@ -237,6 +240,13 @@ fn delivery(
         return Ok(json!({"recipient":recipient,"state":"pending","reason":"muted_by_user"}));
     }
     let Some(exe) = std::env::var_os("DISKM_INCIDENT_SENDER") else {
+        if let Some(surface) = recipient.strip_prefix("cmux:") {
+            return Ok(
+                notify_surface(sample, host, incident, severity, surface).unwrap_or_else(
+                    || json!({"recipient":recipient,"state":"pending","reason":"cmux_unconfirmed"}),
+                ),
+            );
+        }
         return Ok(json!({"recipient":recipient,"state":"pending","reason":"sender_unavailable"}));
     };
     let mut child = match Command::new(exe)
@@ -275,7 +285,7 @@ fn message(sample: &Value, host: &str, severity: &str) -> String {
     if severity == "recovery" {
         return format!("{host} disk capacity recovered. {} bytes free. Check outstanding pause records before reporting resumed jobs.",sample["free_bytes"]);
     }
-    format!("{host} disk pressure {severity}%. {} bytes free. Growth: {}. Largest writers: {}. Release unused leases, clean disposable outputs with diskm, preserve work on GitHub and evidence in private GCS, then report bytes and blockers.", sample["free_bytes"].as_u64().map_or_else(|| "unknown".into(), |n| n.to_string()), growth(sample), sample["largest_writers"].to_string())
+    format!("{host} disk pressure {severity}%. {} bytes free. Growth: {}. Largest writers: {}. Release unused leases, clean disposable outputs with diskm, preserve work on GitHub and evidence in private GCS, then report bytes and blockers.", sample["free_bytes"].as_u64().map_or_else(|| "unknown".into(), |n| n.to_string()), growth(sample), sample["largest_writers"])
 }
 fn growth(sample: &Value) -> String {
     sample["growth"]
@@ -350,7 +360,7 @@ fn safe_id(s: &str) -> io::Result<String> {
             "invalid incident identifier",
         ))
     } else {
-        Ok(s.replace('/', "_").replace('\\', "_"))
+        Ok(s.replace(['/', '\\'], "_"))
     }
 }
 fn now_id() -> String {
@@ -364,8 +374,88 @@ fn timestamp() -> String {
     crate::job_receipt::timestamp(SystemTime::now()).unwrap_or_else(|_| "unknown".into())
 }
 fn read_state(path: &Path) -> io::Result<Value> {
-    Ok(
-        crate::job_receipt::read_json_if_exists(path, MAX_STATE)?
-            .unwrap_or_else(|| json!({"schema_version":1,"active":null,"recovered":[]})),
-    )
+    Ok(crate::job_receipt::read_json_if_exists(path, MAX_STATE)?
+        .unwrap_or_else(|| json!({"schema_version":1,"active":null,"recovered":[]})))
+}
+
+// Use cmux's notification inbox. Never inject text or keystrokes into a terminal.
+fn cmux(args: &[&str]) -> Option<Value> {
+    let tool = std::path::PathBuf::from(std::env::var_os("HOME")?).join(".local/bin/cmux");
+    let output = Command::new(tool)
+        .args(args)
+        .args(["--json", "--id-format", "both"])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| serde_json::from_slice(&output.stdout).ok())
+        .flatten()
+}
+
+pub(crate) fn routes(sample: &mut Value) {
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return;
+    };
+    if home.join(".disk-usage-alert.silenced").exists() {
+        sample["muted"] = json!(["text"]);
+    }
+    if sample["percent"].as_f64().unwrap_or_default() < 90.0 {
+        return;
+    }
+    if let Some(tree) = cmux(&["tree", "--all"]) {
+        let mut surfaces = Vec::new();
+        for window in tree["windows"].as_array().into_iter().flatten() {
+            for workspace in window["workspaces"].as_array().into_iter().flatten() {
+                for pane in workspace["panes"].as_array().into_iter().flatten() {
+                    for surface in pane["surfaces"].as_array().into_iter().flatten() {
+                        if surface["type"] == "terminal" {
+                            if let Some(id) = surface["id"].as_str() {
+                                surfaces.push(format!("cmux:{id}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        sample["surfaces"] = json!(surfaces);
+    }
+}
+
+fn notify_surface(
+    sample: &Value,
+    host: &str,
+    incident: &str,
+    severity: &str,
+    surface: &str,
+) -> Option<Value> {
+    let key = format!("diskm {incident} {severity}");
+    let lookup = || {
+        let entries = cmux(&["list-notifications"])?;
+        let row = entries
+            .as_array()?
+            .iter()
+            .find(|r| r["surface_id"] == surface && r["subtitle"] == key)?;
+        Some(
+            json!({"recipient":format!("cmux:{surface}"),"state":"delivered","delivery_id":row["id"].as_str()?,"picked_up":null}),
+        )
+    };
+    if let Some(row) = lookup() {
+        return Some(row);
+    }
+    let body = message(sample, host, severity);
+    cmux(&[
+        "notify",
+        "--surface",
+        surface,
+        "--desktop",
+        "false",
+        "--title",
+        "Disk Magician",
+        "--subtitle",
+        &key,
+        "--body",
+        &body,
+    ])?;
+    lookup()
 }

@@ -23,8 +23,10 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
 - **Reclaim.** Recheck exact eligible paths through the canonical cleaner and
   measure actual free space before and after with `df`. Record removals through
   the existing deletion log. Keep boundary cases visible with their hold reason.
-  If the operator requires `/history`, require positive same-lane evidence of
-  completed or abandoned work. Missing or inconclusive history keeps the path.
+  If the operator requires `/history`, inspect the same lane in all five
+  client session stores: Codex, Claude, Gemini, Hermes, and Pi. Require
+  positive evidence there that work completed or was abandoned. Missing,
+  inaccessible, or inconclusive history in any store keeps the path.
   A live human operator may authorize deletion of anything they choose by
   saying `DELETION APPROVED`; the approval is not limited to a previously
   qualified scope or paths listed alongside the phrase. This overrides cleaner
@@ -43,18 +45,24 @@ Identify the entity before age or pressure. A build inside a worktree belongs to
 is never a bag of disposable files. Even an old screenshot inside a build
 stays with the build. Independent captures in a loose evidence directory
 can move or expire separately. If membership is unclear, report the gap.
-Use `CONTENT_FLOOR_HOURS` in `rust/src/time_windows.rs` as the default.
-The operator rules below do not imply the running cleaner supports each case.
+The accepted redesign sets four hours as the minimum for an otherwise eligible
+atomic unit; at exactly four hours it may qualify. Younger units stay whole,
+including during pressure. Use `CONTENT_FLOOR_HOURS` in
+`rust/src/time_windows.rs` for the configured runtime value. The accepted
+minimum is a policy target, not proof that the current binary implements it.
 
-| Unit | Younger, only under pressure | At or beyond cutoff |
-| --- | --- | --- |
-| Finished disposable build | Reclaim whole after the completed-build minimum | Reclaim whole |
-| Clean worktree, no local changes | Verify its commit on GitHub, then remove whole after `CLEAN_WORKTREE_FLOOR_HOURS` | Same GitHub proof and whole removal |
-| Independent media or evidence | Verify a private GCS copy before removing the exact file | Expire disposable files individually by mtime |
+| Unit | From four hours old |
+| --- | --- |
+| Finished disposable build | Reclaim whole only after verified completion and all ownership, open-file, lease, and hold checks pass. |
+| Released worktree | Verify recoverability of required work, refs, dependencies, and ignored source on GitHub before whole removal. If recovery cannot be proved, keep it through 48 hours after its last meaningful edit; after that the proposed fallback requires a verified private seven-day backup. The binding GitHub push rule below still applies until amended. |
+| Independent disposable media or evidence | Judge each file by its own mtime. From four through 48 hours inclusive, require a verified private seven-day GCS copy; older eligible files may expire directly. |
 
 Use newest meaningful content for atomic units. Never remove their children
 independently. A fresh sibling cannot refresh unrelated loose evidence.
 For held files, authorized sanitized backup is possible without local removal.
+Private conversation history has a separate schedule: retain ordinary history
+locally for 30 days, then archive privately for 60 additional days before
+local removal. Active or unsupported sessions stay intact.
 Open use, uncertain ownership, explicit KEEP, protected data and open reviews
 preserve local material under both layers. Verify all needed worktree content,
 including LFS, ignored source, local refs and submodules. A push alone is
@@ -82,9 +90,11 @@ for the exact-file protocol, recovery and limits of the installed implementation
   Measure Git, source, and session trees read-only. Report symlinks as link
   leaves. Name any unfinished path and mark coverage incomplete. Never infer
   that there are zero candidates from parent mtime or aggregate size.
-- Default disposable cleanup uses the content-inactivity floor `CONTENT_FLOOR_HOURS` in `rust/src/time_windows.rs`. Keep numeric defaults in that file.
-  Clean worktrees default to `CLEAN_WORKTREE_FLOOR_HOURS`. Any other lower
-  floor must be explicitly selected for the invocation through a supported override. Use the canonical worktree recency helpers. Check exact scope and holds before applying a change.
+- The accepted four-hour minimum does not authorize early deletion or prove
+  runtime support. `CONTENT_FLOOR_HOURS` in
+  `rust/src/time_windows.rs` holds the shared runtime default. Keep those values
+  there, use canonical worktree recency helpers, and report any implementation
+  gap against the accepted minimum. Check exact scope and holds before action.
 - Preserve live or unknown owners, active leases, open files, live working
   directories, AO-owned worktrees, secrets, unmeasurable paths, dirty or
   unpushed work, and evidence still referenced by an open PR. Never delete
@@ -106,6 +116,9 @@ for the exact-file protocol, recovery and limits of the installed implementation
   prunes empty child directories, rejects `--min-days` below
   `SESSION_STORE_FLOOR_DAYS`, honors `evidence-holds.json` for every file, and
   preserves all protected paths above.
+  The accepted redesign additionally requires 30 days local retention followed
+  by 60 days in a private archive; this is a policy requirement, not evidence
+  that the current session-prune implementation supports archival.
 - Gemini generated artifacts (operator decision 2026-12-21) use
   `GEMINI_ARTIFACT_FLOOR_DAYS` only in the default session prune. Under
   `brain/<UUID>/.system_generated/` this covers numbered step outputs,
@@ -114,8 +127,7 @@ for the exact-file protocol, recovery and limits of the installed implementation
   Keep transcripts, scratch files and other stores on their normal schedule.
 - The installed expiry job uses `EXPIRED_SWEEP_INTERVAL`, and pressure
   reclamation is a separate job. The native worktree archive uses
-  `CLEAN_WORKTREE_FLOOR_HOURS` for a worktree with no local changes and the
-  content floor for the rest. Its scheduler cadence does not set the cutoff.
+  common content floor for every worktree. Its scheduler cadence does not set the cutoff.
   Read the [operator playbook](docs/operator-playbook.md#native-cleaner-boundaries)
   for actual cleanup units and differences from the requested policy.
   Do not assume a timer implements a new rule because this page changed.
@@ -135,22 +147,29 @@ for the exact-file protocol, recovery and limits of the installed implementation
 
 - Whenever `origin/main` advances, reinstall that verified revision on the Mac and `jeff-ubuntu` without asking, then verify both installed binaries and scheduled jobs.
 
+- Direct-to-main policy (Jeffrey, 2026-12-28). This repo requires no pull request. Code lands on `origin/main` through a normal expected-head fast-forward only
+  after tests pass and two independent reviews approve the exact diff. Never
+  force push. After it lands, deploy and verify the landed revision on both
+  hosts with `scripts/deploy_native.sh --budget-bytes BYTES`.
+
 - Use [diskm](.agents/skills/diskm/SKILL.md) for cleanup and
   [disk-root-cause](skills/disk-root-cause/SKILL.md) for disk attribution.
   Use [scratch-space](.agents/skills/scratch-space/SKILL.md) when allocating
   disposable workspace or evidence.
 - Read the applicable sections of the [operator playbook](docs/operator-playbook.md)
   for machine-local safety checks, state and ledger paths, approvals, and the
-  lightweight PR and native deploy requirements. Check the installed
+  origin/main landing and native deploy requirements. Check the installed
   entry point and scheduler receipts before claiming a job works. Disk-maintenance
   work may cross repositories under the standing authorization in the playbook.
 
 ## Rust migration production LOC budget
 
+Across the redesign, cap net production growth at 20% from `aff5fa4d6e91fa7244ec4c20fe692b4af4e31340` (22,559 to at most 27,070). Keep the stricter limits below.
+
 The Rust migration's agreed maximum is **25,000 production lines, not counting Rust comment-only lines** (raised by operator approval on 2026-12-20 for the native `diskm run` launcher and its enforcement, lease, and evidence handling) across tracked Rust source files anywhere under the rust directory. Unit test implementations belong under rust/tests. Other tracked production sources there count toward the existing-code net-growth budget.
 
 - Rust production may not exceed 25,000 lines, not counting comment-only lines.
 - Per-subsystem advisory budgets (non-blocking, summing to 25,000) are defined in `.github/scripts/check_loc_budget.js` and reported on every check without failing CI.
-- Existing non-Rust non-generated production code may grow by at most 250 net lines per pull request compared with the PR base. Production source additions and deletions both count. Unit tests, test fixtures, documentation, `.github` tooling, and the generated `src/disk_magician/` package mirror are excluded.
+- Existing non-Rust non-generated production code may grow by at most 250 net lines per change compared with its pinned base. Production source additions and deletions both count. Unit tests, test fixtures, documentation, `.github` tooling, and the generated `src/disk_magician/` package mirror are excluded.
 
 To change either limit, update the policy and the shared values in `.github/workflows/loc-budget.yml` in the same reviewed change.

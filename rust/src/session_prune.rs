@@ -945,7 +945,9 @@ fn remove_closed(
                 break;
             }
             let mut recovery_uri = None;
-            if !artifact {
+            let generated = *artifact
+                || (root.ends_with(".gemini/antigravity-cli/brain") && gemini_artifact(rel));
+            if !generated {
                 c.recovery_required += 1;
                 let Some(policy) = ctx.session_backup.as_ref() else {
                     c.protected_skipped += 1;
@@ -987,8 +989,11 @@ fn remove_closed(
                         c.protected_skipped += 1;
                         continue;
                     }
-                    let receipt = item.intent_path.with_extension("private.json");
-                    if create_once(&receipt, uri.as_bytes()).is_err() {
+                    let receipt = item.intent_path.with_extension("recovery");
+                    let proof = serde_json::to_vec(
+                        &serde_json::json!({"store":store_rel,"relative":rel,"sha256":digest,"uri":uri,"retention_days":60}),
+                    )?;
+                    if create_once(&receipt, &proof).is_err() {
                         restore_staged(&item, root_fd, c);
                         c.unreadable += 1;
                         continue;

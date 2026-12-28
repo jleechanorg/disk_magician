@@ -55,7 +55,9 @@ impl Reservation {
 
 /// Return measured allocations for active reservations. Abandoned lock files
 /// are excluded and cleaned on the next serialized admission.
-pub(crate) fn live_allocations() -> io::Result<BTreeMap<String, u64>> {
+pub(crate) fn live_allocations(
+    owners: &mut BTreeMap<String, String>,
+) -> io::Result<BTreeMap<String, u64>> {
     let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME unavailable"))?;
     let dir = PathBuf::from(home).join(".disk_magician_state/run-admission");
     let ledger = OpenOptions::new()
@@ -64,7 +66,10 @@ pub(crate) fn live_allocations() -> io::Result<BTreeMap<String, u64>> {
         .open(dir.join("ledger.lock"))?;
     lock(ledger.as_raw_fd(), libc::LOCK_EX)?;
     let mut active = BTreeMap::new();
-    scan_records(&dir, false, |id, _, consumed| {
+    scan_records(&dir, false, |id, _, consumed, surface| {
+        if let Some(s) = surface {
+            owners.insert(id.to_owned(), format!("cmux:{s}"));
+        }
         active.insert(id.to_owned(), consumed);
         Ok(())
     })?;
@@ -128,7 +133,7 @@ pub(crate) fn reserve(root: &Path, id: &str, budget: u64) -> io::Result<Reservat
     validate_file(&ledger_lock)?;
     lock(ledger_lock.as_raw_fd(), libc::LOCK_EX)?;
     let mut reserved = 0u64;
-    scan_records(&dir, true, |other, budget, consumed| {
+    scan_records(&dir, true, |other, budget, consumed, _| {
         if other == id {
             return Err(io::Error::other("run id already active"));
         }
@@ -167,6 +172,11 @@ pub(crate) fn reserve(root: &Path, id: &str, budget: u64) -> io::Result<Reservat
         .open(&path)?;
     lock(lock_file.as_raw_fd(), libc::LOCK_EX)?;
     writeln!(lock_file, "{budget}")?;
+    if let Ok(surface) = std::env::var("CMUX_SURFACE_ID") {
+        if !surface.is_empty() && surface.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+            writeln!(lock_file, "{surface}")?;
+        }
+    }
     lock_file.sync_all()?;
     lock(ledger_lock.as_raw_fd(), libc::LOCK_UN)?;
     Ok(Reservation {
@@ -205,18 +215,20 @@ fn read_consumed(lease: &Path, budget: u64) -> io::Result<u64> {
     Ok(consumed)
 }
 
-fn read_record(mut lease: File, path: &Path) -> io::Result<(u64, u64)> {
+fn read_record(mut lease: File, path: &Path) -> io::Result<(u64, u64, Option<String>)> {
     let mut text = String::new();
     lease.read_to_string(&mut text)?;
-    let budget = text
-        .trim()
+    let mut lines = text.lines();
+    let budget = lines
+        .next()
+        .unwrap_or_default()
         .parse::<u64>()
         .map_err(|_| io::Error::other("corrupt active admission record"))?;
     let consumed = read_consumed(path, budget)?;
     if consumed > budget {
         return Err(io::Error::other("corrupt active admission record"));
     }
-    Ok((budget, consumed))
+    Ok((budget, consumed, lines.next().map(str::to_owned)))
 }
 
 fn projected_critical(pressure: &serde_json::Value, reserved: u64, budget: u64) -> bool {
@@ -299,7 +311,7 @@ fn stats(path: &Path) -> io::Result<libc::statvfs> {
 fn scan_records(
     dir: &Path,
     reap: bool,
-    mut visit: impl FnMut(&str, u64, u64) -> io::Result<()>,
+    mut visit: impl FnMut(&str, u64, u64, Option<String>) -> io::Result<()>,
 ) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -341,8 +353,8 @@ fn scan_records(
         let (id, _) = name
             .split_once('.')
             .ok_or_else(|| io::Error::other("invalid admission record"))?;
-        let (budget, consumed) = read_record(file, &entry.path())?;
-        visit(id, budget, consumed)?;
+        let (budget, consumed, surface) = read_record(file, &entry.path())?;
+        visit(id, budget, consumed, surface)?;
     }
     Ok(())
 }

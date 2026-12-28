@@ -31,15 +31,21 @@ without run support only, follow the leased procedure in
 
 ## Evidence handoff
 
-For aggregate temporary evidence of 10 MB or more, stream sanitized content to
-`gs://wa-test-evidence/agent-evidence-7d/<repo>/<unique-run>/`. Stream frames
-directly to FFmpeg. Keep credentials, secrets and private sessions out. Verify
-privacy independently and confirm a seven-day Delete rule for the exact prefix
-with `gcloud storage buckets describe gs://wa-test-evidence --format='json(lifecycle_config)'`.
-Soft deletion and link expiry do not prove lifetime. Never change access or retention.
-Verify generation-pinned readback against the reviewed immutable bytes and checksum.
-Save the receipt before release. If unavailable, preserve required evidence and
-report the gap or use an approved alternative with its retention limits.
+For aggregate temporary evidence at or above 10,000,000 bytes, stream sanitized
+content to `gs://wa-test-evidence/agent-evidence-7d/<repo>/<unique-run>/`.
+For a managed evidence run at that size, the producer must pass
+`--publish-sanitized RELATIVE_FILE`, selecting one sanitized file relative to
+`OUTPUT_ROOT`. An absolute path, path outside the run, or missing publication
+does not complete handoff: the run remains held and must not be released.
+Stream frames directly to FFmpeg. Keep credentials, secrets and private
+sessions out. Verify privacy independently and confirm a seven-day Delete rule
+for the exact prefix with
+`gcloud storage buckets describe gs://wa-test-evidence --format='json(lifecycle_config)'`.
+Soft deletion and link expiry do not prove lifetime. Never change access or
+retention. Verify generation-pinned readback against the reviewed immutable
+bytes and checksum. Save the receipt before release. If unavailable, preserve
+required evidence and report the gap or use an approved alternative with its
+retention limits.
 
 ## Placement
 

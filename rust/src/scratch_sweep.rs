@@ -282,6 +282,7 @@ fn pressure_tick(
         done = false;
     }
     crate::intervention::measure(state, &mut sample, done)?;
+    crate::incident::routes(&mut sample);
     let incident = crate::incident::observe(state, &sample)?;
     if incident["collect"] == true {
         if let Err(error) = crate::snapshot::incident(state) {

@@ -309,16 +309,6 @@ When rustc generates a filename containing `.db` in its hash, early release
 also requires a regular `.rcgu.o` file with a Mach-O object header. Without
 that approval the database-name protection stays in effect.
 
-## Lightweight PR Workflow (/prw) — Internal Tool Contract
-
-Because `disk_magician` is an internal host-maintenance tool, it opts into a **lightweight `/prw` contract** (per `~/.claude/skills/pr-workflow-manager/SKILL.md` § "One operational contract"):
-- **No multi-stage title/label ceremony**: Do not use `[Stage 1]`..`[Stage 5]` title prefixes or multi-reviewer `/advice`, `/web-advice`, or `/er` quorum waits unless explicitly requested by the user.
-- **Required Lightweight `/prw` Gates**:
-  1. **Native Build** — Check the locked Cargo build, formatting and lint. Run the resulting CLI help as the smoke check for the Rust framework.
-  2. **GitHub Checks** — Require a mergeable exact head and passing `Test and lint` and `Evidence Gate` checks. The native build check exercises the installed command surface through the candidate binary.
-  3. **Evidence Gate** — Publish a complete evidence section for the exact claim. Validate it with `node .github/scripts/validate_evidence.js`, supplying the real PR head in `PR_HEAD_SHA` for a production claim.
-  4. **Code Standards (`/cs`)**: Run the 4-lane `/cs` check (`Ponytail`, `ZFC`, `ZFC leveling`, `Root-cause-first`) only when a PR adds `>150` production lines.
-
 ## Reading hourly expiry holds
 
 The same hourly sweep includes the current user's Trash on the registered
@@ -379,6 +369,13 @@ The deletion audit log is excluded. The Mac rotation job uses
 
 ## Standing agent session-store retention
 
+The accepted redesign requires ordinary conversation history to remain local
+for 30 days, then remain recoverable in a private archive for 60 additional
+days before local removal. This requirement does not prove that the current
+pruner can archive or restore conversations; verify both paths before claiming
+that behavior is implemented. Preserve active sessions, unsupported formats,
+and any file whose recovery check fails.
+
 Under the 2026-12-03 standing operator rule (floor lowered on 2026-12-24), `diskm session-prune` manages aged transcript files inside the six explicit agent session roots under `$HOME`: `.codex/sessions`, `.codex/sessions_archive`, `.claude/projects`, `.gemini/antigravity-cli/brain`, `.hermes/sessions`, and `.pi/agent/sessions`.
 
 - Use `diskm session-prune` for a read-only preview. Scheduled Mac (`launchd`) and Linux (`systemd`) jobs call `diskm session-prune --clean` on the `SESSION_PRUNE_INTERVAL` cadence.
@@ -426,10 +423,8 @@ governs operator choices. The deployed mechanisms differ in these ways.
   `--outputs` only for registered independent media.
 - Held directories are excluded from automatic offload. Private handoff
   requires explicit per-file review as described above.
-- A worktree with no local changes counts as untouched (operator decision
-  2026-12-27). Native archival puts its commit on GitHub, then removes it after
-  `CLEAN_WORKTREE_FLOOR_HOURS`. Open files, live owners, holds and locks still
-  keep it. An explicit `--min-hours` or `--min-days` applies to every worktree.
+- Every released worktree uses the shared content floor. Explicit higher
+  floors apply to all worktrees. Retain open files, owners, holds and locks.
 - Worktree clean mode preserves dirty checkouts. An explicit `--push-only`
   can archive a sparse working copy and its staged parent without removing it.
   `WORKTREE_APPROVED=1` enables the archive apply path, without overriding
@@ -557,16 +552,24 @@ that are missing from it.
 
 **Skill (single source of truth):** `~/.claude/skills/fix-completion-deploy/SKILL.md` — durable fix promotion, origin-main verification, tracked templates, and deployed-revision proof.
 
-1. The retired Python snapshot launchd job (`com.jleechanorg.disk-magician`) ran the
-   **uv-tool-packaged copy** at
-   `~/.local/share/uv/tools/disk-magician/.../disk_magician/`, built from
-   `src/disk_magician/` — NOT the repo root files.
-2. Verify the loaded jobs and last successful receipts on each host.
-   The native snapshot collector records capacity only. A separate complete
-   inventory is required for directory history. Do not assume a nightly
-   frontier collector exists because a legacy template mentions it.
+Verify the loaded jobs and last successful receipts on each host. The native
+snapshot collector records capacity only. A separate complete inventory is
+required for directory history. Do not assume a nightly frontier collector
+exists because a legacy template mentions it.
 
-The current native deployment entry point is `scripts/deploy_native.sh`. Verify the deployed binary and scheduled receipts before claiming production behavior.
+The native deployment entry point is `scripts/deploy_native.sh`. Once code
+lands on `origin/main`, deploy and verify that exact revision on both Mac and
+`jeff-ubuntu` with `scripts/deploy_native.sh --budget-bytes BYTES`. Verify the
+installed binary and scheduled receipts before claiming production behavior.
+
+## Code landing and review
+
+Land changes directly on `origin/main` only after the exact expected head has
+passed its tests and two independent reviewers approve the same diff. Push a
+normal fast-forward with an expected-head check; never force push. If the
+remote head changes, refresh and re-run the relevant checks and reviews before
+retrying. There is no stage-title or label ceremony. Deployment follows code
+landing and is verified on both hosts as described above.
 
 ## Identify the owning unit before considering age
 
@@ -575,6 +578,15 @@ Measure every relevant child, including stale content in a live build. Only
 independent loose outputs expire individually. Qualify entire builds and
 worktrees using their newest meaningful content. A held child keeps the unit.
 See the [attribution procedure](../skills/disk-root-cause/SKILL.md) for coverage.
+
+The accepted redesign minimum is four hours, including at the exact boundary;
+younger atomic units remain whole even under pressure. From four through 48
+hours, independent disposable evidence requires a verified private seven-day
+copy. Worktree removal requires GitHub recovery proof for all needed work,
+refs, dependencies, and ignored source. If that proof fails, retain the tree
+through 48 hours after its last meaningful edit, then require the same private
+backup proof. These are accepted policy requirements; confirm current binary
+support from code and deployed receipts before claiming they are implemented.
 
 ### Expired Scratch content: directory and file rules
 
@@ -757,14 +769,6 @@ contradicted it. Check them in this order before proposing a reclaim change:
   `/home/jleechan/.local/bin/diskm`; deploys were invisible to it for days. If a
   merged fix "does nothing", compare `systemctl --user cat <unit>` against
   the installed binary and deployment receipt before re-debugging the code.
-- **The retired Python deployer required synchronized package files.**
-  It requires a clean tree, `HEAD == origin/main`, *and* zero package-tree drift.
-  This packaging flow is retired. Use the native deployment entry point.
-- **The Evidence Gate validator only reads text on the same line as the label.**
-  `**Commands and results:**` followed by a fenced block on the next lines counts
-  as an empty field (`placeholder or empty evidence field`). Put a sentence after
-  the label, then the block. Validate locally before pushing:
-  `python3 .github/scripts/validate_evidence.py < body.md`.
 - **Never `rm -rf /tmp/*` on this box.** `/tmp` carries fuse mounts of other
   hosts (`mac-evidence-baseline-mount`, bridge mounts, RustDesk cliprdr). Use
   `-xdev` and exclude mountpoints explicitly, or a "clean temp" deletes data on
@@ -775,7 +779,8 @@ contradicted it. Check them in this order before proposing a reclaim change:
 - Colima's sparse disk only shrinks via in-VM `fstrim`; when the HOST disk
   hits ~100% the guest wedges with I/O errors and can't trim — recover with
   `colima stop && colima start` then `colima ssh -- sudo fstrim -av`.
-  Prevention: the retired Python pressure-sweep job (free < 40G gate).
+  Prevention: pressure policy and native job behavior must be confirmed from
+  the deployed native revision; retired job behavior is not evidence.
 - Snapshot JSON is schema_version 2: coverage_pct is dedup-corrected
   (raw value preserved at `snapshot_metadata.coverage_pct_raw_v1`);
   `residual_gb`/`residual_delta_gb` track unmeasured space;

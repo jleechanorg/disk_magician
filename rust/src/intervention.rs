@@ -33,7 +33,8 @@ pub(crate) fn measure(state: &Path, sample: &mut Value, completed: bool) -> io::
     let path = state.join("pressure-observation.json");
     let old: Value = job_receipt::read_json_if_exists(&path, 1 << 20)?.unwrap_or(Value::Null);
     let now = epoch()?;
-    let current = match run_admission::live_allocations() {
+    let mut owners = BTreeMap::new();
+    let current = match run_admission::live_allocations(&mut owners) {
         Ok(rows) => rows,
         Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
         Err(e) => return Err(e),
@@ -58,6 +59,10 @@ pub(crate) fn measure(state: &Path, sample: &mut Value, completed: bool) -> io::
             .as_object()
             .is_some_and(|o| o.len() == pools.len() && pools.keys().all(|p| o.contains_key(p)));
     if fresh {
+        sample["owners"] = json!(rows
+            .iter()
+            .filter_map(|(_, id)| owners.get(id))
+            .collect::<std::collections::BTreeSet<_>>());
         sample["growth"] = json!(format!("{delta} bytes over {elapsed}s"));
         sample["largest_writers"] = json!(rows
             .iter()
