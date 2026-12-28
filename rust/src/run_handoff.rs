@@ -74,6 +74,15 @@ impl PrivateMedia {
         expected: FileIdentity,
         required_days: u32,
     ) -> io::Result<String> {
+        if self.durable
+            || self.retention_days != required_days
+            || !matches!(required_days, 7 | 60)
+            || (required_days == 60 && self.bucket == BUCKET)
+        {
+            return Err(invalid(
+                "private backup requires the exact retention class and destination",
+            ));
+        }
         use sha2::{Digest, Sha256};
         use std::io::Read;
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};

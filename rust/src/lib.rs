@@ -32,7 +32,6 @@ mod intervention;
 pub mod job_receipt;
 pub mod managed_run;
 pub mod pressure;
-pub mod pressure;
 pub mod preview;
 pub mod preview_scopes;
 pub mod reclaim_report;

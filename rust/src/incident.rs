@@ -57,8 +57,7 @@ fn observe_locked(state: &Path, path: &Path, host: &str, sample: &Value) -> io::
         0
     };
     let collect = (stage >= 70 && stage > high_water)
-        || (previous >= 75.0
-            && percent < 75.0
+        || (percent < 75.0
             && saved["active"].is_object()
             && pools_recovered(&saved["active"], sample));
     let mut actions = Vec::new();
@@ -105,7 +104,7 @@ fn observe_locked(state: &Path, path: &Path, host: &str, sample: &Value) -> io::
         incident.insert("pools".into(), json!(incident_pools(sample)));
         incident.insert("recipients".into(), json!({}));
         active = Some(incident);
-        incident_id = Some(id);
+        incident_id = Some(id.clone());
     }
     if let Some(ref mut incident) = active {
         let id = incident
@@ -158,8 +157,8 @@ fn observe_locked(state: &Path, path: &Path, host: &str, sample: &Value) -> io::
                 records.insert(key, row);
             }
         }
-        incident_id = Some(id);
-        if previous >= 75.0 && percent < 75.0 && pools_recovered(&Value::Object(incident.clone()), sample) {
+        incident_id = Some(id.clone());
+        if percent < 75.0 && pools_recovered(&Value::Object(incident.clone()), sample) {
             let reached: Vec<String> = incident
                 .get("recipients")
                 .and_then(Value::as_object)
@@ -223,7 +222,7 @@ fn delivery(
         return Ok(json!({"recipient":recipient,"state":"pending","reason":"muted_by_user"}));
     }
     let key = format!("{incident}:{severity}:{recipient}");
-    if let Some(result) = sample["delivery_results"].get(&key) {
+    if let Some(result) = sample["delivery_results"].get(key.as_str()) {
         let delivered = result["status"] == "delivered" && result["delivery_id"].as_str().is_some();
         return Ok(
             json!({"recipient":recipient,"state":if delivered { "delivered" } else { "pending" },"delivery_id":result["delivery_id"],"reason":result["reason"]}),
@@ -276,37 +275,50 @@ fn recipients(sample: &Value, key: &str) -> Vec<String> {
         .filter_map(|x| safe_id(x).ok())
         .collect()
 }
-fn pool_ids(sample: &Value) -> Vec<String> {
-    sample["constraints"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|p| p["path"].as_str())
-        .filter_map(|p| safe_id(p).ok())
-        .collect()
-}
 fn incident_pools(sample: &Value) -> Vec<String> {
     let pools: Vec<String> = sample["constraints"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|p| p["percent"].as_f64().or_else(|| p["percent"].as_u64().map(|x| x as f64)).is_some_and(|n| n >= 80.0))
+        .filter(|p| {
+            p["percent"]
+                .as_f64()
+                .or_else(|| p["percent"].as_u64().map(|x| x as f64))
+                .is_some_and(|n| n >= 80.0)
+        })
         .filter_map(|p| p["path"].as_str())
         .filter_map(|p| safe_id(p).ok())
         .collect();
-    if pools.is_empty() && sample["constraints"].is_null() { vec!["host".into()] } else { pools }
+    if pools.is_empty() && sample["constraints"].is_null() {
+        vec!["host".into()]
+    } else {
+        pools
+    }
 }
 fn pools_recovered(incident: &Value, sample: &Value) -> bool {
-    let Some(pools) = incident["pools"].as_array() else { return false; };
-    if pools.is_empty() { return false; }
+    let Some(pools) = incident["pools"].as_array() else {
+        return false;
+    };
+    if pools.is_empty() {
+        return false;
+    }
     let Some(constraints) = sample["constraints"].as_array() else {
         return pools.len() == 1 && pools[0] == "host";
     };
     pools.iter().all(|pool| {
-        if pool == "host" { return false; }
+        if pool == "host" {
+            return false;
+        }
         constraints.iter().any(|row| {
-            row["path"].as_str().and_then(|p| safe_id(p).ok()).as_deref() == pool.as_str()
-                && row["percent"].as_f64().or_else(|| row["percent"].as_u64().map(|x| x as f64)).is_some_and(|n| n < 75.0)
+            row["path"]
+                .as_str()
+                .and_then(|p| safe_id(p).ok())
+                .as_deref()
+                == pool.as_str()
+                && row["percent"]
+                    .as_f64()
+                    .or_else(|| row["percent"].as_u64().map(|x| x as f64))
+                    .is_some_and(|n| n < 75.0)
         })
     })
 }

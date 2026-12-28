@@ -14,7 +14,7 @@ const SAFETY_RESERVE: u64 = 1024 * 1024 * 1024;
 
 pub(crate) struct Reservation {
     path: PathBuf,
-    lock_file: File,
+    _lock_file: File,
     ledger_lock: File,
 }
 
@@ -233,9 +233,10 @@ pub(crate) fn reserve(root: &Path, id: &str, budget: u64) -> io::Result<Reservat
     lock(lock_file.as_raw_fd(), libc::LOCK_EX)?;
     writeln!(lock_file, "{budget}")?;
     lock_file.sync_all()?;
+    lock(ledger_lock.as_raw_fd(), libc::LOCK_UN)?;
     Ok(Reservation {
         path,
-        lock_file,
+        _lock_file: lock_file,
         ledger_lock,
     })
 }
