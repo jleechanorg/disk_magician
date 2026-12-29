@@ -223,14 +223,14 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
                     // At 90 percent, one cmux destination only: the routed
                     // surface. Writer owner inventories can carry many cmux
                     // surfaces; their non-cmux owners stay reachable.
-                    if stage >= 90 && recipient.starts_with("cmux:") {
-                        if *inventory == "owners"
+                    if stage >= 90
+                        && recipient.starts_with("cmux:")
+                        && (*inventory == "owners"
                             || seen
                                 .iter()
-                                .any(|chosen: &String| chosen.starts_with("cmux:"))
-                        {
-                            continue;
-                        }
+                                .any(|chosen: &String| chosen.starts_with("cmux:")))
+                    {
+                        continue;
                     }
                     if seen.insert(recipient.clone()) {
                         targets.push(recipient);
@@ -246,8 +246,9 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
                     continue;
                 }
                 if let Some(recipient) = row["recipient"].as_str() {
+                    let critical_cmux = severity == "90" && recipient.starts_with("cmux:");
                     if !recipient.starts_with("inventory:")
-                        && !(severity == "90" && recipient.starts_with("cmux:"))
+                        && !critical_cmux
                         && seen.insert(recipient.to_owned())
                     {
                         targets.push(recipient.to_owned());
