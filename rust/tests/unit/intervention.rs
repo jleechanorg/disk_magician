@@ -172,3 +172,21 @@ fn pause_requires_growth_on_the_same_critical_store() {
     now[0]["image_inode"] = json!(45);
     assert!(pressure_target(now.as_array().unwrap(), &linux).is_none());
 }
+
+#[test]
+fn unknown_or_competing_attribution_blocks_a_pause_on_the_affected_device() {
+    let mut observed =
+        json!({"baseline":false,"incomplete":false,"uncertain_devices":[],"writers":[]});
+    assert!(uncontested(&observed, 2, 12));
+    observed["uncertain_devices"] = json!([2]);
+    assert!(!uncontested(&observed, 2, 12));
+    assert!(uncontested(&observed, 1, 12));
+    observed["uncertain_devices"] = json!([]);
+    observed["writers"] = json!([{"device":"2","bytes":12}]);
+    assert!(!uncontested(&observed, 2, 12));
+    observed["writers"][0]["bytes"] = json!(11);
+    assert!(uncontested(&observed, 2, 12));
+    observed["incomplete"] = json!(true);
+    assert!(!uncontested(&observed, 2, 12));
+    assert!(!uncontested(&Value::Null, 2, 12));
+}

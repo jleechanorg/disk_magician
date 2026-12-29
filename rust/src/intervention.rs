@@ -165,6 +165,24 @@ fn pressure_target<'a>(pools: &'a [Value], old: &Value) -> Option<&'a Value> {
     })
 }
 
+fn uncontested(external: &Value, device: u64, amount: u64) -> bool {
+    external["incomplete"] == false
+        && external["baseline"] == false
+        && external["uncertain_devices"]
+            .as_array()
+            .is_some_and(|v| !v.contains(&json!(device)))
+        && external["writers"].as_array().is_some_and(|rows| {
+            rows.iter().all(|row| {
+                row["device"]
+                    .as_str()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|d| {
+                        d != device || row["bytes"].as_u64().is_some_and(|bytes| bytes < amount)
+                    })
+            })
+        })
+}
+
 pub(crate) fn measure(
     state: &Path,
     sample: &mut Value,
@@ -272,13 +290,11 @@ pub(crate) fn measure(
             completed
                 && reliable
                 && fresh
-                && target.is_some()
-                && external["incomplete"] == false
-                && external["baseline"] == false
-                && external["writers"].as_array().is_some_and(|writers| {
-                    writers
-                        .iter()
-                        .all(|w| w["bytes"].as_u64().is_some_and(|bytes| bytes < *amount))
+                && target.is_some_and(|pool| {
+                    [Some(pool), scratch].into_iter().all(|p| {
+                        p.and_then(|v| v["device"].as_u64())
+                            .is_some_and(|d| uncontested(external, d, *amount))
+                    })
                 })
                 && id.starts_with("run-")
                 && rows.get(1).is_none_or(|next| next.0 < *amount)

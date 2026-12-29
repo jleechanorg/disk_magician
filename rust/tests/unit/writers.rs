@@ -28,3 +28,14 @@ fn identity_changes_and_shrink_are_not_growth() {
     assert!(growth(&old, &current).is_empty());
     assert!(growth(&old, &BTreeMap::new()).is_empty());
 }
+
+#[test]
+fn closed_new_or_reused_files_make_their_device_uncertain() {
+    let a = Snapshot::from([("7:42".into(), (5, "python".into(), "first".into(), 20))]);
+    let mut b = a.clone();
+    assert!(changed_owners(&a, &b).is_empty());
+    b.get_mut("7:42").unwrap().2 = "second".into();
+    assert!(changed_owners(&a, &b).contains(&7));
+    assert!(changed_owners(&a, &Snapshot::new()).contains(&7));
+    assert!(changed_owners(&Snapshot::new(), &b).contains(&7));
+}

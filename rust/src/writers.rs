@@ -4,7 +4,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::Path,
@@ -71,6 +71,20 @@ fn growth(old: &Snapshot, now: &Snapshot) -> Vec<Value> {
     rows
 }
 
+fn changed_owners(old: &Snapshot, new: &Snapshot) -> BTreeSet<u64> {
+    old.keys()
+        .chain(new.keys())
+        .filter_map(|k| {
+            if let (Some(a), Some(b)) = (old.get(k), new.get(k)) {
+                if a.0 == b.0 && a.1 == b.1 && a.2 == b.2 {
+                    return None;
+                }
+            }
+            k.split_once(':')?.0.parse().ok()
+        })
+        .collect()
+}
+
 fn probe(tool: &str, args: &[&str]) -> io::Result<Vec<u8>> {
     let (status, out, _) = run_capture(
         Command::new(tool)
@@ -129,11 +143,13 @@ pub fn sample(state: &Path, pools: &Value, manual: bool) -> io::Result<Value> {
         .map(|p| Path::new(p).join("runs"));
     let mut rows = Snapshot::new();
     let mut unknown = 0;
+    let mut uncertain = BTreeSet::new();
     for ((dev, ino), owner) in opened(&data) {
         if !pools.iter().any(|p| p["device"].as_u64() == Some(dev)) {
             continue;
         }
         let Some((pid, file)) = owner else {
+            uncertain.insert(dev);
             unknown += 1;
             continue;
         };
@@ -141,14 +157,17 @@ pub fn sample(state: &Path, pools: &Value, manual: bool) -> io::Result<Value> {
             continue;
         }
         let Some((start, name)) = owners.get(&pid) else {
+            uncertain.insert(dev);
             unknown += 1;
             continue;
         };
         let Ok(m) = fs::symlink_metadata(file) else {
+            uncertain.insert(dev);
             unknown += 1;
             continue;
         };
         if !m.is_file() || m.nlink() != 1 || (m.dev(), m.ino()) != (dev, ino) {
+            uncertain.insert(dev);
             unknown += 1;
             continue;
         }
@@ -165,13 +184,16 @@ pub fn sample(state: &Path, pools: &Value, manual: bool) -> io::Result<Value> {
     let old = old.filter(|(at, _)| {
         *at <= now && now - at <= 2 * crate::time_windows::SCRATCH_PRESSURE_INTERVAL.as_secs()
     });
+    if let Some((_, v)) = &old {
+        uncertain.extend(changed_owners(v, &rows));
+    }
     let writers = old
         .as_ref()
         .map(|(_, v)| growth(v, &rows))
         .unwrap_or_default();
     preview::write_checkpoint(&path, &(now, &rows))?;
     Ok(
-        json!({"writers":writers,"observed_files":rows.len(),"unknown_files":unknown,"baseline":old.is_none(),"incomplete":pools.is_empty()}),
+        json!({"writers":writers,"observed_files":rows.len(),"unknown_files":unknown,"uncertain_devices":uncertain,"baseline":old.is_none(),"incomplete":pools.is_empty()}),
     )
 }
 
