@@ -627,25 +627,17 @@ children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
 - **Protected descendants.** A protected descendant blocks removal of every
   ancestor up to the Scratch root and is an opaque, indivisible subtree: any
   path equal to, inside or containing an `evidence-holds.json` entry (active
-  open PRs updated within `CONTENT_FLOOR_HOURS`, plus manual holds), and runs
-  whose lease owner is live (except completed builds above), unknown, or unreadable. Scratch `evidence/` trees
-  and `--kind evidence` runs expire on the same `CONTENT_FLOOR_HOURS` floor
-  unless actively held in `evidence-holds.json`. Unreadable paths defer only
-  their own candidate (`deferred:incomplete`) and never blind unrelated
-  candidates. A fresh or protected file keeps its enclosing directory in
-  place. The output pass evaluates other files individually and rechecks
-  each file and its ancestors for active work before staging.
-- Removal is staged (`<root>/.diskm-expired/`), rechecked on the staged tree
-  (open files, holds, active lease, newest content) and restored on any doubt;
-  interrupted stages are recovered at the next run. Before deleting a verified
-  staged unit, any repository inside it with unpushed commits on `HEAD` must
-  push first (existing non-`main`/`master` branch, else
-  `refs/heads/diskm-archive/<unit>-<short-sha>`); a missing remote or push
-  failure blocks deletion and restores the unit as
-  `deferred:restored:push-failed` (or `deferred:restore-blocked` if restore
-  fails). Uncommitted working-tree edits in an otherwise unheld candidate are
-  disposable; committed Git state is disposable only after a verified remote
-  push succeeds (operator decision 2026-12-24; see `AGENTS.md`).
+  open reviews regardless of update time, plus manual holds), protected data,
+  repositories, unfinished builds and live or unknown owners. Unreadable
+  paths defer their own candidate without blocking unrelated candidates.
+  Loose eligible evidence needs verified private backup from four through
+  48 hours. The directory sweep retains whole evidence units during this
+  window. The output pass evaluates independent files individually.
+- Removal is staged (`<root>/.diskm-expired/`), rechecked for open files,
+  holds, leases and recent changes, then restored on doubt. Interrupted
+  stages recover on the next run. Ordinary expiry leaves Git directories,
+  linked worktrees and bare repositories in place. Use `diskm worktree-archive`
+  for GitHub verification and whole-worktree removal.
 - The native cleaner reads no machine-local safety config; protection is the
   verified registered-root scope plus the holds above.
 - **Accepted residual risks** (operator, 2026-11-22, updated 2026-12-24):

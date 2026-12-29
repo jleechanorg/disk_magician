@@ -9,7 +9,6 @@ pub use crate::scratch_file_transaction::{
     open_pids_in_proc, open_pids_in_proc_batch, run_capture,
 };
 use crate::scratch_lease::{self, BundleKind, LegacyLease, OwnerProcessState};
-use crate::time_windows::GIT_REMOTE_PROBE_TIMEOUT;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::hash::{BuildHasher, BuildHasherDefault as Hashes, DefaultHasher};
@@ -17,7 +16,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
-use std::{collections::BTreeMap, fs, process::Command};
+use std::{collections::BTreeMap, fs};
 
 /// What one complete walk of a unit saw.
 #[derive(Default)]
@@ -183,83 +182,6 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
     }
 }
 
-fn git_cap(dir: &Path, args: &[&str], deadline: Instant) -> Option<(bool, String)> {
-    let rem = deadline.saturating_duration_since(Instant::now());
-    if rem.is_zero() {
-        return None;
-    }
-    let parent = dir.parent().unwrap_or(dir);
-    let cwd = if dir.ends_with(".git") { parent } else { dir };
-    let mut cmd = Command::new("git");
-    cmd.arg("--no-replace-objects")
-        .arg("--git-dir")
-        .arg(dir)
-        .args(args)
-        .current_dir(cwd);
-    let (status, stdout, _) = run_capture(
-        cmd.env("GIT_TERMINAL_PROMPT", "0"),
-        None,
-        GIT_REMOTE_PROBE_TIMEOUT.min(rem),
-    )
-    .ok()?;
-    Some((
-        status.success(),
-        String::from_utf8_lossy(&stdout).trim().to_owned(),
-    ))
-}
-
-/// Push any unpushed commits inside `repos` before removing the staged unit.
-/// Returns `false` if any repo with unpushed commits has no remote or fails to
-/// push (or its commit state cannot be verified), blocking deletion.
-fn require_archive_push(repos: &[PathBuf], original: &Path, deadline: Instant) -> bool {
-    let leaf = original.file_name().unwrap_or_default();
-    let name = leaf.to_str().unwrap_or("unit");
-    let invalid = |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '_' | '-');
-    let clean = name.replace(invalid, "-").replace("..", "-");
-    let clean = clean.trim_matches(['.', '-']);
-    let unit = if clean.is_empty() { "unit" } else { clean };
-    for dir in repos {
-        let pending = ["rev-list", "--count", "HEAD", "--not", "--remotes"];
-        match git_cap(dir, &pending, deadline) {
-            Some((true, n)) if n == "0" => continue,
-            Some((true, _)) => {}
-            _ => match git_cap(dir, &["rev-list", "--all", "--count"], deadline) {
-                Some((true, n)) if n == "0" => continue,
-                _ => return false,
-            },
-        }
-        let Some((true, remotes)) = git_cap(dir, &["remote"], deadline) else {
-            return false;
-        };
-        let origin = remotes.lines().find(|r| *r == "origin");
-        let Some(remote) = origin.or_else(|| remotes.lines().find(|r| !r.is_empty())) else {
-            return false;
-        };
-        let mut pushed = match git_cap(dir, &["symbolic-ref", "--short", "HEAD"], deadline) {
-            Some((true, b)) if !b.is_empty() && b != "main" && b != "master" => {
-                let refspec = format!("HEAD:refs/heads/{b}");
-                git_cap(dir, &["push", "--no-verify", remote, &refspec], deadline)
-                    .is_some_and(|(ok, _)| ok)
-            }
-            _ => false,
-        };
-        if !pushed {
-            pushed = match git_cap(dir, &["rev-parse", "--short", "HEAD"], deadline) {
-                Some((true, sha)) if !sha.is_empty() => {
-                    let refspec = format!("HEAD:refs/heads/diskm-archive/{unit}-{sha}");
-                    git_cap(dir, &["push", "--no-verify", remote, &refspec], deadline)
-                        .is_some_and(|(ok, _)| ok)
-                }
-                _ => false,
-            };
-        }
-        if !pushed {
-            return false;
-        }
-    }
-    true
-}
-
 /// Default protection outside the verified completed-build exception.
 pub fn lease_protects(_kind: &BundleKind, owner: &OwnerProcessState) -> Option<&'static str> {
     use OwnerProcessState::{Live, Unavailable};
@@ -282,7 +204,8 @@ fn run_lease(root: &Path, run: &Path, actual: &Path) -> Option<&'static str> {
 }
 fn legacy_verdict(result: io::Result<Option<LegacyLease>>) -> Option<&'static str> {
     match result {
-        Ok(None | Some(LegacyLease::Build { owner_live: false })) => None,
+        Ok(None) => None,
+        Ok(Some(LegacyLease::Build { owner_live: false })) => Some("kept:unfinished-build"),
         Ok(Some(_)) => Some("kept:live-or-unknown-owner"),
         Err(_) => Some("deferred:lease-unavailable"),
     }
@@ -775,6 +698,12 @@ fn default_evidence_backup_required(run: &Run, path: &Path, seen: &Observation) 
 
 /// Recheck leases and Trash entry identity at discovery and after staging.
 fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Option<&'static str> {
+    if seen.protected_data {
+        return Some("protected-data");
+    }
+    if !seen.repos.is_empty() {
+        return Some("protected-repository");
+    }
     if default_evidence_backup_required(run, original, seen) {
         return Some("private-backup-required");
     }
@@ -818,7 +747,7 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
         let parent = original.parent()?;
         let entry = original.file_name()?.to_str()?;
         let safe = disposable_origin(run, parent, entry, seen.tally.content);
-        if seen.protected_data || safe != Some(true) {
+        if safe != Some(true) {
             return Some("protected-data");
         }
         if !seen.trash_dirs.is_empty() {
@@ -926,6 +855,9 @@ fn judge(
     }
     let reason = match held {
         _ if !obs.complete && in_trash(run, &path) => "deferred:incomplete".into(),
+        Some((reason, _)) if !stale && obs.complete && reason == "private-backup-required" => {
+            "kept:fresh".into()
+        }
         Some((reason, true)) => format!("kept:protected-subtree:{reason}"),
         Some((reason, false)) => format!("kept:protected-descendant:{reason}"),
         None if !obs.complete => "deferred:incomplete".into(),
@@ -1176,7 +1108,7 @@ fn make_writable(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-type Verdict = Result<Vec<PathBuf>, String>;
+type Verdict = Result<(), String>;
 
 fn staged_ok(run: &Run, item: &Path, intent: &Intent) -> io::Result<Verdict> {
     let original = run.root.join(&intent.original);
@@ -1207,7 +1139,7 @@ fn staged_ok(run: &Run, item: &Path, intent: &Intent) -> io::Result<Verdict> {
     if receipt.is_some_and(|old| !matches!(old, Some((_, Some(_)))) || read() != old) {
         return Ok(Err("completed-lease-changed".into()));
     }
-    Ok(after.map(|seen| seen.repos))
+    Ok(after.map(|_| ()))
 }
 
 fn staged_observation(
@@ -1631,14 +1563,7 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
                 report.timed_out = true;
                 restore(run, s, p, &u.intent, "deadline", &mut report)?;
             }
-            Ok(repos)
-                if run.home_cache_candidates.is_none()
-                    && !in_trash(run, path)
-                    && !require_archive_push(&repos, &u.intent.original, run.deadline) =>
-            {
-                restore(run, s, p, &u.intent, "push-failed", &mut report)?;
-            }
-            Ok(_) => {
+            Ok(()) => {
                 (run.hooks.before_finish)(path);
                 finish(run, s, p, &mut u.intent, &mut report)?
             }

@@ -923,16 +923,30 @@ fn probe_open(paths: &[&Path], ctx: &mut Ctx, c: &mut Counts) -> Option<bool> {
     }
 }
 
-fn staged_recovery_digest_matches(s: &Staged, ctx: &Ctx) -> io::Result<bool> {
+fn same_staged_version(meta: &fs::Metadata, expected: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_file()
+        && meta.dev() == expected.dev()
+        && meta.ino() == expected.ino()
+        && meta.uid() == expected.uid()
+        && meta.nlink() == expected.nlink()
+        && meta.len() == expected.len()
+        && meta.mtime() == expected.mtime()
+        && meta.mtime_nsec() == expected.mtime_nsec()
+        && meta.ctime() == expected.ctime()
+        && meta.ctime_nsec() == expected.ctime_nsec()
+}
+
+fn staged_recovery_digest_matches(s: &Staged, ctx: &Ctx) -> io::Result<Option<fs::Metadata>> {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
     let receipt = s.intent_path.with_extension("recovery");
     let proof: Value = serde_json::from_slice(&fs::read(receipt)?)?;
     let Some(expected) = proof["sha256"].as_str() else {
-        return Ok(false);
+        return Ok(None);
     };
     if proof["retention_days"] != 60 || proof["uri"].as_str().is_none_or(|uri| !uri.contains('#')) {
-        return Ok(false);
+        return Ok(None);
     }
     let mut file = OpenOptions::new()
         .read(true)
@@ -945,16 +959,55 @@ fn staged_recovery_digest_matches(s: &Staged, ctx: &Ctx) -> io::Result<bool> {
         || before.ino() != s.ino
         || before.nlink() != 1
     {
-        return Ok(false);
+        return Ok(None);
     }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
+    let digest_matches = format!("{:x}", sha2::Sha256::digest(bytes)) == expected;
     let after = file.metadata()?;
-    Ok(after.dev() == before.dev()
-        && after.ino() == before.ino()
-        && after.len() == before.len()
-        && after.mtime() == before.mtime()
-        && format!("{:x}", sha2::Sha256::digest(bytes)) == expected)
+    if !digest_matches || !same_staged_version(&after, &before) {
+        return Ok(None);
+    }
+    Ok(Some(after))
+}
+
+fn unlink_staged_if_unchanged(
+    parent_fd: libc::c_int,
+    name: &CString,
+    expected: &fs::Metadata,
+) -> io::Result<Option<bool>> {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let e = io::Error::last_os_error();
+        return if e.kind() == ErrorKind::NotFound {
+            Ok(None)
+        } else {
+            Err(e)
+        };
+    }
+    let current = unsafe { File::from_raw_fd(fd) }.metadata()?;
+    if !same_staged_version(&current, expected) {
+        return Ok(Some(false));
+    }
+    // Keep the path-bound check adjacent to unlink so a replacement or rewrite
+    // after recovery hashing is preserved.
+    if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), 0) } == 0 {
+        Ok(Some(true))
+    } else {
+        let e = io::Error::last_os_error();
+        if e.kind() == ErrorKind::NotFound {
+            Ok(None)
+        } else {
+            Err(e)
+        }
+    }
 }
 
 fn remove_closed(
@@ -1134,31 +1187,56 @@ fn remove_closed(
             let generated = s.artifact
                 || (root.ends_with(".gemini/antigravity-cli/brain")
                     && gemini_artifact(&s.orig_rel));
-            if !generated && !staged_recovery_digest_matches(s, ctx).unwrap_or(false) {
-                restore_staged(s, root_fd, c);
-                c.protected_skipped += 1;
-                continue;
-            }
-            if unsafe { libc::unlinkat(pfd, s.stage.as_ptr(), 0) } == 0 {
-                c.removed_files += 1;
-                c.freed_bytes += s.bytes;
-                if s.artifact {
-                    c.artifact_removed_files += 1;
-                    c.artifact_freed_bytes += s.bytes;
-                    chunk_artifacts += 1;
-                }
-                chunk_bytes += s.bytes;
-                chunk_intents.push(s.intent_path.clone());
-                for anc in s.orig_rel.ancestors().skip(1) {
-                    if !anc.as_os_str().is_empty() {
-                        pruned_parents.insert(anc.to_path_buf());
+            let verified_version = if generated {
+                None
+            } else {
+                match staged_recovery_digest_matches(s, ctx) {
+                    Ok(Some(version)) => Some(version),
+                    _ => {
+                        restore_staged(s, root_fd, c);
+                        c.protected_skipped += 1;
+                        continue;
                     }
                 }
+            };
+            let removed = if let Some(version) = verified_version {
+                unlink_staged_if_unchanged(pfd, &s.stage, &version)
+            } else if unsafe { libc::unlinkat(pfd, s.stage.as_ptr(), 0) } == 0 {
+                Ok(Some(true))
             } else {
                 let err = io::Error::last_os_error();
                 if err.kind() == ErrorKind::NotFound {
-                    let _ = fs::remove_file(&s.intent_path);
+                    Ok(None)
                 } else {
+                    Err(err)
+                }
+            };
+            match removed {
+                Ok(Some(true)) => {
+                    c.removed_files += 1;
+                    c.freed_bytes += s.bytes;
+                    if s.artifact {
+                        c.artifact_removed_files += 1;
+                        c.artifact_freed_bytes += s.bytes;
+                        chunk_artifacts += 1;
+                    }
+                    chunk_bytes += s.bytes;
+                    chunk_intents.push(s.intent_path.clone());
+                    for anc in s.orig_rel.ancestors().skip(1) {
+                        if !anc.as_os_str().is_empty() {
+                            pruned_parents.insert(anc.to_path_buf());
+                        }
+                    }
+                }
+                Ok(Some(false)) => {
+                    restore_staged(s, root_fd, c);
+                    c.protected_skipped += 1;
+                }
+                Ok(None) => {
+                    let _ = fs::remove_file(&s.intent_path);
+                    c.protected_skipped += 1;
+                }
+                Err(err) => {
                     restore_staged(s, root_fd, c);
                     c.unreadable += 1;
                 }
@@ -1305,3 +1383,7 @@ fn walk(
         dirs.push(rel.to_path_buf());
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/staged_unlink.rs"]
+mod staged_unlink_tests;
