@@ -6,7 +6,9 @@ use std::sync::Mutex;
 
 static SENDER_ENV: Mutex<()> = Mutex::new(());
 
-fn temp_state(label: &str) -> PathBuf {
+// Every observer can reach the process-wide adapter, even without owners.
+fn temp_state(label: &str) -> (std::sync::MutexGuard<'static, ()>, PathBuf) {
+    let guard = SENDER_ENV.lock().unwrap();
     let output = std::env::var_os("OUTPUT_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -15,7 +17,7 @@ fn temp_state(label: &str) -> PathBuf {
     let path =
         PathBuf::from(output).join(format!("incident-{label}-{}-{nonce}", std::process::id()));
     fs::create_dir_all(&path).unwrap();
-    path
+    (guard, path)
 }
 
 fn sender(state: &std::path::Path, body: &str) -> PathBuf {
@@ -28,7 +30,7 @@ fn sender(state: &std::path::Path, body: &str) -> PathBuf {
 
 #[test]
 fn incident_escalates_once_and_closes_only_below_recovery_boundary() {
-    let state = temp_state("escalation");
+    let (_guard, state) = temp_state("escalation");
     let sample = |percent| json!({"host":"host-a","percent":percent,"free_bytes":200,"owners":["agent-a"],"surfaces":["cmux:agent-a"],"muted":["agent-a","cmux:agent-a","text"]});
     assert_eq!(
         incident::observe(&state, &sample(69.0)).unwrap()["collect"],
@@ -82,7 +84,7 @@ fn incident_escalates_once_and_closes_only_below_recovery_boundary() {
 
 #[test]
 fn muted_delivery_remains_visible_as_pending_without_changing_mute() {
-    let state = temp_state("mute");
+    let (_guard, state) = temp_state("mute");
     let result = incident::observe(
         &state,
         &json!({
@@ -103,7 +105,7 @@ fn muted_delivery_remains_visible_as_pending_without_changing_mute() {
 
 #[test]
 fn recovery_waits_for_every_incident_constraint_to_be_observed() {
-    let state = temp_state("constraint-recovery");
+    let (_guard, state) = temp_state("constraint-recovery");
     let result = incident::observe(
         &state,
         &json!({"host":"host-c","percent":82,"free_bytes":10,"owners":["agent-c"],"muted":["agent-c"],"constraints":[{"path":"/disk/a","percent":82}]}),
@@ -123,8 +125,7 @@ fn recovery_waits_for_every_incident_constraint_to_be_observed() {
 
 #[test]
 fn configured_adapter_delivers_and_deduplicates_confirmed_delivery() {
-    let _guard = SENDER_ENV.lock().unwrap();
-    let state = temp_state("adapter");
+    let (_guard, state) = temp_state("adapter");
     let adapter = state.join("fixture-sender");
     fs::write(&adapter, "#!/bin/sh\ncat >/dev/null\nprintf '{\"status\":\"delivered\",\"delivery_id\":\"fixture-1\",\"picked_up\":true,\"owner_report\":\"received\"}'\n").unwrap();
     use std::os::unix::fs::PermissionsExt;
@@ -145,7 +146,7 @@ fn configured_adapter_delivers_and_deduplicates_confirmed_delivery() {
 
 #[test]
 fn missing_owner_inventory_is_visible_and_not_synthesized_as_a_destination() {
-    let state = temp_state("no-owner-inventory");
+    let (_guard, state) = temp_state("no-owner-inventory");
     let result = incident::observe(
         &state,
         &json!({"host":"unknown","percent":80,"free_bytes":4}),
@@ -157,7 +158,7 @@ fn missing_owner_inventory_is_visible_and_not_synthesized_as_a_destination() {
 
 #[test]
 fn missing_pool_suppresses_pressure_incident() {
-    let state = temp_state("no-pool");
+    let (_guard, state) = temp_state("no-pool");
     let result = incident::observe(
         &state,
         &json!({"host":"unknown","percent":82,"constraints":[]}),
@@ -169,8 +170,7 @@ fn missing_pool_suppresses_pressure_incident() {
 
 #[test]
 fn direct_critical_jump_notifies_owners_surfaces_and_text_once_per_destination() {
-    let _guard = SENDER_ENV.lock().unwrap();
-    let state = temp_state("direct-critical");
+    let (_guard, state) = temp_state("direct-critical");
     let adapter = sender(
         &state,
         "#!/bin/sh\ncat >/dev/null\nprintf '{\"status\":\"delivered\",\"delivery_id\":\"fixture\"}'\n",
@@ -210,8 +210,7 @@ fn direct_critical_jump_notifies_owners_surfaces_and_text_once_per_destination()
 
 #[test]
 fn newly_affected_owner_is_added_to_an_existing_incident() {
-    let _guard = SENDER_ENV.lock().unwrap();
-    let state = temp_state("new-owner");
+    let (_guard, state) = temp_state("new-owner");
     let adapter = sender(&state, "#!/bin/sh\ncat >/dev/null\nprintf '{\"status\":\"delivered\",\"delivery_id\":\"fixture\"}'\n");
     std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
     let first = incident::observe(
@@ -236,10 +235,10 @@ fn newly_affected_owner_is_added_to_an_existing_incident() {
 
 #[test]
 fn missing_owner_and_surface_inventories_stay_visible_at_critical_stage() {
-    let state = temp_state("critical-inventory");
+    let (_guard, state) = temp_state("critical-inventory");
     let result = incident::observe(
         &state,
-        &json!({"host":"no-routes","percent":90,"free_bytes":2}),
+        &json!({"host":"no-routes","percent":90,"free_bytes":2,"muted":["text"]}),
     )
     .unwrap();
     let pending: std::collections::BTreeSet<_> = result["pending"]
@@ -254,8 +253,7 @@ fn missing_owner_and_surface_inventories_stay_visible_at_critical_stage() {
 
 #[test]
 fn ambiguous_alert_is_retried_with_the_same_reconciliation_key() {
-    let _guard = SENDER_ENV.lock().unwrap();
-    let state = temp_state("alert-retry");
+    let (_guard, state) = temp_state("alert-retry");
     let adapter = sender(&state, "#!/bin/sh\nread -r request\nprintf '%s\\n' \"$request\" >> \"$0.requests\"\ncount=$(wc -l < \"$0.requests\")\nif [ \"$count\" -eq 2 ]; then echo '{\"status\":\"pending\",\"reason\":\"ambiguous\"}'; else echo '{\"status\":\"delivered\",\"delivery_id\":\"fixture-reconciled\"}'; fi\n");
     std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
     let sample = json!({"host":"retry-host","percent":90,"free_bytes":3,"owners":["agent-a"]});
@@ -297,8 +295,7 @@ fn ambiguous_alert_is_retried_with_the_same_reconciliation_key() {
 
 #[test]
 fn failed_eighty_percent_owner_alert_retries_without_growth_data() {
-    let _guard = SENDER_ENV.lock().unwrap();
-    let state = temp_state("retry-80-no-growth");
+    let (_guard, state) = temp_state("retry-80-no-growth");
     let adapter = sender(&state, "#!/bin/sh\nread -r request\nprintf '%s\\n' \"$request\" >> \"$0.requests\"\ncount=$(wc -l < \"$0.requests\")\nif [ \"$count\" -eq 1 ]; then echo '{\"status\":\"pending\",\"reason\":\"transport_failed\"}'; else echo '{\"status\":\"delivered\",\"delivery_id\":\"retried-80\"}'; fi\n");
     std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
     let first = incident::observe(&state, &json!({"host":"retry-80","percent":80,"free_bytes":8,"owners":["agent-a"],"growth":"8 MiB"})).unwrap();
@@ -332,8 +329,7 @@ fn failed_eighty_percent_owner_alert_retries_without_growth_data() {
 
 #[test]
 fn pressure_subsiding_does_not_downgrade_an_owner_already_reached_at_ninety() {
-    let _guard = SENDER_ENV.lock().unwrap();
-    let state = temp_state("no-downgrade");
+    let (_guard, state) = temp_state("no-downgrade");
     let adapter = sender(&state, "#!/bin/sh\ncat >/dev/null\nprintf '{\"status\":\"delivered\",\"delivery_id\":\"reached\"}'\n");
     std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
     let critical = incident::observe(
@@ -357,8 +353,7 @@ fn pressure_subsiding_does_not_downgrade_an_owner_already_reached_at_ninety() {
 #[test]
 fn local_text_adapter_only_runs_at_critical_pressure_and_reconciles_once() {
     use std::os::unix::fs::PermissionsExt;
-    let _guard = SENDER_ENV.lock().unwrap();
-    let state = temp_state("local-text");
+    let (_guard, state) = temp_state("local-text");
     let sender = state.join("text-sender");
     fs::write(
         &sender,
