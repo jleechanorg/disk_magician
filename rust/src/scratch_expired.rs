@@ -777,6 +777,10 @@ fn default_evidence_backup_required(run: &Run, path: &Path, seen: &Observation) 
 
 fn unit_protection(run: &Run, original: &Path) -> Option<&'static str> {
     let name = original.file_name()?.to_string_lossy();
+    // The new browser profile is private even before its first database exists.
+    if name.ends_with(".browser-profile") && original.starts_with(run.root.join("runs")) {
+        return Some("browser-profile");
+    }
     if protected_data(&name) || name.eq_ignore_ascii_case(".git") {
         return Some("protected-data");
     }

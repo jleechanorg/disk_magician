@@ -308,6 +308,28 @@ When rustc generates a filename containing `.db` in its hash, early release
 also requires a regular `.rcgu.o` file with a Mach-O object header. Without
 that approval the database-name protection stays in effect.
 
+## Scheduled recovery and alerts
+
+Configure the file actually used by each job. On Linux check the service's
+`DISK_MAGICIAN_CONFIG` override as well as the default config. Only register
+closed, independent media roots. The uploader looks up a previously reviewed
+SHA-256 for each relative path. Use the Scratch-relative name for media and
+the store-relative name for session records. The `session_private_media_offload`
+section uses the same policy keys as media with `retention_days` set to 60.
+Keep unreviewed, private or unsanitized conversations local. A bucket lifecycle
+clock starts at upload. Soft deletion may retain objects beyond that clock.
+
+For a Mac operator opting into critical texts, install `scripts/incident_text.py`
+as the private executable `text-sender` under the disk state directory. Store
+the verified numeric self-chat row in `text-chat-id` there. A Linux host can
+forward the JSON request on stdin over its authenticated SSH connection to
+the same Mac executable. Confirm the outgoing message identifier and delivery
+flag. The adapter checks for a previous message with the incident key before
+sending. Missing acknowledgment stays pending. Mute with
+`~/.disk-usage-alert.silenced`. The dedicated sender receives text alerts
+at 90 percent and recovery notices. The existing general incident adapter
+takes precedence when configured.
+
 ## Reading hourly expiry holds
 
 `managed-evidence` means the producer left a hold. During a complete
@@ -322,7 +344,11 @@ The refresh deletes no payload. The next sweep rechecks the whole unit.
 Use `DISKM_RECORD_FILE` for a producer's protected JSONL records from the
 start. It sits beside the run on Scratch and counts toward the same budget.
 Keep disposable outputs under `OUTPUT_ROOT`. A protected file inside an
-existing run continues to protect that entire run.
+existing run continues to protect that entire run. Use the separate
+`DISKM_BROWSER_PROFILE_DIR` for isolated browser state. The cleaner preserves
+the entire private profile, including before database creation. Producers
+must opt into these paths. The profile and record are charged to the same
+budget as the output tree.
 
 The same hourly sweep includes the current user's Trash on the registered
 Scratch volume. It checks each item directly under `.Trashes/<uid>` and

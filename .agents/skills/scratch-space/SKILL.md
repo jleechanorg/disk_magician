@@ -22,9 +22,12 @@ real command as positional arguments. Expand output paths inside the child.
 diskm run --repo "$PWD" --purpose "${purpose:?}" --kind build --budget-bytes "${bytes:?}" -- "$@"
 ```
 
-Append protected producer JSONL records to `DISKM_RECORD_FILE` if needed.
-This separate Scratch file shares the run budget. Keep records out of the
-disposable output tree. Never split an existing build to reclaim space.
+Use `DISKM_RECORD_FILE` for protected JSONL and `DISKM_BROWSER_PROFILE_DIR`
+for a fresh, isolated headless profile. Both are siblings of `OUTPUT_ROOT`
+under the same budget. Write disposable files inside `OUTPUT_ROOT`. Use
+`umask 077` and pass the profile explicitly to Chromium or Playwright.
+See `scripts/tests/managed_browser.py` for a working producer. Never split
+an existing build to reclaim space or reuse personal profiles.
 
 Use `--kind evidence` for retained proof. Pass `OUTPUT_ROOT` explicitly to each
 writer. Stop on refusal. Never double-allocate or fall back to checkout, home
