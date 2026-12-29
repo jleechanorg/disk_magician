@@ -821,14 +821,9 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
             (original != actual).then_some(actual),
         )
         .is_ok_and(|bundle| matches!(bundle.lease.kind, BundleKind::Evidence))
+        && backup_needed(run, content_time(seen))
     {
-        let now = epoch_ns(SystemTime::now())
-            .unwrap_or(0)
-            .div_euclid(1_000_000_000);
-        let age = now.saturating_sub(content_time(seen).div_euclid(1_000_000_000));
-        if age <= i64::from(crate::time_windows::EVIDENCE_BACKUP_HOURS) * 3600 {
-            return Some("private-backup-required");
-        }
+        return Some("private-backup-required");
     }
     if seen.rust_object_collision && !run.release_build {
         return Some("protected-data");

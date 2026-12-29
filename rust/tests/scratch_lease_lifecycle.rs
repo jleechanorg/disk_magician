@@ -1177,6 +1177,24 @@ fn finished_builds_expire_after_four_hours_while_evidence_waits_48_hours() {
         .unwrap();
     let mut expired_evidence = make_run(300);
     expired_evidence.paths = vec![evidence.clone()];
+    // A long scan may finish after the recovery window. Use the observation
+    // that began the pass even if the wall clock is now an hour later.
+    let modified = evidence_payload
+        .metadata()
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+    expired_evidence.observed_now = modified + 48 * hour_ns;
+    let held = in_fixture_env(&f, || sweep(&expired_evidence).unwrap());
+    assert!(held.would_remove.is_empty());
+    assert!(held
+        .kept
+        .keys()
+        .any(|reason| reason.contains("private-backup-required")));
+    expired_evidence.observed_now += 1;
     let expired = in_fixture_env(&f, || sweep(&expired_evidence).unwrap());
     assert_eq!(expired.would_remove, vec![evidence]);
 }
