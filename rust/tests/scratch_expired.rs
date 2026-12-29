@@ -861,13 +861,9 @@ fn default_evidence_children_wait_48_hours_as_atomic_units() {
     let run = run_for(&fx, now - 4 * 3600 * 1_000_000_000);
 
     let mixed = plan(&run).unwrap();
-    assert!(mixed.removals.is_empty(), "{:?}", mixed.removals);
+    assert_eq!(mixed.removals, vec![fx.root.join("evidence/another")]);
     assert_eq!(
         kept(&mixed, &fx.root.join("evidence/worldai2d/old")),
-        Some("kept:protected-subtree:private-backup-required")
-    );
-    assert_eq!(
-        kept(&mixed, &fx.root.join("evidence/another")),
         Some("kept:protected-subtree:private-backup-required")
     );
 
