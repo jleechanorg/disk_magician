@@ -224,7 +224,7 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
                     // surface. Writer owner inventories can carry many cmux
                     // surfaces; their non-cmux owners stay reachable.
                     if stage >= 90 && recipient.starts_with("cmux:") {
-                        if inventory == "owners"
+                        if *inventory == "owners"
                             || seen
                                 .iter()
                                 .any(|chosen: &String| chosen.starts_with("cmux:"))
