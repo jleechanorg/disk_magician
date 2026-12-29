@@ -96,14 +96,17 @@ fn local_curated_backup_verifies_source_and_private_copy() {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    let base = std::env::temp_dir().join(format!(
-        "diskm-build-backup-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let base = std::env::var_os("OUTPUT_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!(
+            "diskm-build-backup-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
     let _cleanup = Cleanup(base.clone());
     let source = base.join("run");
     let backup = base.join("private");

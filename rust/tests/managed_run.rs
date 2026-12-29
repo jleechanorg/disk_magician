@@ -56,6 +56,10 @@ impl Fixture {
     }
 
     fn invoke(&self, purpose: &str, budget: Option<u64>, child: &str) -> Output {
+        self.invoke_kind(purpose, budget, "build", child)
+    }
+
+    fn invoke_kind(&self, purpose: &str, budget: Option<u64>, kind: &str, child: &str) -> Output {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("rust manifest has repository root");
@@ -67,7 +71,7 @@ impl Fixture {
             .arg("--purpose")
             .arg(purpose)
             .arg("--kind")
-            .arg("build");
+            .arg(kind);
         if let Some(bytes) = budget {
             command.arg("--budget-bytes").arg(bytes.to_string());
         }
@@ -135,7 +139,7 @@ fn json_values(output: &Output) -> Vec<Value> {
 fn managed_run_exports_leased_output_and_finishes_successful_child() {
     let fixture = Fixture::new("success");
     let registered_root = fixture.registered_root();
-    let child = "test -n \"$OUTPUT_ROOT\" && test \"$OUTPUT_ROOT\" != \"$DISKM_TEST_ROOT\" && test ! -e \"$DISKM_RECORD_FILE\" && printf '{\\\"event\\\":\\\"producer\\\"}\\n' > \"$DISKM_RECORD_FILE\" && \"$DISKM_BIN\" scratch-lease \"$OUTPUT_ROOT\"";
+    let child = r#"test -n "$OUTPUT_ROOT" && test "$OUTPUT_ROOT" != "$DISKM_TEST_ROOT" && test ! -e "$DISKM_RECORD_FILE" && printf '%s\n' '{"event":"producer"}' > "$DISKM_RECORD_FILE" && "$DISKM_BIN" scratch-lease "$OUTPUT_ROOT""#;
     let output = fixture.invoke("success", Some(1_000_000_000), child);
 
     if registered_root.is_none() {
@@ -269,6 +273,36 @@ fn managed_run_records_failed_child_and_closes_its_lease() {
             && record["result"] == "abandoned"
             && record["child_status"] == 23
     }));
+}
+
+#[test]
+fn managed_evidence_hold_uses_the_unique_run_key() {
+    let fixture = Fixture::new("evidence-hold");
+    let output = fixture.invoke_kind("evidence-hold", Some(1_000_000_000), "evidence", "exit 23");
+    if fixture.registered_root().is_none() {
+        assert_eq!(output.status.code(), Some(75));
+        return;
+    }
+
+    let records = receipt_records(&output);
+    let admitted = records
+        .iter()
+        .find(|record| record["event"] == "admitted")
+        .expect("admission receipt");
+    let held = records
+        .iter()
+        .find(|record| record["event"] == "held")
+        .expect("held receipt");
+    let run_key = admitted["run_key"].as_str().unwrap();
+    assert_eq!(held["id"], "test-evidence-hold");
+    assert_eq!(held["run_key"], run_key);
+    let holds: Value =
+        serde_json::from_slice(&fs::read(fixture.state.join("evidence-holds.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        holds[admitted["root"].as_str().unwrap()],
+        format!("diskm-run:{run_key}")
+    );
 }
 
 #[test]
