@@ -351,7 +351,11 @@ fn deliver(
         }
         _ => return Ok(json!({"recipient":recipient,"state":"pending","reason":"sender_failed"})),
     };
-    if ack["status"] == "delivered" && ack["delivery_id"].as_str().is_some() {
+    if ack["status"] == "delivered"
+        && ack["delivery_id"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty())
+    {
         Ok(
             json!({"recipient":recipient,"state":"delivered","delivery_id":ack["delivery_id"],"picked_up":ack["picked_up"],"owner_report":ack["owner_report"]}),
         )

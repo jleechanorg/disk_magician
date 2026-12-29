@@ -266,7 +266,7 @@ pub(crate) fn measure(
             .iter()
             .filter_map(|p| Some(format!(
                 "{}: {} bytes over {elapsed}s",
-                p["path"].as_str()?,
+                pool_label(p),
                 growth_on(p, &old["pools"])?
             )))
             .collect::<Vec<_>>()
@@ -425,6 +425,18 @@ fn confirm_signal(
     } else {
         "resumed"
     })
+}
+
+fn pool_label(pool: &Value) -> &'static str {
+    if pool["scratch"] == true {
+        "Scratch"
+    } else if pool["scope"] == "apfs_container" {
+        "APFS container"
+    } else if pool["image_inode"].is_number() {
+        "backing filesystem"
+    } else {
+        "host filesystem"
+    }
 }
 
 fn same_pool(a: &Value, b: &Value) -> bool {

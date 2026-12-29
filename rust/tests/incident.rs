@@ -68,33 +68,40 @@ echo '{"status":"delivered","delivery_id":"fixture-1"}'
 }
 
 #[test]
-fn interrupted_drill_is_not_resent() {
-    let (_guard, home) = temp_state("uncertain-drill");
-    let adapter = sender(
-        &home,
-        r#"#!/bin/sh
+fn unconfirmed_drill_is_not_resent() {
+    for reply in [
+        "exit 1",
+        r#"echo '{"status":"delivered","delivery_id":"  "}'"#,
+    ] {
+        let (_guard, home) = temp_state("uncertain-drill");
+        let adapter = sender(
+            &home,
+            &format!(
+                r#"#!/bin/sh
 echo sent >> "$0.requests"
-exit 1
-"#,
-    );
-    for _ in 0..2 {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_diskm"))
-            .arg("alert-drill")
-            .env("HOME", &home)
-            .env("DISK_MAGICIAN_STATE_DIR", &home)
-            .env("DISKM_INCIDENT_SENDER", "/does-not-exist")
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(75));
+{reply}
+"#
+            ),
+        );
+        for _ in 0..2 {
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_diskm"))
+                .arg("alert-drill")
+                .env("HOME", &home)
+                .env("DISK_MAGICIAN_STATE_DIR", &home)
+                .env("DISKM_INCIDENT_SENDER", "/does-not-exist")
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(75));
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["state"],
+                "pending"
+            );
+        }
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["state"],
-            "pending"
+            fs::read_to_string(adapter.with_extension("requests")).unwrap(),
+            "sent\n"
         );
     }
-    assert_eq!(
-        fs::read_to_string(adapter.with_extension("requests")).unwrap(),
-        "sent\n"
-    );
 }
 
 #[test]

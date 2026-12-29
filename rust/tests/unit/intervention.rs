@@ -190,3 +190,19 @@ fn unknown_or_competing_attribution_blocks_a_pause_on_the_affected_device() {
     assert!(!uncontested(&observed, 2, 12));
     assert!(!uncontested(&Value::Null, 2, 12));
 }
+
+#[test]
+fn alert_growth_labels_do_not_include_mount_names() {
+    assert_eq!(
+        pool_label(&json!({"path":"/home/user/private","scratch":true})),
+        "Scratch"
+    );
+    assert_eq!(
+        pool_label(&json!({"path":"/private/image","image_inode":33})),
+        "backing filesystem"
+    );
+    assert_eq!(
+        pool_label(&json!({"path":"/System/Volumes/Data","scope":"apfs_container"})),
+        "APFS container"
+    );
+}
