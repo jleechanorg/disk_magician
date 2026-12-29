@@ -234,9 +234,10 @@ fn check_media_path(
     {
         return Err("kept:atomic-build");
     }
-    if metadata.uid() != unsafe { libc::geteuid() }
-        || !crate::scratch_sweep::disposable_output(relative)
-    {
+    if !crate::scratch_sweep::disposable_output(relative) {
+        return Err("kept:independent-media-type");
+    }
+    if metadata.uid() != unsafe { libc::geteuid() } {
         return Err("kept:independent-media-identity");
     }
     if std::time::Instant::now() >= deadline {

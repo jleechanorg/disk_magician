@@ -116,7 +116,7 @@ fn check(f: &Fixture, original: &Path, actual: &Path) -> Result<(), &'static str
 
 #[test]
 fn registered_media_passes_only_for_independent_supported_files() {
-    let _env = TEST_ENV_LOCK.lock().unwrap();
+    let _env = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let f = Fixture::new("registered");
     let path = f.capture("capture.png");
     assert_eq!(check(&f, &path, &path), Ok(()));
@@ -134,7 +134,7 @@ fn registered_media_passes_only_for_independent_supported_files() {
 
 #[test]
 fn holds_and_repository_markers_keep_media_local() {
-    let _env = TEST_ENV_LOCK.lock().unwrap();
+    let _env = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let f = Fixture::new("holds-repo");
     let path = f.capture("capture.png");
     fs::write(
@@ -154,7 +154,7 @@ fn holds_and_repository_markers_keep_media_local() {
 
 #[test]
 fn media_lease_and_staged_identity_checks_remain_active() {
-    let _env = TEST_ENV_LOCK.lock().unwrap();
+    let _env = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let f = Fixture::new("lease-stage");
     let path = f.capture("capture.png");
     let parent = path.parent().unwrap();
@@ -182,7 +182,7 @@ fn media_lease_and_staged_identity_checks_remain_active() {
 
 #[test]
 fn expired_sweep_removes_49h_media_and_keeps_unproven_fresh_held_and_build_files() {
-    let _env = TEST_ENV_LOCK.lock().unwrap();
+    let _env = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let f = Fixture::new("expiry-policy");
     let old = f.capture("old-49h.png");
     let unproven = f.capture("unproven-5h.png");
@@ -238,14 +238,18 @@ fn expired_sweep_removes_49h_media_and_keeps_unproven_fresh_held_and_build_files
     run = f.run(true);
     let plan = crate::scratch_expired::plan(&run).unwrap();
     let report = crate::scratch_expired::apply(&run, &plan).unwrap();
-    assert!(report.removed.iter().any(|(path, _)| path == &old));
+    assert!(
+        report.removed.iter().any(|(path, _)| path == &old),
+        "{}",
+        report.summary()
+    );
     assert!(!old.exists());
     assert!(unproven.exists() && fresh.exists() && held.exists() && build_media.exists());
 }
 
 #[test]
 fn media_changed_after_staging_is_restored() {
-    let _env = TEST_ENV_LOCK.lock().unwrap();
+    let _env = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let f = Fixture::new("stage-restore");
     let path = f.capture("restore-49h.png");
     age(&path, 49);
@@ -256,7 +260,12 @@ fn media_changed_after_staging_is_restored() {
     assert!(plan.removals.contains(&path));
     let report = crate::scratch_expired::apply(&run, &plan).unwrap();
     assert!(path.is_file());
-    assert_eq!(fs::read(&path).unwrap(), b"changed after staging");
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        b"changed after staging",
+        "{}",
+        report.summary()
+    );
     assert!(report.removed.is_empty());
     assert!(report.deferred.iter().any(|(candidate, reason)| {
         candidate == &path && (reason.contains("changed") || reason.contains("media"))

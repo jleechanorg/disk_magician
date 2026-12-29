@@ -43,7 +43,7 @@ jobs:
       - name: Build and run the candidate executable
         run: cargo run --locked -- --help
       - name: Unit tests
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
       - name: Lint
         if: ${{ !cancelled() }}
         run: cargo clippy --locked -- -D warnings
