@@ -234,28 +234,22 @@ a specific installed identity when needed. Verify the new signature with
 requirement with `codesign -dr - ~/.local/bin/diskm`. Compare it with the
 previous build and verify the next scheduled receipt after any change.
 
-## Independent media and verified private handoff
+## Independent media and evidence
 
-Treat worktrees and build runs as whole units. Configure only directories
-containing disposable independent captures in `scratch_independent_media_roots`.
-Use relative Scratch paths outside `runs`. The normal age pass can remove
-eligible old files in these roots without a backup. For ordinary Scratch
-file sweeps, a shorter `--min-hours` cannot lower `CONTENT_FLOOR_HOURS`.
-Preview and apply both honor longer windows. A native build renamed into
-a media root still belongs to its lease and stays whole. Interrupted scans
-resume within each root. Changing the media roots invalidates the queue.
+Treat builds and worktrees as whole units. Configure only directories that
+contain declared independent captures, using relative paths outside `runs`.
+Keep shared workspaces, source, profiles and mixed-use directories out. Use
+`diskm scratch-sweep --outputs --path ABSOLUTE_FILE` for an independently
+reviewed file. This command does not upload or create a private backup.
+Preserve active, held, or uncertain files. For durable recovery, use the
+approved private GCS route and independently verify object generation, size,
+and checksum before any separately authorized removal.
 
-Never register shared
-workspace, source, profile or mixed-use directories. Register only closed
-handoff directories. Any producer that might resume must publish its covering
-lease under the state directory's `evidence-holds.lock` before entering or
-opening the directory. Native lease publishers take this same exclusive lock.
-Keep directories with uncoordinated writers out of the configured roots.
-
-For captures aged four through 48 hours, the hourly unscoped
-`scratch-sweep --expired --clean` runs even at healthy capacity. Add this optional section to the same
-machine configuration only for reviewed and sanitized files. This example
-authorizes no uploads until reviewed paths and hashes are supplied.
+List closed handoff directories in `scratch_independent_media_roots`.
+Only enroll producers that take the shared `evidence-holds.lock` when
+publishing leases. Files younger than the content floor stay local.
+From four through 48 hours, removal requires a reviewed private backup.
+The hourly unscoped expiry job runs this pass automatically.
 
 ```json
 {
@@ -282,20 +276,17 @@ an existing group. Reconfirm membership as part of access review.
 Temporary backup requires an age-seven Delete rule covering the exact object
 with no conflicting or unverified restrictions. The temporary handoff rejects durable policies.
 The job uses fresh create-only objects and checks generation-pinned downloads.
-Pressure changes never waive backup verification or interrupt ordinary expiry. Each private
-attempt records `private-upload.json` beside its manifest before removal.
-Recovery can restore interrupted files. Retrying private removal requires
-new upload proof. The staged file must still match the reviewed digest.
+The cleaner records the pinned URI and digest under
+`media-<inode>-<sha256>.json` in the state directory before staging.
+A changed digest restores the file. Without configuration, younger
+captures stay local. Eligible independent captures over 48 hours old
+can expire without a backup.
 
-Worktree removal requires matching push and fetch destinations and a separate
-GitHub API ref check. Ignored files that tools recreate (`REBUILDABLE` in
-`rust/src/worktree_hygiene.rs`, such as `node_modules`, `target` and
-`__pycache__`) do not block removal unless their directory also holds tracked
-files. Godot `.uid` files never block it. Any other ignored file, and Godot's
-`export_credentials.cfg`, keeps the checkout local. LFS objects stay in the
-shared `.git` after removal. Inspect `private_media` and `outputs` separately. No configuration
-means no private upload.
-A scoped preview with `--outputs --path ABSOLUTE_FILE` does not contact GCS.
+Worktree removal requires verified GitHub recovery for required work, refs,
+dependencies and ignored source. Rebuildable ignored directories may be
+excluded only when their contents are wholly reproducible; credentials,
+unknown ignored files and LFS/source dependencies stay local. Inspect status,
+open use, holds and consumers before using `diskm worktree-archive`.
 
 ### Operator-approved early build release
 
@@ -548,7 +539,7 @@ children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
   Parent holds cover their subtrees. A sibling-only hold does not hide another
   eligible file. For diagnostics, preview with
   `diskm scratch-sweep --outputs --path ABSOLUTE_FILE`.
-  `--large-files` limits this pass to files at least 10 MiB allocated. Ctime and directory times are
+  Ctime and directory times are
   change detection, not age: a candidate with any timestamp at or after the
   start of its walk is not eligible, staging re-walks it and defers it unless
   every entry's path, inode, mtime, ctime and size match the plan (so a

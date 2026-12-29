@@ -627,6 +627,7 @@ fn system_temp_open_file_is_kept_by_expired_sweep() {
         String::from_utf8_lossy(&output.stderr)
     );
     let file = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+    let root = PathBuf::from(lease(&f, &file)["lease"]["root"].as_str().unwrap());
     let root_meta = fs::metadata(&root).unwrap();
     let mut run = Run::new(&root, root_meta.dev(), future_cutoff_ns());
     run.system_tmp = true;
