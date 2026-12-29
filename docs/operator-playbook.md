@@ -344,12 +344,6 @@ Check `recorder_probe` for best-effort Linux results, a partial tmux query, dead
 Verify the producer and live processes before acting. Disk Magician never
 signals a recorder or releases a hold on the strength of this diagnostic.
 
-## Mac home Godot import caches
-
-For legacy Wyrm QA outputs on the Data volume, the optional `home_godot_cache_candidates` array in the active Disk Magician config enrolls exact import directories. Each entry has a `path` ending in the project's `.godot/imported` under `~/scratch/wyrm-*` and a `source_head` containing the full reviewed Git commit. An absent array enrolls no caches. Keep nested `.godot/.godot/imported`, checkout roots, historical replay evidence, recordings, and loose media outside the registry.
-
-Use `diskm home-godot-cache` for a preview. The Mac job calls `diskm home-godot-cache --clean` at `EXPIRED_SWEEP_INTERVAL`. It applies the configured content floor, verifies source and generated files and checks process use before removal. A missing cache may simply mean that the checkout has not been imported again. New disposable QA runs should use `diskm run` on the execution host and write only under its assigned `OUTPUT_ROOT`.
-
 ## Reading cleanup health
 
 `diskm cleanup-health [--state-dir DIR] [--root PATH] [--log-dir DIR]` summarizes

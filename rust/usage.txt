@@ -21,7 +21,6 @@ diskm — Disk Magician migration candidate; inventory output is JSON
   diskm state-commit --repo DIR [--state-dir DIR] [--publish] [--max-commits N]
   diskm evidence-holds refresh [--state-dir DIR] [--query Q]
   diskm scratch-sweep [--root scratch|system-tmp] [--expired | --outputs | --large-files] [--release-build "DELETION APPROVED"] [--clean] [--min-hours N] [--deadline-ms N] [--max-candidates N] [--path PATH ...]
-  diskm home-godot-cache [--clean] [--min-hours N] [--deadline-ms N]
   diskm scratch-manifest (--before-epoch SECONDS | --older-than Nh) (--path PATH | --paths-from FILE) [--root scratch|system-tmp]
   diskm scratch-qualify (--before-epoch SECONDS | --older-than Nh) (--path PATH | --paths-from FILE) [--root scratch|system-tmp] [--jobs N] [--deadline-ms N] [--max-entries N]
   diskm scratch-target-apply --manifest FILE --manifest-sha256 SHA --resume-state FILE --target-used-bytes N [--path REL ... | --all | --ack-restored REL | --restore-staged REL]

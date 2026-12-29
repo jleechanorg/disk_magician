@@ -56,7 +56,6 @@ const SUBSYSTEMS = [
       "rust/src/session_prune.rs",
       "rust/src/worktree_hygiene.rs",
       "rust/src/worktree_hygiene/create.rs",
-      "rust/src/home_godot_cache.rs",
       "rust/src/git_temp_packs.rs",
     ],
   },

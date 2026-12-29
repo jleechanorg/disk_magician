@@ -111,7 +111,13 @@ cat > "$fake/bin/launchctl" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
 case "$1" in
-  print) [[ "$2" != */com.jleechanorg.disk-magician-home-godot-cache ]] && [[ "$2" != */com.jleechanorg.disk-magician-session-prune ]] && [ "${FAKE_LAUNCHD_LOADED:-0}" = 1 ] ;;
+  print)
+    if [[ "$2" == */com.jleechanorg.disk-magician-home-godot-cache ]]; then
+      [ "${FAKE_HOME_GODOT_LOADED:-0}" = 1 ]
+    else
+      [[ "$2" != */com.jleechanorg.disk-magician-session-prune ]] && [ "${FAKE_LAUNCHD_LOADED:-0}" = 1 ]
+    fi
+    ;;
   bootstrap)
     if [ "${FAIL_ACTIVATION:-0}" = 1 ] && [ ! -e "$DISKM_DEPLOY_TEST_ROOT/launchctl-failed-once" ]; then
       : > "$DISKM_DEPLOY_TEST_ROOT/launchctl-failed-once"
@@ -266,13 +272,28 @@ grep -Fq -- '--user disable --now diskm-cleanup-health.timer' "$DISKM_DEPLOY_TES
 export FAIL_ACTIVATION=0
 export FAKE_PLATFORM=Darwin
 export FAKE_LAUNCHD_LOADED=1
+export FAKE_HOME_GODOT_LOADED=1
 export HOME="$fake/home-mac"
 mkdir -p "$HOME/Scratch/runs" "$HOME/.local/bin" "$HOME/.disk_magician_state"
 ln -s /old/diskm "$HOME/.local/bin/diskm"
 ln -s /old/magician "$HOME/.local/bin/disk-magician"
 printf '%s\n' '{"source_sha":"old","extra":"retained"}' > "$HOME/.disk_magician_state/deployed.json"
+cache_plist="$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-home-godot-cache.plist"
+mkdir -p "$(dirname "$cache_plist")"
+printf '%s\n' 'legacy home cache job' > "$cache_plist"
+old_cache_plist=$(cat "$cache_plist")
+export FAIL_ACTIVATION=1
+if deploy_native; then
+  printf '%s\n' 'failed first Mac activation unexpectedly succeeded' >&2
+  exit 1
+fi
+unset FAIL_ACTIVATION
+test "$(cat "$cache_plist")" = "$old_cache_plist"
+grep -Fq "bootout gui/$(id -u)/com.jleechanorg.disk-magician-home-godot-cache" "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
+rm -f "$DISKM_DEPLOY_TEST_ROOT/launchctl-failed-once"
 deploy_native
-mac_root=$(awk -F '|' '$1 == "start" && $6 == "Darwin" { print $7; exit }' "$DISKM_RUN_LOG")
+unset FAKE_HOME_GODOT_LOADED
+mac_root=$(awk -F '|' '$1 == "start" && $6 == "Darwin" { root = $7 } END { print root }' "$DISKM_RUN_LOG")
 test -n "$mac_root"
 grep -Fq "start|$repo|deploy-native-build|build|$DISKM_DEPLOY_TEST_BUDGET_BYTES|Darwin|$mac_root" "$DISKM_RUN_LOG"
 grep -Fq "finish|$mac_root|0" "$DISKM_RUN_LOG"
@@ -286,6 +307,11 @@ first_mac_hash=$(shasum -a 256 "$stable_diskm" | awk '{print $1}')
 first_mac_requirement=$(sed -n 's/^# FAKE-CODESIGN://p' "$stable_diskm" | tail -1)
 release_copy="$HOME/.local/libexec/diskm-native/$(git -C "$repo" rev-parse HEAD)/diskm-$first_mac_hash"
 test -x "$release_copy"
+test ! -e "$cache_plist"
+retired_cache=$(find "$HOME/.disk_magician_state/retired-launch-agents" -name 'com.jleechanorg.disk-magician-home-godot-cache.plist' -print | tail -1)
+test -n "$retired_cache"
+case "$retired_cache" in "$HOME"/.disk_magician_state/retired-launch-agents/*) ;; *) exit 1 ;; esac
+grep -Fq "$old_cache_plist" "$retired_cache"
 snapshot_plist="$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-snapshot.plist"
 grep -Fq "<string>$stable_diskm</string>" "$snapshot_plist"
 for plist in "$HOME"/Library/LaunchAgents/com.jleechanorg.disk-magician-*.plist; do
@@ -323,9 +349,6 @@ fi
 unset DISKM_CODESIGN_IDENTITY
 test "$(shasum -a 256 "$HOME/.local/libexec/diskm-native/$(git -C "$repo" rev-parse HEAD)/diskm-$first_mac_hash" | awk '{print $1}')" = "$first_mac_hash"
 grep -q 'bootstrap gui/' "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
-cache_plist="$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-home-godot-cache.plist"
-grep -Fq "bootstrap gui/$(id -u) $cache_plist" "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
-grep -Fq '<string>home-godot-cache</string>' "$cache_plist"
 session_plist="$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-session-prune.plist"
 grep -Fq "bootstrap gui/$(id -u) $session_plist" "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
 grep -Fq '<string>session-prune</string>' "$session_plist"

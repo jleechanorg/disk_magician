@@ -808,11 +808,6 @@ fn outputs_followup_is_limited_to_unscoped_registered_scratch_expiration() {
         system_tmp: true,
         ..defaults.clone()
     }));
-    assert!(!scratch_sweep::output_followup(&scratch_sweep::Options {
-        expired: true,
-        home_godot_cache: true,
-        ..defaults
-    }));
 }
 
 #[test]

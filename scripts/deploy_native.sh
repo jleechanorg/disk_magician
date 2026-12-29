@@ -209,7 +209,21 @@ if [ "$platform" = Linux ]; then
 else
   agent_dir="$home/Library/LaunchAgents"
   mkdir -p "$agent_dir"
-  for job in snapshot scratch-pressure scratch-expired tmp-scratch evidence-holds state-commit home-godot-cache session-prune cleanup-health log-rotate worktree-hygiene; do
+  retired_label=com.jleechanorg.disk-magician-home-godot-cache
+  retired_plist="$agent_dir/$retired_label.plist"
+  if [ -f "$retired_plist" ]; then
+    snapshot "$retired_plist"
+    retired_root="$metadata_dir/retired-launch-agents"
+    mkdir -p "$retired_root"
+    retired_dir=$(mktemp -d "$retired_root/$retired_label.XXXXXX")
+    if launchctl print "gui/$(id -u)/$retired_label" >/dev/null 2>&1; then
+      touched_jobs+=("$retired_label")
+      loaded_jobs+=("$retired_label")
+      launchctl bootout "gui/$(id -u)/$retired_label"
+    fi
+    mv "$retired_plist" "$retired_dir/$retired_label.plist"
+  fi
+  for job in snapshot scratch-pressure scratch-expired tmp-scratch evidence-holds state-commit session-prune cleanup-health log-rotate worktree-hygiene; do
     if [ "$job" = state-commit ] && [ "${DISK_MAGICIAN_DEPLOY_STATE_COMMIT:-0}" != 1 ]; then
       continue
     fi
@@ -217,7 +231,7 @@ else
     template="$repo/launchd/$label.plist.template"
     [ -f "$template" ] || continue
     first_auto_install=false
-    if { [ "$job" = home-godot-cache ] || [ "$job" = session-prune ] || [ "$job" = cleanup-health ] || [ "$job" = log-rotate ]; } && [ ! -e "$agent_dir/$label.plist" ]; then first_auto_install=true; fi
+    if { [ "$job" = session-prune ] || [ "$job" = cleanup-health ] || [ "$job" = log-rotate ]; } && [ ! -e "$agent_dir/$label.plist" ]; then first_auto_install=true; fi
     snapshot "$agent_dir/$label.plist"
     touched_jobs+=("$label")
     if launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; then loaded_jobs+=("$label"); fi

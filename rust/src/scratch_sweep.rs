@@ -93,7 +93,6 @@ pub struct Options {
     pub expired: bool,
     pub large_files: bool,
     pub outputs: bool,
-    pub home_godot_cache: bool,
 }
 
 impl Default for Options {
@@ -110,7 +109,6 @@ impl Default for Options {
             expired: false,
             large_files: false,
             outputs: false,
-            home_godot_cache: false,
         }
     }
 }
@@ -124,7 +122,7 @@ pub fn directory_budget(options: &Options) -> Duration {
 }
 
 pub fn output_followup(options: &Options) -> bool {
-    options.expired && !options.system_tmp && !options.home_godot_cache && options.paths.is_empty()
+    options.expired && !options.system_tmp && options.paths.is_empty()
 }
 
 impl Options {
@@ -197,7 +195,6 @@ fn run_root(options: &Options) -> io::Result<(Value, bool)> {
     let scheduled = options.clean
         && !options.expired
         && !options.system_tmp
-        && !options.home_godot_cache
         && !options.file_mode()
         && options.paths.is_empty()
         && matches!(
@@ -223,11 +220,7 @@ fn run_root(options: &Options) -> io::Result<(Value, bool)> {
     };
     job_receipt::publish_terminal(
         &state,
-        if options.home_godot_cache {
-            "home_godot_cache"
-        } else {
-            ["scratch_sweep", "tmp_sweep"][usize::from(options.system_tmp)]
-        },
+        ["scratch_sweep", "tmp_sweep"][usize::from(options.system_tmp)],
         started,
         completion,
         precondition,
@@ -318,12 +311,7 @@ fn sweep(
     started: SystemTime,
     precondition: &mut Value,
 ) -> io::Result<(Value, bool)> {
-    let (root, device) = if options.home_godot_cache {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .ok_or_else(|| io::Error::other("HOME is unset"))?;
-        crate::home_godot_cache::root(&home)?
-    } else if options.system_tmp {
+    let (root, device) = if options.system_tmp {
         let root = options
             .tmp_root
             .clone()
@@ -340,10 +328,7 @@ fn sweep(
         })?
     };
     if options.file_mode()
-        && (options.system_tmp
-            || options.expired
-            || options.home_godot_cache
-            || (options.large_files && options.outputs))
+        && (options.system_tmp || options.expired || (options.large_files && options.outputs))
     {
         return Err(io::Error::other(
             "large files require the Scratch file sweep",
@@ -421,7 +406,7 @@ fn sweep(
     };
 
     let requested = preview::current_cutoff(options.min_hours)?;
-    let cutoff = if options.system_tmp || options.home_godot_cache {
+    let cutoff = if options.system_tmp {
         requested
     } else {
         scratch_target::ordinary_cutoff(requested)?

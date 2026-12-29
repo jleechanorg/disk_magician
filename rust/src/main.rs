@@ -114,8 +114,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> 
         "state-publish" | "state-commit" => return parse_state(command, args),
         "evidence-holds" => return parse_evidence_holds(args),
         "scratch-manifest" => return parse_scratch_nomination(args, false),
-        "scratch-sweep" => return parse_scratch_sweep(args, false),
-        "home-godot-cache" => return parse_scratch_sweep(args, true),
+        "scratch-sweep" => return parse_scratch_sweep(args),
         "scratch-qualify" => return parse_scratch_nomination(args, true),
         "scratch-target-apply" => return parse_scratch_target_apply(args),
         "status" | "scan" | "history" | "preview" => {}
@@ -258,32 +257,27 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> 
     }
 }
 
-fn parse_scratch_sweep(
-    mut args: impl Iterator<Item = OsString>,
-    home_godot_cache: bool,
-) -> Result<Operation, String> {
+fn parse_scratch_sweep(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> {
     let mut options = scratch_sweep::Options {
         limit: 0,
-        expired: home_godot_cache,
-        home_godot_cache,
         ..Default::default()
     };
     let mut deadline_set = false;
     let mut release_build = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
-            Some("--help" | "-h") if home_godot_cache => return Ok(Operation::Help),
+            Some("--help" | "-h") => return Ok(Operation::Help),
             Some("--clean") => options.clean = true,
-            Some("--release-build") if !home_godot_cache => {
+            Some("--release-build") => {
                 if required_value(&mut args, "--release-build")? != "DELETION APPROVED" {
                     return Err("--release-build requires DELETION APPROVED".into());
                 }
                 release_build = true;
             }
-            Some("--outputs") if !home_godot_cache => options.outputs = true,
-            Some("--large-files") if !home_godot_cache => options.large_files = true,
-            Some("--expired") if !home_godot_cache => options.expired = true,
-            Some("--root") if !home_godot_cache => options.system_tmp = parse_temp_root(&mut args)?,
+            Some("--outputs") => options.outputs = true,
+            Some("--large-files") => options.large_files = true,
+            Some("--expired") => options.expired = true,
+            Some("--root") => options.system_tmp = parse_temp_root(&mut args)?,
             Some("--min-hours") => {
                 options.min_hours = time_windows::validate_automatic_min_hours(positive(
                     &mut args,
@@ -291,19 +285,14 @@ fn parse_scratch_sweep(
                 )?)?;
                 options.build_hours = options.min_hours.max(time_windows::COMPLETED_BUILD_HOURS);
             }
-            Some("--max-candidates") if !home_godot_cache => {
-                options.limit = positive(&mut args, "--max-candidates")?
-            }
+            Some("--max-candidates") => options.limit = positive(&mut args, "--max-candidates")?,
             Some("--deadline-ms") => {
                 deadline_set = true;
                 options.deadline = Duration::from_millis(positive(&mut args, "--deadline-ms")?)
             }
-            Some("--path") if !home_godot_cache => options
+            Some("--path") => options
                 .paths
                 .push(required_value(&mut args, "--path")?.into()),
-            _ if home_godot_cache => {
-                return Err(format!("unexpected home-godot-cache argument {arg:?}"))
-            }
             _ => return Err(format!("unexpected scratch-sweep argument {arg:?}")),
         }
     }
