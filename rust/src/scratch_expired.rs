@@ -27,7 +27,7 @@ pub struct Observation {
     jsonl_data: bool,
     dot_git: bool,
     rust_object_collision: bool,
-    xcode_build_db: bool,
+    handoff_only_artifact: bool,
     pub newest: i64,
     pub newest_file: i64,
     pub start: i64,  // wall clock when the walk began
@@ -144,7 +144,10 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
         let xcode_db = found.owner.is_none()
             && info.is_file()
             && crate::owner_handoff::is_xcode_build_db(&path);
-        found.xcode_build_db |= xcode_db;
+        let nm_memory = found.owner.is_none()
+            && info.is_dir()
+            && crate::owner_handoff::is_node_modules_memory_dir(&path);
+        found.handoff_only_artifact |= xcode_db || nm_memory;
         if base.ends_with(".jsonl") {
             found.jsonl_data = true;
         }
@@ -154,7 +157,7 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
         if !found.protected_data {
             let lowered = PathBuf::from(path.as_os_str().to_ascii_lowercase());
             let mut stores = crate::session_prune::STORES.iter();
-            let hard_name = base == "memory"
+            let hard_name = (base == "memory" && !nm_memory)
                 || (crate::session_prune::protected_data(&base) && !object && !xcode_db);
             found.protected_data = hard_name
                 || stores.any(|s| lowered.ends_with(s))
@@ -802,7 +805,7 @@ fn completed_build_ready(
     let rel = original.strip_prefix(run.root.join("runs")).ok()?;
     if !seen.complete
         || seen.protected_data
-        || seen.xcode_build_db
+        || seen.handoff_only_artifact
         || (seen.rust_object_collision && !run.release_build)
         || !seen.repos.is_empty()
         || rel.components().count() != 3
@@ -910,7 +913,7 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
     if seen.protected_data {
         return Some("protected-data");
     }
-    if (seen.jsonl_data || seen.dot_git || seen.xcode_build_db) && handoff.is_none() {
+    if (seen.jsonl_data || seen.dot_git || seen.handoff_only_artifact) && handoff.is_none() {
         return Some("protected-data");
     }
     if !seen.repos.is_empty() && !handoff.is_some_and(|h| h.repos_approved(actual, &seen.repos)) {

@@ -444,6 +444,7 @@ fn allows_discard_only_xcode_build_db_and_node_modules_fixture_env() {
         "dd-ipad/Build/Intermediates.noindex/XCBuildData/build.db-shm",
         "app/node_modules/expo-updates/e2e/fixtures/project_files/.env",
         "node_modules/pkg/__fixtures__/case/.env",
+        "app/node_modules/react-native/ReactCommon/react/test_utils/ios/Memory/RCTMemoryUtils.h",
     ] {
         let mpath = base.join("ok-artifact.json");
         fs::write(
@@ -496,6 +497,11 @@ fn allows_discard_only_xcode_build_db_and_node_modules_fixture_env() {
         "fixtures/node_modules/pkg/.env",
         ".env/node_modules/pkg/fixtures/.env",
         "node_modules/pkg/fixtures/.env/child.txt",
+        "app/node_modules/pkg/memory",
+        "app/node_modules/pkg/Memory/MEMORY.md",
+        "app/node_modules/pkg/memory (1)/a.h",
+        "memory/node_modules/pkg/a.h",
+        "docs/memory/a.h",
     ] {
         let mpath = base.join("bad-artifact.json");
         fs::write(

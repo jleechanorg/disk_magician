@@ -108,16 +108,16 @@ impl Handoff {
             validate_sha(&arch.sha256)?;
         }
         for repo in &doc.approved_repos {
-            validate_rel_path(repo, true, true, false)?;
+            validate_rel_path(repo, true, true, false, false)?;
         }
         for (p, target) in &doc.symlinks {
-            validate_rel_path(p, true, true, false)?;
+            validate_rel_path(p, true, true, false, false)?;
             if target.is_empty() {
                 return Err(bad("empty symlink target"));
             }
         }
         for p in &doc.fifos {
-            validate_rel_path(p, true, true, false)?;
+            validate_rel_path(p, true, true, false, false)?;
         }
         for (p, e) in &doc.files {
             let allow_repo_or_jsonl = !e.recovery.starts_with("gs://");
@@ -125,6 +125,7 @@ impl Handoff {
             validate_rel_path(
                 p,
                 allow_repo_or_jsonl,
+                allow_discard_tokens,
                 allow_discard_tokens,
                 allow_discard_tokens,
             )?;
@@ -204,7 +205,7 @@ impl Handoff {
                     return Err(bad("foreign handoff content"));
                 }
                 if m.file_type().is_symlink() {
-                    validate_rel_path(rel, true, true, false)?;
+                    validate_rel_path(rel, true, true, false, false)?;
                     let expected_target = self
                         .symlinks
                         .get(rel)
@@ -215,7 +216,7 @@ impl Handoff {
                     }
                     seen_symlinks += 1;
                 } else if m.is_dir() {
-                    validate_rel_path(rel, true, true, false)?;
+                    validate_rel_path(rel, true, true, false, true)?;
                     stack.push(p)
                 } else if m.is_file() {
                     let expected = self
@@ -227,6 +228,7 @@ impl Handoff {
                     validate_rel_path(
                         rel,
                         allow_repo_or_jsonl,
+                        allow_discard_tokens,
                         allow_discard_tokens,
                         allow_discard_tokens,
                     )?;
@@ -256,7 +258,7 @@ impl Handoff {
                     seen += 1;
                     recoverable |= expected.recovery != "discard" && size > 0;
                 } else if m.file_type().is_fifo() {
-                    validate_rel_path(rel, true, true, false)?;
+                    validate_rel_path(rel, true, true, false, false)?;
                     if !self.fifos.contains(rel) {
                         return Err(bad("undeclared fifo in handoff run"));
                     }
@@ -348,11 +350,28 @@ fn is_node_modules_fixture_env(p: &Path) -> bool {
         .any(|c| c == "fixtures" || c == "__fixtures__")
 }
 
+/// True when `p` ends in a directory component named `memory` (case-insensitive)
+/// strictly beneath a `node_modules` ancestor (e.g. React Native's `.../ios/Memory`).
+pub(crate) fn is_node_modules_memory_dir(p: &Path) -> bool {
+    let parts: Vec<String> = p
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    let Some((last, ancestors)) = parts.split_last() else {
+        return false;
+    };
+    last == "memory" && ancestors.iter().any(|c| c == "node_modules")
+}
+
 fn validate_rel_path(
     p: &Path,
     allow_repo_or_jsonl: bool,
     allow_discard_tokens: bool,
     allow_discard_artifact: bool,
+    allow_nm_memory_dir: bool,
 ) -> io::Result<()> {
     if p.as_os_str().is_empty() || p.components().any(|c| !matches!(c, Component::Normal(_))) {
         return Err(bad("protected or invalid handoff path"));
@@ -370,19 +389,26 @@ fn validate_rel_path(
     {
         return Err(bad("protected or invalid handoff path"));
     }
-    let comps: Vec<_> = p.components().collect();
+    let comps: Vec<String> = p
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
     let len = comps.len();
-    if comps.iter().enumerate().any(|(idx, c)| {
+    let nm_idx = comps.iter().position(|c| c == "node_modules");
+    if comps.iter().enumerate().any(|(idx, s)| {
         let is_last = idx + 1 == len;
-        let s = c.as_os_str().to_string_lossy().to_ascii_lowercase();
-        let base = collision_base(&s);
-        base == "memory"
+        let base = collision_base(s);
+        let under_nm_dir = s == "memory"
+            && allow_nm_memory_dir
+            && nm_idx.is_some_and(|nm| idx > nm)
+            && (!is_last || !allow_discard_artifact);
+        (base == "memory" && !under_nm_dir)
             || s == "sessions"
             || s == "conversations"
             || (s == ".env"
                 && !(is_last && allow_discard_artifact && is_node_modules_fixture_env(p)))
             || (s.starts_with(".env.")
-                && !(allow_discard_tokens && crate::worktree_hygiene::is_env_template(&s)))
+                && !(allow_discard_tokens && crate::worktree_hygiene::is_env_template(s)))
             || (!allow_discard_tokens
                 && (s.contains("credential") || s.contains("secret") || s.contains("token")))
             || (!allow_repo_or_jsonl && (s == ".git" || base.ends_with(".jsonl")))
@@ -410,7 +436,7 @@ fn validate_recovery(
         if !archives.contains_key(aname) || member.is_empty() {
             return Err(bad("unknown archive name or empty member path"));
         }
-        return validate_rel_path(Path::new(&member), true, false, false);
+        return validate_rel_path(Path::new(&member), true, false, false, false);
     }
     if let Some(local_str) = recovery.strip_prefix("local:") {
         let lp = Path::new(local_str);

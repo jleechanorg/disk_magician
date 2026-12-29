@@ -5317,12 +5317,17 @@ fn verified_handoff_reclaims_xcode_build_db_and_node_modules_fixture_env() {
     let run_dir = fx.root.join("runs/20261229/demo/run-xcode-1");
     let db_rel = "dd-ipad/Build/Intermediates.noindex/XCBuildData/build.db";
     let env_rel = "app/node_modules/expo-updates/e2e/fixtures/project_files/.env";
+    let mem_rel =
+        "app/node_modules/react-native/ReactCommon/react/test_utils/ios/Memory/RCTMemoryUtils.h";
     fs::create_dir_all(run_dir.join(db_rel).parent().unwrap()).unwrap();
     fs::create_dir_all(run_dir.join(env_rel).parent().unwrap()).unwrap();
+    fs::create_dir_all(run_dir.join(mem_rel).parent().unwrap()).unwrap();
     let db_bytes = b"llbuild-cache";
     let env_bytes = b"FIXTURE=1\n";
+    let mem_bytes = b"#pragma once\n";
     fs::write(run_dir.join(db_rel), db_bytes).unwrap();
     fs::write(run_dir.join(env_rel), env_bytes).unwrap();
+    fs::write(run_dir.join(mem_rel), mem_bytes).unwrap();
 
     let state = outside.root.join(".disk_magician_state");
     let lease_dir = state.join("scratch-runs");
@@ -5364,9 +5369,10 @@ fn verified_handoff_reclaims_xcode_build_db_and_node_modules_fixture_env() {
     )
     .unwrap();
 
-    // Normal sweep WITHOUT handoff must STILL protect Xcode build.db.
+    // Normal sweep WITHOUT handoff must STILL protect Xcode build.db and node_modules Memory dir.
     set_mtime(&run_dir.join(db_rel), old_ns);
     set_mtime(&run_dir.join(env_rel), old_ns);
+    set_mtime(&run_dir.join(mem_rel), old_ns);
     set_mtime(&run_dir, old_ns);
     let mut normal = clean_run(&fx, age());
     normal.paths = vec![run_dir.clone()];
@@ -5384,7 +5390,8 @@ fn verified_handoff_reclaims_xcode_build_db_and_node_modules_fixture_env() {
         "allow_discard_only": true,
         "files": {
             db_rel: { "sha256": format!("{:x}", Sha256::digest(db_bytes)), "recovery": "discard" },
-            env_rel: { "sha256": format!("{:x}", Sha256::digest(env_bytes)), "recovery": "discard" }
+            env_rel: { "sha256": format!("{:x}", Sha256::digest(env_bytes)), "recovery": "discard" },
+            mem_rel: { "sha256": format!("{:x}", Sha256::digest(mem_bytes)), "recovery": "discard" }
         }
     }))
     .unwrap();
