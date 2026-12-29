@@ -248,6 +248,7 @@ pub struct Run {
     pub cutoff: i64,
     pub build_cutoff: Option<i64>,
     pub release_build: bool,
+    pub release_evidence: bool,
     pub clean: bool,
     pub deadline: Instant,
     pub log: PathBuf,
@@ -267,6 +268,7 @@ impl Run {
             cutoff,
             build_cutoff: None,
             release_build: false,
+            release_evidence: false,
             clean: false,
             deadline: Instant::now() + crate::time_windows::EXPIRED_SWEEP_DEADLINE,
             log: PathBuf::new(),
@@ -690,10 +692,50 @@ fn unit_protection(run: &Run, original: &Path) -> Option<&'static str> {
     crate::preview::repository_ancestor(&run.root, original.parent()?)
 }
 
+// One operator-approved invocation only. Bind to the original lease,
+// registered path, inode, and the last edit verified with the owner.
+fn approved_evidence(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> bool {
+    use sha2::{Digest, Sha256};
+    if run.system_tmp
+        || run.paths.len() != 1
+        || run.paths[0] != original
+        || !seen.complete
+        || !seen.repos.is_empty()
+        || seen.newest.max(seen.newest_file) > 1798501641594818357
+    {
+        return false;
+    }
+    let Ok(bundle) = scratch_lease::lookup_bundle_at(
+        original,
+        &run.root,
+        (original != actual).then_some(actual),
+    ) else {
+        return false;
+    };
+    let lease = bundle.lease;
+    let key = format!(
+        "{}:{}:{}",
+        original.display(),
+        lease.created_epoch_nanos,
+        lease.inode
+    );
+    matches!(lease.kind, BundleKind::Evidence)
+        && bundle.owner_process_state == OwnerProcessState::Exited
+        && bundle
+            .finish
+            .is_some_and(|f| f.outcome == scratch_lease::FinishOutcome::Completed)
+        && format!("{:x}", Sha256::digest(key))
+            == "13efaa60a064cbd7704ccc94e9c9bd242e7fdbbbe261ed51d5315e8a0b311215"
+}
+
 /// Recheck leases and Trash entry identity at discovery and after staging.
 fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Option<&'static str> {
     if let Some(reason) = unit_protection(run, original) {
         return Some(reason);
+    }
+    if run.release_evidence {
+        return (!approved_evidence(run, original, actual, seen))
+            .then_some("evidence-approval-mismatch");
     }
     if seen.protected_data {
         return Some("protected-data");
@@ -1556,9 +1598,19 @@ pub fn run(
         }
         precondition["operator_approval"] = json!("DELETION APPROVED");
     }
-    let cutoff = crate::preview::current_cutoff(options.min_hours)? * 1_000_000_000;
+    let cutoff = if options.release_evidence {
+        if options.system_tmp || options.paths.len() != 1 || release_build {
+            return Err(io::Error::other("expected one approved evidence path"));
+        }
+        precondition["operator_approval"] = json!("DELETION APPROVED");
+        precondition["recovery_receipt"] = json!("70e01a0c11784e4481391681a2e44da6aa68533a");
+        epoch_ns(SystemTime::now()).ok_or_else(|| io::Error::other("invalid time"))?
+    } else {
+        crate::preview::current_cutoff(options.min_hours)? * 1_000_000_000
+    };
     let run = Run {
         release_build,
+        release_evidence: options.release_evidence,
         build_cutoff: if options.system_tmp {
             None
         } else if release_build {

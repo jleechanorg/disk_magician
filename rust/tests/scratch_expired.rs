@@ -5020,3 +5020,19 @@ fn cargo_db_hash_artifacts_are_not_protected_data() {
         assert!(trash_files.join(name).exists(), "must preserve {name}");
     }
 }
+
+#[test]
+fn evidence_release_cannot_remove_an_unrelated_unit() {
+    let fx = Fx::new("evidence-release-unrelated");
+    let file = fx.file("other/payload");
+    let mut run = clean_run(&fx, age());
+    run.paths = vec![fx.root.join("other")];
+    run.release_evidence = true;
+    let report = sweep(&run).unwrap();
+    assert!(report.removed.is_empty());
+    assert!(file.exists());
+    assert!(report
+        .kept
+        .keys()
+        .any(|k| k.contains("evidence-approval-mismatch")));
+}

@@ -268,6 +268,12 @@ fn parse_scratch_sweep(mut args: impl Iterator<Item = OsString>) -> Result<Opera
         match arg.to_str() {
             Some("--help" | "-h") => return Ok(Operation::Help),
             Some("--clean") => options.clean = true,
+            Some("--release-evidence") => {
+                if required_value(&mut args, "--release-evidence")? != "DELETION APPROVED" {
+                    return Err("--release-evidence requires DELETION APPROVED".into());
+                }
+                options.release_evidence = true;
+            }
             Some("--release-build") => {
                 if required_value(&mut args, "--release-build")? != "DELETION APPROVED" {
                     return Err("--release-build requires DELETION APPROVED".into());
@@ -295,6 +301,11 @@ fn parse_scratch_sweep(mut args: impl Iterator<Item = OsString>) -> Result<Opera
                 .push(required_value(&mut args, "--path")?.into()),
             _ => return Err(format!("unexpected scratch-sweep argument {arg:?}")),
         }
+    }
+    if options.release_evidence
+        && (release_build || !options.expired || options.system_tmp || options.paths.len() != 1)
+    {
+        return Err("evidence approval requires one exact expired Scratch path".into());
     }
     if release_build {
         if !options.expired || options.system_tmp || options.paths.is_empty() {
