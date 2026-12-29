@@ -3,6 +3,7 @@ Description=Disk Magician standing agent session-store retention cleanup
 After=local-fs.target
 
 [Service]
+Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
 Type=oneshot
 Environment=DISK_MAGICIAN_TRIGGER=session-prune-timer
 Environment="DISK_MAGICIAN_STATE_DIR=@STATE_PATH@"

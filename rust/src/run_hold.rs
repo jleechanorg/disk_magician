@@ -2,10 +2,10 @@
 
 use crate::evidence_holds::Holds;
 use crate::job_receipt;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 
 const HOLDS_FILE: &str = "evidence-holds.json";
 
@@ -49,16 +49,7 @@ fn update(root: &Path, id: &str, add: bool) -> io::Result<()> {
     } else if holds.get(&root).is_some_and(|existing| existing == &reason) {
         holds.remove(&root);
     }
-    let temporary: PathBuf = path.with_extension(format!("tmp-{}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)?;
-    file.write_all(&serde_json::to_vec_pretty(&holds).map_err(io::Error::other)?)?;
-    file.sync_all()?;
-    fs::rename(&temporary, &path)?;
-    Ok(())
+    crate::evidence_holds::write_atomic(&path, &holds)
 }
 
 pub(crate) fn hold(root: &Path, id: &str) -> io::Result<()> {
@@ -67,4 +58,71 @@ pub(crate) fn hold(root: &Path, id: &str) -> io::Result<()> {
 
 pub(crate) fn release(root: &Path, id: &str) -> io::Result<()> {
     update(root, id, false)
+}
+
+// Only the managed producer's own terminal journal can retire its hold.
+// The normal cleaner still rechecks content, leases, holds and open users.
+pub(crate) fn expired(
+    state: &Path,
+    root: &Path,
+    path: &Path,
+    reason: &str,
+    cutoff: i64,
+    deadline: std::time::Instant,
+) -> Option<()> {
+    use crate::scratch_lease::{lookup_bundle_under_root, BundleKind, OwnerProcessState};
+    use serde_json::Value;
+    let id = reason.strip_prefix("diskm-run:run-")?;
+    let (pid, nonce) = id.split_once('-')?;
+    let pid = pid.parse::<u32>().ok()?;
+    let nonce = nonce.parse::<u64>().ok()?;
+    if id != format!("{pid}-{nonce}") || deadline <= std::time::Instant::now() {
+        return None;
+    }
+    let log = state.join("managed-runs").join(format!("{id}.jsonl"));
+    let meta = fs::symlink_metadata(&log).ok()?;
+    if !meta.is_file()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || crate::scan::time_epoch_nanos(meta.modified().ok()?)? >= cutoff
+    {
+        return None;
+    }
+    let bundle = lookup_bundle_under_root(path, root).ok()?;
+    let lease = bundle.lease;
+    if lease.owner.pid != pid
+        || lease.created_epoch_nanos >= cutoff
+        || lease.kind != BundleKind::Evidence
+        || bundle.finish.is_some()
+        || bundle.owner_process_state != OwnerProcessState::Exited
+    {
+        return None;
+    }
+    let bytes = job_receipt::read_bounded(&log, 1 << 20).ok()?;
+    let mut events = serde_json::Deserializer::from_slice(&bytes).into_iter::<Value>();
+    let start = events.next()?.ok()?;
+    let end = events.next()?.ok()?;
+    let key = format!("run-{id}");
+    let matches_run = |event: &Value| {
+        event["root"] == path.to_str().unwrap_or_default()
+            && event.get("run_key").unwrap_or(&event["id"]) == &key
+    };
+    if events.next().is_some()
+        || start["id"] != end["id"]
+        || !matches_run(&start)
+        || !matches_run(&end)
+        || start["event"] != "admitted"
+        || start["kind"] != "evidence"
+        || end["event"] != "held"
+    {
+        return None;
+    }
+    match (end["reason"].as_str()?, end["child_status"].as_u64()?) {
+        ("producer_failed", 1..=255) | ("handoff_required", 0) => (),
+        _ => return None,
+    }
+    let seen = crate::scratch_expired::observe(path, lease.device, deadline, cutoff);
+    (seen.complete
+        && crate::scratch_expired::content_time(&seen) < cutoff
+        && !crate::scratch_file_transaction::open_paths_any_until(&[path], deadline).ok()?)
+    .then_some(())
 }

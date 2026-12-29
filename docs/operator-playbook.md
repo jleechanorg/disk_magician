@@ -295,11 +295,60 @@ Only on live operator approval for the exact paths, use
 and inspect the preview before adding `--clean`. This waives age for an
 exited producer's finished native build only. The receipt records the approval.
 It does not release evidence, active builds, archives or protected files.
+For an abandoned build, supply `--verified-backup "$private_dir"` with one
+exact target. The directory must be private, outside Scratch and contain
+`contents.json` mapping each owner-selected relative path to
+`[byte_count, lowercase_sha256]`. Confirm the selected set is sufficient
+for recovery. The cleaner verifies the listed files against both the run
+and the copy, then rechecks the manifest and staged bytes before removal.
+A successful check covers only listed files. Preview first. The operator
+must still approve release and the cleanup owner runs the command.
+
 When rustc generates a filename containing `.db` in its hash, early release
 also requires a regular `.rcgu.o` file with a Mach-O object header. Without
 that approval the database-name protection stays in effect.
 
+## Scheduled recovery and alerts
+
+Configure the file actually used by each job. On Linux check the service's
+`DISK_MAGICIAN_CONFIG` override as well as the default config. Only register
+closed, independent media roots. The uploader looks up a previously reviewed
+SHA-256 for each relative path. Use the Scratch-relative name for media and
+the store-relative name for session records. The `session_private_media_offload`
+section uses the same policy keys as media with `retention_days` set to 60.
+Keep unreviewed, private or unsanitized conversations local. A bucket lifecycle
+clock starts at upload. Soft deletion may retain objects beyond that clock.
+
+For a Mac operator opting into critical texts, install `scripts/incident_text.py`
+as the private executable `text-sender` under the disk state directory. Store
+the verified numeric self-chat row in `text-chat-id` there. A Linux host can
+forward the JSON request on stdin over its authenticated SSH connection to
+the same Mac executable. Confirm the outgoing message identifier and delivery
+flag. The adapter checks for a previous message with the incident key before
+sending. Missing acknowledgment stays pending. Mute with
+`~/.disk-usage-alert.silenced`. The dedicated sender receives text alerts
+at 90 percent and recovery notices. The existing general incident adapter
+takes precedence when configured.
+
 ## Reading hourly expiry holds
+
+`managed-evidence` means the producer left a hold. During a complete
+default review refresh, Disk Magician can retire its own hold after 48 hours
+for an exited producer with a matching evidence lease and a terminal
+`producer_failed` or `handoff_required` receipt. The lease, journal and
+newest content must all be old. Open files, active reviews, missing receipts
+and uncertain identities keep the hold. An explicit manual hold remains
+independent. Inspect `released_run_holds` in the refresh receipt.
+The refresh deletes no payload. The next sweep rechecks the whole unit.
+
+Use `DISKM_RECORD_FILE` for a producer's protected JSONL records from the
+start. It sits beside the run on Scratch and counts toward the same budget.
+Keep disposable outputs under `OUTPUT_ROOT`. A protected file inside an
+existing run continues to protect that entire run. Use the separate
+`DISKM_BROWSER_PROFILE_DIR` for isolated browser state. The cleaner preserves
+the entire private profile, including before database creation. Producers
+must opt into these paths. The profile and record are charged to the same
+budget as the output tree.
 
 The same hourly sweep includes the current user's Trash on the registered
 Scratch volume. It checks each item directly under `.Trashes/<uid>` and
@@ -549,7 +598,7 @@ children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
   ancestors.
 - **Completed builds.** For registered build runs, the hourly sweep uses
   `COMPLETED_BUILD_HOURS` after both verified completion (or `abandoned` finish
-  with an exited owner outside `--release-build`, operator decision 2026-12-26)
+  with an exited owner)
   and the last content change. Only a live (completed-only, macOS) or exited owner qualifies. The cleaner rechecks the
   receipt at staging, checks open files and working directories, and honors
   evidence holds. Linux requires an exited owner. An explicit stricter `--min-hours` wins. Allocate backups

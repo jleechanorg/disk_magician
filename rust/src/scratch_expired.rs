@@ -248,6 +248,7 @@ pub struct Run {
     pub cutoff: i64,
     pub build_cutoff: Option<i64>,
     pub release_build: bool,
+    pub verified_backup: Option<(PathBuf, String)>,
     pub clean: bool,
     pub deadline: Instant,
     pub log: PathBuf,
@@ -268,6 +269,7 @@ impl Run {
             cutoff,
             build_cutoff: None,
             release_build: false,
+            verified_backup: None,
             clean: false,
             deadline: Instant::now() + crate::time_windows::EXPIRED_SWEEP_DEADLINE,
             log: PathBuf::new(),
@@ -665,7 +667,7 @@ fn disposable_origin(run: &Run, parent: &Path, entry: &str, content: i64) -> Opt
     Some(valid && !origin.split('/').any(|s| s == ".." || sensitive(s)))
 }
 
-fn content_time(seen: &Observation) -> i64 {
+pub(crate) fn content_time(seen: &Observation) -> i64 {
     if seen.tally.files[0] > 0 {
         seen.tally.content
     } else {
@@ -698,7 +700,8 @@ fn completed_build_ready(
     let finish = bundle.finish.as_ref()?;
     let id = bundle.lease.bundle_id.to_ascii_lowercase();
     let abandoned_ok = finish.outcome == scratch_lease::FinishOutcome::Abandoned
-        && !run.release_build
+        && (!run.release_build
+            || (run.paths.len() == 1 && run.paths[0] == original && run.verified_backup.is_some()))
         && bundle.owner_process_state == OwnerProcessState::Exited;
     if !matches!(bundle.lease.kind, BundleKind::Build)
         || (finish.outcome != scratch_lease::FinishOutcome::Completed && !abandoned_ok)
@@ -724,9 +727,9 @@ fn completed_build_ready(
 
 fn backup_needed(modified: i64) -> bool {
     modified
-        >= epoch_ns(SystemTime::now())
-            .unwrap_or(0)
-            .saturating_sub(48 * 3600 * 1_000_000_000)
+        >= epoch_ns(SystemTime::now()).unwrap_or(0).saturating_sub(
+            i64::from(crate::time_windows::EVIDENCE_BACKUP_HOURS) * 3600 * 1_000_000_000,
+        )
 }
 
 // Verify the reviewed source before staging. Persist its pinned URI and digest
@@ -774,6 +777,10 @@ fn default_evidence_backup_required(run: &Run, path: &Path, seen: &Observation) 
 
 fn unit_protection(run: &Run, original: &Path) -> Option<&'static str> {
     let name = original.file_name()?.to_string_lossy();
+    // The new browser profile is private even before its first database exists.
+    if name.ends_with(".browser-profile") && original.starts_with(run.root.join("runs")) {
+        return Some("browser-profile");
+    }
     if protected_data(&name) || name.eq_ignore_ascii_case(".git") {
         return Some("protected-data");
     }
@@ -817,7 +824,7 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
             .unwrap_or(0)
             .div_euclid(1_000_000_000);
         let age = now.saturating_sub(content_time(seen).div_euclid(1_000_000_000));
-        if age <= 48 * 3600 {
+        if age <= i64::from(crate::time_windows::EVIDENCE_BACKUP_HOURS) * 3600 {
             return Some("private-backup-required");
         }
     }
@@ -899,6 +906,12 @@ fn protection(
     full: bool,
     seen: &Observation,
 ) -> Option<(String, bool)> {
+    if holds
+        .get(path)
+        .is_some_and(|reason| reason.starts_with("diskm-run:"))
+    {
+        return Some(("managed-evidence".into(), true));
+    }
     if holds.keys().any(|held| held_under(path, held)) {
         return Some(("pr-evidence".into(), true));
     }
@@ -1216,6 +1229,13 @@ fn staged_ok(run: &Run, item: &Path, intent: &Intent) -> io::Result<Verdict> {
     // pre-probe evidence.
     if intent.build && completed_build_ready(run, &original, item, &seen) != Some(true) {
         return Ok(Err("completed-lease-changed".into()));
+    }
+    if let Some((backup, digest)) = &run.verified_backup {
+        if !intent.build
+            || !crate::build_backup::verify(item, backup).is_ok_and(|got| got == *digest)
+        {
+            return Ok(Err("backup-changed".into()));
+        }
     }
     let after = staged_observation(run, item, &original, intent, Some(seen.digest))?;
     if receipt.is_some_and(|old| !matches!(old, Some((_, Some(_)))) || read() != old) {
@@ -1689,9 +1709,45 @@ pub fn run(
         }
         precondition["operator_approval"] = json!("DELETION APPROVED");
     }
+    let verified_backup = if let Some(backup) = &options.verified_backup {
+        let [path] = options.paths.as_slice() else {
+            return Err(io::Error::other("verified backup requires one build"));
+        };
+        if !release_build
+            || !options.expired
+            || options.outputs
+            || crate::preview::check_path(root, path, device).is_some()
+            || !path.starts_with(root.join("runs"))
+            || path
+                .strip_prefix(root)
+                .is_ok_and(|rel| rel.components().count() != 4)
+            || backup.starts_with(root)
+            || backup.canonicalize()?.starts_with(root)
+        {
+            return Err(io::Error::other(
+                "expected exact Scratch build and independent backup",
+            ));
+        }
+        let bundle = scratch_lease::lookup_bundle_under_root(path, root)?;
+        if bundle.lease.kind != BundleKind::Build
+            || bundle.owner_process_state != OwnerProcessState::Exited
+            || bundle.finish.is_none()
+        {
+            return Err(io::Error::other(
+                "expected finished build with exited owner",
+            ));
+        }
+        let digest = crate::build_backup::verify(path, backup)?;
+        precondition["verified_backup"] =
+            json!({"path":backup, "manifest_sha256":digest,"bundle_id":bundle.lease.bundle_id});
+        Some((backup.clone(), digest))
+    } else {
+        None
+    };
     let cutoff = crate::preview::current_cutoff(options.min_hours)? * 1_000_000_000;
     let run = Run {
         release_build,
+        verified_backup,
         build_cutoff: if options.system_tmp {
             None
         } else if release_build {

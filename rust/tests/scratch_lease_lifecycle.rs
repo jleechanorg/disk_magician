@@ -234,6 +234,89 @@ fn unfinished_build_with_exited_owner_is_kept() {
 }
 
 #[test]
+fn abandoned_build_early_release_needs_matching_private_backup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut f = fixture("abandoned-verified-backup");
+    let run = allocate(&mut f, "build", &[]);
+    let source = run.join("pack/recovery.bin");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(&source, b"curated recovery").unwrap();
+    assert!(finish(&f, &run, "abandoned").status.success());
+
+    let backup = f.state.join("private-recovery");
+    fs::create_dir(&backup).unwrap();
+    fs::set_permissions(&backup, fs::Permissions::from_mode(0o700)).unwrap();
+    let backup_file = backup.join("pack/recovery.bin");
+    fs::create_dir_all(backup_file.parent().unwrap()).unwrap();
+    let backup_bytes = b"curated recovery";
+    fs::write(&backup_file, backup_bytes).unwrap();
+    use sha2::{Digest, Sha256};
+    let manifest = backup.join("contents.json");
+    let update_manifest = |bytes: &[u8]| {
+        fs::write(
+            &manifest,
+            serde_json::json!({
+                "pack/recovery.bin": [bytes.len(), format!("{:x}", Sha256::digest(bytes))]
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    update_manifest(backup_bytes);
+
+    let root = PathBuf::from(lease(&f, &run)["lease"]["root"].as_str().unwrap());
+    let mut sweep = Run::new(
+        &root,
+        fs::metadata(&root).unwrap().dev(),
+        future_cutoff_ns(),
+    );
+    sweep.build_cutoff = Some(future_cutoff_ns());
+    sweep.release_build = true;
+    sweep.clean = true;
+    sweep.paths = vec![run.clone()];
+    sweep.holds = f.state.join("evidence-holds.json");
+    sweep.log = f.state.join("deletions.log");
+    let held = in_fixture_env(&f, || diskm_shadow::scratch_expired::plan(&sweep).unwrap());
+    assert!(!held.removals.contains(&run));
+    sweep.verified_backup = Some((
+        backup.clone(),
+        diskm_shadow::build_backup::verify(&run, &backup).unwrap(),
+    ));
+    sweep.hooks.after_stage = Box::new(|_, staged| {
+        fs::write(staged.join("pack/recovery.bin"), b"changed after backup").unwrap();
+    });
+    let plan = in_fixture_env(&f, || diskm_shadow::scratch_expired::plan(&sweep).unwrap());
+    assert!(plan.removals.contains(&run));
+    let refused = in_fixture_env(&f, || {
+        diskm_shadow::scratch_expired::apply(&sweep, &plan).unwrap()
+    });
+    assert!(run.exists());
+    assert_eq!(
+        fs::read(run.join("pack/recovery.bin")).unwrap(),
+        b"changed after backup"
+    );
+    assert!(refused.removed.is_empty());
+
+    fs::write(run.join("pack/recovery.bin"), backup_bytes).unwrap();
+    fs::write(&backup_file, backup_bytes).unwrap();
+    update_manifest(backup_bytes);
+    sweep.build_cutoff = Some(future_cutoff_ns());
+    sweep.verified_backup = Some((
+        backup.clone(),
+        diskm_shadow::build_backup::verify(&run, &backup).unwrap(),
+    ));
+    sweep.hooks.after_stage = Box::new(|_, _| {});
+    let plan = in_fixture_env(&f, || diskm_shadow::scratch_expired::plan(&sweep).unwrap());
+    assert!(plan.removals.contains(&run));
+    let removed = in_fixture_env(&f, || {
+        diskm_shadow::scratch_expired::apply(&sweep, &plan).unwrap()
+    });
+    assert!(!run.exists());
+    assert!(removed.removed.iter().any(|(path, _)| path == &run));
+}
+
+#[test]
 fn unfinished_build_with_live_owner_is_kept() {
     let mut f = fixture("live");
     let pid = std::process::id().to_string();
@@ -1035,7 +1118,7 @@ fn finished_builds_expire_after_four_hours_while_evidence_waits_48_hours() {
         .keys()
         .any(|k| k.contains("live-or-unknown-owner")));
 
-    // --release-build stays completed-only and rejects exited abandoned builds.
+    // Abandoned builds cannot use early release without a verified backup.
     let mut rel = make_run(300);
     rel.release_build = true;
     rel.paths = vec![abandoned.clone()];
@@ -1071,4 +1154,63 @@ fn finished_builds_expire_after_four_hours_while_evidence_waits_48_hours() {
     expired_evidence.paths = vec![evidence.clone()];
     let expired = in_fixture_env(&f, || sweep(&expired_evidence).unwrap());
     assert_eq!(expired.would_remove, vec![evidence]);
+}
+
+#[test]
+fn browser_profile_inherits_live_lease_before_database_creation() {
+    let mut f = fixture("browser-owner");
+    let pid = std::process::id().to_string();
+    let build = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    let root = PathBuf::from(lease(&f, &build)["lease"]["root"].as_str().unwrap());
+    let profile = PathBuf::from(format!("{}.browser-profile", build.display()));
+    fs::create_dir(&profile).unwrap();
+    f.runs.push(profile.clone());
+    fs::write(profile.join("Preferences"), b"active").unwrap();
+    let mut run = Run::new(
+        &root,
+        fs::metadata(&root).unwrap().dev(),
+        future_cutoff_ns(),
+    );
+    run.holds = f.state.join("evidence-holds.json");
+    run.paths = vec![profile.clone()];
+    let report = in_fixture_env(&f, || sweep(&run).unwrap());
+    assert!(
+        report.would_remove.is_empty(),
+        "live profile nominated for expiry: {:?}",
+        report.would_remove
+    );
+}
+
+#[test]
+fn expired_build_leaves_private_profile_and_record_intact() {
+    let mut f = fixture("browser-expiry");
+    let build = allocate(&mut f, "build", &[]);
+    let root = PathBuf::from(lease(&f, &build)["lease"]["root"].as_str().unwrap());
+    let profile = PathBuf::from(format!("{}.browser-profile", build.display()));
+    let record = PathBuf::from(format!("{}.records.jsonl", build.display()));
+    fs::create_dir(&profile).unwrap();
+    f.runs.push(profile.clone());
+    fs::write(profile.join("history.db"), b"synthetic browser database").unwrap();
+    fs::write(&record, b"{}\n").unwrap();
+    fs::write(build.join("render"), b"disposable").unwrap();
+    assert!(finish(&f, &build, "completed").status.success());
+    let mut run = Run::new(
+        &root,
+        fs::metadata(&root).unwrap().dev(),
+        future_cutoff_ns(),
+    );
+    run.build_cutoff = Some(future_cutoff_ns());
+    run.clean = true;
+    run.paths = vec![build.clone(), profile.clone()];
+    run.holds = f.state.join("evidence-holds.json");
+    run.log = f.state.join("deletions.log");
+    let report = in_fixture_env(&f, || sweep(&run).unwrap());
+    assert_eq!(report.removed.len(), 1, "{:?}", report.deferred);
+    assert!(!build.exists());
+    assert_eq!(
+        fs::read(profile.join("history.db")).unwrap(),
+        b"synthetic browser database"
+    );
+    assert_eq!(fs::read(&record).unwrap(), b"{}\n");
+    fs::remove_file(record).unwrap();
 }

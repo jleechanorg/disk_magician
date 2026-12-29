@@ -2,6 +2,8 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -62,6 +64,7 @@ pub(crate) struct Outcome {
 pub(crate) fn supervise(
     command: &mut Command,
     root: &Path,
+    record_file: Option<&Path>,
     budget: u64,
     id: &str,
     reservation: &mut crate::run_admission::Reservation,
@@ -78,6 +81,12 @@ pub(crate) fn supervise(
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "output root is not a real directory",
+        ));
+    }
+    if record_file.is_some_and(|path| path.parent() != root.parent()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "producer record file must be a sibling of the leased output root",
         ));
     }
 
@@ -110,7 +119,7 @@ pub(crate) fn supervise(
                 });
             }
         }
-        let usage = match allocated_tree_usage(root) {
+        let usage = match allocated_tree_usage(root, record_file) {
             Ok(value) => value,
             Err(error) => {
                 stop_owned_group(child.id());
@@ -144,7 +153,7 @@ pub(crate) fn supervise(
             // Reap any helpers left in this invocation's process group.
             stop_owned_group(child.id());
             // Catch files written immediately before child exit.
-            let final_usage = allocated_tree_usage(root)?;
+            let final_usage = allocated_tree_usage(root, record_file)?;
             let final_size = final_usage.budget_bytes;
             peak = peak.max(final_size);
             if let Err(error) = reservation.record_consumed(final_usage.physical_bytes, budget) {
@@ -169,12 +178,12 @@ pub(crate) fn supervise(
 
 #[cfg(test)]
 fn allocated_tree(root: &Path) -> io::Result<u64> {
-    Ok(allocated_tree_usage(root)?.budget_bytes)
+    Ok(allocated_tree_usage(root, None)?.budget_bytes)
 }
 
 #[cfg(test)]
 fn measure_tree(root: &Path, mut before_listing: impl FnMut(&Path)) -> io::Result<u64> {
-    Ok(measure_tree_usage_with(root, &mut before_listing)?.budget_bytes)
+    Ok(measure_tree_usage_with(root, None, &mut before_listing)?.budget_bytes)
 }
 
 #[derive(Default)]
@@ -183,24 +192,48 @@ struct TreeUsage {
     physical_bytes: u64,
 }
 
-fn allocated_tree_usage(root: &Path) -> io::Result<TreeUsage> {
-    measure_tree_usage_with(root, &mut |_| {})
+pub(crate) fn browser_profile(root: &Path) -> std::path::PathBuf {
+    let mut path = root.as_os_str().to_owned();
+    path.push(".browser-profile");
+    path.into()
+}
+
+fn allocated_tree_usage(root: &Path, record_file: Option<&Path>) -> io::Result<TreeUsage> {
+    measure_tree_usage_with(root, record_file, &mut |_| {})
 }
 
 fn measure_tree_usage_with(
     root: &Path,
+    record_file: Option<&Path>,
     before_listing: &mut impl FnMut(&Path),
 ) -> io::Result<TreeUsage> {
     let mut usage = TreeUsage::default();
+    let root_meta = fs::symlink_metadata(root)?;
     #[cfg(unix)]
     let mut unique_files = HashSet::new();
-    let mut pending = vec![root.to_path_buf()];
+    let profile = browser_profile(root);
+    let mut pending = vec![root.to_path_buf(), profile.clone()];
+    if let Some(path) = record_file {
+        pending.push(path.to_path_buf());
+    }
     while let Some(path) = pending.pop() {
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) => meta,
             Err(error) if path != root && error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
+        let record = record_file == Some(path.as_path());
+        if (record || path == profile)
+            && (meta.dev() != root_meta.dev()
+                || meta.uid() != root_meta.uid()
+                || (record && !meta.is_file())
+                || (path == profile && !meta.is_dir()))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid managed record or profile sibling",
+            ));
+        }
         if meta.file_type().is_symlink() {
             continue;
         }
@@ -223,7 +256,6 @@ fn measure_tree_usage_with(
         } else if meta.is_file() {
             #[cfg(unix)]
             {
-                use std::os::unix::fs::MetadataExt;
                 usage.budget_bytes = usage
                     .budget_bytes
                     .saturating_add(meta.blocks().saturating_mul(512).max(meta.len()));

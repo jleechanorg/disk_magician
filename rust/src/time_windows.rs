@@ -11,6 +11,7 @@ pub const CONTENT_FLOOR_HOURS: u32 = AUTOMATIC_CLEANUP_MIN_HOURS;
 /// Inactivity floor after finish for verified `--kind build` runs. The four-hour
 /// automatic minimum supersedes the prior shorter exception.
 pub const COMPLETED_BUILD_HOURS: u32 = CONTENT_FLOOR_HOURS;
+pub const EVIDENCE_BACKUP_HOURS: u32 = 48;
 
 /// Absolute minimum for automatic disposable cleanup, including CLI overrides.
 /// Reject automatic cleanup windows below the operator-approved minimum.
@@ -90,6 +91,7 @@ pub fn listing() -> Vec<(&'static str, Duration)> {
     let hours = |h: u32| Duration::from_secs(u64::from(h) * 3600);
     vec![
         ("CONTENT_FLOOR", hours(CONTENT_FLOOR_HOURS)),
+        ("EVIDENCE_BACKUP", hours(EVIDENCE_BACKUP_HOURS)),
         ("COMPLETED_BUILD_FLOOR", hours(COMPLETED_BUILD_HOURS)),
         ("SCAN_DEADLINE", SCAN_DEADLINE),
         ("OPEN_FILE_PROBE_TIMEOUT", OPEN_FILE_PROBE_TIMEOUT),

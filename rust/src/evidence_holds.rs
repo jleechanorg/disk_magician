@@ -356,7 +356,7 @@ pub fn default_roots() -> Vec<Root> {
     roots
 }
 
-fn write_atomic(path: &Path, holds: &Holds) -> io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, holds: &Holds) -> io::Result<()> {
     let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -392,9 +392,9 @@ pub fn refresh(
         )?;
         Ok((json!({"result": result, "receipt": receipt}), 75))
     };
-    if job_receipt::read_json_if_exists::<Holds>(&path, MAX_HOLDS_BYTES).is_err() {
+    let Ok(before) = job_receipt::read_json_if_exists::<Holds>(&path, MAX_HOLDS_BYTES) else {
         return hold("existing_holds_unreadable");
-    }
+    };
     let Ok(Fetched {
         requests,
         partitions,
@@ -409,13 +409,6 @@ pub fn refresh(
     {
         return hold("fetch_incomplete");
     }
-    // Re-read after the slow fetch while holding the writer lock so a managed
-    // run cannot race this refresh and lose its manual hold.
-    let _lock = UpdateLock::acquire(&state)?;
-    let Ok(existing) = job_receipt::read_json_if_exists::<Holds>(&path, MAX_HOLDS_BYTES) else {
-        return hold("existing_holds_unreadable");
-    };
-    let existing = existing.unwrap_or_default();
     let mut fresh = BTreeMap::new();
     let mut active_prs = 0usize;
     for request in &requests {
@@ -426,13 +419,49 @@ pub fn refresh(
             }
         }
     }
+    let mut released = Holds::new();
+    if query == DEFAULT_QUERY && job_receipt::state_dir(None).ok().as_ref() == Some(&state) {
+        let cutoff = crate::preview::current_cutoff(crate::time_windows::EVIDENCE_BACKUP_HOURS)?
+            * 1_000_000_000;
+        let deadline = std::time::Instant::now() + crate::time_windows::SCAN_DEADLINE;
+        for (unit, reason) in before.unwrap_or_default() {
+            if !reason.starts_with("diskm-run:")
+                || fresh.keys().any(|other| {
+                    crate::scratch_expired::held_under(&unit, other)
+                        || crate::scratch_expired::held_under(other, &unit)
+                })
+            {
+                continue;
+            }
+            let Some(root) = unit.ancestors().nth(4) else {
+                continue;
+            };
+            if roots
+                .iter()
+                .any(|(_, canonical)| Path::new(canonical) == root)
+                && crate::run_hold::expired(&state, root, &unit, &reason, cutoff, deadline)
+                    .is_some()
+            {
+                released.insert(unit, reason);
+            }
+        }
+    }
+    // Re-read after the slow fetch while holding the writer lock so a managed
+    // run cannot race this refresh and lose its manual hold.
+    let _lock = UpdateLock::acquire(&state)?;
+    let Ok(existing) = job_receipt::read_json_if_exists::<Holds>(&path, MAX_HOLDS_BYTES) else {
+        return hold("existing_holds_unreadable");
+    };
+    let mut existing = existing.unwrap_or_default();
+    released.retain(|unit, reason| existing.get(unit) == Some(reason));
+    existing.retain(|unit, _| !released.contains_key(unit));
     let merged = merge(&existing, &fresh, roots);
     write_atomic(&path, &merged)?;
     let manual = merged
         .values()
         .filter(|value| !value.starts_with(AUTO))
         .count();
-    let result = json!({"status": "refreshed", "pull_requests": active_prs, "automatic": merged.len() - manual, "manual": manual, "path": path, "partitions": partitions});
+    let result = json!({"status": "refreshed", "released_run_holds": released, "pull_requests": active_prs, "automatic": merged.len() - manual, "manual": manual, "path": path, "partitions": partitions});
     let receipt = job_receipt::publish_terminal(
         &state,
         "evidence-holds",

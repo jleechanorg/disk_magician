@@ -47,6 +47,7 @@ pub struct Options {
     pub tmp_root: Option<PathBuf>,
     pub min_hours: u32,
     pub build_hours: u32,
+    pub verified_backup: Option<PathBuf>,
     pub deadline: Duration,
     pub paths: Vec<PathBuf>,
     /// Hourly mode: remove every expired folder of the registered Scratch
@@ -63,6 +64,7 @@ impl Default for Options {
             tmp_root: None,
             min_hours: crate::time_windows::CONTENT_FLOOR_HOURS,
             build_hours: crate::time_windows::COMPLETED_BUILD_HOURS,
+            verified_backup: None,
             deadline: crate::time_windows::SCAN_DEADLINE,
             paths: Vec::new(),
             expired: false,

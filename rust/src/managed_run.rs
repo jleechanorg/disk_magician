@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const USAGE:&str="diskm run --repo REPO --purpose NAME --kind build|evidence --budget-bytes N [--receipt-fd FD] [--publish-sanitized FILE] -- COMMAND [ARG...]";
+const USAGE: &str = "diskm run --repo REPO --purpose NAME --kind build|evidence --budget-bytes N [--receipt-fd FD] [--publish-sanitized FILE] -- COMMAND [ARG...]";
 
 pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
     if args.first()? != "run" {
@@ -155,16 +155,20 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
     {
         return Err(io::Error::other("invalid producer lease"));
     }
+    let record_file = root.with_file_name(format!("{}.records.jsonl", bundle.lease.bundle_id));
+    let profile = run_supervisor::browser_profile(&root);
     let evidence = kind == "evidence";
     if evidence {
-        run_hold::hold(&root, &id)?;
+        run_hold::hold(&root, &run_key)?;
     }
     emit(
-        json!({"event":"admitted","root":root,"id":id,"run_key":run_key,"budget":budget,"kind":kind,"purpose":purpose}),
+        json!({"event":"admitted","root":root,"browser_profile":profile,"record_file":record_file,"id":id,"run_key":run_key,"budget":budget,"kind":kind,"purpose":purpose}),
     )?;
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .env("OUTPUT_ROOT", &root)
+        .env("DISKM_RECORD_FILE", &record_file)
+        .env("DISKM_BROWSER_PROFILE_DIR", &profile)
         .env("DISKM_JOB_ID", &id)
         .env("DISKM_MANAGED_RUN", "1")
         .env("DISKM_BUDGET_BYTES", budget.to_string())
@@ -172,6 +176,7 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
     let outcome = match run_supervisor::supervise(
         &mut cmd,
         &root,
+        Some(&record_file),
         budget,
         &run_key,
         &mut reservation,
@@ -199,7 +204,7 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
         return Err(io::Error::other("lease changed during run"));
     }
     if evidence {
-        let held = |reason: &str| json!({"event":"held","id":id,"root":root,"reason":reason,"peak":peak,"child_status":status});
+        let held = |reason: &str| json!({"event":"held","id":id,"run_key":run_key,"root":root,"record_file":record_file,"reason":reason,"peak":peak,"child_status":status});
         if status != 0 {
             emit(held("producer_failed"))?;
             return Ok(status);
@@ -220,7 +225,7 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
     }
     scratch_lease::finish_bundle(&[root.clone().into_os_string(), result.into()])?;
     if evidence {
-        run_hold::release(&root, &id)?;
+        run_hold::release(&root, &run_key)?;
     }
     emit(
         json!({"event":"finished","id":id,"root":root,"result":result,"peak":peak,"child_status":status,"reason":outcome.reason}),

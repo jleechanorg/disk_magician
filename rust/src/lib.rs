@@ -17,6 +17,7 @@ pub fn verified_scratch_volume(
     volume_macos::verified_root(expected, for_reclaim)
 }
 
+pub mod build_backup;
 pub mod cleanup_health;
 pub mod evidence_holds;
 pub mod expired_report;

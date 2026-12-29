@@ -22,6 +22,13 @@ real command as positional arguments. Expand output paths inside the child.
 diskm run --repo "$PWD" --purpose "${purpose:?}" --kind build --budget-bytes "${bytes:?}" -- "$@"
 ```
 
+Use `DISKM_RECORD_FILE` for protected JSONL and `DISKM_BROWSER_PROFILE_DIR`
+for a fresh, isolated headless profile. Both are siblings of `OUTPUT_ROOT`
+under the same budget. Write disposable files inside `OUTPUT_ROOT`. Use
+`umask 077` and pass the profile explicitly to Chromium or Playwright.
+See `scripts/tests/managed_browser.py` for a working producer. Never split
+an existing build to reclaim space or reuse personal profiles.
+
 Use `--kind evidence` for retained proof. Pass `OUTPUT_ROOT` explicitly to each
 writer. Stop on refusal. Never double-allocate or fall back to checkout, home
 caches, unmounted roots or system temp. Stop helpers, wait for children and
@@ -36,7 +43,7 @@ content to `gs://wa-test-evidence/agent-evidence-7d/<repo>/<unique-run>/`.
 For a managed evidence run at that size, the producer must pass
 `--publish-sanitized RELATIVE_FILE`, selecting one sanitized file relative to
 `OUTPUT_ROOT`. An absolute path, path outside the run, or missing publication
-does not complete handoff: the run remains held and must not be released.
+does not complete handoff. Leave the hold for the [automatic review](../../../docs/operator-playbook.md#reading-hourly-expiry-holds).
 Stream frames directly to FFmpeg. Keep credentials, secrets and private
 sessions out. Verify privacy independently and confirm a seven-day Delete rule
 for the exact prefix with
