@@ -50,9 +50,30 @@ pub(crate) struct PrivateMedia {
 }
 
 impl PrivateMedia {
+    fn check_bucket(
+        &self,
+        gcloud: &Path,
+        name: &str,
+        durable: bool,
+        end: std::time::Instant,
+    ) -> io::Result<()> {
+        let bucket = format!("gs://{}", self.bucket);
+        let (status,out,_)=crate::scratch_file_transaction::capture_bytes(
+            Command::new(gcloud).args(["storage","buckets","describe",&bucket,"--format=json(public_access_prevention,uniform_bucket_level_access,lifecycle_config)"]),
+            None,end.saturating_duration_since(std::time::Instant::now()))?;
+        let info: Value = serde_json::from_slice(&out)?;
+        if !status.success()
+            || info["public_access_prevention"] != "enforced"
+            || info["uniform_bucket_level_access"] != true
+            || !private_retention(&info, name, durable, self.retention_days)
+        {
+            return Err(invalid("private bucket access or retention unverified"));
+        }
+        Ok(())
+    }
+
     fn check_audience(&self, gcloud: &Path, end: std::time::Instant) -> io::Result<()> {
-        use serde_json::Value;
-        let call = |args: &[&str]| {
+        let call = |args: &[&str]| -> io::Result<Value> {
             let time = end.saturating_duration_since(std::time::Instant::now());
             if time.is_zero() {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "media deadline"));
@@ -223,22 +244,7 @@ impl PrivateMedia {
             .map_err(io::Error::other)?
             .as_nanos();
         let name = format!("{}/{digest}-{nonce}", self.prefix);
-        let check_bucket = || -> io::Result<()> {
-            let (status, out, _) = call(
-                &["storage", "buckets", "describe", &bucket,
-                 "--format=json(public_access_prevention,uniform_bucket_level_access,lifecycle_config)"],
-                None,
-            )?;
-            let info: Value = serde_json::from_slice(&out)?;
-            if !status.success()
-                || info["public_access_prevention"] != "enforced"
-                || info["uniform_bucket_level_access"] != true
-                || !private_retention(&info, &name, self.durable, self.retention_days)
-            {
-                return Err(invalid("private bucket access or retention unverified"));
-            }
-            Ok(())
-        };
+        let check_bucket = || self.check_bucket(gcloud, &name, self.durable, end);
         check_bucket()?;
         self.check_audience(gcloud, end)?;
         let object = format!("{bucket}/{name}");
@@ -331,18 +337,7 @@ fn private_retention(info: &Value, name: &str, durable: bool, retention_days: u3
             }
         }
         if durable {
-            let Some(prefixes) = c.get("matchesPrefix").and_then(Value::as_array) else {
-                return false;
-            };
-            if c.keys().any(|key| key != "matchesPrefix")
-                || prefixes.iter().any(|p| {
-                    p.as_str()
-                        .is_none_or(|p| name.starts_with(p) || p.starts_with(name))
-                })
-            {
-                return false;
-            }
-            continue;
+            return false;
         }
         if c.get("age").and_then(Value::as_u64) != Some(u64::from(retention_days))
             || c.keys().any(|k| k != "age" && k != "matchesPrefix")
@@ -509,15 +504,12 @@ pub(crate) fn verify_recovery(
     size: u64,
     end: std::time::Instant,
 ) -> io::Result<()> {
-    use sha2::{Digest, Sha256};
-    use std::io::Write;
     let home = std::env::var_os("HOME").ok_or_else(|| invalid("missing home"))?;
     let config = crate::volume_config::configuration(Path::new(&home))?;
     let media: PrivateMedia =
         serde_json::from_value(config["scratch_private_media_offload"].clone())?;
     let (bucket, object, generation) = recovery_uri(uri)?;
     if bucket != media.bucket
-        || !durable_owner_object(object)
         || sha256.len() != 64
         || !sha256
             .bytes()
@@ -526,103 +518,22 @@ pub(crate) fn verify_recovery(
         return Err(invalid("recovery identity mismatch"));
     }
     let gcloud = Path::new("gcloud");
-    let call = |args: &[&str]| -> io::Result<Value> {
-        let time = end.saturating_duration_since(std::time::Instant::now());
-        if time.is_zero() {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "recovery deadline"));
-        }
-        let (status, out, err) = crate::scratch_file_transaction::capture_bytes(
-            Command::new(gcloud).args(args),
-            None,
-            time,
-        )?;
-        if !status.success() {
-            return Err(io::Error::other(String::from_utf8_lossy(&err).into_owned()));
-        }
-        serde_json::from_slice(&out).map_err(io::Error::other)
+    let check = || -> io::Result<()> {
+        media.check_audience(gcloud, end)?;
+        media.check_bucket(gcloud, object, true, end)
     };
-    let bucket_uri = format!("gs://{bucket}");
-    let info = call(&[
-        "storage",
-        "buckets",
-        "describe",
-        &bucket_uri,
-        "--format=json(public_access_prevention,uniform_bucket_level_access,lifecycle_config)",
-    ])?;
-    if info["public_access_prevention"] != "enforced"
-        || info["uniform_bucket_level_access"] != true
-        || !private_retention(&info, object, true, 60)
-    {
-        return Err(invalid("recovery bucket privacy or retention mismatch"));
-    }
-    media.check_audience(gcloud, end)?;
+    check()?;
     let pinned = format!("gs://{bucket}/{object}#{generation}");
-    use std::io::Read;
-    let mut child = Command::new(gcloud)
-        .args(["storage", "cat", &pinned])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .process_group(0)
-        .spawn()?;
-    let mut output = child
-        .stdout
-        .take()
-        .ok_or_else(|| invalid("missing readback stream"))?;
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let mut buffer = [0; 65536];
-        loop {
-            match output.read(&mut buffer) {
-                Ok(0) => {
-                    let _ = tx.send(Ok(Vec::new()));
-                    break;
-                }
-                Ok(n) => {
-                    if tx.send(Ok(buffer[..n].to_vec())).is_err() {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    let _ = tx.send(Err(e));
-                    break;
-                }
-            }
-        }
-    });
-    let mut hash = Sha256::new();
-    let mut count = 0u64;
-    loop {
-        let wait = end.saturating_duration_since(std::time::Instant::now());
-        let chunk = match rx.recv_timeout(wait) {
-            Ok(v) => v?,
-            Err(_) => {
-                unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
-                let _ = child.wait();
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "recovery deadline"));
-            }
-        };
-        if chunk.is_empty() {
-            break;
-        }
-        count = count
-            .checked_add(chunk.len() as u64)
-            .ok_or_else(|| invalid("readback size overflow"))?;
-        if count > size {
-            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
-            let _ = child.wait();
-            return Err(invalid("recovery size mismatch"));
-        }
-        hash.update(&chunk);
-    }
-    if !child.wait()?.success() || count != size || format!("{:x}", hash.finalize()) != sha256 {
+    let (status, digest, _) = crate::scratch_file_transaction::capture_stream(
+        Command::new(gcloud).args(["storage", "cat", &pinned]),
+        None,
+        end.saturating_duration_since(std::time::Instant::now()),
+        Some(size),
+    )?;
+    if !status.success() || digest != sha256.as_bytes() {
         return Err(invalid("recovery readback mismatch"));
     }
-    media.check_audience(gcloud, end)?;
-    Ok(())
-}
-
-fn durable_owner_object(object: &str) -> bool {
-    object.starts_with("unsure-archive-20261228/") && object.split('/').count() >= 4
+    check()
 }
 
 fn recovery_uri(uri: &str) -> io::Result<(&str, &str, u64)> {
