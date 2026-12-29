@@ -310,6 +310,12 @@ that approval the database-name protection stays in effect.
 
 ## Scheduled recovery and alerts
 
+On macOS compare APFS container occupancy and the registered Scratch quota
+separately. Data volume usage alone excludes other volumes in the container.
+On Linux check the loop mount and backing filesystem separately. Never sum
+these percentages. Scheduled worktree cleanup archives whole eligible
+worktrees. Sparse checkout is a manual operation.
+
 During managed runs the supervisors share a capacity check governed by
 `WRITER_SAMPLE_INTERVAL`. A crossing at 70%, 80% or 90%, or recovery below
 75%, wakes the installed pressure job. Its normal timer remains the fallback.

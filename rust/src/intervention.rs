@@ -92,10 +92,7 @@ fn watch_once(
         rows.iter().any(|p| {
             let prior = old["pools"]
                 .as_array()
-                .and_then(|a| {
-                    a.iter()
-                        .find(|q| q["device"] == p["device"] && q["path"] == p["path"])
-                })
+                .and_then(|a| a.iter().find(|q| same_pool(p, q)))
                 .and_then(|q| q["percent"].as_f64())
                 .unwrap_or(0.);
             let pct = p["percent"].as_f64().unwrap_or(0.);
@@ -360,11 +357,14 @@ fn confirm_signal(
     })
 }
 
-fn growth_on(row: &Value, previous: &Value) -> Option<u64> {
-    let old = previous
-        .as_array()?
+fn same_pool(a: &Value, b: &Value) -> bool {
+    ["path", "device", "scope", "container"]
         .iter()
-        .find(|p| p["path"] == row["path"] && p["device"] == row["device"])?;
+        .all(|k| a[*k] == b[*k])
+}
+
+fn growth_on(row: &Value, previous: &Value) -> Option<u64> {
+    let old = previous.as_array()?.iter().find(|p| same_pool(p, row))?;
     Some(
         row["used_bytes"]
             .as_u64()?
@@ -393,10 +393,8 @@ fn same_constraints(old: &Value, new: &Value) -> bool {
     old.as_array().is_some_and(|rows| {
         !rows.is_empty()
             && rows.iter().all(|c| {
-                new.as_array().is_some_and(|now| {
-                    now.iter()
-                        .any(|x| x["path"] == c["path"] && x["device"] == c["device"])
-                })
+                new.as_array()
+                    .is_some_and(|now| now.iter().any(|x| same_pool(x, c)))
             })
     })
 }

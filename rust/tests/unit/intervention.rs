@@ -122,3 +122,11 @@ fn writer_crossings_wake_one_service_even_when_another_pool_is_already_hot() {
     drop(held);
     std::fs::remove_dir_all(state).unwrap();
 }
+
+#[test]
+fn scope_change_is_not_a_growth_observation() {
+    let old = json!([{"path":"data","device":1,"used_bytes":10}]);
+    let current = json!([{"path":"data","device":1,"used_bytes":90,"scope":"apfs_container","container":"A"}]);
+    assert_eq!(growth_on(&current[0], &old), None);
+    assert!(!same_constraints(&old, &current));
+}

@@ -177,11 +177,11 @@ fn installed_worktree_schedulers_inherit_the_central_floor() {
             "{template} must run archive"
         );
         assert!(
-            !command.contains("worktree-archive --min-days"),
+            !command.contains("--min-days"),
             "{template} overrides central floor"
         );
         assert!(
-            !command.contains("worktree-archive --min-hours"),
+            !command.contains("--min-hours"),
             "{template} overrides central floor"
         );
     }
@@ -196,11 +196,24 @@ fn installed_worktree_schedulers_archive_with_standing_approval() {
     ] {
         let text = std::fs::read_to_string(root.join(template)).unwrap();
         assert!(
-            text.contains("worktree-archive --clean"),
+            if template.starts_with("launchd/") {
+                let args: Vec<_> = text
+                    .lines()
+                    .filter_map(|line| {
+                        line.trim()
+                            .strip_prefix("<string>")?
+                            .strip_suffix("</string>")
+                    })
+                    .collect();
+                args.windows(3)
+                    .any(|a| a == ["@HOME@/.local/bin/diskm", "worktree-archive", "--clean"])
+            } else {
+                text.contains("ExecStart=\"%h/.local/bin/diskm\" worktree-archive --clean")
+            },
             "{template} must archive"
         );
         assert!(
-            text.contains("WORKTREE_APPROVED"),
+            text.contains("WORKTREE_APPROVED") && !text.contains("worktree-slim"),
             "{template} needs standing approval"
         );
     }

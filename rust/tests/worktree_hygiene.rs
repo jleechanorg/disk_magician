@@ -1636,14 +1636,3 @@ fn archive_relative_root_removes_only_verified_checkout_and_respects_late_lease(
     assert_eq!(report["worktrees"][0]["path"], "../topic");
     assert!(!wt.exists() && other.exists());
 }
-
-#[test]
-fn scheduled_hygiene_only_operates_on_whole_worktrees() {
-    for template in [
-        include_str!("../../launchd/com.jleechanorg.disk-magician-worktree-hygiene.plist.template"),
-        include_str!("../../systemd/disk-magician-worktree-hygiene.service.in"),
-    ] {
-        assert!(template.contains("worktree-archive"));
-        assert!(!template.contains("worktree-slim"));
-    }
-}

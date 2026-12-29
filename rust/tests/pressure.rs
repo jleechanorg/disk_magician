@@ -23,3 +23,32 @@ fn capacity_sample_is_measured_and_consistent() {
         assert!(row["percent"].as_f64().unwrap() <= 100.0);
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn registered_apfs_pressure_separates_shared_container_from_scratch_quota() {
+    let value = diskm_shadow::pressure::sample().unwrap();
+    if value["incomplete"] == true {
+        return;
+    }
+    let rows = value["constraints"].as_array().unwrap();
+    let physical = rows
+        .iter()
+        .find(|r| r["scope"] == "apfs_container")
+        .unwrap();
+    let quota = rows.iter().find(|r| r["scope"] == "apfs_quota").unwrap();
+    assert_eq!(physical["scratch"], false);
+    assert_eq!(quota["scratch"], true);
+    assert_eq!(physical["container"], quota["container"]);
+    assert!(physical["container"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty()));
+    assert_eq!(
+        value["free_bytes"].as_u64().unwrap(),
+        rows.iter()
+            .map(|v| v["free_bytes"].as_u64().unwrap())
+            .min()
+            .unwrap()
+    );
+    eprintln!("APFS measured pools: {rows:?}");
+}
