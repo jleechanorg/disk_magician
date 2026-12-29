@@ -297,22 +297,38 @@ impl Run {
         let Some(state) = self.holds.parent() else {
             return false;
         };
-        let reason = format!("diskm-run:{}", h.run_key);
-        h.approved(state)
-            && holds.get(&h.run) == Some(&reason)
-            && !holds
+        if !h.approved(state)
+            || holds
                 .keys()
                 .any(|p| p != &h.run && (held_under(p, &h.run) || held_under(&h.run, p)))
-            && crate::run_hold::terminal(
-                state,
-                &self.root,
-                &h.run,
-                Some(actual),
-                &reason,
-                self.cutoff,
-                self.deadline,
-            )
-            .is_some()
+        {
+            return false;
+        }
+        let reason = format!("diskm-run:{}", h.run_key);
+        if let Some(existing) = holds.get(&h.run) {
+            existing == &reason
+                && crate::run_hold::terminal(
+                    state,
+                    &self.root,
+                    &h.run,
+                    Some(actual),
+                    &reason,
+                    self.observed_now,
+                    self.deadline,
+                )
+                .is_some()
+        } else {
+            let staged = (actual != h.run).then_some(actual);
+            scratch_lease::lookup_bundle_at(&h.run, &self.root, staged).is_ok_and(|bundle| {
+                matches!(
+                    bundle.owner_process_state,
+                    OwnerProcessState::Exited | OwnerProcessState::IdentityChanged
+                ) && (h.run_key == bundle.lease.bundle_id
+                    || h.run_key == format!("run-{}", bundle.lease.bundle_id))
+                    && (!matches!(bundle.lease.kind, BundleKind::Build)
+                        || bundle.finish.is_some())
+            })
+        }
     }
 
     fn blocked(&self, path: &Path, actual: &Path, holds: &BTreeMap<PathBuf, String>) -> bool {
@@ -858,10 +874,11 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
     if let Some(reason) = unit_protection(run, original) {
         return Some(reason);
     }
-    if seen.protected_data {
+    let handoff = run.handoff_for(original).is_some();
+    if seen.protected_data && !handoff {
         return Some("protected-data");
     }
-    if !seen.repos.is_empty() {
+    if !seen.repos.is_empty() && !handoff {
         return Some("protected-repository");
     }
     if run.outputs {
@@ -950,8 +967,10 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
     let Ok(info) = fs::symlink_metadata(actual) else {
         return (is_run || is_tmp).then_some("deferred:lease-unavailable");
     };
-    if let Some(ready) = completed_build_ready(run, original, actual, seen) {
-        return (!ready).then_some("build-not-ready");
+    if !handoff {
+        if let Some(ready) = completed_build_ready(run, original, actual, seen) {
+            return (!ready).then_some("build-not-ready");
+        }
     }
     ((is_run && info.is_dir()) || (is_tmp && info.is_file()))
         .then(|| (run.hooks.lease)(&run.root, original, actual))
@@ -1009,9 +1028,10 @@ fn judge(
         return Ok(());
     }
     let build = completed_build_ready(run, &path, &path, &obs) == Some(true);
+    let handoff = run.handoff_for(&path).is_some();
     let stale = obs.complete
         && obs.newest.max(obs.newest_file) < obs.start
-        && (build || content_time(&obs) <= run.cutoff);
+        && (build || handoff || content_time(&obs) <= run.cutoff);
     let held = protection(run, holds, &path, stale, &obs);
     let reason = match held {
         _ if !obs.complete && in_trash(run, &path) => "deferred:incomplete".into(),

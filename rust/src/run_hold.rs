@@ -102,16 +102,25 @@ pub(crate) fn terminal(
     }
     let log = state.join("managed-runs").join(format!("{id}.jsonl"));
     let meta = fs::symlink_metadata(&log).ok()?;
+    let modified = crate::scan::time_epoch_nanos(meta.modified().ok()?)?;
     if !meta.is_file()
         || meta.uid() != unsafe { libc::geteuid() }
-        || crate::scan::time_epoch_nanos(meta.modified().ok()?)? >= cutoff
+        || if handoff {
+            modified > cutoff
+        } else {
+            modified >= cutoff
+        }
     {
         return None;
     }
     let bundle = lookup_bundle_at(path, root, staged).ok()?;
     let lease = bundle.lease;
     if lease.owner.pid != pid
-        || lease.created_epoch_nanos >= cutoff
+        || if handoff {
+            lease.created_epoch_nanos > cutoff
+        } else {
+            lease.created_epoch_nanos >= cutoff
+        }
         || lease.kind != BundleKind::Evidence
         || bundle
             .finish

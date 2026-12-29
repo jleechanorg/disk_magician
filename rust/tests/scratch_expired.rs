@@ -5115,3 +5115,155 @@ fn interrupted_owner_removal_never_restores_a_partial_tree_as_complete() {
     assert!(item.join("f").exists() && record.exists());
     assert!(!fx.root.join(original).exists() && rows(&fx).is_empty());
 }
+
+#[test]
+fn verified_handoff_reclaims_exited_run_with_repo_jsonl_and_symlink() {
+    use sha2::{Digest, Sha256};
+    if let Some(child_run) = std::env::var_os("DISKM_TEST_HANDOFF_RUN") {
+        let manifest_env = PathBuf::from(std::env::var_os("DISKM_TEST_HANDOFF_MANIFEST").unwrap());
+        let root_env = PathBuf::from(std::env::var_os("DISKM_TEST_HANDOFF_ROOT").unwrap());
+        let state_env = PathBuf::from(std::env::var_os("DISKM_TEST_HANDOFF_STATE").unwrap());
+        let log_env = PathBuf::from(std::env::var_os("DISKM_TEST_HANDOFF_LOG").unwrap());
+        let dev = fs::metadata(&root_env).unwrap().dev();
+        let mut run = Run::new(&root_env, dev, age());
+        run.clean = true;
+        run.log = log_env;
+        run.holds = state_env.join("evidence-holds.json");
+        run.paths = vec![PathBuf::from(&child_run)];
+        run.hooks.open = Box::new(|_, _| Ok(false));
+        run.load_handoff(&manifest_env).unwrap();
+        let report = sweep(&run).unwrap();
+        let removed_paths: Vec<PathBuf> = report.removed.iter().map(|(p, _)| p.clone()).collect();
+        assert_eq!(
+            removed_paths,
+            vec![PathBuf::from(&child_run)],
+            "kept={:?} deferred={:?}",
+            report.kept,
+            report.deferred
+        );
+        return;
+    }
+
+    let fx = Fx::new("handoff-repo-jsonl-symlink");
+    let outside = Fx::new("handoff-outside");
+    let run_dir = fx.root.join("runs/20261229/demo/run-exited-1");
+    fs::create_dir_all(run_dir.join("assets/repository.git")).unwrap();
+    let head = b"ref: refs/heads/main\n";
+    let counts = b"{\"ok\":true}\n";
+    fs::write(run_dir.join("assets/repository.git/HEAD"), head).unwrap();
+    fs::write(run_dir.join("counts.jsonl"), counts).unwrap();
+
+    // External symlink target outside Scratch must never be touched.
+    let ext_dir = outside.root.join("ext-assets");
+    fs::create_dir_all(&ext_dir).unwrap();
+    let ext_file = ext_dir.join("keep.txt");
+    fs::write(&ext_file, b"keep").unwrap();
+    std::os::unix::fs::symlink(&ext_dir, run_dir.join("asset-link")).unwrap();
+
+    // Private local backup outside Scratch.
+    let bak_dir = outside.root.join("private-bak");
+    fs::create_dir_all(&bak_dir).unwrap();
+    fs::set_permissions(&bak_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let bak_file = bak_dir.join("counts.jsonl");
+    fs::write(&bak_file, counts).unwrap();
+    fs::set_permissions(&bak_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Write exited evidence lease matching the run directory.
+    let state = outside.root.join(".disk_magician_state");
+    let lease_dir = state.join("scratch-runs");
+    fs::create_dir_all(&lease_dir).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&lease_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let meta = fs::symlink_metadata(&run_dir).unwrap();
+    let bundle_id = "run-exited-1";
+    let lease_json = serde_json::json!({
+        "schema_version": 1,
+        "bundle_id": bundle_id,
+        "kind": "evidence",
+        "root": fx.root.canonicalize().unwrap(),
+        "filepath": run_dir.canonicalize().unwrap(),
+        "repository": "/tmp/repo",
+        "device": meta.dev(),
+        "inode": meta.ino(),
+        "created_epoch_nanos": now_ns() - 60_000_000_000i64,
+        "filesystem_created_epoch_nanos": null,
+        "filesystem_modified_epoch_nanos": null,
+        "filesystem_times_observed_epoch_nanos": now_ns(),
+        "owner": { "pid": dead_pid(), "uid": unsafe { libc::geteuid() }, "command": "bash", "started": "test", "host_boot_id": null },
+        "creator": { "label": "bash", "cwd": "/tmp/repo", "hints": {} }
+    });
+    let lease_digest = format!("{:x}", Sha256::digest(run_dir.canonicalize().unwrap().as_os_str().as_encoded_bytes()));
+    fs::write(
+        lease_dir.join(format!("{lease_digest}.json")),
+        serde_json::to_vec(&lease_json).unwrap(),
+    )
+    .unwrap();
+
+    // Normal sweep WITHOUT handoff must refuse protected-data / protected-repository.
+    let old_ns = now_ns() - 72 * 3600 * 1_000_000_000;
+    set_mtime(&run_dir.join("counts.jsonl"), old_ns);
+    set_mtime(&run_dir.join("assets/repository.git/HEAD"), old_ns);
+    set_mtime(&run_dir, old_ns);
+    let mut normal = clean_run(&fx, age());
+    normal.paths = vec![run_dir.clone()];
+    normal.hooks.lease = Box::new(|_, _, _| None);
+    let r_normal = sweep(&normal).unwrap();
+    assert!(r_normal.removed.is_empty());
+    assert!(run_dir.exists());
+
+    // Build exact owner-approved handoff manifest and clearance digest.
+    let manifest_path = outside.root.join("handoff-exited-1.json");
+    let manifest_bytes = serde_json::to_vec(&serde_json::json!({
+        "run": run_dir.canonicalize().unwrap(),
+        "run_key": bundle_id,
+        "owner_clearance": "owner:CLEAR-test",
+        "symlinks": { "asset-link": ext_dir.to_string_lossy() },
+        "files": {
+            "counts.jsonl": {
+                "sha256": format!("{:x}", Sha256::digest(counts)),
+                "recovery": format!("local:{}", bak_file.canonicalize().unwrap().display())
+            },
+            "assets/repository.git/HEAD": {
+                "sha256": format!("{:x}", Sha256::digest(head)),
+                "recovery": "discard"
+            }
+        }
+    }))
+    .unwrap();
+    let manifest_sha = format!("{:x}", Sha256::digest(&manifest_bytes));
+    fs::write(&manifest_path, &manifest_bytes).unwrap();
+    fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let clear_dir = state.join("owner-clearances");
+    fs::create_dir_all(&clear_dir).unwrap();
+    let ack = clear_dir.join(format!("{bundle_id}.sha256"));
+    fs::write(&ack, format!("APPROVED {manifest_sha}\n")).unwrap();
+    fs::set_permissions(&ack, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let canon_run = run_dir.canonicalize().unwrap();
+    let canon_root = fx.root.canonicalize().unwrap();
+    let log_path = outside.root.join("deletions.jsonl");
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "verified_handoff_reclaims_exited_run_with_repo_jsonl_and_symlink",
+        ])
+        .env("HOME", &outside.root)
+        .env("DISK_MAGICIAN_STATE_DIR", &state)
+        .env("DISKM_TEST_HANDOFF_RUN", &canon_run)
+        .env("DISKM_TEST_HANDOFF_MANIFEST", manifest_path.canonicalize().unwrap())
+        .env("DISKM_TEST_HANDOFF_ROOT", &canon_root)
+        .env("DISKM_TEST_HANDOFF_STATE", state.canonicalize().unwrap())
+        .env("DISKM_TEST_HANDOFF_LOG", &log_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!run_dir.exists(), "handoff run must be removed");
+    assert!(ext_file.exists(), "symlink target outside Scratch must be preserved");
+    assert!(bak_file.exists(), "private local backup must be preserved");
+}

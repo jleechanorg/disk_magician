@@ -4,12 +4,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
 fn setup() -> (PathBuf, PathBuf, PathBuf) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let base = std::env::var_os("OUTPUT_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join(format!(
-            "owner-handoff-{}-{}",
+            "owner-handoff-{}-{}-{}",
             std::process::id(),
+            seq,
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -76,4 +79,115 @@ fn rejects_manifest_mutation_and_unsafe_placement() {
     fs::write(&manifest, b"{}").unwrap();
     fs::set_permissions(&manifest, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(Handoff::load(&manifest, &run, &root).is_err());
+}
+
+fn make_tar_entry(name: &str, data: &[u8]) -> Vec<u8> {
+    let mut hdr = [0u8; 512];
+    let nb = name.as_bytes();
+    hdr[..nb.len()].copy_from_slice(nb);
+    hdr[100..108].copy_from_slice(b"0000644\0");
+    hdr[108..116].copy_from_slice(b"0000000\0");
+    hdr[116..124].copy_from_slice(b"0000000\0");
+    let sz = format!("{:011o}\0", data.len());
+    hdr[124..136].copy_from_slice(sz.as_bytes());
+    hdr[136..148].copy_from_slice(b"00000000000\0");
+    hdr[148..156].copy_from_slice(b"        ");
+    hdr[156] = b'0';
+    hdr[257..263].copy_from_slice(b"ustar\0");
+    hdr[263..265].copy_from_slice(b"00");
+    let cksum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+    let cs = format!("{cksum:06o}\0 ");
+    hdr[148..156].copy_from_slice(cs.as_bytes());
+    let mut out = hdr.to_vec();
+    out.extend_from_slice(data);
+    let pad = (512 - (data.len() % 512)) % 512;
+    out.extend(std::iter::repeat_n(0u8, pad));
+    out
+}
+
+#[test]
+fn verifies_tar_stream_members_and_rejects_mismatch() {
+    let mut tar = make_tar_entry("./sub/a.png", b"alpha");
+    tar.extend(make_tar_entry("b.txt", b"beta"));
+    tar.extend(std::iter::repeat_n(0u8, 1024));
+    let tar_sha = format!("{:x}", Sha256::digest(&tar));
+    let a_sha = format!("{:x}", Sha256::digest(b"alpha"));
+    let mut req = BTreeMap::new();
+    req.insert("sub/a.png".to_string(), (a_sha.clone(), 5));
+    let end = Instant::now() + Duration::from_secs(2);
+    crate::run_handoff::verify_tar_stream(tar.as_slice(), &tar_sha, &req, end).unwrap();
+
+    // Wrong archive digest rejected.
+    assert!(
+        crate::run_handoff::verify_tar_stream(tar.as_slice(), &"0".repeat(64), &req, end).is_err()
+    );
+    // Missing member rejected.
+    req.insert("missing.png".to_string(), (a_sha, 5));
+    assert!(crate::run_handoff::verify_tar_stream(tar.as_slice(), &tar_sha, &req, end).is_err());
+}
+
+#[test]
+fn accepts_local_recovery_declared_symlink_and_discard_repo_jsonl() {
+    let (base, root, run) = setup();
+    let backup = base.join("private_backup");
+    fs::create_dir_all(&backup).unwrap();
+    fs::set_permissions(&backup, fs::Permissions::from_mode(0o700)).unwrap();
+    let kept = b"{\"ok\":true}\n";
+    let kept_sha = format!("{:x}", Sha256::digest(kept));
+    let kept_bak = backup.join("counts.jsonl");
+    fs::write(&kept_bak, kept).unwrap();
+    fs::set_permissions(&kept_bak, fs::Permissions::from_mode(0o600)).unwrap();
+
+    fs::write(run.join("counts.jsonl"), kept).unwrap();
+    fs::create_dir_all(run.join("assets/repository.git")).unwrap();
+    let head_bytes = b"ref: refs/heads/main\n";
+    let head_sha = format!("{:x}", Sha256::digest(head_bytes));
+    fs::write(run.join("assets/repository.git/HEAD"), head_bytes).unwrap();
+    std::os::unix::fs::symlink("/outside/assets", run.join("link")).unwrap();
+
+    let manifest = base.join("handoff.json");
+    fs::write(
+        &manifest,
+        serde_json::to_vec(&serde_json::json!({
+            "run": run,
+            "run_key": "four-sprite-pilot-123",
+            "owner_clearance": "308:CLEAR",
+            "symlinks": { "link": "/outside/assets" },
+            "files": {
+                "counts.jsonl": { "sha256": kept_sha, "recovery": format!("local:{}", kept_bak.display()) },
+                "assets/repository.git/HEAD": { "sha256": head_sha, "recovery": "discard" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let h = Handoff::load(&manifest, &run, &root).unwrap();
+    h.verify(&run, Instant::now() + Duration::from_secs(2), false)
+        .unwrap();
+
+    // Mutating backup permission to world-readable fails verification.
+    fs::set_permissions(&kept_bak, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(h
+        .verify(&run, Instant::now() + Duration::from_secs(2), false)
+        .is_err());
+
+    // Secrets / .env remain unconditionally rejected even with local recovery.
+    let env_manifest = base.join("env-handoff.json");
+    fs::write(
+        &env_manifest,
+        serde_json::to_vec(&serde_json::json!({
+            "run": run,
+            "run_key": "four-sprite-pilot-123",
+            "owner_clearance": "308:CLEAR",
+            "files": {
+                ".env": { "sha256": kept_sha, "recovery": "discard" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&env_manifest, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(Handoff::load(&env_manifest, &run, &root).is_err());
 }

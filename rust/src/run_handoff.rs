@@ -536,6 +536,277 @@ pub(crate) fn verify_recovery(
     check()
 }
 
+/// Verify a generation-pinned tar archive and its required regular-file members.
+pub(crate) fn verify_archive_members(
+    uri: &str,
+    expected_sha256: &str,
+    required: &std::collections::BTreeMap<String, (String, u64)>,
+    end: std::time::Instant,
+) -> io::Result<()> {
+    if required.is_empty() {
+        return Ok(());
+    }
+    let home = std::env::var_os("HOME").ok_or_else(|| invalid("missing home"))?;
+    let config = crate::volume_config::configuration(Path::new(&home))?;
+    let media: PrivateMedia =
+        serde_json::from_value(config["scratch_private_media_offload"].clone())?;
+    let (bucket, object, generation) = recovery_uri(uri)?;
+    if bucket != media.bucket
+        || expected_sha256.len() != 64
+        || !expected_sha256
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(invalid("archive recovery identity mismatch"));
+    }
+    let gcloud = Path::new("gcloud");
+    let check = || -> io::Result<()> {
+        media.check_audience(gcloud, end)?;
+        media.check_bucket(gcloud, object, true, end)
+    };
+    check()?;
+    let pinned = format!("gs://{bucket}/{object}#{generation}");
+    let mut child = Command::new(gcloud)
+        .args(["storage", "cat", &pinned])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let stdout = child.stdout.take().ok_or_else(|| invalid("missing cat stdout"))?;
+    let res = verify_tar_stream(stdout, expected_sha256, required, end);
+    if res.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return res;
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(invalid("archive stream command failed"));
+    }
+    check()
+}
+
+pub(crate) fn verify_tar_stream<R: io::Read>(
+    mut reader: R,
+    expected_sha256: &str,
+    required: &std::collections::BTreeMap<String, (String, u64)>,
+    end: std::time::Instant,
+) -> io::Result<()> {
+    use sha2::{Digest, Sha256};
+    let mut full = Sha256::new();
+    let mut matched = std::collections::BTreeSet::new();
+    let mut long_name: Option<String> = None;
+    let mut pax_path: Option<String> = None;
+    let mut pax_size: Option<u64> = None;
+    let mut hdr = [0u8; 512];
+    let mut buf = [0u8; 65536];
+
+    loop {
+        if std::time::Instant::now() >= end {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "archive verification deadline"));
+        }
+        let n = read_full_or_eof(&mut reader, &mut hdr)?;
+        if n == 0 {
+            break;
+        }
+        full.update(&hdr[..n]);
+        if n < 512 {
+            return Err(invalid("truncated tar header"));
+        }
+        if hdr.iter().all(|&b| b == 0) {
+            continue;
+        }
+        let raw_size = parse_tar_size(&hdr[124..136])?;
+        let size = pax_size.take().unwrap_or(raw_size);
+        let pad = (512 - (size % 512)) % 512;
+        let tflag = hdr[156];
+        let name = pax_path
+            .take()
+            .or_else(|| long_name.take())
+            .unwrap_or_else(|| parse_tar_name(&hdr));
+
+        if tflag == b'L' || tflag == b'x' || tflag == b'g' {
+            if size > (1 << 20) {
+                return Err(invalid("oversized tar metadata entry"));
+            }
+            let mut data = vec![0u8; size as usize];
+            read_exact_hashed(&mut reader, &mut data, &mut full, end)?;
+            discard_hashed(&mut reader, pad, &mut full, &mut buf, end)?;
+            if tflag == b'L' {
+                let s = String::from_utf8_lossy(&data);
+                long_name = Some(s.trim_end_matches('\0').to_string());
+            } else if tflag == b'x' {
+                parse_pax_records(&data, &mut pax_path, &mut pax_size);
+            }
+            continue;
+        }
+
+        let norm = normalize_tar_member(&name);
+        let check_member = (tflag == b'0' || tflag == 0)
+            .then(|| required.get(&norm))
+            .flatten();
+        if let Some((exp_sha, exp_size)) = check_member {
+            if *exp_size != size {
+                return Err(invalid("archive member size mismatch"));
+            }
+            let mut mh = Sha256::new();
+            let mut rem = size;
+            while rem > 0 {
+                if std::time::Instant::now() >= end {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "archive member deadline"));
+                }
+                let want = (rem as usize).min(buf.len());
+                let got = reader.read(&mut buf[..want])?;
+                if got == 0 {
+                    return Err(invalid("truncated tar member"));
+                }
+                full.update(&buf[..got]);
+                mh.update(&buf[..got]);
+                rem -= got as u64;
+            }
+            discard_hashed(&mut reader, pad, &mut full, &mut buf, end)?;
+            if format!("{:x}", mh.finalize()) != *exp_sha {
+                return Err(invalid("archive member digest mismatch"));
+            }
+            matched.insert(norm);
+        } else {
+            discard_hashed(&mut reader, size + pad, &mut full, &mut buf, end)?;
+        }
+    }
+
+    if format!("{:x}", full.finalize()) != expected_sha256 {
+        return Err(invalid("archive sha256 mismatch"));
+    }
+    if matched.len() != required.len() {
+        return Err(invalid("archive missing required recovery members"));
+    }
+    Ok(())
+}
+
+fn read_full_or_eof<R: io::Read>(r: &mut R, dst: &mut [u8]) -> io::Result<usize> {
+    let mut off = 0;
+    while off < dst.len() {
+        let n = r.read(&mut dst[off..])?;
+        if n == 0 {
+            break;
+        }
+        off += n;
+    }
+    Ok(off)
+}
+
+fn read_exact_hashed<R: io::Read>(
+    r: &mut R,
+    dst: &mut [u8],
+    full: &mut sha2::Sha256,
+    end: std::time::Instant,
+) -> io::Result<()> {
+    use sha2::Digest;
+    let mut off = 0;
+    while off < dst.len() {
+        if std::time::Instant::now() >= end {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "archive metadata deadline"));
+        }
+        let n = r.read(&mut dst[off..])?;
+        if n == 0 {
+            return Err(invalid("truncated tar metadata"));
+        }
+        full.update(&dst[off..off + n]);
+        off += n;
+    }
+    Ok(())
+}
+
+fn discard_hashed<R: io::Read>(
+    r: &mut R,
+    mut rem: u64,
+    full: &mut sha2::Sha256,
+    buf: &mut [u8],
+    end: std::time::Instant,
+) -> io::Result<()> {
+    use sha2::Digest;
+    while rem > 0 {
+        if std::time::Instant::now() >= end {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "archive skip deadline"));
+        }
+        let want = (rem as usize).min(buf.len());
+        let n = r.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(invalid("truncated tar payload"));
+        }
+        full.update(&buf[..n]);
+        rem -= n as u64;
+    }
+    Ok(())
+}
+
+fn parse_tar_size(field: &[u8]) -> io::Result<u64> {
+    if field.first().is_some_and(|&b| b & 0x80 != 0) {
+        let mut v = 0u64;
+        for &b in &field[1..] {
+            v = (v << 8) | u64::from(b);
+        }
+        return Ok(v);
+    }
+    let s = std::str::from_utf8(field)
+        .map_err(|_| invalid("invalid tar size"))?
+        .trim_matches(|c| c == '\0' || c == ' ');
+    if s.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(s, 8).map_err(|_| invalid("invalid octal tar size"))
+}
+
+fn parse_tar_name(hdr: &[u8; 512]) -> String {
+    let take = |slice: &[u8]| {
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        String::from_utf8_lossy(&slice[..end]).into_owned()
+    };
+    let name = take(&hdr[0..100]);
+    let prefix = take(&hdr[345..500]);
+    if prefix.is_empty() {
+        name
+    } else {
+        format!("{prefix}/{name}")
+    }
+}
+
+fn parse_pax_records(data: &[u8], path: &mut Option<String>, size: &mut Option<u64>) {
+    let mut i = 0;
+    while i < data.len() {
+        let Some(sp) = data[i..].iter().position(|&b| b == b' ') else {
+            break;
+        };
+        let Ok(len_str) = std::str::from_utf8(&data[i..i + sp]) else {
+            break;
+        };
+        let Ok(len) = len_str.parse::<usize>() else {
+            break;
+        };
+        if len == 0 || i + len > data.len() {
+            break;
+        }
+        let rec = &data[i + sp + 1..i + len];
+        let rec = rec.strip_suffix(b"\n").unwrap_or(rec);
+        if let Some(rest) = rec.strip_prefix(b"path=") {
+            *path = Some(String::from_utf8_lossy(rest).into_owned());
+        } else if let Some(rest) = rec.strip_prefix(b"size=") {
+            if let Ok(v) = String::from_utf8_lossy(rest).parse::<u64>() {
+                *size = Some(v);
+            }
+        }
+        i += len;
+    }
+}
+
+fn normalize_tar_member(raw: &str) -> String {
+    let mut s = raw.trim_start_matches('/');
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s.to_string()
+}
+
 fn recovery_uri(uri: &str) -> io::Result<(&str, &str, u64)> {
     let rest = uri
         .strip_prefix("gs://")
