@@ -339,6 +339,7 @@ fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
         .is_empty());
     old.hooks.open = Box::new(|_, _| Ok(false));
     old.clean = true;
+    old.holds = f.state.join("evidence-holds.json");
     old.log = f.state.join("deletions.log");
     let removed = in_fixture_env(&f, || sweep(&old).unwrap());
     assert_eq!(removed.removed.len(), 1, "{:?}", removed.deferred);
@@ -374,6 +375,7 @@ fn check_lost_lease(during_probe: bool) {
     run.build_cutoff = Some(future_cutoff_ns());
     run.paths = vec![build.clone()];
     run.clean = true;
+    run.holds = f.state.join("evidence-holds.json");
     run.log = f.state.join("deletions.log");
     run.hooks.open = Box::new(|_, _| Ok(false));
     let state = f.state.clone();

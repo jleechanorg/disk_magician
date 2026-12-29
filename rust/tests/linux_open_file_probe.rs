@@ -219,6 +219,7 @@ fn sweep_restores_when_proc_scan_sees_staged_rename_or_original_path() {
     let dev = fs::symlink_metadata(&root).unwrap().dev();
     let mut run = Run::new(&root, dev, cutoff);
     run.clean = true;
+    run.holds = proc.root.join("evidence-holds.json");
     run.log = root.join(".audit.log");
     let proc_for_open = proc.root.clone();
     run.hooks.open = Box::new(move |targets, _timeout| {
