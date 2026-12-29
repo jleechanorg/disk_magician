@@ -572,6 +572,68 @@ fn escalation_from_eighty_owner_cmux_reuses_that_surface_at_ninety() {
 }
 
 #[test]
+fn eighty_percent_multiple_cmux_owners_deliver_to_one_surface_only() {
+    let (_guard, state) = temp_state("eighty-single-cmux");
+    let adapter = sender(
+        &state,
+        "#!/bin/sh\ncat >/dev/null\nprintf '{\"status\":\"delivered\",\"delivery_id\":\"fixture\"}'\n",
+    );
+    std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
+    let result = incident::observe(
+        &state,
+        &json!({"host":"eighty-single","percent":80,"free_bytes":8,"owners":["cmux:A","cmux:B","agent-plain"]}),
+    )
+    .unwrap();
+    std::env::remove_var("DISKM_INCIDENT_SENDER");
+    let delivered: Vec<_> = result["state"]["active"]["recipients"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter(|row| row["state"] == "delivered")
+        .map(|row| row["recipient"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        delivered.iter().filter(|r| r.starts_with("cmux:")).count(),
+        1,
+        "one cmux surface only: {delivered:?}"
+    );
+    assert!(delivered.contains(&"agent-plain"));
+}
+
+#[test]
+fn escalation_notifies_pinned_surface_even_when_it_leaves_the_inventory() {
+    let (_guard, state) = temp_state("escalate-pinned-absent");
+    let adapter = sender(
+        &state,
+        "#!/bin/sh\ncat >/dev/null\nprintf '{\"status\":\"delivered\",\"delivery_id\":\"fixture\"}'\n",
+    );
+    std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
+    let at80 = incident::observe(
+        &state,
+        &json!({"host":"escalate-absent","percent":80,"free_bytes":8,"owners":["cmux:WRITER"]}),
+    )
+    .unwrap();
+    let id = at80["incident"].as_str().unwrap().to_owned();
+    let at90 = incident::observe(
+        &state,
+        &json!({"host":"escalate-absent","percent":90,"free_bytes":5,"surfaces":["cmux:OTHER"],"constraints":[{"path":"/disk/a","percent":90}]}),
+    )
+    .unwrap();
+    std::env::remove_var("DISKM_INCIDENT_SENDER");
+    assert_eq!(at90["incident"], id);
+    let records = at90["state"]["active"]["recipients"].as_object().unwrap();
+    assert_eq!(
+        records[&format!("{id}:90:cmux:WRITER")]["state"],
+        "delivered",
+        "pinned surface must receive the critical alert: {records:?}"
+    );
+    assert!(
+        !records.contains_key(&format!("{id}:90:cmux:OTHER")),
+        "a second cmux surface must not be added: {records:?}"
+    );
+}
+
+#[test]
 fn critical_route_uses_cmux_owner_when_no_disk_terminal_exists() {
     let (_guard, state) = temp_state("owner-fallback-cmux");
     let adapter = sender(

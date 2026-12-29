@@ -191,21 +191,18 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
             } else {
                 &["owners"]
             };
-            // A critical incident keeps its first chosen cmux destination for
-            // the whole incident, so a focus change cannot add a second surface.
-            // An existing incident without the pin (e.g. state written by an
-            // older version) reuses the first cmux destination it already
-            // delivered to.
-            let critical_cmux = if severity == "90" {
+            // One cmux destination per incident. Keep the first chosen cmux
+            // surface for the whole incident, including 80 -> 90 escalation,
+            // so a focus or inventory change can never add a second surface.
+            let incident_cmux = {
                 let chosen = incident
                     .get("critical_surface")
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                     .or_else(|| {
-                        // Prefer an already-delivered cmux destination (from an
+                        // Prefer an already-delivered cmux destination (an
                         // earlier 80% owner alert or a legacy 90% row) over a
-                        // pending one, so the incident never gains a second
-                        // cmux destination.
+                        // pending one.
                         let existing: Vec<(&String, &Value)> = incident
                             .get("recipients")
                             .and_then(Value::as_object)
@@ -224,9 +221,13 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
                             .and_then(|(_, row)| row["recipient"].as_str().map(str::to_owned))
                     })
                     .or_else(|| {
-                        recipients(sample, "surfaces")
-                            .into_iter()
-                            .find(|recipient| recipient.starts_with("cmux:"))
+                        if stage >= 90 {
+                            recipients(sample, "surfaces")
+                                .into_iter()
+                                .find(|recipient| recipient.starts_with("cmux:"))
+                        } else {
+                            None
+                        }
                     })
                     .or_else(|| {
                         recipients(sample, "owners")
@@ -244,8 +245,6 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
                     }
                 }
                 chosen
-            } else {
-                None
             };
             let records = incident
                 .get_mut("recipients")
@@ -276,12 +275,11 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
             }
             for inventory in inventories {
                 for recipient in recipients(sample, inventory) {
-                    // At 90 percent, one cmux destination only: the incident's
-                    // chosen surface. Writer owner inventories can carry many
-                    // cmux surfaces; their non-cmux owners stay reachable.
-                    if severity == "90"
-                        && recipient.starts_with("cmux:")
-                        && critical_cmux.as_deref() != Some(recipient.as_str())
+                    // One cmux destination per incident at every stage. Writer
+                    // owner inventories can carry many cmux surfaces; their
+                    // non-cmux owners stay reachable.
+                    if recipient.starts_with("cmux:")
+                        && incident_cmux.as_deref() != Some(recipient.as_str())
                     {
                         continue;
                     }
@@ -290,20 +288,27 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
                     }
                 }
             }
+            // Escalation: the pinned cmux destination still gets the critical
+            // alert even when it has left the current inventory.
+            if severity == "90" {
+                if let Some(chosen) = &incident_cmux {
+                    if seen.insert(chosen.clone()) {
+                        targets.push(chosen.clone());
+                    }
+                }
+            }
             // Growth can stop before the next retry. Keep the original destination.
-            // At critical stage replay only the incident's chosen cmux surface;
-            // old fan-out incidents must not widen again. Owner cmux retries at
-            // 80 percent remain intact.
+            // Replay a pending cmux destination only when it is the pinned one;
+            // the incident never widens to another surface.
             for (key, row) in records.iter() {
                 if row["state"] != "pending" || !key.starts_with(&format!("{id}:{severity}:")) {
                     continue;
                 }
                 if let Some(recipient) = row["recipient"].as_str() {
-                    let blocked_critical_cmux = severity == "90"
-                        && recipient.starts_with("cmux:")
-                        && critical_cmux.as_deref() != Some(recipient);
+                    let blocked_cmux = recipient.starts_with("cmux:")
+                        && incident_cmux.as_deref() != Some(recipient);
                     if !recipient.starts_with("inventory:")
-                        && !blocked_critical_cmux
+                        && !blocked_cmux
                         && seen.insert(recipient.to_owned())
                     {
                         targets.push(recipient.to_owned());
