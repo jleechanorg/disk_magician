@@ -1180,3 +1180,37 @@ fn browser_profile_inherits_live_lease_before_database_creation() {
         report.would_remove
     );
 }
+
+#[test]
+fn expired_build_leaves_private_profile_and_record_intact() {
+    let mut f = fixture("browser-expiry");
+    let build = allocate(&mut f, "build", &[]);
+    let root = PathBuf::from(lease(&f, &build)["lease"]["root"].as_str().unwrap());
+    let profile = PathBuf::from(format!("{}.browser-profile", build.display()));
+    let record = PathBuf::from(format!("{}.records.jsonl", build.display()));
+    fs::create_dir(&profile).unwrap();
+    f.runs.push(profile.clone());
+    fs::write(profile.join("history.db"), b"synthetic browser database").unwrap();
+    fs::write(&record, b"{}\n").unwrap();
+    fs::write(build.join("render"), b"disposable").unwrap();
+    assert!(finish(&f, &build, "completed").status.success());
+    let mut run = Run::new(
+        &root,
+        fs::metadata(&root).unwrap().dev(),
+        future_cutoff_ns(),
+    );
+    run.build_cutoff = Some(future_cutoff_ns());
+    run.clean = true;
+    run.paths = vec![build.clone(), profile.clone()];
+    run.holds = f.state.join("evidence-holds.json");
+    run.log = f.state.join("deletions.log");
+    let report = in_fixture_env(&f, || sweep(&run).unwrap());
+    assert_eq!(report.removed.len(), 1, "{:?}", report.deferred);
+    assert!(!build.exists());
+    assert_eq!(
+        fs::read(profile.join("history.db")).unwrap(),
+        b"synthetic browser database"
+    );
+    assert_eq!(fs::read(&record).unwrap(), b"{}\n");
+    fs::remove_file(record).unwrap();
+}
