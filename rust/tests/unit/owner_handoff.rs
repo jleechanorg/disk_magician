@@ -429,3 +429,109 @@ fn accepts_local_recovery_declared_symlink_and_discard_repo_jsonl() {
     fs::set_permissions(&env_manifest, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(Handoff::load(&env_manifest, &run, &root).is_err());
 }
+
+#[test]
+fn allows_discard_only_xcode_build_db_and_node_modules_fixture_env() {
+    let (base, root, run) = setup();
+    let sha = format!("{:x}", Sha256::digest(b"fixture"));
+
+    // Allowed ONLY for discard in exact Build/Intermediates.noindex/XCBuildData/build.db*
+    // and node_modules/.../fixtures/.../.env paths.
+    for ok_path in [
+        "dd-ipad/Build/Intermediates.noindex/XCBuildData/build.db",
+        "dd-ipad/Build/Intermediates.noindex/XCBuildData/build.db-journal",
+        "dd-ipad/Build/Intermediates.noindex/XCBuildData/build.db-wal",
+        "dd-ipad/Build/Intermediates.noindex/XCBuildData/build.db-shm",
+        "app/node_modules/expo-updates/e2e/fixtures/project_files/.env",
+        "node_modules/pkg/__fixtures__/case/.env",
+    ] {
+        let mpath = base.join("ok-artifact.json");
+        fs::write(
+            &mpath,
+            serde_json::to_vec(&serde_json::json!({
+                "run": run,
+                "run_key": "run-artifact-ok",
+                "owner_clearance": "owner:ack",
+                "allow_discard_only": true,
+                "files": { ok_path: { "sha256": sha, "recovery": "discard" } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&mpath, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            Handoff::load(&mpath, &run, &root).is_ok(),
+            "must allow discard for {ok_path}"
+        );
+
+        // Must NEVER allow uploading these to GCS.
+        let up_path = base.join("up-artifact.json");
+        fs::write(
+            &up_path,
+            serde_json::to_vec(&serde_json::json!({
+                "run": run,
+                "run_key": "run-artifact-up",
+                "owner_clearance": "owner:ack",
+                "files": { ok_path: { "sha256": sha, "recovery": "gs://private/unsure-archive-20261228/mac/x/f#1" } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&up_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            Handoff::load(&up_path, &run, &root).is_err(),
+            "must reject gs:// upload for {ok_path}"
+        );
+    }
+
+    // Reject spoofed/broader paths even on discard.
+    for bad_path in [
+        "Build/Intermediates.noindex/XCBuildData/other.db",
+        "Build/XCBuildData/build.db",
+        "XCBuildData/build.db",
+        "evil.db/Build/Intermediates.noindex/XCBuildData/build.db",
+        "Build/Intermediates.noindex/XCBuildData/build.db/nested.txt",
+        "app/node_modules/pkg/.env",
+        "app/fixtures/project_files/.env",
+        "fixtures/node_modules/pkg/.env",
+        ".env/node_modules/pkg/fixtures/.env",
+        "node_modules/pkg/fixtures/.env/child.txt",
+    ] {
+        let mpath = base.join("bad-artifact.json");
+        fs::write(
+            &mpath,
+            serde_json::to_vec(&serde_json::json!({
+                "run": run,
+                "run_key": "run-artifact-bad",
+                "owner_clearance": "owner:ack",
+                "allow_discard_only": true,
+                "files": { bad_path: { "sha256": sha, "recovery": "discard" } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&mpath, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            Handoff::load(&mpath, &run, &root).is_err(),
+            "must reject {bad_path}"
+        );
+    }
+
+    // Symlinks targeting/named as these paths must remain rejected.
+    let sym_path = base.join("sym-artifact.json");
+    fs::write(
+        &sym_path,
+        serde_json::to_vec(&serde_json::json!({
+            "run": run,
+            "run_key": "run-artifact-sym",
+            "owner_clearance": "owner:ack",
+            "allow_discard_only": true,
+            "symlinks": { "dd/Build/Intermediates.noindex/XCBuildData/build.db": "/tmp/x" },
+            "files": { "ok.txt": { "sha256": sha, "recovery": "discard" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&sym_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(Handoff::load(&sym_path, &run, &root).is_err());
+}
