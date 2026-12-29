@@ -36,3 +36,16 @@ fn active_budgets_remain_fully_committed_when_samples_may_be_stale() {
     assert!(projected_critical(&sample, 80, 20));
     assert!(!projected_critical(&sample, 79, 20));
 }
+
+#[test]
+fn separate_backing_free_space_limits_admission_even_below_eighty_percent() {
+    let gib = 1 << 30;
+    let sample = json!({"percent":70, "free_bytes":3*gib});
+    assert!(!projected_critical(
+        &pressure(70., &[(10 * gib, 7 * gib)]),
+        0,
+        4 * gib
+    ));
+    assert_eq!(remaining_capacity(&sample, 30 * gib, 0), 2 * gib);
+    assert_eq!(remaining_capacity(&sample, 30 * gib, gib), gib);
+}

@@ -175,6 +175,12 @@ pub(crate) fn check_verdict_path(root: &Path, path: &Path, device: u64) -> Optio
     if let Some(reason) = check_path(root, path, device) {
         return Some(reason);
     }
+    if path
+        .file_name()
+        .is_some_and(|name| crate::session_prune::protected_data(&name.to_string_lossy()))
+    {
+        return Some("kept:protected-data");
+    }
     if protected_scope(root, path) {
         return Some("kept:protected-scope");
     }
@@ -183,6 +189,10 @@ pub(crate) fn check_verdict_path(root: &Path, path: &Path, device: u64) -> Optio
         Ok(_) => path.parent()?,
         Err(_) => return Some("deferred:metadata"),
     };
+    repository_ancestor(root, first)
+}
+
+pub(crate) fn repository_ancestor(root: &Path, first: &Path) -> Option<&'static str> {
     // Partial discovery may miss repository markers even after seeing old files.
     for ancestor in first
         .ancestors()

@@ -162,9 +162,7 @@ pub(crate) fn reserve(root: &Path, id: &str, budget: u64) -> io::Result<Reservat
             "deferred: current pressure is at least 80% and projected capacity reaches 90%",
         ));
     }
-    let remaining = available
-        .saturating_sub(SAFETY_RESERVE)
-        .saturating_sub(reserved);
+    let remaining = remaining_capacity(&pressure, available, reserved);
     if budget > remaining {
         return Err(io::Error::other(format!(
             "insufficient Scratch capacity: requested {budget}, available {remaining}"
@@ -234,6 +232,13 @@ fn read_record(mut lease: File, path: &Path) -> io::Result<(u64, u64, Option<Str
         .map_err(|_| io::Error::other("corrupt active admission record"))?;
     let consumed = read_consumed(path, budget)?;
     Ok((budget, consumed, lines.next().map(str::to_owned)))
+}
+
+fn remaining_capacity(pressure: &serde_json::Value, available: u64, reserved: u64) -> u64 {
+    available
+        .min(pressure["free_bytes"].as_u64().unwrap_or(0))
+        .saturating_sub(SAFETY_RESERVE)
+        .saturating_sub(reserved)
 }
 
 fn projected_critical(pressure: &serde_json::Value, reserved: u64, budget: u64) -> bool {

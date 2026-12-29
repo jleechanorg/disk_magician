@@ -143,7 +143,7 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
             let path = PathBuf::from(path.as_os_str().to_ascii_lowercase());
             let mut stores = crate::session_prune::STORES.iter();
             found.protected_data = (protected_data(name) && !object)
-                || (found.owner.is_none() && name.eq_ignore_ascii_case(".git"))
+                || name.eq_ignore_ascii_case(".git")
                 || stores.any(|s| path.ends_with(s))
                 || path.ends_with(".codex/log")
                 || path.ends_with(".gemini/antigravity-cli/conversations");
@@ -196,7 +196,12 @@ fn run_lease(root: &Path, run: &Path, actual: &Path) -> Option<&'static str> {
         return None;
     }
     match scratch_lease::lookup_bundle_at(run, root, (run != actual).then_some(actual)) {
-        Ok(f) => return lease_protects(&f.lease.kind, &f.owner_process_state),
+        Ok(f) => {
+            // Qualifying completed builds already returned in lease_of.
+            return lease_protects(&f.lease.kind, &f.owner_process_state).or_else(|| {
+                matches!(f.lease.kind, BundleKind::Build).then_some("build-not-ready")
+            });
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(_) => return Some("deferred:lease-unavailable"),
     }
@@ -696,8 +701,19 @@ fn default_evidence_backup_required(run: &Run, path: &Path, seen: &Observation) 
     content_time(seen) >= cutoff
 }
 
+fn unit_protection(run: &Run, original: &Path) -> Option<&'static str> {
+    let name = original.file_name()?.to_string_lossy();
+    if protected_data(&name) || name.eq_ignore_ascii_case(".git") {
+        return Some("protected-data");
+    }
+    crate::preview::repository_ancestor(&run.root, original.parent()?)
+}
+
 /// Recheck leases and Trash entry identity at discovery and after staging.
 fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Option<&'static str> {
+    if let Some(reason) = unit_protection(run, original) {
+        return Some(reason);
+    }
     if seen.protected_data {
         return Some("protected-data");
     }
@@ -706,19 +722,6 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
     }
     if default_evidence_backup_required(run, original, seen) {
         return Some("private-backup-required");
-    }
-    if original.starts_with(run.root.join("runs"))
-        && scratch_lease::lookup_bundle_at(
-            original,
-            &run.root,
-            (original != actual).then_some(actual),
-        )
-        .is_ok_and(|bundle| {
-            matches!(bundle.lease.kind, BundleKind::Build)
-                && completed_build_ready(run, original, actual, seen) != Some(true)
-        })
-    {
-        return Some("build-not-ready");
     }
     if original.starts_with(run.root.join("runs"))
         && scratch_lease::lookup_bundle_at(
@@ -855,7 +858,12 @@ fn judge(
     }
     let reason = match held {
         _ if !obs.complete && in_trash(run, &path) => "deferred:incomplete".into(),
-        Some((reason, _)) if !stale && obs.complete && reason == "private-backup-required" => {
+        Some((reason, _))
+            if !stale
+                && obs.complete
+                && path.starts_with(run.root.join("evidence"))
+                && reason == "private-backup-required" =>
+        {
             "kept:fresh".into()
         }
         Some((reason, true)) => format!("kept:protected-subtree:{reason}"),
@@ -1188,11 +1196,13 @@ fn staged_observation(
     if holds.iter().any(|(h, _)| touches(h)) {
         return Ok(Err("hold".into()));
     }
-    if !intent.build {
-        if let Some(reason) = lease_of(run, original, item, &seen) {
-            let short = reason.split_once(':').map_or(reason, |(_, s)| s);
-            return Ok(Err(format!("lease-{short}")));
+    if intent.build {
+        if let Some(reason) = unit_protection(run, original) {
+            return Ok(Err(reason.into()));
         }
+    } else if let Some(reason) = lease_of(run, original, item, &seen) {
+        let short = reason.split_once(':').map_or(reason, |(_, s)| s);
+        return Ok(Err(format!("lease-{short}")));
     }
     Ok(Ok(seen))
 }

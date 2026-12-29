@@ -360,6 +360,7 @@ fn trash_keeps_database_and_memory_payloads_in_both_layouts() {
             "nested/store.sqlite3",
             "nested/MEMORY.md",
             "nested/memory/notes.json",
+            "linked/.git",
         ];
         for relative in protected {
             let path = files.join(relative);
@@ -377,6 +378,33 @@ fn trash_keeps_database_and_memory_payloads_in_both_layouts() {
         }
         assert!(!ordinary.exists(), "{name}: ordinary sibling");
         assert!(report.removed.iter().any(|(path, _)| path == &ordinary));
+    }
+}
+
+#[test]
+fn direct_protected_files_and_enclosing_repositories_survive_expiry() {
+    let fx = Fx::new("direct-protection");
+    let paths = [
+        "state.sqlite",
+        "MEMORY.md",
+        "tmp/data.db",
+        "worldarchitect.ai/.git",
+        "worldarchitect.ai/src/file",
+        "mirrors/.git/HEAD",
+        "mirrors/file",
+    ];
+    for name in paths {
+        past_session_floor(fx.file(name));
+    }
+    let loose = fx.file("tmp/loose");
+    let run = clean_run(&fx, age());
+    let planned = plan(&run).unwrap();
+    assert_eq!(planned.removals, vec![loose.clone()]);
+    let report = apply(&run, &planned).unwrap();
+    assert_eq!(report.removed.len(), 1);
+    assert!(!loose.exists());
+    for name in paths {
+        assert!(fx.root.join(name).exists(), "{name}");
     }
 }
 
@@ -2937,6 +2965,8 @@ fn umbrella_dir_survives_when_all_children_are_removed() {
 #[test]
 fn system_tmp_expired_sweeps_stale_user_entries_and_preserves_protected() {
     let fx = Fx::new("sys-tmp");
+    fx.file("state.sqlite");
+    fx.file("MEMORY.md");
     fx.file("old-dir/payload");
     let old_file = fx.file("old-file");
     let old_link = fx.root.join("old-link");
@@ -2989,6 +3019,8 @@ fn system_tmp_expired_sweeps_stale_user_entries_and_preserves_protected() {
         ".X11-unix/X0",
         ".diskm-expired/old",
         "stale-fifo",
+        "state.sqlite",
+        "MEMORY.md",
         "held-dir/payload",
         "open-dir/payload",
         "fresh-dir/recent",

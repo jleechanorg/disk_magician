@@ -300,8 +300,20 @@ fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
     );
     assert!(report
         .kept
-        .iter()
-        .any(|(reason, count)| *count == 8 && reason.contains("live-or-unknown-owner")));
+        .keys()
+        .any(|reason| reason.contains("live-or-unknown-owner")));
+    assert!(report
+        .kept
+        .keys()
+        .any(|reason| reason.contains("protected-repository")));
+    assert!(report
+        .kept
+        .keys()
+        .any(|reason| reason.contains("private-backup-required")));
+    assert!(report
+        .kept
+        .keys()
+        .any(|reason| reason.contains("protected-data")));
 
     let mut fresh = Run::new(&root, device, 0);
     fresh.build_cutoff = Some(recent_cutoff);
@@ -643,6 +655,7 @@ fn reboot_dev_shift_allows_lease_finish_and_expired_sweep() {
     // scratch-sweep --expired marks the stale run eligible (not deferred:lease-unavailable).
     let dev = fs::symlink_metadata(&root).unwrap().dev();
     let mut sweep_run = Run::new(&root, dev, future_cutoff_ns());
+    sweep_run.build_cutoff = Some(future_cutoff_ns());
     sweep_run.paths = vec![run.clone()];
     sweep_run.hooks = Hooks {
         open: Box::new(|_, _timeout| Ok(false)),
@@ -863,9 +876,9 @@ fn explicit_completed_build_release_distinguishes_rust_objects_from_databases() 
 }
 
 #[test]
-fn finished_builds_expire_after_one_hour_while_protected_and_other_kinds_stay() {
+fn finished_builds_expire_after_four_hours_while_evidence_waits_48_hours() {
     use diskm_shadow::time_windows::{COMPLETED_BUILD_HOURS, CONTENT_FLOOR_HOURS};
-    let mut f = fixture("finished-build-1h");
+    let mut f = fixture("finished-build-4h");
     let pid = std::process::id().to_string();
     let completed = allocate(&mut f, "build", &[]);
     let abandoned = allocate(&mut f, "build", &[]);
@@ -876,6 +889,12 @@ fn finished_builds_expire_after_one_hour_while_protected_and_other_kinds_stay() 
     let build_db = allocate(&mut f, "build", &[]);
     let build_hold = allocate(&mut f, "build", &[]);
     fs::write(build_db.join("state.db"), b"sqlite").unwrap();
+    let evidence_payload = evidence.join("payload.bin");
+    fs::write(&evidence_payload, b"evidence").unwrap();
+    fs::File::open(&evidence_payload)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(5 * 3600))
+        .unwrap();
     for path in [&completed, &evidence, &build_db, &build_hold] {
         assert!(finish(&f, path, "completed").status.success());
     }
@@ -933,7 +952,7 @@ fn finished_builds_expire_after_one_hour_while_protected_and_other_kinds_stay() 
         r
     };
 
-    // At 30m (< 1h), every unit is held.
+    // At 30m (< 4h), every unit is held.
     let young = in_fixture_env(&f, || sweep(&make_run(30)).unwrap());
     assert!(
         young.would_remove.is_empty(),
@@ -941,8 +960,15 @@ fn finished_builds_expire_after_one_hour_while_protected_and_other_kinds_stay() 
         young.would_remove
     );
 
-    // At 90m (> 1h, < 2h, < 12h), finished exited builds (completed & abandoned) qualify.
-    let report = in_fixture_env(&f, || sweep(&make_run(90)).unwrap());
+    let just_under = in_fixture_env(&f, || sweep(&make_run(239)).unwrap());
+    assert!(
+        just_under.would_remove.is_empty(),
+        "{:?}",
+        just_under.would_remove
+    );
+
+    // At five hours, finished exited builds qualify; evidence and protected data stay.
+    let report = in_fixture_env(&f, || sweep(&make_run(300)).unwrap());
     let mut got = report.would_remove.clone();
     let mut expected = vec![completed.clone(), abandoned.clone()];
     got.sort();
@@ -952,10 +978,16 @@ fn finished_builds_expire_after_one_hour_while_protected_and_other_kinds_stay() 
     assert!(report
         .kept
         .keys()
+        .any(|k| k.contains("private-backup-required")));
+    assert!(report.kept.keys().any(|k| k.contains("protected-data")));
+    assert!(report.kept.keys().any(|k| k.contains("build-not-ready")));
+    assert!(report
+        .kept
+        .keys()
         .any(|k| k.contains("live-or-unknown-owner")));
 
     // --release-build stays completed-only and rejects exited abandoned builds.
-    let mut rel = make_run(90);
+    let mut rel = make_run(300);
     rel.release_build = true;
     rel.paths = vec![abandoned.clone()];
     let rel_report = in_fixture_env(&f, || sweep(&rel).unwrap());
@@ -965,8 +997,8 @@ fn finished_builds_expire_after_one_hour_while_protected_and_other_kinds_stay() 
         .keys()
         .any(|k| k.contains("not-completed-exited-build")));
 
-    // Clean sweep at 2h removes only completed + abandoned exited builds.
-    let mut clean = make_run(120);
+    // Clean sweep at five hours removes only completed + abandoned exited builds.
+    let mut clean = make_run(300);
     clean.clean = true;
     let removed = in_fixture_env(&f, || sweep(&clean).unwrap());
     assert_eq!(removed.removed.len(), 2, "deferred={:?}", removed.deferred);
@@ -981,4 +1013,13 @@ fn finished_builds_expire_after_one_hour_while_protected_and_other_kinds_stay() 
     ] {
         assert!(kept.exists(), "{} must remain", kept.display());
     }
+
+    fs::File::open(&evidence_payload)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(49 * 3600))
+        .unwrap();
+    let mut expired_evidence = make_run(300);
+    expired_evidence.paths = vec![evidence.clone()];
+    let expired = in_fixture_env(&f, || sweep(&expired_evidence).unwrap());
+    assert_eq!(expired.would_remove, vec![evidence]);
 }
