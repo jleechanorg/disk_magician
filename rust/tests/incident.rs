@@ -645,7 +645,6 @@ fn recovery_reaches_only_the_pinned_cmux_surface_for_legacy_fanout() {
             "id": "legacy-recover",
             "peak_stage": 90,
             "pools": ["host"],
-            "critical_surface": "cmux:A",
             "recipients": {
                 "legacy-recover:90:cmux:A": {"recipient":"cmux:A","state":"delivered","delivery_id":"a"},
                 "legacy-recover:90:cmux:B": {"recipient":"cmux:B","state":"delivered","delivery_id":"b"},
@@ -685,6 +684,60 @@ fn recovery_reaches_only_the_pinned_cmux_surface_for_legacy_fanout() {
         !recovered.contains(&"cmux:B".to_owned()),
         "legacy fan-out must not recover to a second cmux surface: {recovered:?}"
     );
+}
+
+#[test]
+fn legacy_recovery_pending_retry_keeps_only_one_cmux_surface() {
+    let (_guard, state) = temp_state("legacy-recovery-pending");
+    fs::create_dir_all(state.join("incidents")).unwrap();
+    let legacy = json!({
+        "schema_version": 1,
+        "last_percent": 70.0,
+        "last_stage": 70,
+        "active": null,
+        "recovered": [{
+            "id": "legacy-pending-id",
+            "at": "2026-12-28T00:00:00Z",
+            "critical_surface": "cmux:A",
+            "pending": [
+                {"recipient":"cmux:A","severity":"recovery","reason":"transport_failed"},
+                {"recipient":"cmux:B","severity":"recovery","reason":"transport_failed"},
+                {"recipient":"text","severity":"recovery","reason":"transport_failed"}
+            ]
+        }]
+    });
+    fs::write(
+        state.join("incidents/legacy-pending-host.json"),
+        serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
+    let adapter = sender(
+        &state,
+        "#!/bin/sh\nread -r req\nprintf '%s\\n' \"$req\" >> \"$0.requests\"\nprintf '{\"status\":\"delivered\",\"delivery_id\":\"fixture\"}'\n",
+    );
+    std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
+    incident::observe(
+        &state,
+        &json!({"host":"legacy-pending-host","percent":70,"free_bytes":900}),
+    )
+    .unwrap();
+    std::env::remove_var("DISKM_INCIDENT_SENDER");
+    let requests: Vec<serde_json::Value> = fs::read_to_string(adapter.with_extension("requests"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let cmux: Vec<&str> = requests
+        .iter()
+        .filter_map(|r| r["destination"].as_str())
+        .filter(|d| d.starts_with("cmux:"))
+        .collect();
+    assert_eq!(
+        cmux,
+        ["cmux:A"],
+        "one cmux recovery retry only: {requests:?}"
+    );
+    assert!(requests.iter().any(|r| r["destination"] == "text"));
 }
 
 #[test]

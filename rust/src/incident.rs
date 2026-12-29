@@ -130,11 +130,29 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
             }
             let id = incident["id"].as_str().unwrap_or_default().to_owned();
             let old_pending = incident["pending"].as_array().cloned().unwrap_or_default();
+            // Recovery retries keep the one-cmux rule: only the pinned surface
+            // (or the first recorded cmux recipient for legacy state) remains.
+            let legacy_cmux = incident
+                .get("critical_surface")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    // Pre-legacy recovery retry state: keep only the first
+                    // recorded cmux recipient and drop any extra fan-out rows.
+                    old_pending
+                        .iter()
+                        .filter_map(|item| item["recipient"].as_str())
+                        .find(|recipient| recipient.starts_with("cmux:"))
+                        .map(str::to_owned)
+                });
             let mut still_pending = Vec::new();
             for item in old_pending {
                 let Some(recipient) = item["recipient"].as_str() else {
                     continue;
                 };
+                if recipient.starts_with("cmux:") && legacy_cmux.as_deref() != Some(recipient) {
+                    continue;
+                }
                 let row = delivery(sample, host, &id, "recovery", recipient)?;
                 if row["state"] == "pending" {
                     still_pending.push(
@@ -339,11 +357,24 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
         incident_id = Some(id.clone());
         if percent < 75.0 && pools_recovered(&Value::Object(incident.clone()), sample) {
             // One cmux destination per incident: recovery reaches the pinned
-            // cmux surface only. Non-cmux recipients keep the existing path.
+            // cmux surface only. An unpinned legacy incident falls back to the
+            // first delivered cmux row it already has. Non-cmux recipients
+            // keep the existing path.
             let pinned_cmux = incident
                 .get("critical_surface")
                 .and_then(Value::as_str)
-                .map(str::to_owned);
+                .map(str::to_owned)
+                .or_else(|| {
+                    incident
+                        .get("recipients")
+                        .and_then(Value::as_object)
+                        .into_iter()
+                        .flat_map(|m| m.values())
+                        .filter(|r| r["state"] == "delivered")
+                        .filter_map(|r| r["recipient"].as_str())
+                        .find(|recipient| recipient.starts_with("cmux:"))
+                        .map(str::to_owned)
+                });
             let reached: std::collections::BTreeSet<String> = incident
                 .get("recipients")
                 .and_then(Value::as_object)
@@ -371,13 +402,20 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
             actions.push(json!({"kind":"recovery","incident":id,"deliveries":recovery}));
             if !recovery_pending.is_empty() {
                 if let Some(records) = saved["recovered"].as_array_mut() {
-                    records.push(json!({"id":id,"at":timestamp(),"pending":recovery_pending}));
+                    let mut entry = json!({"id":id,"at":timestamp(),"pending":recovery_pending});
+                    if let Some(chosen) = &pinned_cmux {
+                        entry["critical_surface"] = json!(chosen);
+                    }
+                    records.push(entry);
                 }
             }
             // Never deliver an expired warning after recovery. Preserve
             // failed alerts for the operator independently of confirmations.
             saved["last_closed"] =
                 json!({"id":id,"recipients":incident["recipients"],"closed_at":timestamp()});
+            if let Some(chosen) = &pinned_cmux {
+                saved["last_closed"]["critical_surface"] = json!(chosen);
+            }
             active = None;
             incident_id = None;
         }
