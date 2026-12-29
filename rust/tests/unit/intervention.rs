@@ -145,8 +145,8 @@ fn scope_change_is_not_a_growth_observation() {
 fn pause_requires_growth_on_the_same_critical_store() {
     let pools = |container, quota, used, allocated| {
         json!([
-            {"path":"data","device":1,"scope":"apfs_container","container":"A","percent":container,"used_bytes":used},
-            {"path":"scratch","device":2,"scope":"apfs_quota","container":"A","percent":quota,"used_bytes":allocated,"scratch":true}
+            {"path":"data","device":1,"free_bytes":100,"scope":"apfs_container","container":"A","percent":container,"used_bytes":used},
+            {"path":"scratch","device":2,"free_bytes":100,"scope":"apfs_quota","container":"A","percent":quota,"used_bytes":allocated,"scratch":true}
         ])
     };
     let old = pools(89., 54., 100, 40);
@@ -156,12 +156,23 @@ fn pause_requires_growth_on_the_same_critical_store() {
     assert_eq!(check(&pools(80., 90., 100, 50)), Some(json!("scratch")));
     assert_eq!(check(&pools(90., 55., 110, 40)), None);
     assert_eq!(check(&pools(90., 55., 100, 50)), None);
+    // High occupancy can coexist with enough room for admitted jobs.
+    let mut roomy = pools(95., 55., 110, 50);
+    roomy[0]["free_bytes"] = json!(10_u64 << 30);
+    assert_eq!(check(&roomy), None);
+    roomy[0]["free_bytes"] = json!((10_u64 << 30) - 1);
+    assert_eq!(check(&roomy), Some(json!("data")));
+    roomy[0]["free_bytes"] = Value::Null;
+    assert_eq!(check(&roomy), None);
+    let mut other = pools(95., 90., 110, 50);
+    other[1]["free_bytes"] = json!(20_u64 << 30);
+    assert_eq!(check(&other), Some(json!("data")));
     let mut changed = pools(92., 55., 110, 50);
     changed[0]["container"] = json!("B");
     assert_eq!(check(&changed), None);
     let mut linux = old.clone();
-    linux[0] = json!({"path":"/","device":1,"scope":"filesystem","image_inode":44,"image_bytes":12,"used_bytes":100,"percent":88});
-    linux[1] = json!({"path":"scratch","device":2,"scope":"filesystem","used_bytes":20,"scratch":true,"percent":55});
+    linux[0] = json!({"path":"/","device":1,"free_bytes":100,"scope":"filesystem","image_inode":44,"image_bytes":12,"used_bytes":100,"percent":88});
+    linux[1] = json!({"path":"scratch","device":2,"free_bytes":100,"scope":"filesystem","used_bytes":20,"scratch":true,"percent":55});
     let mut now = linux.clone();
     now[0]["percent"] = json!(90);
     now[0]["used_bytes"] = json!(120);

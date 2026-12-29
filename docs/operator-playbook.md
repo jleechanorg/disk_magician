@@ -332,6 +332,11 @@ On Linux check the loop mount and backing filesystem separately. Never sum
 these percentages. Scheduled worktree cleanup archives whole eligible
 worktrees. Sparse checkout is a manual operation.
 
+Admission requires at least 10 GiB free on every affected filesystem after
+the new budget and outstanding reservations. Check the smallest free pool.
+A high usage percentage alone does not block admission. Let `diskm run`
+check the current budget instead of waiting for a percentage threshold.
+
 During managed runs the supervisors share a capacity check governed by
 `WRITER_SAMPLE_INTERVAL`. A crossing at 70%, 80% or 90%, or recovery below
 75%, wakes the installed pressure job. Its normal timer remains the fallback.
@@ -339,7 +344,9 @@ Check `writer-watch.json` for measured pools and `pressure-observation.json`
 for the latest decision. A wake request does not prove a sweep completed.
 Hourly and pressure cleanup share a lock. A competing pass records partial
 coverage and cannot authorize a pause. Only the live supervisor of a managed
-build can pause its group. Unattributed growth remains visible.
+build can pause its group. Nomination and the final pause check both require
+at least 90% usage and less than 10 GiB free on the growing, affected pool.
+Unattributed growth remains visible. The alert and recovery thresholds are unchanged.
 
 Configure the file actually used by each job. On Linux check the service's
 `DISK_MAGICIAN_CONFIG` override as well as the default config. Only register

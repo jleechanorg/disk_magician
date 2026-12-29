@@ -132,7 +132,13 @@ fn pressure_target<'a>(pools: &'a [Value], old: &Value) -> Option<&'a Value> {
     if delta == 0 {
         return None;
     }
-    let critical = |p: &Value| p["percent"].as_f64().is_some_and(|v| v >= 90.);
+    // Use the same byte floor for nomination and the live pre-signal check.
+    let critical = |p: &Value| {
+        p["percent"].as_f64().is_some_and(|v| v >= 90.)
+            && p["free_bytes"]
+                .as_u64()
+                .is_some_and(|free| free < crate::run_admission::SAFETY_RESERVE)
+    };
     if critical(scratch) {
         return Some(scratch);
     }
