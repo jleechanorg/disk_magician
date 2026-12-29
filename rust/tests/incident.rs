@@ -536,7 +536,6 @@ fn legacy_critical_incident_reuses_delivered_cmux_surface_before_selecting() {
 
 #[test]
 fn critical_surface_is_persisted_before_dispatch() {
-    use std::os::unix::fs::PermissionsExt;
     let (_guard, state) = temp_state("pin-before-dispatch");
     let state_file = state.join("incidents/pin-host.json");
     let capture = state.join("saw-pin.txt");
