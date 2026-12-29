@@ -543,6 +543,56 @@ fn legacy_critical_incident_reuses_delivered_cmux_surface_before_selecting() {
 }
 
 #[test]
+fn escalation_from_eighty_owner_cmux_reuses_that_surface_at_ninety() {
+    let (_guard, state) = temp_state("escalate-cmux-pin");
+    let adapter = sender(
+        &state,
+        "#!/bin/sh\ncat >/dev/null\nprintf '{\"status\":\"delivered\",\"delivery_id\":\"fixture\"}'\n",
+    );
+    std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
+    let at80 = incident::observe(
+        &state,
+        &json!({"host":"escalate-host","percent":80,"free_bytes":8,"owners":["cmux:WRITER"]}),
+    )
+    .unwrap();
+    let id = at80["incident"].as_str().unwrap().to_owned();
+    let at90 = incident::observe(
+        &state,
+        &json!({"host":"escalate-host","percent":90,"free_bytes":5,"owners":["cmux:WRITER"],"surfaces":["cmux:OTHER"],"constraints":[{"path":"/disk/a","percent":90}]}),
+    )
+    .unwrap();
+    std::env::remove_var("DISKM_INCIDENT_SENDER");
+    assert_eq!(at90["incident"], id);
+    assert_eq!(at90["state"]["active"]["critical_surface"], "cmux:WRITER");
+    let records = at90["state"]["active"]["recipients"].as_object().unwrap();
+    assert!(
+        !records.contains_key(&format!("{id}:90:cmux:OTHER")),
+        "90% must not add a second cmux surface: {records:?}"
+    );
+}
+
+#[test]
+fn critical_route_uses_cmux_owner_when_no_disk_terminal_exists() {
+    let (_guard, state) = temp_state("owner-fallback-cmux");
+    let adapter = sender(
+        &state,
+        "#!/bin/sh\ncat >/dev/null\nprintf '{\"status\":\"delivered\",\"delivery_id\":\"fixture\"}'\n",
+    );
+    std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
+    let result = incident::observe(
+        &state,
+        &json!({"host":"owner-fallback","percent":90,"free_bytes":5,"owners":["cmux:OWNER-ONLY"],"constraints":[{"path":"/disk/a","percent":90}]}),
+    )
+    .unwrap();
+    std::env::remove_var("DISKM_INCIDENT_SENDER");
+    let id = result["incident"].as_str().unwrap();
+    assert_eq!(
+        result["state"]["active"]["recipients"][&format!("{id}:90:cmux:OWNER-ONLY")]["state"],
+        "delivered"
+    );
+}
+
+#[test]
 fn critical_surface_is_persisted_before_dispatch() {
     let (_guard, state) = temp_state("pin-before-dispatch");
     let state_file = state.join("incidents/pin-host.json");

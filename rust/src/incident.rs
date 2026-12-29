@@ -202,19 +202,19 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                     .or_else(|| {
-                        // Prefer an already-delivered 90% cmux destination over
-                        // a pending one, so an upgraded incident never adds a
-                        // second surface.
+                        // Prefer an already-delivered cmux destination (from an
+                        // earlier 80% owner alert or a legacy 90% row) over a
+                        // pending one, so the incident never gains a second
+                        // cmux destination.
                         let existing: Vec<(&String, &Value)> = incident
                             .get("recipients")
                             .and_then(Value::as_object)
                             .into_iter()
                             .flat_map(|m| m.iter())
-                            .filter(|(key, row)| {
-                                key.contains(":90:cmux:")
-                                    && row["recipient"]
-                                        .as_str()
-                                        .is_some_and(|r| r.starts_with("cmux:"))
+                            .filter(|(_, row)| {
+                                row["recipient"]
+                                    .as_str()
+                                    .is_some_and(|r| r.starts_with("cmux:"))
                             })
                             .collect();
                         existing
@@ -225,6 +225,11 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
                     })
                     .or_else(|| {
                         recipients(sample, "surfaces")
+                            .into_iter()
+                            .find(|recipient| recipient.starts_with("cmux:"))
+                    })
+                    .or_else(|| {
+                        recipients(sample, "owners")
                             .into_iter()
                             .find(|recipient| recipient.starts_with("cmux:"))
                     });
