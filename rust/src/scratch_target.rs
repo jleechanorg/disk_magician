@@ -176,7 +176,8 @@ fn check_media_path(
         Err(_) => return Err("deferred:working-directory-check"),
     }
     for ancestor in path.ancestors().take_while(|p| *p != root) {
-        match crate::scratch_lease::legacy_lease(ancestor, None, true) {
+        let staged = (ancestor == path && actual != path).then_some(actual);
+        match crate::scratch_lease::legacy_lease(ancestor, staged, true) {
             Ok(None) => {}
             Ok(Some(_)) => return Err("kept:live-or-unknown-owner"),
             Err(_) => return Err("deferred:lease-unavailable"),

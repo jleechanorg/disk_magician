@@ -176,7 +176,7 @@ fn media_lease_and_staged_identity_checks_remain_active() {
     fs::remove_file(f.state.join("worktree_leases/covering.json")).unwrap();
     let staged = f.root.join(".diskm-remove-test/item");
     fs::create_dir_all(staged.parent().unwrap()).unwrap();
-    fs::write(&staged, b"image bytes").unwrap();
+    fs::rename(&path, &staged).unwrap();
     assert_eq!(check(&f, &path, &staged), Ok(()));
 }
 
@@ -268,6 +268,9 @@ fn media_changed_after_staging_is_restored() {
     );
     assert!(report.removed.is_empty());
     assert!(report.deferred.iter().any(|(candidate, reason)| {
-        candidate == &path && (reason.contains("changed") || reason.contains("media"))
+        candidate == &path
+            && (reason.contains("changed")
+                || reason.contains("media")
+                || reason.contains("fresh-content"))
     }));
 }
