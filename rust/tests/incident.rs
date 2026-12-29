@@ -268,7 +268,7 @@ fn missing_pool_suppresses_pressure_incident() {
 }
 
 #[test]
-fn routes_targets_only_disk_workspace_surface() {
+fn routes_targets_focused_terminal_across_all_disk_panes() {
     use std::os::unix::fs::PermissionsExt;
     let (_guard, home) = temp_state("routes-single-target");
     let bin = home.join(".local/bin");
@@ -276,7 +276,7 @@ fn routes_targets_only_disk_workspace_surface() {
     let fake = bin.join("cmux");
     fs::write(
         &fake,
-        "#!/bin/sh\nprintf '%s' '{\"windows\":[{\"workspaces\":[{\"title\":\"battler\",\"panes\":[{\"surfaces\":[{\"type\":\"terminal\",\"id\":\"AAA\",\"selected\":true}]}]},{\"title\":\"disk\",\"panes\":[{\"surfaces\":[{\"type\":\"terminal\",\"id\":\"DISK\",\"selected\":true,\"focused\":true},{\"type\":\"terminal\",\"id\":\"OTHER\",\"selected\":false}]}]},{\"title\":\"other\",\"panes\":[{\"surfaces\":[{\"type\":\"terminal\",\"id\":\"BBB\"}]}]}]}]}'\n",
+        "#!/bin/sh\nprintf '%s' '{\"windows\":[{\"workspaces\":[{\"title\":\"battler\",\"panes\":[{\"surfaces\":[{\"type\":\"terminal\",\"id\":\"AAA\",\"selected\":true}]}]},{\"title\":\"disk\",\"panes\":[{\"surfaces\":[{\"type\":\"terminal\",\"id\":\"FIRST\",\"selected\":false,\"focused\":false}]},{\"surfaces\":[{\"type\":\"terminal\",\"id\":\"DISK\",\"selected\":true,\"focused\":true},{\"type\":\"terminal\",\"id\":\"OTHER\",\"selected\":false}]}]},{\"title\":\"other\",\"panes\":[{\"surfaces\":[{\"type\":\"terminal\",\"id\":\"BBB\"}]}]}]}]}'\n",
     )
     .unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
@@ -291,6 +291,44 @@ fn routes_targets_only_disk_workspace_surface() {
     let surfaces = sample["surfaces"].as_array().unwrap();
     assert_eq!(surfaces.len(), 1, "single target only: {surfaces:?}");
     assert_eq!(surfaces[0], "cmux:DISK");
+}
+
+#[test]
+fn routes_falls_back_to_selected_then_first_disk_terminal_or_none() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_guard, home) = temp_state("routes-fallback");
+    let bin = home.join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let fake = bin.join("cmux");
+    let run = |payload: &str| {
+        fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nprintf '%s' '{}'\n",
+                payload.replace('\'', "'\\''")
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &home);
+        let mut sample = json!({"percent":90.0});
+        incident::routes(&mut sample);
+        match old_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        sample
+    };
+    let selected_only = run("{\"windows\":[{\"workspaces\":[{\"title\":\"disk\",\"panes\":[{\"surfaces\":[{\"type\":\"terminal\",\"id\":\"FIRST\"}]},{\"surfaces\":[{\"type\":\"terminal\",\"id\":\"SEL\",\"selected\":true}]}]}]}]}");
+    assert_eq!(selected_only["surfaces"], json!(["cmux:SEL"]));
+    let first_only = run("{\"windows\":[{\"workspaces\":[{\"title\":\"disk\",\"panes\":[{\"surfaces\":[{\"type\":\"terminal\",\"id\":\"FIRST\"}]}]}]}]}");
+    assert_eq!(first_only["surfaces"], json!(["cmux:FIRST"]));
+    let no_disk = run("{\"windows\":[{\"workspaces\":[{\"title\":\"other\",\"panes\":[{\"surfaces\":[{\"type\":\"terminal\",\"id\":\"X\",\"focused\":true}]}]}]}]}");
+    assert!(
+        no_disk.get("surfaces").is_none(),
+        "no disk workspace must not target other workspaces: {no_disk:?}"
+    );
 }
 
 #[test]
@@ -311,7 +349,7 @@ fn pressure_message_leads_with_diskm_cleanup_and_recovery_is_unchanged() {
     std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
     let result = incident::observe(
         &state,
-        &json!({"host":"fixture","percent":90,"free_bytes":7,"surfaces":["cmux:one"],"growth":"1 GiB/20s"}),
+        &json!({"host":"fixture","percent":90,"free_bytes":7,"surfaces":["cmux:one"],"growth":"1 GiB/20s","constraints":[{"path":"/disk/a","percent":90}]}),
     )
     .unwrap();
     std::env::remove_var("DISKM_INCIDENT_SENDER");
@@ -346,6 +384,79 @@ fn pressure_message_leads_with_diskm_cleanup_and_recovery_is_unchanged() {
     );
     assert!(delivered.contains(&"cmux:one"));
     assert!(delivered.contains(&"text"));
+    // Recovery wording is unchanged.
+    fs::write(&capture, "").unwrap();
+    std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
+    let recovered = incident::observe(
+        &state,
+        &json!({"host":"fixture","percent":70,"free_bytes":900,"surfaces":["cmux:one"],"constraints":[{"path":"/disk/a","percent":70}]}),
+    )
+    .unwrap();
+    std::env::remove_var("DISKM_INCIDENT_SENDER");
+    assert!(recovered["incident"].is_null());
+    let recovery_rows: Vec<serde_json::Value> = fs::read_to_string(&capture)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(!recovery_rows.is_empty());
+    assert!(recovery_rows.iter().all(|row| row["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("fixture disk capacity recovered. 900 bytes free.")));
+}
+
+#[test]
+fn pending_cmux_surface_is_not_replayed_on_a_later_critical_sample() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_guard, state) = temp_state("pending-cmux-single");
+    let adapter = state.join("fixture-sender");
+    fs::write(
+        &adapter,
+        "#!/bin/sh\nread -r req\nprintf '%s\\n' \"$req\" >> \"$0.requests\"\ncase \"$req\" in *cmux:old*) echo '{\"status\":\"pending\",\"reason\":\"transport_failed\"}';; *) echo '{\"status\":\"delivered\",\"delivery_id\":\"fixture\"}';; esac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
+    std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
+    let first = incident::observe(
+        &state,
+        &json!({"host":"pending-host","percent":90,"free_bytes":5,"surfaces":["cmux:old"],"constraints":[{"path":"/disk/a","percent":90}]}),
+    )
+    .unwrap();
+    let id = first["incident"].as_str().unwrap().to_owned();
+    assert_eq!(
+        first["state"]["active"]["recipients"][&format!("{id}:90:cmux:old")]["state"],
+        "pending"
+    );
+    let second = incident::observe(
+        &state,
+        &json!({"host":"pending-host","percent":90,"free_bytes":4,"surfaces":["cmux:new"],"constraints":[{"path":"/disk/a","percent":90}]}),
+    )
+    .unwrap();
+    std::env::remove_var("DISKM_INCIDENT_SENDER");
+    assert_eq!(second["incident"], id);
+    let records = second["state"]["active"]["recipients"].as_object().unwrap();
+    assert_eq!(
+        records[&format!("{id}:90:cmux:old")]["state"],
+        "pending",
+        "old pending surface must not be retried"
+    );
+    assert_eq!(records[&format!("{id}:90:cmux:new")]["state"], "delivered");
+    let requests: Vec<serde_json::Value> = fs::read_to_string(adapter.with_extension("requests"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let cmux_reqs: Vec<&str> = requests
+        .iter()
+        .filter_map(|r| r["destination"].as_str())
+        .filter(|d| d.starts_with("cmux:"))
+        .collect();
+    assert_eq!(
+        cmux_reqs,
+        ["cmux:old", "cmux:new"],
+        "each pass targets one surface"
+    );
 }
 
 #[test]

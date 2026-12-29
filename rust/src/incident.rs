@@ -226,12 +226,17 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
                 }
             }
             // Growth can stop before the next retry. Keep the original destination.
+            // Never replay a pending cmux surface: the current route chose one
+            // target only, and old fan-out incidents must not widen again.
             for (key, row) in records.iter() {
                 if row["state"] != "pending" || !key.starts_with(&format!("{id}:{severity}:")) {
                     continue;
                 }
                 if let Some(recipient) = row["recipient"].as_str() {
-                    if !recipient.starts_with("inventory:") && seen.insert(recipient.to_owned()) {
+                    if !recipient.starts_with("inventory:")
+                        && !recipient.starts_with("cmux:")
+                        && seen.insert(recipient.to_owned())
+                    {
                         targets.push(recipient.to_owned());
                     }
                 }
@@ -494,32 +499,26 @@ pub fn routes(sample: &mut Value) {
         return;
     }
     if let Some(tree) = cmux(&["tree", "--all"]) {
-        // One target only: the disk workspace's selected/focused terminal.
-        // Never fan out a 90% alert to every terminal surface on the host.
-        let selected = tree["windows"]
+        // One target only: the disk workspace's focused terminal, then its
+        // selected terminal, then its first terminal. Search every pane
+        // before falling back; never fan out to all terminal surfaces.
+        let terminals: Vec<&Value> = tree["windows"]
             .as_array()
             .into_iter()
             .flatten()
             .flat_map(|window| window["workspaces"].as_array().into_iter().flatten())
             .filter(|workspace| workspace["title"].as_str() == Some("disk"))
             .flat_map(|workspace| workspace["panes"].as_array().into_iter().flatten())
-            .find_map(|pane| {
-                pane["surfaces"]
-                    .as_array()?
-                    .iter()
-                    .filter(|surface| surface["type"] == "terminal")
-                    .find(|surface| surface["selected"] == true || surface["focused"] == true)
-                    .or_else(|| {
-                        pane["surfaces"]
-                            .as_array()?
-                            .iter()
-                            .find(|surface| surface["type"] == "terminal")
-                    })
-                    .and_then(|surface| surface["id"].as_str())
-                    .map(|id| format!("cmux:{id}"))
-            });
-        if let Some(target) = selected {
-            sample["surfaces"] = json!([target]);
+            .flat_map(|pane| pane["surfaces"].as_array().into_iter().flatten())
+            .filter(|surface| surface["type"] == "terminal")
+            .collect();
+        let chosen = terminals
+            .iter()
+            .find(|surface| surface["focused"] == true)
+            .or_else(|| terminals.iter().find(|surface| surface["selected"] == true))
+            .or_else(|| terminals.first());
+        if let Some(target) = chosen.and_then(|surface| surface["id"].as_str()) {
+            sample["surfaces"] = json!([format!("cmux:{target}")]);
         }
     }
 }
