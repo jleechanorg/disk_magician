@@ -11,6 +11,101 @@ fn epoch() -> io::Result<u64> {
         .as_secs())
 }
 
+fn wake_needed(old: f64, new: f64) -> bool {
+    [70., 80., 90.]
+        .iter()
+        .any(|&stage| old < stage && new >= stage)
+        || (old >= 75. && new < 75.)
+}
+
+// Wake the installed service, which owns the cleanup configuration, credentials
+// and single-instance lifecycle. Never run a sweep in a producer's environment.
+fn wake_service() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let mut cmd = std::process::Command::new("/usr/bin/systemctl");
+    #[cfg(target_os = "linux")]
+    cmd.args([
+        "--user",
+        "start",
+        "--no-block",
+        "diskm-scratch-reclaim.service",
+    ]);
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("/bin/launchctl");
+    #[cfg(target_os = "macos")]
+    cmd.args([
+        "kickstart",
+        &format!(
+            "gui/{}/com.jleechanorg.disk-magician-scratch-pressure",
+            unsafe { libc::geteuid() }
+        ),
+    ]);
+    let (status, _, _) = crate::scratch_file_transaction::run_capture(
+        &mut cmd,
+        None,
+        crate::time_windows::CMUX_PROBE_TIMEOUT,
+    )?;
+    if !status.success() {
+        return Err(io::Error::other("pressure service unavailable"));
+    }
+    Ok(())
+}
+
+pub(crate) fn watch() -> io::Result<()> {
+    watch_once(
+        &job_receipt::state_dir(None)?,
+        epoch()?,
+        crate::pressure::sample,
+        wake_service,
+    )
+}
+
+fn watch_once(
+    state: &Path,
+    now: u64,
+    sample: impl FnOnce() -> io::Result<Value>,
+    wake: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let Some(_lock) = crate::evidence_holds::UpdateLock::try_named(state, "writer-watch.lock")?
+    else {
+        return Ok(());
+    };
+    let path = state.join("writer-watch.json");
+    let last: Value = job_receipt::read_json_if_exists(&path, 1 << 20)?.unwrap_or(Value::Null);
+    let interval = crate::time_windows::WRITER_SAMPLE_INTERVAL.as_secs();
+    if last["at"]
+        .as_u64()
+        .is_some_and(|at| at <= now && now - at < interval)
+    {
+        return Ok(());
+    }
+    let current = sample()?;
+    let previous: Value =
+        job_receipt::read_json_if_exists(&state.join("pressure-observation.json"), 1 << 20)?
+            .unwrap_or(Value::Null);
+    let old = if previous["at"].as_u64() > last["at"].as_u64() {
+        &previous
+    } else {
+        &last
+    };
+    let pools = &current["constraints"];
+    let crossing = pools.as_array().is_some_and(|rows| {
+        rows.iter().any(|p| {
+            let prior = old["pools"]
+                .as_array()
+                .and_then(|a| a.iter().find(|q| same_pool(p, q)))
+                .and_then(|q| q["percent"].as_f64())
+                .unwrap_or(0.);
+            let pct = p["percent"].as_f64().unwrap_or(0.);
+            wake_needed(prior, pct) && (pct > prior || current["incomplete"] == false)
+        })
+    });
+    if crossing {
+        wake()?;
+    }
+    preview::write_checkpoint(&path, &json!({"at":now,"pools":pools}))
+}
+
 fn rank(previous: &Value, current: &BTreeMap<String, u64>, growth: u64) -> Vec<(u64, String)> {
     let mut rows: Vec<_> = current
         .iter()
@@ -29,10 +124,51 @@ fn rank(previous: &Value, current: &BTreeMap<String, u64>, growth: u64) -> Vec<(
     rows
 }
 
+// A full backing store alone cannot implicate Scratch. Require concurrent
+// Scratch growth and, for loop mounts, growth of the verified image itself.
+fn pressure_target<'a>(pools: &'a [Value], old: &Value) -> Option<&'a Value> {
+    let scratch = pools.iter().find(|p| p["scratch"] == true)?;
+    let delta = growth_on(scratch, old)?;
+    if delta == 0 {
+        return None;
+    }
+    let critical = |p: &Value| p["percent"].as_f64().is_some_and(|v| v >= 90.);
+    if critical(scratch) {
+        return Some(scratch);
+    }
+    pools.iter().find(|p| {
+        if !critical(p) {
+            return false;
+        }
+        let Some(growth) = growth_on(p, old).filter(|n| *n > 0) else {
+            return false;
+        };
+        let attributed = if p["scope"] == "apfs_container"
+            && scratch["scope"] == "apfs_quota"
+            && p["container"].is_string()
+            && p["container"] == scratch["container"]
+        {
+            delta
+        } else {
+            let prior = old
+                .as_array()
+                .and_then(|rows| rows.iter().find(|q| same_pool(p, q)));
+            let Some((before, after)) = prior
+                .and_then(|q| q["image_bytes"].as_u64())
+                .zip(p["image_bytes"].as_u64())
+            else {
+                return false;
+            };
+            delta.min(after.saturating_sub(before))
+        };
+        attributed > growth.saturating_sub(attributed)
+    })
+}
+
 pub(crate) fn measure(
     state: &Path,
     sample: &mut Value,
-    report: &Value,
+    inventory: &[Value],
     completed: bool,
 ) -> io::Result<()> {
     let path = state.join("pressure-observation.json");
@@ -56,7 +192,7 @@ pub(crate) fn measure(
         .and_then(|p| p["path"].as_str())
         .map(Path::new)
     {
-        for unit in report["report"]["units"].as_array().into_iter().flatten() {
+        for unit in inventory {
             let (Some(path), Some(bytes)) =
                 (unit["path"].as_str().map(Path::new), unit["bytes"].as_u64())
             else {
@@ -98,7 +234,11 @@ pub(crate) fn measure(
     let delta = scratch
         .and_then(|s| growth_on(s, &old["pools"]))
         .unwrap_or_default();
-    let rows = rank(&old["runs"], &current, delta);
+    let target = pressure_target(pools, &old["pools"]);
+    let affected = target
+        .and_then(|p| growth_on(p, &old["pools"]))
+        .unwrap_or_default();
+    let rows = rank(&old["runs"], &current, delta.max(affected));
     if fresh {
         sample["owners"] = json!(rows
             .iter()
@@ -129,8 +269,7 @@ pub(crate) fn measure(
             completed
                 && reliable
                 && fresh
-                && delta > 0
-                && scratch.is_some_and(|s| s["percent"].as_f64().is_some_and(|p| p >= 90.))
+                && target.is_some()
                 && id.starts_with("run-")
                 && rows.get(1).is_none_or(|next| next.0 < *amount)
         })
@@ -138,7 +277,7 @@ pub(crate) fn measure(
     sample["nominated"] = json!(selected);
     preview::write_checkpoint(
         &path,
-        &json!({"at":now,"pools":pools,"runs":current,"pause":selected,
+        &json!({"at":now,"pools":pools,"runs":current,"pause":selected,"target":target,
         "resume":reliable && pct<75.0,"percent":pct}),
     )
 }
@@ -228,9 +367,8 @@ pub(crate) fn poll(id: &str, pid: u32, current: u64, owned_stop: &mut bool) -> i
         // Drain old continue notifications while the group is still running.
         was_continued(pid as u32)?;
         if !capacity["constraints"].as_array().is_some_and(|rows| {
-            rows.iter().any(|row| {
-                row["scratch"] == true && row["percent"].as_f64().is_some_and(|p| p >= 90.0)
-            })
+            pressure_target(rows, &decision["pools"])
+                .is_some_and(|p| same_pool(p, &decision["target"]))
         }) {
             return Ok(());
         }
@@ -263,11 +401,14 @@ fn confirm_signal(
     })
 }
 
-fn growth_on(row: &Value, previous: &Value) -> Option<u64> {
-    let old = previous
-        .as_array()?
+fn same_pool(a: &Value, b: &Value) -> bool {
+    ["path", "device", "scope", "container", "image_inode"]
         .iter()
-        .find(|p| p["path"] == row["path"] && p["device"] == row["device"])?;
+        .all(|k| a[*k] == b[*k])
+}
+
+fn growth_on(row: &Value, previous: &Value) -> Option<u64> {
+    let old = previous.as_array()?.iter().find(|p| same_pool(p, row))?;
     Some(
         row["used_bytes"]
             .as_u64()?
@@ -296,10 +437,8 @@ fn same_constraints(old: &Value, new: &Value) -> bool {
     old.as_array().is_some_and(|rows| {
         !rows.is_empty()
             && rows.iter().all(|c| {
-                new.as_array().is_some_and(|now| {
-                    now.iter()
-                        .any(|x| x["path"] == c["path"] && x["device"] == c["device"])
-                })
+                new.as_array()
+                    .is_some_and(|now| now.iter().any(|x| same_pool(x, c)))
             })
     })
 }

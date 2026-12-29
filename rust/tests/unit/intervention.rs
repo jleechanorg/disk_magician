@@ -57,3 +57,118 @@ fn successful_stop_survives_delayed_or_failed_observation() {
         assert!(!owned);
     }
 }
+
+#[test]
+fn wake_scheduler_on_escalation_or_strict_recovery() {
+    for (old, new, expected) in [
+        (69.9, 70., true),
+        (70., 79.9, false),
+        (79., 80., true),
+        (80., 90., true),
+        (69., 95., true),
+        (95., 96., false),
+        (90., 75., false),
+        (75., 74.99, true),
+        (74., 73., false),
+    ] {
+        assert_eq!(wake_needed(old, new), expected);
+    }
+}
+
+#[test]
+fn writer_crossings_wake_one_service_even_when_another_pool_is_already_hot() {
+    use std::cell::Cell;
+    let state = std::env::var_os("OUTPUT_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("writer-watch-{}", std::process::id()));
+    let count = Cell::new(0);
+    let tick = |at, pct| {
+        watch_once(
+            &state,
+            at,
+            || {
+                Ok(json!({"incomplete":false,"constraints":[
+        {"device":1,"path":"/","percent":91.0},{"device":2,"path":"/scratch","percent":pct}]}))
+            },
+            || {
+                count.set(count.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap()
+    };
+    tick(100, 60.);
+    watch_once(
+        &state,
+        101,
+        || panic!("duplicate sample"),
+        || panic!("duplicate wake"),
+    )
+    .unwrap();
+    tick(130, 80.);
+    tick(160, 80.);
+    tick(190, 90.);
+    tick(220, 75.);
+    assert_eq!(count.get(), 3);
+    tick(250, 74.99);
+    assert_eq!(count.get(), 4);
+    let held = crate::evidence_holds::UpdateLock::try_named(&state, "scratch-clean.lock")
+        .unwrap()
+        .unwrap();
+    assert!(
+        crate::evidence_holds::UpdateLock::try_named(&state, "scratch-clean.lock")
+            .unwrap()
+            .is_none()
+    );
+    // A parallel fork may keep the open file description alive past Drop.
+    let inherited = held.try_clone().unwrap();
+    drop(held);
+    assert!(
+        crate::evidence_holds::UpdateLock::try_named(&state, "scratch-clean.lock")
+            .unwrap()
+            .is_some()
+    );
+    drop(inherited);
+    std::fs::remove_dir_all(state).unwrap();
+}
+
+#[test]
+fn scope_change_is_not_a_growth_observation() {
+    let old = json!([{"path":"data","device":1,"used_bytes":10}]);
+    let current = json!([{"path":"data","device":1,"used_bytes":90,"scope":"apfs_container","container":"A"}]);
+    assert_eq!(growth_on(&current[0], &old), None);
+    assert!(!same_constraints(&old, &current));
+}
+
+#[test]
+fn pause_requires_growth_on_the_same_critical_store() {
+    let pools = |container, quota, used, allocated| {
+        json!([
+            {"path":"data","device":1,"scope":"apfs_container","container":"A","percent":container,"used_bytes":used},
+            {"path":"scratch","device":2,"scope":"apfs_quota","container":"A","percent":quota,"used_bytes":allocated,"scratch":true}
+        ])
+    };
+    let old = pools(89., 54., 100, 40);
+    let check =
+        |now: &Value| pressure_target(now.as_array().unwrap(), &old).map(|v| v["path"].clone());
+    assert_eq!(check(&pools(90., 55., 110, 50)), Some(json!("data")));
+    assert_eq!(check(&pools(80., 90., 100, 50)), Some(json!("scratch")));
+    assert_eq!(check(&pools(90., 55., 110, 40)), None);
+    assert_eq!(check(&pools(90., 55., 100, 50)), None);
+    let mut changed = pools(92., 55., 110, 50);
+    changed[0]["container"] = json!("B");
+    assert_eq!(check(&changed), None);
+    let mut linux = old.clone();
+    linux[0] = json!({"path":"/","device":1,"scope":"filesystem","image_inode":44,"image_bytes":12,"used_bytes":100,"percent":88});
+    linux[1] = json!({"path":"scratch","device":2,"scope":"filesystem","used_bytes":20,"scratch":true,"percent":55});
+    let mut now = linux.clone();
+    now[0]["percent"] = json!(90);
+    now[0]["used_bytes"] = json!(120);
+    now[1]["used_bytes"] = json!(40);
+    assert!(pressure_target(now.as_array().unwrap(), &linux).is_none());
+    now[0]["image_bytes"] = json!(32);
+    assert!(pressure_target(now.as_array().unwrap(), &linux).is_some());
+    now[0]["image_inode"] = json!(45);
+    assert!(pressure_target(now.as_array().unwrap(), &linux).is_none());
+}

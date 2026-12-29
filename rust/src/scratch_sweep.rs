@@ -1,9 +1,9 @@
 //! Pressure and hourly jobs share the same transactional cleaner.
 use crate::{job_receipt, preview, scratch_lease};
 use serde_json::{json, Value};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -154,7 +154,7 @@ fn run_root(options: &Options) -> io::Result<(Value, bool)> {
     {
         Ok((json!({"status":"below_trigger","removed":0}), true))
     } else {
-        sweep(&state, options, &mut precondition)
+        sweep(&state, options, &mut precondition).map(|(body, done, _)| (body, done))
     };
     let reason;
     let (postcondition, completion) = match &result {
@@ -187,20 +187,28 @@ fn pressure_tick(
     options: &Options,
     precondition: &mut Value,
 ) -> io::Result<(Value, bool)> {
-    // Only one scheduled pass may qualify and publish a decision for this host.
-    use std::os::fd::AsRawFd;
-    fs::create_dir_all(state)?;
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(state.join("pressure.lock"))?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(io::Error::last_os_error());
+    let Some(lock) = crate::evidence_holds::UpdateLock::try_named(state, "pressure.lock")? else {
+        return Ok((
+            json!({"status":"pressure_already_running","removed":0}),
+            false,
+        ));
+    };
+    let mut before = crate::pressure::sample()?;
+    let host = std::process::Command::new("hostname").output()?;
+    if !host.status.success() {
+        return Err(io::Error::other("hostname unavailable"));
     }
-    let before = crate::pressure::sample()?;
+    before["host"] = json!(String::from_utf8_lossy(&host.stdout).trim());
+    // Start the critical warning before a long recovery sweep. Only the
+    // remeasurement after cleanup may nominate a managed writer for STOP.
+    let warning = before["percent"].as_f64().filter(|p| *p >= 90.).map(|_| {
+        let mut alert = before.clone();
+        let dir = state.to_owned();
+        std::thread::spawn(move || {
+            crate::incident::routes(&mut alert);
+            crate::incident::observe(&dir, &alert)
+        })
+    });
     let due = before["percent"].as_f64().is_some_and(|p| p >= 70.0);
     let result = if due {
         sweep(
@@ -212,33 +220,48 @@ fn pressure_tick(
             precondition,
         )
     } else {
-        Ok((json!({"status":"below_trigger","removed":0}), true))
+        Ok((
+            json!({"status":"below_trigger","removed":0}),
+            true,
+            Vec::new(),
+        ))
     };
     let mut sample = if due {
         crate::pressure::sample()?
     } else {
         before.clone()
     };
-    let host = std::process::Command::new("hostname").output()?;
-    if !host.status.success() {
-        return Err(io::Error::other("hostname unavailable"));
-    }
-    sample["host"] = json!(String::from_utf8_lossy(&host.stdout).trim());
+    sample["host"] = before["host"].clone();
     *precondition = json!({"capacity":before,"sweep":precondition.take()});
-    let (mut report, mut done) = result.unwrap_or_else(|e| {
+    let (mut report, mut done, inventory) = result.unwrap_or_else(|e| {
         (
             json!({"status":"sweep_failed","error":e.to_string()}),
             false,
+            Vec::new(),
         )
     });
     if sample["incomplete"] == true {
         report["capacity_gap"] = sample.clone();
         done = false;
     }
-    crate::intervention::measure(state, &mut sample, &report, done)?;
+    crate::intervention::measure(state, &mut sample, &inventory, done)?;
+    drop(lock);
+    let warning = warning.map(|worker| {
+        worker
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("critical alert worker failed")))
+    });
     crate::incident::routes(&mut sample);
     let incident = crate::incident::observe(state, &sample)?;
-    if incident["collect"] == true {
+    let collect = warning
+        .as_ref()
+        .is_some_and(|result| result.as_ref().is_ok_and(|v| v["collect"] == true));
+    if let Some(result) = warning {
+        report["critical_warning"] = result
+            .map(|v| json!({"incident":v["incident"],"pending":v["pending"]}))
+            .unwrap_or_else(|e| json!({"error":e.to_string()}));
+    }
+    if collect || incident["collect"] == true {
         if let Err(error) = crate::snapshot::incident(state) {
             report["snapshot_error"] = json!(error.to_string());
             done = false;
@@ -253,7 +276,24 @@ fn pressure_tick(
     Ok((report, done))
 }
 
-fn sweep(state: &Path, options: &Options, precondition: &mut Value) -> io::Result<(Value, bool)> {
+fn sweep(
+    state: &Path,
+    options: &Options,
+    precondition: &mut Value,
+) -> io::Result<(Value, bool, Vec<Value>)> {
+    let _exclusive = if options.clean && !options.system_tmp {
+        let Some(lock) = crate::evidence_holds::UpdateLock::try_named(state, "scratch-clean.lock")?
+        else {
+            return Ok((
+                json!({"status":"scratch_cleanup_already_running","removed":0}),
+                false,
+                Vec::new(),
+            ));
+        };
+        Some(lock)
+    } else {
+        None
+    };
     let (root, device) = if options.system_tmp {
         let root = options
             .tmp_root
@@ -279,10 +319,10 @@ fn sweep(state: &Path, options: &Options, precondition: &mut Value) -> io::Resul
     let end = Instant::now() + options.deadline;
     let mut units = options.clone();
     units.deadline = directory_budget(options);
-    let (mut report, complete) =
+    let (mut report, complete, inventory) =
         crate::scratch_expired::run(state, &units, &root, device, precondition)?;
     if !output_followup(options) {
-        return Ok((report, complete));
+        return Ok((report, complete, inventory));
     }
     let files = Options {
         expired: false,
@@ -290,12 +330,19 @@ fn sweep(state: &Path, options: &Options, precondition: &mut Value) -> io::Resul
         deadline: end.saturating_duration_since(Instant::now()),
         ..options.clone()
     };
-    let (outputs, done) =
-        crate::scratch_expired::run(state, &files, &root, device, &mut Value::Null)
-            .unwrap_or_else(|error| (json!({"status":"error","error":error.to_string()}), false));
+    let (outputs, done, _) =
+        crate::scratch_expired::run(state, &files, &root, device, &mut Value::Null).unwrap_or_else(
+            |error| {
+                (
+                    json!({"status":"error","error":error.to_string()}),
+                    false,
+                    Vec::new(),
+                )
+            },
+        );
     report["outputs"] = outputs;
     if !done && complete {
         report["status"] = json!("partial");
     }
-    Ok((report, complete && done))
+    Ok((report, complete && done, inventory))
 }

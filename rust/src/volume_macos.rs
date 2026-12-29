@@ -149,6 +149,9 @@ struct VerifiedMount {
     identity: (u64, u64),
     used: Option<u64>,
     container_free: Option<u64>,
+    container_size: Option<u64>,
+    container_id: String,
+    quota: u64,
 }
 
 fn confirmed_absence(container: &Value) -> io::Result<()> {
@@ -295,6 +298,9 @@ fn verified_mount(expected: Option<&Path>, purpose: Purpose) -> io::Result<Optio
         identity,
         used: scratch.allocated_bytes,
         container_free: scratch.capacity_free_bytes,
+        container_size: container["CapacityCeiling"].as_u64(),
+        container_id: required_text(container, "APFSContainerUUID")?.to_owned(),
+        quota,
     }))
 }
 
@@ -329,6 +335,28 @@ fn verify_ballast(directory: &std::fs::File, optional: bool) -> io::Result<()> {
         return Err(invalid("APFS Scratch ballast missing or unallocated"));
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn pressure_mount() -> io::Result<Option<crate::pressure::ApfsPools>> {
+    let Some(m) = verified_mount(None, Purpose::Locate)? else {
+        return Ok(None);
+    };
+    let invalid_pool = || invalid("invalid APFS capacity");
+    let size = m.container_size.ok_or_else(invalid_pool)?;
+    let occupied = size
+        .checked_sub(m.container_free.ok_or_else(invalid_pool)?)
+        .ok_or_else(invalid_pool)?;
+    let used = m.used.ok_or_else(invalid_pool)?;
+    if size == 0 || used > m.quota {
+        return Err(invalid_pool());
+    }
+    Ok(Some(crate::pressure::ApfsPools {
+        id: m.container_id,
+        mount: m.path,
+        container: (occupied, size),
+        quota: (used, m.quota),
+    }))
 }
 
 #[cfg(target_os = "macos")]

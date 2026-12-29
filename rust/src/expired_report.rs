@@ -2,7 +2,7 @@
 use serde_json::{json, Value};
 use std::{collections::HashSet, fs, os::unix::fs::MetadataExt};
 
-/// Regular-file content in one unit; a file is old when its mtime is before `cutoff`.
+/// Regular-file content in one unit; a file is old when its mtime is at or before `cutoff`.
 #[derive(Default)]
 pub struct Tally {
     pub cutoff: i64,
@@ -19,7 +19,7 @@ impl Tally {
         if !info.is_file() || (info.nlink() > 1 && !self.links.insert(info.ino())) {
             return;
         }
-        let old = usize::from(m < self.cutoff);
+        let old = usize::from(m <= self.cutoff);
         for i in 0..=old {
             self.files[i] += 1;
             self.bytes[i] += crate::scan::allocated_bytes(info);

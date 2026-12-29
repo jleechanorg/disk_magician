@@ -7,6 +7,14 @@ use serde_json::{json, Value};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 
+#[cfg(target_os = "macos")]
+pub(crate) struct ApfsPools {
+    pub id: String,
+    pub mount: std::path::PathBuf,
+    pub container: (u64, u64),
+    pub quota: (u64, u64),
+}
+
 /// Return measured capacity for the host data filesystem and registered Scratch.
 /// `percent` is the maximum unrounded occupied percentage among those constraints.
 pub fn sample() -> io::Result<Value> {
@@ -18,17 +26,26 @@ pub fn sample() -> io::Result<Value> {
     #[cfg(target_os = "linux")]
     let verified = crate::volume_linux::pressure_paths();
     #[cfg(target_os = "macos")]
-    let verified = crate::verified_scratch_volume(None, false)
-        .map(|p| p.map(|p| (p, None::<std::path::PathBuf>)));
+    let native = crate::volume_macos::pressure_mount();
+    #[cfg(target_os = "macos")]
+    let verified = native.as_ref().map(|p| {
+        p.as_ref()
+            .map(|p| (p.mount.clone(), None::<std::path::PathBuf>))
+    });
     let scratch_error = verified.as_ref().err().map(ToString::to_string);
     let mut scratch_path = None;
+    let mut image = None;
     if let Ok(Some((mount, backing))) = verified {
         scratch_path = Some(mount.clone());
         paths.push(mount);
         if let Some(path) = backing {
             match std::fs::metadata(&path) {
-                Ok(meta) if meta.dev() != std::fs::metadata(&paths[0])?.dev() => paths.push(path),
-                Ok(_) => {}
+                Ok(meta) => {
+                    if meta.dev() != std::fs::metadata(&paths[0])?.dev() {
+                        paths.push(path);
+                    }
+                    image = Some(meta);
+                }
                 Err(_) => incomplete = true,
             }
         }
@@ -53,18 +70,49 @@ pub fn sample() -> io::Result<Value> {
         };
         // df available excludes blocks reserved to other users. Each quota
         // and backing filesystem is a separate constraint, never sum them.
-        let capacity = stat.used_bytes.saturating_add(stat.available_bytes);
+        let scratch = scratch_path.as_deref() == Some(path.as_path());
+        let used = stat.used_bytes;
+        let capacity = used.saturating_add(stat.available_bytes);
+        #[cfg(target_os = "linux")]
+        let (scope, container) = ("filesystem", None::<&str>);
+        // Data df excludes sibling volumes, while Scratch df can be constrained
+        // by the shared free pool. Get both counters from one verified listing.
+        #[cfg(target_os = "macos")]
+        let (used, capacity, scope, container) = match &native {
+            Ok(Some(pools)) => {
+                let (bytes, limit) = if scratch {
+                    pools.quota
+                } else {
+                    pools.container
+                };
+                (
+                    bytes,
+                    limit,
+                    if scratch {
+                        "apfs_quota"
+                    } else {
+                        "apfs_container"
+                    },
+                    Some(pools.id.as_str()),
+                )
+            }
+            _ => (used, capacity, "filesystem", None),
+        };
         if capacity == 0 {
             incomplete = true;
             continue;
         }
+        let backing = image.as_ref().filter(|file| file.dev() == meta.dev());
         constraints.push(json!({
-            "scratch":scratch_path.as_deref() == Some(path.as_path()),
+            "image_inode":backing.map(|file|file.ino()),
+            "image_bytes":backing.map(|file|file.blocks().saturating_mul(512)),
+            "scratch":scratch,"scope":scope,"container":container,
+            "df_used_bytes":stat.used_bytes,"df_available_bytes":stat.available_bytes,
             "path": path, "device":meta.dev(),
             "capacity_bytes": capacity,
-            "free_bytes": stat.available_bytes,
-            "used_bytes": stat.used_bytes,
-            "percent": stat.used_bytes as f64 * 100.0 / capacity as f64,
+            "free_bytes": capacity-used,
+            "used_bytes": used,
+            "percent": used as f64 * 100.0 / capacity as f64,
         }));
     }
     if constraints.is_empty() {

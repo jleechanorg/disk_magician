@@ -6,9 +6,13 @@
   <string>com.jleechanorg.disk-magician-worktree-hygiene</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/bin/sh</string>
-    <string>-c</string>
-    <string>"$HOME/.local/bin/diskm" worktree-slim --clean &amp;&amp; "$HOME/.local/bin/diskm" worktree-archive --clean --root "$HOME/.worktrees" --root "$HOME/scratch"</string>
+    <string>@HOME@/.local/bin/diskm</string>
+    <string>worktree-archive</string>
+    <string>--clean</string>
+    <string>--root</string>
+    <string>@HOME@/.worktrees</string>
+    <string>--root</string>
+    <string>@HOME@/scratch</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>

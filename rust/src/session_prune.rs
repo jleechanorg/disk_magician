@@ -55,6 +55,7 @@ struct StoreReport {
 }
 
 struct Ctx {
+    home: PathBuf,
     home_dev: u64,
     uid: u32,
     cutoff: SystemTime,
@@ -465,6 +466,7 @@ fn run(args: &[OsString]) -> io::Result<Value> {
         .map_err(io::Error::other)?
         .as_nanos();
     let mut ctx = Ctx {
+        home: home.clone(),
         home_dev,
         uid: unsafe { libc::geteuid() },
         cutoff,
@@ -1040,6 +1042,11 @@ fn remove_closed(
                     c.protected_skipped += 1;
                     continue;
                 };
+                let reviewed_path = Path::new(store_rel).join(rel);
+                if !policy.reviewed.contains_key(&reviewed_path) {
+                    c.protected_skipped += 1;
+                    continue;
+                }
                 let source = root.join(rel);
                 let Ok(meta) = fs::symlink_metadata(&source) else {
                     c.unreadable += 1;
@@ -1047,8 +1054,8 @@ fn remove_closed(
                 };
                 let identity = crate::scratch_file_transaction::FileIdentity::read(&meta);
                 match policy.upload_retention(
-                    root,
-                    rel,
+                    &ctx.home,
+                    &reviewed_path,
                     Path::new("gcloud"),
                     ctx.deadline,
                     identity,
@@ -1068,7 +1075,7 @@ fn remove_closed(
                     let expected = ctx
                         .session_backup
                         .as_ref()
-                        .and_then(|p| p.reviewed.get(rel));
+                        .and_then(|p| p.reviewed.get(&Path::new(store_rel).join(rel)));
                     let bytes = fs::read(&item.stage_path);
                     let digest = bytes.ok().map(|b| format!("{:x}", sha2::Sha256::digest(b)));
                     if expected != digest.as_ref() || uri.is_empty() {

@@ -693,6 +693,31 @@ fn completed_build_still_qualifies() {
 }
 
 #[test]
+fn completed_build_finish_at_cutoff_qualifies() {
+    let mut f = fixture("completed-build-at-cutoff");
+    let run = allocate(&mut f, "build", &[]);
+    assert!(finish(&f, &run, "completed").status.success());
+    let finished_ns = lease(&f, &run)["finish"]["finished_epoch_nanos"]
+        .as_i64()
+        .unwrap();
+    let root = PathBuf::from(lease(&f, &run)["lease"]["root"].as_str().unwrap());
+    let mut sweep = Run::new(
+        &root,
+        fs::metadata(&root).unwrap().dev(),
+        future_cutoff_ns(),
+    );
+    sweep.build_cutoff = Some(finished_ns);
+    sweep.paths = vec![run.clone()];
+    sweep.holds = f.state.join("evidence-holds.json");
+    sweep.hooks = Hooks {
+        open: Box::new(|_, _| Ok(false)),
+        ..Hooks::default()
+    };
+    let plan = in_fixture_env(&f, || diskm_shadow::scratch_expired::plan(&sweep).unwrap());
+    assert!(plan.removals.contains(&run), "kept={:?}", plan.kept);
+}
+
+#[test]
 fn system_temp_open_file_is_kept_by_expired_sweep() {
     let f = fixture("tempfile");
     let output = Command::new("sh")
@@ -1152,6 +1177,24 @@ fn finished_builds_expire_after_four_hours_while_evidence_waits_48_hours() {
         .unwrap();
     let mut expired_evidence = make_run(300);
     expired_evidence.paths = vec![evidence.clone()];
+    // A long scan may finish after the recovery window. Use the observation
+    // that began the pass even if the wall clock is now an hour later.
+    let modified = evidence_payload
+        .metadata()
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+    expired_evidence.observed_now = modified + 48 * hour_ns;
+    let held = in_fixture_env(&f, || sweep(&expired_evidence).unwrap());
+    assert!(held.would_remove.is_empty());
+    assert!(held
+        .kept
+        .keys()
+        .any(|reason| reason.contains("private-backup-required")));
+    expired_evidence.observed_now += 1;
     let expired = in_fixture_env(&f, || sweep(&expired_evidence).unwrap());
     assert_eq!(expired.would_remove, vec![evidence]);
 }

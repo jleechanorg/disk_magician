@@ -246,6 +246,7 @@ pub struct Run {
     pub device: u64,
     /// Content newer than this (nanoseconds since the epoch) is fresh.
     pub cutoff: i64,
+    pub observed_now: i64,
     pub build_cutoff: Option<i64>,
     pub release_build: bool,
     pub verified_backup: Option<(PathBuf, String)>,
@@ -267,6 +268,7 @@ impl Run {
             paths: Vec::new(),
             device,
             cutoff,
+            observed_now: epoch_ns(SystemTime::now()).unwrap_or(0),
             build_cutoff: None,
             release_build: false,
             verified_backup: None,
@@ -712,7 +714,7 @@ fn completed_build_ready(
     }
     // Child ctime catches restored mtimes. The staged root contributes
     // only its mtime because the cleaner itself changed its ctime.
-    if finish.finished_epoch_nanos >= cutoff || seen.newest.max(seen.newest_file) >= cutoff {
+    if finish.finished_epoch_nanos > cutoff || seen.newest.max(seen.newest_file) > cutoff {
         return Some(false);
     }
     match bundle.owner_process_state {
@@ -725,9 +727,9 @@ fn completed_build_ready(
     }
 }
 
-fn backup_needed(modified: i64) -> bool {
+fn backup_needed(run: &Run, modified: i64) -> bool {
     modified
-        >= epoch_ns(SystemTime::now()).unwrap_or(0).saturating_sub(
+        >= run.observed_now.saturating_sub(
             i64::from(crate::time_windows::EVIDENCE_BACKUP_HOURS) * 3600 * 1_000_000_000,
         )
 }
@@ -735,7 +737,7 @@ fn backup_needed(modified: i64) -> bool {
 // Verify the reviewed source before staging. Persist its pinned URI and digest
 // before removal so an interrupted upload cannot count as a successful backup.
 fn backup_media(run: &Run, path: &Path, meta: &fs::Metadata) -> io::Result<Option<String>> {
-    if !run.outputs || !backup_needed(mtime(meta)) {
+    if !run.outputs || !backup_needed(run, mtime(meta)) {
         return Ok(None);
     }
     let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("missing HOME"))?;
@@ -772,7 +774,7 @@ fn default_evidence_backup_required(run: &Run, path: &Path, seen: &Observation) 
     if !relative.starts_with("evidence") {
         return false;
     }
-    backup_needed(content_time(seen))
+    backup_needed(run, content_time(seen))
 }
 
 fn unit_protection(run: &Run, original: &Path) -> Option<&'static str> {
@@ -804,7 +806,7 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
         {
             return Some(reason);
         }
-        if !run.clean && backup_needed(content_time(seen)) {
+        if !run.clean && backup_needed(run, content_time(seen)) {
             return Some("private-backup-required");
         }
         return None;
@@ -819,14 +821,9 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
             (original != actual).then_some(actual),
         )
         .is_ok_and(|bundle| matches!(bundle.lease.kind, BundleKind::Evidence))
+        && backup_needed(run, content_time(seen))
     {
-        let now = epoch_ns(SystemTime::now())
-            .unwrap_or(0)
-            .div_euclid(1_000_000_000);
-        let age = now.saturating_sub(content_time(seen).div_euclid(1_000_000_000));
-        if age <= i64::from(crate::time_windows::EVIDENCE_BACKUP_HOURS) * 3600 {
-            return Some("private-backup-required");
-        }
+        return Some("private-backup-required");
     }
     if seen.rust_object_collision && !run.release_build {
         return Some("protected-data");
@@ -857,7 +854,7 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
             || m.uid() != uid(run)
             || m.dev() != run.device
             || !(m.is_file() || payload)
-            || (original == actual && nanos(m.ctime(), m.ctime_nsec()) >= run.cutoff)
+            || (original == actual && nanos(m.ctime(), m.ctime_nsec()) > run.cutoff)
         {
             return Some("trash-changed");
         }
@@ -943,7 +940,7 @@ fn judge(
     let build = completed_build_ready(run, &path, &path, &obs) == Some(true);
     let stale = obs.complete
         && obs.newest.max(obs.newest_file) < obs.start
-        && (build || content_time(&obs) < run.cutoff);
+        && (build || content_time(&obs) <= run.cutoff);
     let held = protection(run, holds, &path, stale, &obs);
     let reason = match held {
         _ if !obs.complete && in_trash(run, &path) => "deferred:incomplete".into(),
@@ -1156,8 +1153,14 @@ impl Report {
             "unreadable_sources": self.unreadable_sources})
     }
 
+    /// The receipt is bounded, but pressure attribution needs every measured unit.
+    pub fn into_summary_and_units(self) -> (Value, Vec<Value>) {
+        (self.summary(), self.units)
+    }
+
     pub fn complete(&self) -> bool {
-        !self.timed_out
+        self.unreadable_sources.is_empty()
+            && !self.timed_out
             && !self.kept.keys().any(|k| incomplete_reason(k))
             && !self.deferred.iter().any(|(_, r)| incomplete_reason(r))
     }
@@ -1343,12 +1346,12 @@ fn finish(run: &Run, s: &Path, ip: &Path, i: &mut Intent, r: &mut Report) -> io:
                 && match &i.backup_digest {
                     Some(expected) => fs::read(&item)
                         .is_ok_and(|b| format!("{:x}", Sha256::digest(b)) == *expected),
-                    None => !backup_needed(mtime(&info)),
+                    None => !backup_needed(run, mtime(&info)),
                 }
                 && fs::symlink_metadata(&item).is_ok_and(|m| {
                     (m.dev(), m.ino()) == (i.device, i.inode)
                         && nanos(m.ctime(), m.ctime_nsec()) <= i.newest
-                        && mtime(&m) < run.cutoff
+                        && mtime(&m) <= run.cutoff
                 });
             if !valid {
                 drop(hold_lock);
@@ -1697,10 +1700,12 @@ pub fn run(
     root: &Path,
     device: u64,
     precondition: &mut Value,
-) -> io::Result<(Value, bool)> {
+) -> io::Result<(Value, bool, Vec<Value>)> {
     let deadline = Instant::now() + options.deadline;
     *precondition = json!({"root":root,"min_hours":options.min_hours,"expired":!options.outputs,"outputs":options.outputs,"paths":options.paths});
     let release_build = options.build_hours == 0;
+    let observed_now =
+        epoch_ns(SystemTime::now()).ok_or_else(|| io::Error::other("invalid cleanup time"))?;
     if release_build {
         if options.paths.is_empty() || options.system_tmp {
             return Err(io::Error::other(
@@ -1744,19 +1749,17 @@ pub fn run(
     } else {
         None
     };
-    let cutoff = crate::preview::current_cutoff(options.min_hours)? * 1_000_000_000;
+    let cutoff = observed_now.saturating_sub(i64::from(options.min_hours) * 3600 * 1_000_000_000);
     let run = Run {
+        observed_now,
         release_build,
         verified_backup,
         build_cutoff: if options.system_tmp {
             None
         } else if release_build {
-            Some(
-                epoch_ns(SystemTime::now())
-                    .ok_or_else(|| io::Error::other("invalid release time"))?,
-            )
+            Some(observed_now)
         } else {
-            Some(crate::preview::current_cutoff(options.build_hours)? * 1_000_000_000)
+            Some(observed_now.saturating_sub(i64::from(options.build_hours) * 3600 * 1_000_000_000))
         },
         clean: options.clean,
         system_tmp: options.system_tmp,
@@ -1780,7 +1783,8 @@ pub fn run(
         (_, true) => "deadline",
         _ => "partial",
     };
+    let (summary, units) = report.into_summary_and_units();
     let body = json!({"status": status, "clean": options.clean, "used_before_bytes": before,
-        "used_after_bytes": after, "freed_bytes": freed, "report": report.summary()});
-    Ok((body, ok))
+        "used_after_bytes": after, "freed_bytes": freed, "report": summary});
+    Ok((body, ok, units))
 }

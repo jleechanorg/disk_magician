@@ -56,6 +56,7 @@ pub const LEDGER_STALE_HOURS: f64 = 48.0;
 /// carry `@<NAME>_SECONDS@` placeholders that `scripts/render_template.py`
 /// fills from `diskm time-windows`.
 pub const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
+pub const WRITER_SAMPLE_INTERVAL: Duration = Duration::from_secs(15);
 pub const SCRATCH_PRESSURE_INTERVAL: Duration = Duration::from_secs(20 * 60);
 pub const TEMP_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub const STATE_COMMIT_INTERVAL: Duration = Duration::from_secs(30 * 60);
@@ -74,6 +75,8 @@ pub const GIT_REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// Timeout for a cmux notification query.
 pub const CMUX_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Maximum time one incident notification adapter may block a pressure tick.
+pub const INCIDENT_SENDER_TIMEOUT: Duration = Duration::from_secs(45);
 /// Default `worktree-archive` uses the shared disposable-content floor.
 pub const WORKTREE_ARCHIVE_FLOOR_HOURS: u32 = CONTENT_FLOOR_HOURS;
 pub const WORKTREE_HYGIENE_INTERVAL: Duration = EXPIRED_SWEEP_INTERVAL;
@@ -102,6 +105,7 @@ pub fn listing() -> Vec<(&'static str, Duration)> {
             Duration::from_secs_f64(LEDGER_STALE_HOURS * 3600.0),
         ),
         ("SNAPSHOT_INTERVAL", SNAPSHOT_INTERVAL),
+        ("WRITER_SAMPLE_INTERVAL", WRITER_SAMPLE_INTERVAL),
         ("SCRATCH_PRESSURE_INTERVAL", SCRATCH_PRESSURE_INTERVAL),
         ("TEMP_SWEEP_INTERVAL", TEMP_SWEEP_INTERVAL),
         ("STATE_COMMIT_INTERVAL", STATE_COMMIT_INTERVAL),
@@ -116,6 +120,7 @@ pub fn listing() -> Vec<(&'static str, Duration)> {
         ),
         ("GIT_REMOTE_PROBE_TIMEOUT", GIT_REMOTE_PROBE_TIMEOUT),
         ("CMUX_PROBE_TIMEOUT", CMUX_PROBE_TIMEOUT),
+        ("INCIDENT_SENDER_TIMEOUT", INCIDENT_SENDER_TIMEOUT),
         ("WORKTREE_FLOOR", hours(WORKTREE_ARCHIVE_FLOOR_HOURS)),
         ("WORKTREE_HYGIENE_INTERVAL", WORKTREE_HYGIENE_INTERVAL),
         (
