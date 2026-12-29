@@ -70,7 +70,28 @@ pub(crate) fn expired(
     cutoff: i64,
     deadline: std::time::Instant,
 ) -> Option<()> {
-    use crate::scratch_lease::{lookup_bundle_under_root, BundleKind, OwnerProcessState};
+    let lease = terminal(state, root, path, None, reason, cutoff, deadline)?;
+    let seen = crate::scratch_expired::observe(path, lease.device, deadline, cutoff);
+    (seen.complete
+        && crate::scratch_expired::content_time(&seen) < cutoff
+        && !crate::scratch_file_transaction::open_paths_any_until(&[path], deadline).ok()?)
+    .then_some(())
+}
+
+// An explicit owner clearance can accompany an already finished lease. Ordinary
+// automatic expiry still only retires the producer's unfinished held journal.
+pub(crate) fn terminal(
+    state: &Path,
+    root: &Path,
+    path: &Path,
+    actual: Option<&Path>,
+    reason: &str,
+    cutoff: i64,
+    deadline: std::time::Instant,
+) -> Option<crate::scratch_lease::BundleLease> {
+    let handoff = actual.is_some();
+    let staged = actual.filter(|p| *p != path);
+    use crate::scratch_lease::{lookup_bundle_at, BundleKind, OwnerProcessState};
     use serde_json::Value;
     let id = reason.strip_prefix("diskm-run:run-")?;
     let (pid, nonce) = id.split_once('-')?;
@@ -87,12 +108,15 @@ pub(crate) fn expired(
     {
         return None;
     }
-    let bundle = lookup_bundle_under_root(path, root).ok()?;
+    let bundle = lookup_bundle_at(path, root, staged).ok()?;
     let lease = bundle.lease;
     if lease.owner.pid != pid
         || lease.created_epoch_nanos >= cutoff
         || lease.kind != BundleKind::Evidence
-        || bundle.finish.is_some()
+        || bundle
+            .finish
+            .as_ref()
+            .is_some_and(|f| !handoff || f.finished_epoch_nanos > cutoff)
         || bundle.owner_process_state != OwnerProcessState::Exited
     {
         return None;
@@ -120,9 +144,5 @@ pub(crate) fn expired(
         ("producer_failed", 1..=255) | ("handoff_required", 0) => (),
         _ => return None,
     }
-    let seen = crate::scratch_expired::observe(path, lease.device, deadline, cutoff);
-    (seen.complete
-        && crate::scratch_expired::content_time(&seen) < cutoff
-        && !crate::scratch_file_transaction::open_paths_any_until(&[path], deadline).ok()?)
-    .then_some(())
+    Some(lease)
 }

@@ -27,6 +27,7 @@ pub mod incident;
 mod intervention;
 pub mod job_receipt;
 pub mod managed_run;
+mod owner_handoff;
 pub mod pressure;
 mod preview;
 pub mod preview_scopes;

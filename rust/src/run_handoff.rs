@@ -50,6 +50,93 @@ pub(crate) struct PrivateMedia {
 }
 
 impl PrivateMedia {
+    fn check_audience(&self, gcloud: &Path, end: std::time::Instant) -> io::Result<()> {
+        use serde_json::Value;
+        let call = |args: &[&str]| {
+            let time = end.saturating_duration_since(std::time::Instant::now());
+            if time.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "media deadline"));
+            }
+            let (status, out, _) = crate::scratch_file_transaction::capture_bytes(
+                Command::new(gcloud).args(args),
+                None,
+                time,
+            )?;
+            if !status.success() {
+                return Err(invalid("cannot verify private audience"));
+            }
+            serde_json::from_slice(&out).map_err(io::Error::other)
+        };
+        let bucket = format!("gs://{}", self.bucket);
+        let project = call(&[
+            "storage",
+            "buckets",
+            "describe",
+            &bucket,
+            "--raw",
+            "--format=json(projectNumber)",
+        ])?;
+        let id = project["projectNumber"]
+            .as_str()
+            .ok_or_else(|| invalid("missing project number"))?;
+        let parents = call(&["projects", "get-ancestors", id, "--format=json"])?;
+        let folders = call(&[
+            "storage",
+            "managed-folders",
+            "list",
+            &bucket,
+            "--format=json",
+        ])?;
+        if folders.as_array().is_none_or(|a| !a.is_empty()) {
+            return Err(invalid("unverified managed folder grants"));
+        }
+        let mut policy = vec![call(&[
+            "storage",
+            "buckets",
+            "get-iam-policy",
+            &bucket,
+            "--format=json(bindings)",
+        ])?];
+        let chain = parents
+            .as_array()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| invalid("missing project hierarchy"))?;
+        if chain[0]["type"] != "project" {
+            return Err(invalid("invalid project hierarchy"));
+        }
+        for parent in chain {
+            let id = parent["id"]
+                .as_str()
+                .ok_or_else(|| invalid("missing ancestor"))?;
+            let args = match parent["type"].as_str() {
+                Some("project") => {
+                    vec!["projects", "get-iam-policy", id, "--format=json(bindings)"]
+                }
+                Some("folder") => vec![
+                    "resource-manager",
+                    "folders",
+                    "get-iam-policy",
+                    id,
+                    "--format=json(bindings)",
+                ],
+                Some("organization") => vec![
+                    "organizations",
+                    "get-iam-policy",
+                    id,
+                    "--format=json(bindings)",
+                ],
+                _ => return Err(invalid("unknown ancestor")),
+            };
+            policy.push(call(&args)?);
+        }
+        if !policy.iter().all(|v| v["bindings"].is_array())
+            || audience_hash(&bucket, &parents, &policy)? != self.audience_sha256
+        {
+            return Err(invalid("private audience changed or not reviewed"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn retention_days(&self) -> u32 {
         self.retention_days
     }
@@ -153,84 +240,7 @@ impl PrivateMedia {
             Ok(())
         };
         check_bucket()?;
-        // The operator pins the reviewed IAM bindings, including inheritance.
-        let check_audience = || -> io::Result<()> {
-            let json = |args: &[&str]| -> io::Result<Value> {
-                let (status, out, _) = call(args, None)?;
-                if !status.success() {
-                    return Err(invalid("cannot verify private audience"));
-                }
-                serde_json::from_slice(&out).map_err(io::Error::other)
-            };
-            let project = json(&[
-                "storage",
-                "buckets",
-                "describe",
-                &bucket,
-                "--raw",
-                "--format=json(projectNumber)",
-            ])?;
-            let id = project["projectNumber"]
-                .as_str()
-                .ok_or_else(|| invalid("missing project number"))?;
-            let parents = json(&["projects", "get-ancestors", id, "--format=json"])?;
-            let folders = json(&[
-                "storage",
-                "managed-folders",
-                "list",
-                &bucket,
-                "--format=json",
-            ])?;
-            if folders.as_array().is_none_or(|a| !a.is_empty()) {
-                return Err(invalid("unverified managed folder grants"));
-            }
-            let mut policy = vec![json(&[
-                "storage",
-                "buckets",
-                "get-iam-policy",
-                &bucket,
-                "--format=json(bindings)",
-            ])?];
-            let chain = parents
-                .as_array()
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| invalid("missing project hierarchy"))?;
-            if chain[0]["type"] != "project" {
-                return Err(invalid("invalid project hierarchy"));
-            }
-            for parent in chain {
-                let id = parent["id"]
-                    .as_str()
-                    .ok_or_else(|| invalid("missing ancestor"))?;
-                let bindings = match parent["type"].as_str() {
-                    Some("project") => {
-                        json(&["projects", "get-iam-policy", id, "--format=json(bindings)"])?
-                    }
-                    Some("folder") => json(&[
-                        "resource-manager",
-                        "folders",
-                        "get-iam-policy",
-                        id,
-                        "--format=json(bindings)",
-                    ])?,
-                    Some("organization") => json(&[
-                        "organizations",
-                        "get-iam-policy",
-                        id,
-                        "--format=json(bindings)",
-                    ])?,
-                    _ => return Err(invalid("unknown ancestor")),
-                };
-                policy.push(bindings);
-            }
-            if !policy.iter().all(|v| v["bindings"].is_array())
-                || audience_hash(&bucket, &parents, &policy)? != self.audience_sha256
-            {
-                return Err(invalid("private audience changed or not reviewed"));
-            }
-            Ok(())
-        };
-        check_audience()?;
+        self.check_audience(gcloud, end)?;
         let object = format!("{bucket}/{name}");
         // A generation that predates this handoff could already be expiring.
         let (created, _, _) = call(
@@ -263,13 +273,17 @@ impl PrivateMedia {
         if !status.success() || format!("{:x}", Sha256::digest(&out)) != digest {
             return Err(invalid("private object readback mismatch"));
         }
-        check_audience()?;
+        self.check_audience(gcloud, end)?;
         check_bucket()?;
         Ok(pinned)
     }
 }
 
-fn audience_hash(bucket: &str, parents: &Value, policies: &[Value]) -> io::Result<String> {
+pub(crate) fn audience_hash(
+    bucket: &str,
+    parents: &Value,
+    policies: &[Value],
+) -> io::Result<String> {
     use sha2::{Digest, Sha256};
     Ok(format!(
         "{:x}",
@@ -280,6 +294,10 @@ fn audience_hash(bucket: &str, parents: &Value, policies: &[Value]) -> io::Resul
 #[cfg(test)]
 #[path = "../tests/unit/private_offload.rs"]
 mod private_offload_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/owner_gcs.rs"]
+mod owner_gcs_tests;
 
 // A filtered or overlapping Delete rule cannot prove the required retention.
 fn private_retention(info: &Value, name: &str, durable: bool, retention_days: u32) -> bool {
@@ -312,8 +330,21 @@ fn private_retention(info: &Value, name: &str, durable: bool, retention_days: u3
                 continue;
             }
         }
-        if durable
-            || c.get("age").and_then(Value::as_u64) != Some(u64::from(retention_days))
+        if durable {
+            let Some(prefixes) = c.get("matchesPrefix").and_then(Value::as_array) else {
+                return false;
+            };
+            if c.keys().any(|key| key != "matchesPrefix")
+                || prefixes.iter().any(|p| {
+                    p.as_str()
+                        .is_none_or(|p| name.starts_with(p) || p.starts_with(name))
+                })
+            {
+                return false;
+            }
+            continue;
+        }
+        if c.get("age").and_then(Value::as_u64) != Some(u64::from(retention_days))
             || c.keys().any(|k| k != "age" && k != "matchesPrefix")
         {
             return false;
@@ -469,4 +500,154 @@ pub(crate) fn publish(root: &Path, repo: &str, id: &str, relative: &Path) -> io:
         "event":"handoff", "id":id, "bytes":bytes, "uri":pinned,
         "generation":generation, "md5":digest
     }))
+}
+
+/// Verify a generation-pinned object in the configured durable owner archive.
+pub(crate) fn verify_recovery(
+    uri: &str,
+    sha256: &str,
+    size: u64,
+    end: std::time::Instant,
+) -> io::Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    let home = std::env::var_os("HOME").ok_or_else(|| invalid("missing home"))?;
+    let config = crate::volume_config::configuration(Path::new(&home))?;
+    let media: PrivateMedia =
+        serde_json::from_value(config["scratch_private_media_offload"].clone())?;
+    let (bucket, object, generation) = recovery_uri(uri)?;
+    if bucket != media.bucket
+        || !durable_owner_object(object)
+        || sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(invalid("recovery identity mismatch"));
+    }
+    let gcloud = Path::new("gcloud");
+    let call = |args: &[&str]| -> io::Result<Value> {
+        let time = end.saturating_duration_since(std::time::Instant::now());
+        if time.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "recovery deadline"));
+        }
+        let (status, out, err) = crate::scratch_file_transaction::capture_bytes(
+            Command::new(gcloud).args(args),
+            None,
+            time,
+        )?;
+        if !status.success() {
+            return Err(io::Error::other(String::from_utf8_lossy(&err).into_owned()));
+        }
+        serde_json::from_slice(&out).map_err(io::Error::other)
+    };
+    let bucket_uri = format!("gs://{bucket}");
+    let info = call(&[
+        "storage",
+        "buckets",
+        "describe",
+        &bucket_uri,
+        "--format=json(public_access_prevention,uniform_bucket_level_access,lifecycle_config)",
+    ])?;
+    if info["public_access_prevention"] != "enforced"
+        || info["uniform_bucket_level_access"] != true
+        || !private_retention(&info, object, true, 60)
+    {
+        return Err(invalid("recovery bucket privacy or retention mismatch"));
+    }
+    media.check_audience(gcloud, end)?;
+    let pinned = format!("gs://{bucket}/{object}#{generation}");
+    use std::io::Read;
+    let mut child = Command::new(gcloud)
+        .args(["storage", "cat", &pinned])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    let mut output = child
+        .stdout
+        .take()
+        .ok_or_else(|| invalid("missing readback stream"))?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut buffer = [0; 65536];
+        loop {
+            match output.read(&mut buffer) {
+                Ok(0) => {
+                    let _ = tx.send(Ok(Vec::new()));
+                    break;
+                }
+                Ok(n) => {
+                    if tx.send(Ok(buffer[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+    let mut hash = Sha256::new();
+    let mut count = 0u64;
+    loop {
+        let wait = end.saturating_duration_since(std::time::Instant::now());
+        let chunk = match rx.recv_timeout(wait) {
+            Ok(v) => v?,
+            Err(_) => {
+                unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+                let _ = child.wait();
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "recovery deadline"));
+            }
+        };
+        if chunk.is_empty() {
+            break;
+        }
+        count = count
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(|| invalid("readback size overflow"))?;
+        if count > size {
+            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+            let _ = child.wait();
+            return Err(invalid("recovery size mismatch"));
+        }
+        hash.update(&chunk);
+    }
+    if !child.wait()?.success() || count != size || format!("{:x}", hash.finalize()) != sha256 {
+        return Err(invalid("recovery readback mismatch"));
+    }
+    media.check_audience(gcloud, end)?;
+    Ok(())
+}
+
+fn durable_owner_object(object: &str) -> bool {
+    object.starts_with("unsure-archive-20261228/") && object.split('/').count() >= 4
+}
+
+fn recovery_uri(uri: &str) -> io::Result<(&str, &str, u64)> {
+    let rest = uri
+        .strip_prefix("gs://")
+        .ok_or_else(|| invalid("invalid recovery URI"))?;
+    let (bucket, object) = rest
+        .split_once('/')
+        .ok_or_else(|| invalid("invalid recovery URI"))?;
+    let (object, generation) = object
+        .rsplit_once('#')
+        .ok_or_else(|| invalid("generation pin required"))?;
+    let parts: Vec<_> = object.split('/').collect();
+    let generation = generation
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| invalid("invalid generation"))?;
+    if parts.len() < 4
+        || parts[0] != "unsure-archive-20261228"
+        || parts
+            .iter()
+            .any(|p| !valid_slug(p) || *p == "." || *p == "..")
+    {
+        return Err(invalid("recovery URI outside owner archive"));
+    }
+    Ok((bucket, object, generation))
 }

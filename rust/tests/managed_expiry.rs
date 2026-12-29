@@ -179,6 +179,123 @@ fn now_ns() -> i64 {
     .unwrap()
 }
 
+fn recovery_env(f: &Fixture, content: &[u8]) -> Vec<(String, std::ffi::OsString)> {
+    let policy_bucket = "gs://private";
+    let parents = json!([{"type":"project","id":"test"}]);
+    let policies = [json!({"bindings":[]}), json!({"bindings":[]})];
+    let audience = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(policy_bucket, &parents, &policies)).unwrap())
+    );
+    let config = f.state.join("config.json");
+    fs::write(
+        &config,
+        serde_json::to_vec(&json!({"scratch_private_media_offload": {
+            "bucket":"private", "prefix":"unsure-archive-20261228/linux/test",
+            "durable":true, "retention_days":60, "audience_sha256":audience,
+            "reviewed":{}
+        }}))
+        .unwrap(),
+    )
+    .unwrap();
+    let bin = f.state.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let gcloud = bin.join("gcloud");
+    let payload = String::from_utf8_lossy(content);
+    fs::write(
+        &gcloud,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *projectNumber*) echo '{{\"projectNumber\":\"123\"}}' ;;\n  *get-ancestors*) echo '[{{\"type\":\"project\",\"id\":\"test\"}}]' ;;\n  *managed-folders*) echo '[]' ;;\n  *get-iam-policy*) echo '{{\"bindings\":[]}}' ;;\n  *lifecycle_config*) echo '{{\"public_access_prevention\":\"enforced\",\"uniform_bucket_level_access\":true,\"lifecycle_config\":{{\"rule\":[{{\"action\":{{\"type\":\"Delete\"}},\"condition\":{{\"matchesPrefix\":[\"unrelated/\"] ,\"age\":7}}}}]}}}}' ;;\n  *storage\\ cat*) printf 'private evidence' ;;\n  *) exit 1 ;;\nesac\n",
+            payload
+        ),
+    ).unwrap();
+    fs::set_permissions(&gcloud, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut path = bin.into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    vec![
+        ("DISK_MAGICIAN_CONFIG".into(), config.into_os_string()),
+        ("PATH".into(), path),
+    ]
+}
+
+fn owner_manifest(f: &Fixture, path: &Path, id: &str, recovery: &str) -> PathBuf {
+    let data = fs::read(path.join("payload.bin")).unwrap();
+    let manifest = f
+        .state
+        .join(format!("{}-handoff.json", id.replace('-', "_")));
+    fs::write(
+        &manifest,
+        serde_json::to_vec(&json!({
+            "run":path, "run_key":id, "owner_clearance":"fixture-owner-ack",
+            "files":{"payload.bin":{
+                "sha256":format!("{:x}",Sha256::digest(data)),
+                "recovery":recovery
+            }}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
+    manifest
+}
+
+fn handoff_run(f: &Fixture, path: &Path) -> Run {
+    let mut run = Run::new(
+        &f.root,
+        fs::metadata(&f.root).unwrap().dev(),
+        now_ns() + 86_400_000_000_000,
+    );
+    run.clean = true;
+    run.paths = vec![path.to_path_buf()];
+    run.holds = f.state.join("evidence-holds.json");
+    run.log = f.state.join("deletions.log");
+    run.deadline = Instant::now() + Duration::from_secs(30);
+    run
+}
+
+#[test]
+fn owner_cleared_verified_run_is_removed_whole() {
+    let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let f = Fixture::new("owner-handoff");
+    std::env::set_var("DISK_MAGICIAN_STATE_DIR", &f.state);
+    let (path, id) = f.bundle("owner-handoff", exited_owner(), OLD_NS);
+    f.hold_journal(&path, &id, "handoff_required", OLD_NS);
+    let content = fs::read(path.join("payload.bin")).unwrap();
+    for (k, v) in recovery_env(&f, &content) {
+        std::env::set_var(k, v);
+    }
+    let manifest = owner_manifest(
+        &f,
+        &path,
+        &id,
+        "gs://private/unsure-archive-20261228/linux/test/payload.bin#42",
+    );
+    let mut run = handoff_run(&f, &path);
+    run.load_handoff(&manifest).unwrap();
+    let report = scratch_expired::sweep(&run).unwrap();
+    assert_eq!(report.removed.len(), 1, "{:?}", report.kept);
+    assert!(!path.exists());
+    for k in ["DISKM_MAGICIAN_CONFIG", "DISK_MAGICIAN_STATE_DIR"] {
+        std::env::remove_var(k);
+    }
+}
+
+#[test]
+fn owner_handoff_rejects_mismatched_run_and_manual_hold() {
+    let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let f = Fixture::new("owner-handoff-mismatch");
+    std::env::set_var("DISK_MAGICIAN_STATE_DIR", &f.state);
+    let (path, id) = f.bundle("owner-handoff-mismatch", exited_owner(), OLD_NS);
+    f.hold_journal(&path, &id, "handoff_required", OLD_NS);
+    let manifest = owner_manifest(&f, &path, "run-999-888", "discard");
+    let mut run = handoff_run(&f, &path);
+    assert!(run.load_handoff(&manifest).is_err());
+    for k in ["DISKM_MAGICIAN_CONFIG", "DISK_MAGICIAN_STATE_DIR"] {
+        std::env::remove_var(k);
+    }
+}
+
 fn set_old(path: &Path, ns: i64) {
     let time = UNIX_EPOCH + Duration::from_nanos(ns as u64);
     fs::File::open(path).unwrap().set_modified(time).unwrap();

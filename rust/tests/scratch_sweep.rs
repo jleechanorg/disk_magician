@@ -167,3 +167,36 @@ fn reject_old_modes_and_combinations() {
         assert_eq!(result.status.code(), Some(2));
     }
 }
+
+#[test]
+fn owner_handoff_requires_exact_expired_run_without_early_release() {
+    for args in [
+        vec![],
+        vec!["--expired"],
+        vec!["--path", "/one"],
+        vec!["--expired", "--path", "/one", "--path", "/two"],
+        vec!["--expired", "--path", "/one", "--root", "system-tmp"],
+        vec![
+            "--expired",
+            "--path",
+            "/one",
+            "--release-build",
+            "DELETION APPROVED",
+        ],
+        vec![
+            "--expired",
+            "--path",
+            "/one",
+            "--verified-handoff",
+            "/other",
+        ],
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_diskm"))
+            .args(["scratch-sweep", "--verified-handoff", "/receipt"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("--verified-handoff requires"));
+    }
+}
