@@ -5193,7 +5193,16 @@ fn verified_handoff_reclaims_exited_run_with_repo_jsonl_and_symlink() {
         "owner": { "pid": dead_pid(), "uid": unsafe { libc::geteuid() }, "command": "bash", "started": "test", "host_boot_id": null },
         "creator": { "label": "bash", "cwd": "/tmp/repo", "hints": {} }
     });
-    let lease_digest = format!("{:x}", Sha256::digest(run_dir.canonicalize().unwrap().as_os_str().as_encoded_bytes()));
+    let lease_digest = format!(
+        "{:x}",
+        Sha256::digest(
+            run_dir
+                .canonicalize()
+                .unwrap()
+                .as_os_str()
+                .as_encoded_bytes()
+        )
+    );
     fs::write(
         lease_dir.join(format!("{lease_digest}.json")),
         serde_json::to_vec(&lease_json).unwrap(),
@@ -5252,7 +5261,10 @@ fn verified_handoff_reclaims_exited_run_with_repo_jsonl_and_symlink() {
         .env("HOME", &outside.root)
         .env("DISK_MAGICIAN_STATE_DIR", &state)
         .env("DISKM_TEST_HANDOFF_RUN", &canon_run)
-        .env("DISKM_TEST_HANDOFF_MANIFEST", manifest_path.canonicalize().unwrap())
+        .env(
+            "DISKM_TEST_HANDOFF_MANIFEST",
+            manifest_path.canonicalize().unwrap(),
+        )
         .env("DISKM_TEST_HANDOFF_ROOT", &canon_root)
         .env("DISKM_TEST_HANDOFF_STATE", state.canonicalize().unwrap())
         .env("DISKM_TEST_HANDOFF_LOG", &log_path)
@@ -5265,6 +5277,9 @@ fn verified_handoff_reclaims_exited_run_with_repo_jsonl_and_symlink() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(!run_dir.exists(), "handoff run must be removed");
-    assert!(ext_file.exists(), "symlink target outside Scratch must be preserved");
+    assert!(
+        ext_file.exists(),
+        "symlink target outside Scratch must be preserved"
+    );
     assert!(bak_file.exists(), "private local backup must be preserved");
 }

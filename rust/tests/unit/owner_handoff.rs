@@ -132,10 +132,13 @@ fn verifies_tar_stream_members_and_rejects_mismatch() {
     let bad_tail_sha = format!("{:x}", Sha256::digest(&bad_tail));
     let mut single = BTreeMap::new();
     single.insert("sub/a.png".to_string(), (a_sha.clone(), 5));
-    assert!(
-        crate::run_handoff::verify_tar_stream(bad_tail.as_slice(), &bad_tail_sha, &single, end)
-            .is_err()
-    );
+    assert!(crate::run_handoff::verify_tar_stream(
+        bad_tail.as_slice(),
+        &bad_tail_sha,
+        &single,
+        end
+    )
+    .is_err());
 
     // Shadowing symlink entry at same path rejected.
     let mut shadow = make_tar_entry("sub/a.png", b"alpha");
@@ -145,7 +148,8 @@ fn verifies_tar_stream_members_and_rejects_mismatch() {
     shadow.extend(std::iter::repeat_n(0u8, 1024));
     let shadow_sha = format!("{:x}", Sha256::digest(&shadow));
     assert!(
-        crate::run_handoff::verify_tar_stream(shadow.as_slice(), &shadow_sha, &single, end).is_err()
+        crate::run_handoff::verify_tar_stream(shadow.as_slice(), &shadow_sha, &single, end)
+            .is_err()
     );
 }
 
@@ -177,7 +181,12 @@ fn rejects_conflicting_archive_members_and_protected_stores() {
         .is_err());
 
     // Protected stores and collision_base DB variants remain rejected even for discard.
-    for forbidden in [".codex/log/run.jsonl", ".claude/projects/a.jsonl", "state.db (1)", "MEMORY.md (1)"] {
+    for forbidden in [
+        ".codex/log/run.jsonl",
+        ".claude/projects/a.jsonl",
+        "state.db (1)",
+        "MEMORY.md (1)",
+    ] {
         let mpath = base.join("forbid.json");
         fs::write(
             &mpath,
@@ -192,7 +201,10 @@ fn rejects_conflicting_archive_members_and_protected_stores() {
         )
         .unwrap();
         fs::set_permissions(&mpath, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(Handoff::load(&mpath, &run, &root).is_err(), "must reject {forbidden}");
+        assert!(
+            Handoff::load(&mpath, &run, &root).is_err(),
+            "must reject {forbidden}"
+        );
     }
 
     // Game asset filenames containing "token" are allowed for discard but rejected for GCS upload.

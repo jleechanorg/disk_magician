@@ -342,7 +342,9 @@ fn validate_recovery(
                 .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
             || crate::scratch_expired::held_under(lp, scratch_root)
         {
-            return Err(bad("local recovery must be an absolute path outside Scratch"));
+            return Err(bad(
+                "local recovery must be an absolute path outside Scratch",
+            ));
         }
         return Ok(());
     }

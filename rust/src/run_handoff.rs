@@ -572,7 +572,10 @@ pub(crate) fn verify_archive_members(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()?;
-    let stdout = child.stdout.take().ok_or_else(|| invalid("missing cat stdout"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| invalid("missing cat stdout"))?;
     let res = verify_tar_stream(stdout, expected_sha256, required, end);
     if res.is_err() {
         let _ = child.kill();
@@ -641,8 +644,8 @@ pub(crate) fn verify_tar_stream<R: io::Read>(
             read_exact_hashed(&mut reader, &mut data, &mut full, end)?;
             discard_hashed(&mut reader, pad, &mut full, &mut buf, end)?;
             if tflag == b'L' {
-                let s = std::str::from_utf8(&data)
-                    .map_err(|_| invalid("non-utf8 gnu long name"))?;
+                let s =
+                    std::str::from_utf8(&data).map_err(|_| invalid("non-utf8 gnu long name"))?;
                 long_name = Some(s.trim_end_matches('\0').to_string());
             } else if tflag == b'x' {
                 parse_pax_records(&data, &mut pax_path, &mut pax_size)?;
@@ -842,8 +845,8 @@ fn parse_pax_records(
             .iter()
             .position(|&b| b == b' ')
             .ok_or_else(|| invalid("malformed pax record"))?;
-        let len_str = std::str::from_utf8(&data[i..i + sp])
-            .map_err(|_| invalid("non-utf8 pax length"))?;
+        let len_str =
+            std::str::from_utf8(&data[i..i + sp]).map_err(|_| invalid("non-utf8 pax length"))?;
         let len = len_str
             .parse::<usize>()
             .map_err(|_| invalid("invalid pax length"))?;
@@ -855,15 +858,11 @@ fn parse_pax_records(
         }
         let rec = &data[i + sp + 1..end_idx - 1];
         if let Some(rest) = rec.strip_prefix(b"path=") {
-            let s = std::str::from_utf8(rest)
-                .map_err(|_| invalid("non-utf8 pax path"))?;
+            let s = std::str::from_utf8(rest).map_err(|_| invalid("non-utf8 pax path"))?;
             *path = Some(s.to_string());
         } else if let Some(rest) = rec.strip_prefix(b"size=") {
-            let s = std::str::from_utf8(rest)
-                .map_err(|_| invalid("non-utf8 pax size"))?;
-            let v = s
-                .parse::<u64>()
-                .map_err(|_| invalid("invalid pax size"))?;
+            let s = std::str::from_utf8(rest).map_err(|_| invalid("non-utf8 pax size"))?;
+            let v = s.parse::<u64>().map_err(|_| invalid("invalid pax size"))?;
             *size = Some(v);
         }
         i = end_idx;

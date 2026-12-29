@@ -149,8 +149,8 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
         if !found.protected_data {
             let lowered = PathBuf::from(path.as_os_str().to_ascii_lowercase());
             let mut stores = crate::session_prune::STORES.iter();
-            let hard_name = base == "memory"
-                || (crate::session_prune::protected_data(&base) && !object);
+            let hard_name =
+                base == "memory" || (crate::session_prune::protected_data(&base) && !object);
             found.protected_data = hard_name
                 || stores.any(|s| lowered.ends_with(s))
                 || lowered.ends_with(".codex/log")
@@ -907,9 +907,7 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
     if (seen.jsonl_data || seen.dot_git) && handoff.is_none() {
         return Some("protected-data");
     }
-    if !seen.repos.is_empty()
-        && !handoff.is_some_and(|h| h.repos_approved(actual, &seen.repos))
-    {
+    if !seen.repos.is_empty() && !handoff.is_some_and(|h| h.repos_approved(actual, &seen.repos)) {
         return Some("protected-repository");
     }
     if run.outputs {
