@@ -194,6 +194,39 @@ fn rejects_conflicting_archive_members_and_protected_stores() {
         fs::set_permissions(&mpath, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(Handoff::load(&mpath, &run, &root).is_err(), "must reject {forbidden}");
     }
+
+    // Game asset filenames containing "token" are allowed for discard but rejected for GCS upload.
+    let tok_sha = format!("{:x}", Sha256::digest(b"png"));
+    let tok_discard = base.join("tok-discard.json");
+    fs::write(
+        &tok_discard,
+        serde_json::to_vec(&serde_json::json!({
+            "run": run,
+            "run_key": "run-tok-1",
+            "owner_clearance": "owner:ack",
+            "allow_discard_only": true,
+            "files": { "assets/brass_tally_token.png": { "sha256": tok_sha, "recovery": "discard" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&tok_discard, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(Handoff::load(&tok_discard, &run, &root).is_ok());
+
+    let tok_upload = base.join("tok-upload.json");
+    fs::write(
+        &tok_upload,
+        serde_json::to_vec(&serde_json::json!({
+            "run": run,
+            "run_key": "run-tok-2",
+            "owner_clearance": "owner:ack",
+            "files": { "assets/brass_tally_token.png": { "sha256": tok_sha, "recovery": "gs://private/unsure-archive-20261228/linux/x/a.png#1" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&tok_upload, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(Handoff::load(&tok_upload, &run, &root).is_err());
 }
 
 #[test]

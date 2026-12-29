@@ -103,17 +103,18 @@ impl Handoff {
             validate_sha(&arch.sha256)?;
         }
         for repo in &doc.approved_repos {
-            validate_rel_path(repo, true)?;
+            validate_rel_path(repo, true, true)?;
         }
         for (p, target) in &doc.symlinks {
-            validate_rel_path(p, true)?;
+            validate_rel_path(p, true, true)?;
             if target.is_empty() {
                 return Err(bad("empty symlink target"));
             }
         }
         for (p, e) in &doc.files {
             let allow_repo_or_jsonl = !e.recovery.starts_with("gs://");
-            validate_rel_path(p, allow_repo_or_jsonl)?;
+            let allow_discard_tokens = e.recovery == "discard";
+            validate_rel_path(p, allow_repo_or_jsonl, allow_discard_tokens)?;
             validate_sha(&e.sha256)?;
             validate_recovery(&e.recovery, &doc.archives, &rr)?;
         }
@@ -185,7 +186,7 @@ impl Handoff {
                     return Err(bad("foreign handoff content"));
                 }
                 if m.file_type().is_symlink() {
-                    validate_rel_path(rel, true)?;
+                    validate_rel_path(rel, true, true)?;
                     let expected_target = self
                         .symlinks
                         .get(rel)
@@ -196,7 +197,7 @@ impl Handoff {
                     }
                     seen_symlinks += 1;
                 } else if m.is_dir() {
-                    validate_rel_path(rel, true)?;
+                    validate_rel_path(rel, true, true)?;
                     stack.push(p)
                 } else if m.is_file() {
                     let expected = self
@@ -204,7 +205,8 @@ impl Handoff {
                         .get(rel)
                         .ok_or_else(|| bad("extra file in handoff run"))?;
                     let allow_repo_or_jsonl = !expected.recovery.starts_with("gs://");
-                    validate_rel_path(rel, allow_repo_or_jsonl)?;
+                    let allow_discard_tokens = expected.recovery == "discard";
+                    validate_rel_path(rel, allow_repo_or_jsonl, allow_discard_tokens)?;
                     let (sha, size) = hash_file(&p, end)?;
                     if sha != expected.sha256 {
                         return Err(bad("handoff content changed"));
@@ -270,7 +272,11 @@ fn validate_sha(s: &str) -> io::Result<()> {
 fn collision_base(name: &str) -> &str {
     name.trim_end_matches(|c: char| c.is_ascii_digit() || ". ()".contains(c))
 }
-fn validate_rel_path(p: &Path, allow_repo_or_jsonl: bool) -> io::Result<()> {
+fn validate_rel_path(
+    p: &Path,
+    allow_repo_or_jsonl: bool,
+    allow_discard_tokens: bool,
+) -> io::Result<()> {
     if p.as_os_str().is_empty() || p.components().any(|c| !matches!(c, Component::Normal(_))) {
         return Err(bad("protected or invalid handoff path"));
     }
@@ -295,9 +301,8 @@ fn validate_rel_path(p: &Path, allow_repo_or_jsonl: bool) -> io::Result<()> {
             || s == "conversations"
             || s == ".env"
             || s.starts_with(".env.")
-            || s.contains("credential")
-            || s.contains("secret")
-            || s.contains("token")
+            || (!allow_discard_tokens
+                && (s.contains("credential") || s.contains("secret") || s.contains("token")))
             || (!allow_repo_or_jsonl && (s == ".git" || base.ends_with(".jsonl")))
             || crate::session_prune::protected_data(base)
     }) {
@@ -322,7 +327,7 @@ fn validate_recovery(
         if !archives.contains_key(aname) || member.is_empty() {
             return Err(bad("unknown archive name or empty member path"));
         }
-        return validate_rel_path(Path::new(&member), true);
+        return validate_rel_path(Path::new(&member), true, false);
     }
     if let Some(local_str) = recovery.strip_prefix("local:") {
         let lp = Path::new(local_str);
