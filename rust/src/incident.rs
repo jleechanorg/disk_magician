@@ -191,6 +191,25 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
             } else {
                 &["owners"]
             };
+            // A critical incident keeps its first chosen cmux destination for
+            // the whole incident, so a focus change cannot add a second surface.
+            let critical_cmux = if severity == "90" {
+                let chosen = incident
+                    .get("critical_surface")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        recipients(sample, "surfaces")
+                            .into_iter()
+                            .find(|recipient| recipient.starts_with("cmux:"))
+                    });
+                if let Some(chosen) = &chosen {
+                    incident.insert("critical_surface".into(), json!(chosen));
+                }
+                chosen
+            } else {
+                None
+            };
             let records = incident
                 .get_mut("recipients")
                 .and_then(Value::as_object_mut)
@@ -220,15 +239,12 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
             }
             for inventory in inventories {
                 for recipient in recipients(sample, inventory) {
-                    // At 90 percent, one cmux destination only: the routed
-                    // surface. Writer owner inventories can carry many cmux
-                    // surfaces; their non-cmux owners stay reachable.
-                    if stage >= 90
+                    // At 90 percent, one cmux destination only: the incident's
+                    // chosen surface. Writer owner inventories can carry many
+                    // cmux surfaces; their non-cmux owners stay reachable.
+                    if severity == "90"
                         && recipient.starts_with("cmux:")
-                        && (*inventory == "owners"
-                            || seen
-                                .iter()
-                                .any(|chosen: &String| chosen.starts_with("cmux:")))
+                        && critical_cmux.as_deref() != Some(recipient.as_str())
                     {
                         continue;
                     }
@@ -238,17 +254,19 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
                 }
             }
             // Growth can stop before the next retry. Keep the original destination.
-            // At critical stage never replay a pending cmux surface: the route
-            // chose one target only and old fan-out incidents must not widen
-            // again. Owner cmux retries at 80 percent remain intact.
+            // At critical stage replay only the incident's chosen cmux surface;
+            // old fan-out incidents must not widen again. Owner cmux retries at
+            // 80 percent remain intact.
             for (key, row) in records.iter() {
                 if row["state"] != "pending" || !key.starts_with(&format!("{id}:{severity}:")) {
                     continue;
                 }
                 if let Some(recipient) = row["recipient"].as_str() {
-                    let critical_cmux = severity == "90" && recipient.starts_with("cmux:");
+                    let blocked_critical_cmux = severity == "90"
+                        && recipient.starts_with("cmux:")
+                        && critical_cmux.as_deref() != Some(recipient);
                     if !recipient.starts_with("inventory:")
-                        && !critical_cmux
+                        && !blocked_critical_cmux
                         && seen.insert(recipient.to_owned())
                     {
                         targets.push(recipient.to_owned());

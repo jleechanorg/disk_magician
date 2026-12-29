@@ -349,7 +349,7 @@ fn pressure_message_leads_with_diskm_cleanup_and_recovery_is_unchanged() {
     std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
     let result = incident::observe(
         &state,
-        &json!({"host":"fixture","percent":90,"free_bytes":7,"surfaces":["cmux:one"],"growth":"1 GiB/20s","constraints":[{"path":"/disk/a","percent":90}]}),
+        &json!({"host":"fixture","percent":90,"free_bytes":7,"surfaces":["cmux:one"],"growth":"1 GiB/20s","unmanaged":{"writers":["/tmp/large.jsonl"]},"constraints":[{"path":"/disk/a","percent":90}]}),
     )
     .unwrap();
     std::env::remove_var("DISKM_INCIDENT_SENDER");
@@ -368,6 +368,10 @@ fn pressure_message_leads_with_diskm_cleanup_and_recovery_is_unchanged() {
         assert!(
             msg.contains("diskm scratch-sweep --expired --clean"),
             "message must name the cleaner: {msg}"
+        );
+        assert!(
+            msg.contains("Open-file growth (observed): [\"/tmp/large.jsonl\"]"),
+            "message must retain open-file growth: {msg}"
         );
     }
     let delivered: Vec<_> = result["state"]["active"]["recipients"]
@@ -436,12 +440,14 @@ fn pending_cmux_surface_is_not_replayed_on_a_later_critical_sample() {
     std::env::remove_var("DISKM_INCIDENT_SENDER");
     assert_eq!(second["incident"], id);
     let records = second["state"]["active"]["recipients"].as_object().unwrap();
-    assert_eq!(
-        records[&format!("{id}:90:cmux:old")]["state"],
-        "pending",
-        "old pending surface must not be retried"
+    assert!(
+        records.contains_key(&format!("{id}:90:cmux:old")),
+        "the incident's chosen surface is the only cmux destination: {records:?}"
     );
-    assert_eq!(records[&format!("{id}:90:cmux:new")]["state"], "delivered");
+    assert!(
+        !records.contains_key(&format!("{id}:90:cmux:new")),
+        "focus change must not add a second surface: {records:?}"
+    );
     let requests: Vec<serde_json::Value> = fs::read_to_string(adapter.with_extension("requests"))
         .unwrap()
         .lines()
@@ -452,10 +458,38 @@ fn pending_cmux_surface_is_not_replayed_on_a_later_critical_sample() {
         .filter_map(|r| r["destination"].as_str())
         .filter(|d| d.starts_with("cmux:"))
         .collect();
-    assert_eq!(
-        cmux_reqs,
-        ["cmux:old", "cmux:new"],
-        "each pass targets one surface"
+    assert!(
+        !cmux_reqs.is_empty() && cmux_reqs.iter().all(|d| *d == "cmux:old"),
+        "the incident keeps its first chosen surface and never fans out: {cmux_reqs:?}"
+    );
+}
+
+#[test]
+fn critical_incident_keeps_its_first_cmux_surface_after_focus_change() {
+    let (_guard, state) = temp_state("critical-focus-change");
+    let adapter = sender(
+        &state,
+        "#!/bin/sh\ncat >/dev/null\nprintf '{\"status\":\"delivered\",\"delivery_id\":\"fixture\"}'\n",
+    );
+    std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
+    let first = incident::observe(
+        &state,
+        &json!({"host":"focus-host","percent":90,"free_bytes":5,"surfaces":["cmux:A"],"constraints":[{"path":"/disk/a","percent":90}]}),
+    )
+    .unwrap();
+    let id = first["incident"].as_str().unwrap().to_owned();
+    let second = incident::observe(
+        &state,
+        &json!({"host":"focus-host","percent":90,"free_bytes":4,"surfaces":["cmux:B"],"constraints":[{"path":"/disk/a","percent":90}]}),
+    )
+    .unwrap();
+    std::env::remove_var("DISKM_INCIDENT_SENDER");
+    assert_eq!(second["incident"], id);
+    let records = second["state"]["active"]["recipients"].as_object().unwrap();
+    assert!(records.contains_key(&format!("{id}:90:cmux:A")));
+    assert!(
+        !records.contains_key(&format!("{id}:90:cmux:B")),
+        "focus change must not add a second surface: {records:?}"
     );
 }
 
@@ -471,7 +505,7 @@ fn direct_critical_jump_notifies_owners_surfaces_and_text_once_per_destination()
         &state,
         &json!({
             "host":"host-direct","percent":90,"free_bytes":9,
-            "owners":["cmux:surface-a","agent-b"],
+            "owners":["cmux:owner-other","agent-b"],
             "surfaces":["cmux:surface-a","cmux:surface-c"]
         }),
     )
