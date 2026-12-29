@@ -217,8 +217,14 @@ fn pressure_message_leads_with_diskm_cleanup_and_recovery_is_unchanged() {
     assert_eq!(rows.len(), 2, "one surface + text only: {rows:?}");
     for row in &rows {
         let msg = row["message"].as_str().unwrap();
-        assert!(msg.starts_with("CLEAN DISK NOW"), "message must lead with action: {msg}");
-        assert!(msg.contains("diskm scratch-sweep --expired --clean"), "message must name the cleaner: {msg}");
+        assert!(
+            msg.starts_with("CLEAN DISK NOW"),
+            "message must lead with action: {msg}"
+        );
+        assert!(
+            msg.contains("diskm scratch-sweep --expired --clean"),
+            "message must name the cleaner: {msg}"
+        );
     }
     assert!(result["state"]["active"]["recipients"]
         .as_object()
