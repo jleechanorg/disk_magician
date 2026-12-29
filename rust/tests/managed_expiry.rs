@@ -11,7 +11,7 @@ use std::{
     fs,
     os::unix::{
         ffi::OsStrExt,
-        fs::{MetadataExt, PermissionsExt},
+        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     process::{Child, Command},
@@ -76,7 +76,11 @@ impl Fixture {
             "{:x}.json",
             Sha256::digest(path.as_os_str().as_bytes())
         ));
-        fs::create_dir_all(lease_path.parent().unwrap()).unwrap();
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(lease_path.parent().unwrap())
+            .unwrap();
         fs::write(&lease_path, serde_json::to_vec(&lease).unwrap()).unwrap();
         set_old(&lease_path, age_ns);
         (path, id)
@@ -88,7 +92,11 @@ impl Fixture {
             id.split('-').nth(1).unwrap(),
             id.split('-').nth(2).unwrap()
         ));
-        fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(journal.parent().unwrap())
+            .unwrap();
         let rows = [
             json!({"event":"admitted","id":id,"run_key":id,"root":path,"kind":"evidence","budget":1,"purpose":"fixture"}),
             json!({"event":"held","id":id,"root":path,"reason":reason,"peak":0,"child_status":if reason == "producer_failed" { 1 } else { 0 }}),
@@ -130,6 +138,10 @@ impl Fixture {
         )
         .unwrap();
         assert_eq!(code, 0, "refresh failed: {result}");
+        assert!(
+            result["result"]["released_run_holds"][path.to_str().unwrap()].is_string(),
+            "{result}"
+        );
         let mut run = Run::new(
             &self.root,
             fs::metadata(&self.root).unwrap().dev(),
