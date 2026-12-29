@@ -27,7 +27,7 @@ A missing or stale report is a gap. Continue direct measurement.
 | A. Uncovered or protected paths | Identify current ownership, mounts and holds before qualifying anything. |
 | B. Growth and top-down measurements | Compare complete inventories of the same filesystem. Historical watchlists may be incomplete. |
 | C. Cleaned roots | Consult deletion logs for repeatedly growing directories. Old script names describe past actions. |
-| D. Free space | Compare capacity before and after cleanup, allowing for concurrent writes. |
+| D. Regrows fast | Use repeated cleanups as a lead. Measure the current writer and growth rate before acting. |
 
 Use the [native cleaner boundaries](operator-playbook.md#native-cleaner-boundaries)
 to choose a supported preview. A historical removal grants no permission to
@@ -36,6 +36,6 @@ repeat it. Keep worktrees and builds whole and verify required backups.
 ## Caveats
 
 - The deletion log undercounts removals that bypass logging primitives (agent `rm` commands carry no sizes) and, before the central-logging change, worktree reaps recorded only in `worktree_guard.log`.
-- A cleanup can look large in C and still not move `df` if the same producer refilled the space; D is the check for that.
+- Compare free space before and after cleanup with `df`. Concurrent writes can offset removals listed in C.
 - Cleanup alone rarely reaches a large free-space target when producers refill 10-20 GiB per hour; the producers need admission control.
 - The Mac and a Linux host keep separate ledgers; neither includes the other's deletions.

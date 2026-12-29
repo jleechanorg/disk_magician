@@ -167,10 +167,8 @@ for the exact-file protocol, recovery and limits of the installed implementation
 
 Across the redesign, cap net production growth at 20% from `aff5fa4d6e91fa7244ec4c20fe692b4af4e31340` (22,559 to at most 27,070). Keep the stricter limits below.
 
-The Rust migration's agreed maximum is **25,000 production lines, not counting Rust comment-only lines** (raised by operator approval on 2026-12-20 for the native `diskm run` launcher and its enforcement, lease, and evidence handling) across tracked Rust source files anywhere under the rust directory. Unit test implementations belong under rust/tests. Other tracked production sources there count toward the existing-code net-growth budget.
-
-- Rust production may not exceed 25,000 lines, not counting comment-only lines.
+- Count all tracked production Rust under `rust/`, excluding comment-only lines. The 25,000-line ceiling includes the native `diskm run` launcher and its enforcement, lease and evidence handling (approved 2026-12-20). Keep unit test implementations under `rust/tests/`.
 - Per-subsystem advisory budgets (non-blocking, summing to 25,000) are defined in `.github/scripts/check_loc_budget.js` and reported on every check without failing CI.
-- Existing non-Rust non-generated production code may grow by at most 250 net lines per change compared with its pinned base. Production source additions and deletions both count. Unit tests, test fixtures, documentation, `.github` tooling, and the generated `src/disk_magician/` package mirror are excluded.
+- Existing non-Rust non-generated production code may grow by at most 250 net lines per change compared with its pinned base. Production source additions and deletions both count. Exclude unit tests, fixtures, documentation and `.github` tooling.
 
 To change either limit, update the policy and the shared values in `.github/workflows/loc-budget.yml` in the same reviewed change.
