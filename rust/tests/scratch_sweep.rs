@@ -54,6 +54,84 @@ fn early_build_release_requires_exact_scoped_approval() {
 }
 
 #[test]
+fn verified_backup_is_scoped_to_one_approved_build_path() {
+    for (args, expected) in [
+        (
+            vec!["--verified-backup", "/backup"],
+            "--verified-backup requires --release-build",
+        ),
+        (
+            vec![
+                "--expired",
+                "--release-build",
+                "DELETION APPROVED",
+                "--verified-backup",
+                "/backup",
+                "--path",
+                "/run-one",
+                "--path",
+                "/run-two",
+            ],
+            "--verified-backup requires exactly one --path",
+        ),
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_diskm"))
+            .arg("scratch-sweep")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&result.stderr).contains(expected));
+    }
+}
+
+#[test]
+fn local_curated_backup_verifies_source_and_private_copy() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let base = std::env::temp_dir().join(format!(
+        "diskm-build-backup-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _cleanup = Cleanup(base.clone());
+    let source = base.join("run");
+    let backup = base.join("private");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir_all(&backup).unwrap();
+    std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let relative = "pack/artifact.bin";
+    let bytes = b"curated recovery file";
+    for root in [&source, &backup] {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    use sha2::{Digest, Sha256};
+    let digest = format!("{:x}", Sha256::digest(bytes));
+    std::fs::write(
+        backup.join("contents.json"),
+        serde_json::json!({relative: [bytes.len(), digest]}).to_string(),
+    )
+    .unwrap();
+    let proof = diskm_shadow::build_backup::verify(&source, &backup).unwrap();
+    assert_eq!(proof.len(), 64);
+
+    std::fs::write(source.join(relative), b"source changed").unwrap();
+    assert!(diskm_shadow::build_backup::verify(&source, &backup).is_err());
+}
+
+#[test]
 fn directory_timeout_reserves_time_for_independent_file_expiry() {
     let mut opts = scratch_sweep::Options {
         expired: true,

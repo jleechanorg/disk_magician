@@ -135,7 +135,7 @@ fn json_values(output: &Output) -> Vec<Value> {
 fn managed_run_exports_leased_output_and_finishes_successful_child() {
     let fixture = Fixture::new("success");
     let registered_root = fixture.registered_root();
-    let child = "test -n \"$OUTPUT_ROOT\" && test \"$OUTPUT_ROOT\" != \"$DISKM_TEST_ROOT\" && \"$DISKM_BIN\" scratch-lease \"$OUTPUT_ROOT\"";
+    let child = "test -n \"$OUTPUT_ROOT\" && test \"$OUTPUT_ROOT\" != \"$DISKM_TEST_ROOT\" && test ! -e \"$DISKM_RECORD_FILE\" && printf '{\\\"event\\\":\\\"producer\\\"}\\n' > \"$DISKM_RECORD_FILE\" && \"$DISKM_BIN\" scratch-lease \"$OUTPUT_ROOT\"";
     let output = fixture.invoke("success", Some(1_000_000_000), child);
 
     if registered_root.is_none() {
@@ -154,10 +154,20 @@ fn managed_run_exports_leased_output_and_finishes_successful_child() {
         .find(|record| record["event"] == "admitted")
         .expect("admission receipt");
     let run = PathBuf::from(admitted["root"].as_str().expect("leased run root"));
+    let record_file = PathBuf::from(
+        admitted["record_file"]
+            .as_str()
+            .expect("sibling producer record path"),
+    );
+    assert_eq!(admitted["id"], "test-success");
+    let run_key = admitted["run_key"].as_str().expect("unique run key");
+    assert!(run_key.starts_with("run-"));
+    assert_eq!(record_file.parent(), run.parent());
     assert!(run.is_absolute());
     assert_ne!(run, fixture.root);
     assert!(run.is_dir());
     assert!(run.starts_with(registered_root.unwrap().join("runs")));
+    assert!(!record_file.starts_with(&run));
     if let Some(parent_output) = &fixture.output_root {
         assert!(!run.starts_with(parent_output));
     }
@@ -165,6 +175,17 @@ fn managed_run_exports_leased_output_and_finishes_successful_child() {
         .into_iter()
         .find(|row| row["owner_process_state"] == "live")
         .expect("child observes its active lease");
+    assert_eq!(
+        record_file.file_name().unwrap().to_string_lossy(),
+        format!(
+            "{}.records.jsonl",
+            child_lease["lease"]["bundle_id"].as_str().unwrap()
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(&record_file).unwrap(),
+        "{\"event\":\"producer\"}\n"
+    );
     assert_eq!(
         child_lease["lease"]["filepath"],
         run.to_string_lossy().as_ref()
@@ -191,6 +212,7 @@ fn managed_run_exports_leased_output_and_finishes_successful_child() {
         .expect("finished lease row");
     assert_eq!(finished_lease["owner_process_state"], "exited");
     assert_eq!(finished_lease["finish"]["outcome"], "completed");
+    fs::remove_file(record_file).unwrap();
 }
 
 #[test]
@@ -264,4 +286,27 @@ fn managed_run_denies_final_output_over_budget() {
     assert!(receipt_records(&output)
         .iter()
         .any(|r| r["reason"] == "output_budget_exceeded" && r["result"] == "abandoned"));
+}
+
+#[test]
+fn managed_run_counts_lazy_sibling_record_toward_output_budget() {
+    let fixture = Fixture::new("record-over-budget");
+    if fixture.registered_root().is_none() {
+        return;
+    }
+    let output = fixture.invoke(
+        "record-over-budget",
+        Some(1),
+        r#"test ! -e "$DISKM_RECORD_FILE" && printf '{"event":"producer"}\n' > "$DISKM_RECORD_FILE""#,
+    );
+    assert_eq!(output.status.code(), Some(74), "{output:?}");
+    let admitted = receipt_records(&output)
+        .into_iter()
+        .find(|row| row["event"] == "admitted")
+        .expect("admission receipt");
+    let record = PathBuf::from(admitted["record_file"].as_str().unwrap());
+    let run = PathBuf::from(admitted["root"].as_str().unwrap());
+    assert_eq!(record.parent(), run.parent());
+    assert!(record.is_file());
+    fs::remove_file(record).unwrap();
 }

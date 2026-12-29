@@ -12,6 +12,7 @@ const SUBSYSTEMS = [
     limit: 6500,
     files: [
       "rust/src/scratch_expired.rs",
+      "rust/src/build_backup.rs",
       "rust/src/scratch_target.rs",
       "rust/src/scratch_file_transaction.rs",
       "rust/src/scratch_sweep.rs",

@@ -74,6 +74,7 @@ fn parse_scratch_sweep(mut args: impl Iterator<Item = OsString>) -> Result<Opera
     let mut options = scratch_sweep::Options::default();
     let mut deadline_set = false;
     let mut release_build = false;
+    let mut verified_backup = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => return Ok(Operation::Help),
@@ -83,6 +84,17 @@ fn parse_scratch_sweep(mut args: impl Iterator<Item = OsString>) -> Result<Opera
                     return Err("--release-build requires DELETION APPROVED".into());
                 }
                 release_build = true;
+            }
+            Some("--verified-backup") => {
+                if verified_backup
+                    .replace(PathBuf::from(required_value(
+                        &mut args,
+                        "--verified-backup",
+                    )?))
+                    .is_some()
+                {
+                    return Err("--verified-backup may be specified once".into());
+                }
             }
             Some("--outputs") => options.outputs = true,
             Some("--expired") => options.expired = true,
@@ -110,7 +122,13 @@ fn parse_scratch_sweep(mut args: impl Iterator<Item = OsString>) -> Result<Opera
                 "--release-build requires --expired and exact Scratch --path targets".into(),
             );
         }
+        if verified_backup.is_some() && options.paths.len() != 1 {
+            return Err("--verified-backup requires exactly one --path".into());
+        }
+        options.verified_backup = verified_backup;
         options.build_hours = 0;
+    } else if verified_backup.is_some() {
+        return Err("--verified-backup requires --release-build".into());
     }
     if options.outputs && (options.expired || options.system_tmp) {
         return Err("--outputs requires registered Scratch without --expired".into());

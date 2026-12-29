@@ -295,11 +295,34 @@ Only on live operator approval for the exact paths, use
 and inspect the preview before adding `--clean`. This waives age for an
 exited producer's finished native build only. The receipt records the approval.
 It does not release evidence, active builds, archives or protected files.
+For an abandoned build, supply `--verified-backup "$private_dir"` with one
+exact target. The directory must be private, outside Scratch and contain
+`contents.json` mapping each owner-selected relative path to
+`[byte_count, lowercase_sha256]`. Confirm the selected set is sufficient
+for recovery. The cleaner verifies the listed files against both the run
+and the copy, then rechecks the manifest and staged bytes before removal.
+A successful check covers only listed files. Preview first. The operator
+must still approve release and the cleanup owner runs the command.
+
 When rustc generates a filename containing `.db` in its hash, early release
 also requires a regular `.rcgu.o` file with a Mach-O object header. Without
 that approval the database-name protection stays in effect.
 
 ## Reading hourly expiry holds
+
+`managed-evidence` means the producer left a hold. During a complete
+default review refresh, Disk Magician can retire its own hold after 48 hours
+for an exited producer with a matching evidence lease and a terminal
+`producer_failed` or `handoff_required` receipt. The lease, journal and
+newest content must all be old. Open files, active reviews, missing receipts
+and uncertain identities keep the hold. An explicit manual hold remains
+independent. Inspect `released_run_holds` in the refresh receipt.
+The refresh deletes no payload. The next sweep rechecks the whole unit.
+
+Use `DISKM_RECORD_FILE` for a producer's protected JSONL records from the
+start. It sits beside the run on Scratch and counts toward the same budget.
+Keep disposable outputs under `OUTPUT_ROOT`. A protected file inside an
+existing run continues to protect that entire run.
 
 The same hourly sweep includes the current user's Trash on the registered
 Scratch volume. It checks each item directly under `.Trashes/<uid>` and
@@ -549,7 +572,7 @@ children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
   ancestors.
 - **Completed builds.** For registered build runs, the hourly sweep uses
   `COMPLETED_BUILD_HOURS` after both verified completion (or `abandoned` finish
-  with an exited owner outside `--release-build`, operator decision 2026-12-26)
+  with an exited owner)
   and the last content change. Only a live (completed-only, macOS) or exited owner qualifies. The cleaner rechecks the
   receipt at staging, checks open files and working directories, and honors
   evidence holds. Linux requires an exited owner. An explicit stricter `--min-hours` wins. Allocate backups

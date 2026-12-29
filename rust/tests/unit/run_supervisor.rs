@@ -36,7 +36,7 @@ fn sparse_file_uses_apparent_bytes_for_budget_and_no_physical_credit() {
         .unwrap()
         .set_len(2 * 1024 * 1024)
         .unwrap();
-    let usage = allocated_tree_usage(&root).unwrap();
+    let usage = allocated_tree_usage(&root, None).unwrap();
     assert!(usage.budget_bytes >= 2 * 1024 * 1024);
     assert_eq!(usage.physical_bytes, 0);
     fs::remove_dir_all(root).unwrap();
@@ -54,7 +54,7 @@ fn hardlinks_do_not_receive_physical_credit() {
     fs::write(&first, [9; 8192]).unwrap();
     fs::hard_link(&first, &second).unwrap();
     let meta = fs::metadata(&first).unwrap();
-    let usage = allocated_tree_usage(&root).unwrap();
+    let usage = allocated_tree_usage(&root, None).unwrap();
     assert!(usage.budget_bytes >= meta.len() * 2);
     assert_eq!(usage.physical_bytes, 0);
     fs::remove_dir_all(root).unwrap();
@@ -74,8 +74,40 @@ fn external_hardlink_receives_no_physical_credit() {
     let inside = root.join("inside");
     fs::write(&inside, [7; 8192]).unwrap();
     fs::hard_link(&inside, &outside).unwrap();
-    let usage = allocated_tree_usage(&root).unwrap();
+    let usage = allocated_tree_usage(&root, None).unwrap();
     assert_eq!(usage.physical_bytes, 0);
     fs::remove_dir_all(&root).unwrap();
     fs::remove_file(outside).unwrap();
+}
+
+#[test]
+fn optional_sibling_record_file_counts_toward_budget_and_physical_usage() {
+    use std::os::unix::fs::MetadataExt;
+
+    let base = std::env::var_os("OUTPUT_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let root = base.join(format!("accounting-record-{}", std::process::id()));
+    let record = root.with_file_name(format!(
+        "{}.records.jsonl",
+        root.file_name().unwrap().to_string_lossy()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("output"), [1; 8192]).unwrap();
+    assert!(
+        !record.exists(),
+        "record channel is opt-in and not precreated"
+    );
+    let without_record = allocated_tree_usage(&root, None).unwrap();
+    fs::write(&record, b"{\"event\":\"producer\"}\n").unwrap();
+    let usage = allocated_tree_usage(&root, Some(&record)).unwrap();
+    let output_meta = fs::metadata(root.join("output")).unwrap();
+    let record_meta = fs::metadata(&record).unwrap();
+    assert!(usage.budget_bytes >= without_record.budget_bytes + record_meta.len());
+    assert_eq!(
+        usage.physical_bytes,
+        output_meta.blocks().saturating_mul(512) + record_meta.blocks().saturating_mul(512)
+    );
+    fs::remove_file(record).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
