@@ -34,13 +34,18 @@ pub fn sample() -> io::Result<Value> {
     });
     let scratch_error = verified.as_ref().err().map(ToString::to_string);
     let mut scratch_path = None;
+    let mut image = None;
     if let Ok(Some((mount, backing))) = verified {
         scratch_path = Some(mount.clone());
         paths.push(mount);
         if let Some(path) = backing {
             match std::fs::metadata(&path) {
-                Ok(meta) if meta.dev() != std::fs::metadata(&paths[0])?.dev() => paths.push(path),
-                Ok(_) => {}
+                Ok(meta) => {
+                    if meta.dev() != std::fs::metadata(&paths[0])?.dev() {
+                        paths.push(path);
+                    }
+                    image = Some(meta);
+                }
                 Err(_) => incomplete = true,
             }
         }
@@ -97,7 +102,10 @@ pub fn sample() -> io::Result<Value> {
             incomplete = true;
             continue;
         }
+        let backing = image.as_ref().filter(|file| file.dev() == meta.dev());
         constraints.push(json!({
+            "image_inode":backing.map(|file|file.ino()),
+            "image_bytes":backing.map(|file|file.blocks().saturating_mul(512)),
             "scratch":scratch,"scope":scope,"container":container,
             "df_used_bytes":stat.used_bytes,"df_available_bytes":stat.available_bytes,
             "path": path, "device":meta.dev(),

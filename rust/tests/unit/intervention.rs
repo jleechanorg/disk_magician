@@ -130,3 +130,35 @@ fn scope_change_is_not_a_growth_observation() {
     assert_eq!(growth_on(&current[0], &old), None);
     assert!(!same_constraints(&old, &current));
 }
+
+#[test]
+fn pause_requires_growth_on_the_same_critical_store() {
+    let pools = |container, quota, used, allocated| {
+        json!([
+            {"path":"data","device":1,"scope":"apfs_container","container":"A","percent":container,"used_bytes":used},
+            {"path":"scratch","device":2,"scope":"apfs_quota","container":"A","percent":quota,"used_bytes":allocated,"scratch":true}
+        ])
+    };
+    let old = pools(89., 54., 100, 40);
+    let check =
+        |now: &Value| pressure_target(now.as_array().unwrap(), &old).map(|v| v["path"].clone());
+    assert_eq!(check(&pools(90., 55., 110, 50)), Some(json!("data")));
+    assert_eq!(check(&pools(80., 90., 100, 50)), Some(json!("scratch")));
+    assert_eq!(check(&pools(90., 55., 110, 40)), None);
+    assert_eq!(check(&pools(90., 55., 100, 50)), None);
+    let mut changed = pools(92., 55., 110, 50);
+    changed[0]["container"] = json!("B");
+    assert_eq!(check(&changed), None);
+    let mut linux = old.clone();
+    linux[0] = json!({"path":"/","device":1,"scope":"filesystem","image_inode":44,"image_bytes":12,"used_bytes":100,"percent":88});
+    linux[1] = json!({"path":"scratch","device":2,"scope":"filesystem","used_bytes":20,"scratch":true,"percent":55});
+    let mut now = linux.clone();
+    now[0]["percent"] = json!(90);
+    now[0]["used_bytes"] = json!(120);
+    now[1]["used_bytes"] = json!(40);
+    assert!(pressure_target(now.as_array().unwrap(), &linux).is_none());
+    now[0]["image_bytes"] = json!(32);
+    assert!(pressure_target(now.as_array().unwrap(), &linux).is_some());
+    now[0]["image_inode"] = json!(45);
+    assert!(pressure_target(now.as_array().unwrap(), &linux).is_none());
+}

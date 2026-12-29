@@ -123,6 +123,47 @@ fn rank(previous: &Value, current: &BTreeMap<String, u64>, growth: u64) -> Vec<(
     rows
 }
 
+// A full backing store alone cannot implicate Scratch. Require concurrent
+// Scratch growth and, for loop mounts, growth of the verified image itself.
+fn pressure_target<'a>(pools: &'a [Value], old: &Value) -> Option<&'a Value> {
+    let scratch = pools.iter().find(|p| p["scratch"] == true)?;
+    let delta = growth_on(scratch, old)?;
+    if delta == 0 {
+        return None;
+    }
+    let critical = |p: &Value| p["percent"].as_f64().is_some_and(|v| v >= 90.);
+    if critical(scratch) {
+        return Some(scratch);
+    }
+    pools.iter().find(|p| {
+        if !critical(p) {
+            return false;
+        }
+        let Some(growth) = growth_on(p, old).filter(|n| *n > 0) else {
+            return false;
+        };
+        let attributed = if p["scope"] == "apfs_container"
+            && scratch["scope"] == "apfs_quota"
+            && p["container"].is_string()
+            && p["container"] == scratch["container"]
+        {
+            delta
+        } else {
+            let prior = old
+                .as_array()
+                .and_then(|rows| rows.iter().find(|q| same_pool(p, q)));
+            let Some((before, after)) = prior
+                .and_then(|q| q["image_bytes"].as_u64())
+                .zip(p["image_bytes"].as_u64())
+            else {
+                return false;
+            };
+            delta.min(after.saturating_sub(before))
+        };
+        attributed > growth.saturating_sub(attributed)
+    })
+}
+
 pub(crate) fn measure(
     state: &Path,
     sample: &mut Value,
@@ -192,7 +233,11 @@ pub(crate) fn measure(
     let delta = scratch
         .and_then(|s| growth_on(s, &old["pools"]))
         .unwrap_or_default();
-    let rows = rank(&old["runs"], &current, delta);
+    let target = pressure_target(pools, &old["pools"]);
+    let affected = target
+        .and_then(|p| growth_on(p, &old["pools"]))
+        .unwrap_or_default();
+    let rows = rank(&old["runs"], &current, delta.max(affected));
     if fresh {
         sample["owners"] = json!(rows
             .iter()
@@ -223,8 +268,7 @@ pub(crate) fn measure(
             completed
                 && reliable
                 && fresh
-                && delta > 0
-                && scratch.is_some_and(|s| s["percent"].as_f64().is_some_and(|p| p >= 90.))
+                && target.is_some()
                 && id.starts_with("run-")
                 && rows.get(1).is_none_or(|next| next.0 < *amount)
         })
@@ -232,7 +276,7 @@ pub(crate) fn measure(
     sample["nominated"] = json!(selected);
     preview::write_checkpoint(
         &path,
-        &json!({"at":now,"pools":pools,"runs":current,"pause":selected,
+        &json!({"at":now,"pools":pools,"runs":current,"pause":selected,"target":target,
         "resume":reliable && pct<75.0,"percent":pct}),
     )
 }
@@ -322,9 +366,8 @@ pub(crate) fn poll(id: &str, pid: u32, current: u64, owned_stop: &mut bool) -> i
         // Drain old continue notifications while the group is still running.
         was_continued(pid as u32)?;
         if !capacity["constraints"].as_array().is_some_and(|rows| {
-            rows.iter().any(|row| {
-                row["scratch"] == true && row["percent"].as_f64().is_some_and(|p| p >= 90.0)
-            })
+            pressure_target(rows, &decision["pools"])
+                .is_some_and(|p| same_pool(p, &decision["target"]))
         }) {
             return Ok(());
         }
@@ -358,7 +401,7 @@ fn confirm_signal(
 }
 
 fn same_pool(a: &Value, b: &Value) -> bool {
-    ["path", "device", "scope", "container"]
+    ["path", "device", "scope", "container", "image_inode"]
         .iter()
         .all(|k| a[*k] == b[*k])
 }
