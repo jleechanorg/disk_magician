@@ -193,18 +193,42 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
             };
             // A critical incident keeps its first chosen cmux destination for
             // the whole incident, so a focus change cannot add a second surface.
+            // An existing incident without the pin (e.g. state written by an
+            // older version) reuses the first cmux destination it already
+            // delivered to.
             let critical_cmux = if severity == "90" {
                 let chosen = incident
                     .get("critical_surface")
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                     .or_else(|| {
+                        incident
+                            .get("recipients")
+                            .and_then(Value::as_object)
+                            .into_iter()
+                            .flat_map(|m| m.iter())
+                            .filter(|(key, row)| {
+                                key.contains(":90:cmux:")
+                                    && row["recipient"]
+                                        .as_str()
+                                        .is_some_and(|r| r.starts_with("cmux:"))
+                            })
+                            .find_map(|(_, row)| row["recipient"].as_str().map(str::to_owned))
+                    })
+                    .or_else(|| {
                         recipients(sample, "surfaces")
                             .into_iter()
                             .find(|recipient| recipient.starts_with("cmux:"))
                     });
                 if let Some(chosen) = &chosen {
-                    incident.insert("critical_surface".into(), json!(chosen));
+                    if incident.get("critical_surface").and_then(Value::as_str) != Some(chosen) {
+                        incident.insert("critical_surface".into(), json!(chosen));
+                        // Persist the pin before any dispatch so an interrupted
+                        // delivery cannot select a different surface later.
+                        let snapshot = Value::Object(incident.clone());
+                        saved["active"] = snapshot;
+                        crate::preview::write_checkpoint(path, &saved)?;
+                    }
                 }
                 chosen
             } else {

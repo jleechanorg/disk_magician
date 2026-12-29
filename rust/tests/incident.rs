@@ -494,6 +494,72 @@ fn critical_incident_keeps_its_first_cmux_surface_after_focus_change() {
 }
 
 #[test]
+fn legacy_critical_incident_reuses_delivered_cmux_surface_before_selecting() {
+    let (_guard, state) = temp_state("legacy-critical-pin");
+    fs::create_dir_all(state.join("incidents")).unwrap();
+    let legacy = json!({
+        "schema_version": 1,
+        "last_percent": 90.0,
+        "last_stage": 90,
+        "active": {
+            "id": "legacy-id",
+            "peak_stage": 90,
+            "pools": ["host"],
+            "recipients": {
+                "legacy-id:90:cmux:A": {"recipient":"cmux:A","state":"delivered","delivery_id":"old"},
+                "legacy-id:90:text": {"recipient":"text","state":"delivered","delivery_id":"old"}
+            }
+        },
+        "recovered": []
+    });
+    fs::write(
+        state.join("incidents/legacy-host.json"),
+        serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
+    let adapter = sender(
+        &state,
+        "#!/bin/sh\ncat >/dev/null\nprintf '{\"status\":\"delivered\",\"delivery_id\":\"fixture\"}'\n",
+    );
+    std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
+    let result = incident::observe(
+        &state,
+        &json!({"host":"legacy-host","percent":90,"free_bytes":5,"surfaces":["cmux:B"],"constraints":[{"path":"/disk/a","percent":90}]}),
+    )
+    .unwrap();
+    std::env::remove_var("DISKM_INCIDENT_SENDER");
+    assert_eq!(result["incident"], "legacy-id");
+    let records = result["state"]["active"]["recipients"].as_object().unwrap();
+    assert!(!records.contains_key("legacy-id:90:cmux:B"));
+    assert_eq!(result["state"]["active"]["critical_surface"], "cmux:A");
+}
+
+#[test]
+fn critical_surface_is_persisted_before_dispatch() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_guard, state) = temp_state("pin-before-dispatch");
+    let state_file = state.join("incidents/pin-host.json");
+    let capture = state.join("saw-pin.txt");
+    let adapter = sender(
+        &state,
+        &format!(
+            "#!/bin/sh\ncat >/dev/null\nif grep -q critical_surface '{}'; then echo yes > '{}'; else echo no > '{}'; fi\nprintf '{{\"status\":\"delivered\",\"delivery_id\":\"fixture\"}}\n'",
+            state_file.display(),
+            capture.display(),
+            capture.display()
+        ),
+    );
+    std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
+    incident::observe(
+        &state,
+        &json!({"host":"pin-host","percent":90,"free_bytes":5,"surfaces":["cmux:A"],"constraints":[{"path":"/disk/a","percent":90}]}),
+    )
+    .unwrap();
+    std::env::remove_var("DISKM_INCIDENT_SENDER");
+    assert_eq!(fs::read_to_string(&capture).unwrap().trim(), "yes");
+}
+
+#[test]
 fn direct_critical_jump_notifies_owners_surfaces_and_text_once_per_destination() {
     let (_guard, state) = temp_state("direct-critical");
     let adapter = sender(
