@@ -752,6 +752,16 @@ pub(crate) fn capture_bytes(
     input: Option<Vec<u8>>,
     limit: Duration,
 ) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    capture_stream(command, input, limit, None)
+}
+
+/// Share subprocess deadlines and process-group cleanup with pinned recovery reads.
+pub(crate) fn capture_stream(
+    command: &mut Command,
+    input: Option<Vec<u8>>,
+    limit: Duration,
+    hash_size: Option<u64>,
+) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     command
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -770,9 +780,19 @@ pub(crate) fn capture_bytes(
         let sender = sender.clone();
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
-            let read = match stream {
-                Some(mut stream) => stream.read_to_end(&mut bytes).map(|_| bytes),
-                None => Ok(bytes),
+            let read = match (stream, hash_size.filter(|_| is_stdout)) {
+                (Some(stream), Some(size)) => {
+                    use sha2::{Digest, Sha256};
+                    let mut hash = Sha256::new();
+                    io::copy(&mut stream.take(size.saturating_add(1)), &mut hash).and_then(|n| {
+                        if n != size {
+                            return Err(io::Error::other("recovery size mismatch"));
+                        }
+                        Ok(format!("{:x}", hash.finalize()).into_bytes())
+                    })
+                }
+                (Some(mut stream), _) => stream.read_to_end(&mut bytes).map(|_| bytes),
+                (None, _) => Ok(bytes),
             };
             let _ = sender.send((is_stdout, read));
         });

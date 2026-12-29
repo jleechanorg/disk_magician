@@ -15,7 +15,7 @@ diskm — Disk Magician automatic cleanup and storage management
   diskm state-publish --repo DIR [--remote NAME] [--branch NAME] [--max-commits N] [--state-dir DIR]
   diskm state-commit --repo DIR [--state-dir DIR] [--publish] [--max-commits N]
   diskm evidence-holds refresh [--state-dir DIR] [--query Q]
-  diskm scratch-sweep [--root scratch|system-tmp] [--expired | --outputs] [--release-build "DELETION APPROVED" [--verified-backup PATH]] [--clean] [--min-hours N] [--deadline-ms N] [--path PATH ...]
+  diskm scratch-sweep [--root scratch|system-tmp] [--expired | --outputs] [--release-build "DELETION APPROVED" [--verified-backup PATH] | --verified-handoff MANIFEST] [--clean] [--min-hours N] [--deadline-ms N] [--path PATH ...]
   diskm worktree-new REPO BRANCH [--base REF] [--name NAME]
   diskm worktree-slim [--root DIR ...] [--config FILE] [--exclude DIR ...] [--clean] [--state-dir DIR]
   diskm worktree-archive [--root DIR ...] [--min-days N | --min-hours N] [--push-only] [--clean] [--archive-suffix STR] [--state-dir DIR]

@@ -179,6 +179,217 @@ fn now_ns() -> i64 {
     .unwrap()
 }
 
+fn recovery_env(f: &Fixture, content: &[u8]) -> Vec<(String, std::ffi::OsString)> {
+    assert_eq!(content, b"private evidence");
+    let policy_bucket = "gs://private";
+    let parents = json!([{"type":"project","id":"test"}]);
+    let policies = [json!({"bindings":[]}), json!({"bindings":[]})];
+    let audience = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(policy_bucket, &parents, &policies)).unwrap())
+    );
+    let config = f.state.join("config.json");
+    fs::write(
+        &config,
+        serde_json::to_vec(&json!({"scratch_private_media_offload": {
+            "bucket":"private", "prefix":"diskm/reviewed-media-7d/linux",
+            "durable":false, "retention_days":7, "audience_sha256":audience,
+            "reviewed":{}
+        }}))
+        .unwrap(),
+    )
+    .unwrap();
+    let bin = f.state.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let gcloud = bin.join("gcloud");
+    fs::write(
+        &gcloud,
+        "#!/bin/sh\ncase \"$*\" in\n  *projectNumber*) echo '{\"projectNumber\":\"123\"}' ;;\n  *get-ancestors*) echo '[{\"type\":\"project\",\"id\":\"test\"}]' ;;\n  *managed-folders*) echo '[]' ;;\n  *get-iam-policy*) echo '{\"bindings\":[]}' ;;\n  *lifecycle_config*) echo '{\"public_access_prevention\":\"enforced\",\"uniform_bucket_level_access\":true,\"lifecycle_config\":{\"rule\":[{\"action\":{\"type\":\"Delete\"},\"condition\":{\"matchesPrefix\":[\"unrelated/\"] ,\"age\":7}}]}}' ;;\n  *storage\\ cat*) printf 'private evidence' ;;\n  *) exit 1 ;;\nesac\n",
+    ).unwrap();
+    fs::set_permissions(&gcloud, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut path = bin.into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    vec![
+        ("DISK_MAGICIAN_CONFIG".into(), config.into_os_string()),
+        ("PATH".into(), path),
+    ]
+}
+
+fn owner_manifest(f: &Fixture, path: &Path, id: &str, recovery: &str) -> PathBuf {
+    let data = fs::read(path.join("payload.bin")).unwrap();
+    let manifest = f
+        .state
+        .join(format!("{}-handoff.json", id.replace('-', "_")));
+    fs::write(
+        &manifest,
+        serde_json::to_vec(&json!({
+            "run":path, "run_key":id, "owner_clearance":"fixture-owner-ack",
+            "files":{"payload.bin":{
+                "sha256":format!("{:x}",Sha256::digest(data)),
+                "recovery":recovery
+            }}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
+    manifest
+}
+
+fn handoff_run(f: &Fixture, path: &Path) -> Run {
+    let mut run = Run::new(
+        &f.root,
+        fs::metadata(&f.root).unwrap().dev(),
+        now_ns() - 4 * 3_600_000_000_000,
+    );
+    run.clean = true;
+    run.paths = vec![path.to_path_buf()];
+    run.holds = f.state.join("evidence-holds.json");
+    run.log = f.state.join("deletions.log");
+    run.deadline = Instant::now() + Duration::from_secs(30);
+    run
+}
+
+#[test]
+fn owner_handoff_binds_approval_to_the_exact_staged_run() {
+    let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = Fixture::new("owner-handoff");
+    // Model a private receipt outside the registered Scratch mount.
+    f.root = f.state.parent().unwrap().join("scratch");
+    fs::create_dir(&f.root).unwrap();
+    let mut settings = recovery_env(&f, b"private evidence");
+    settings.push((
+        "DISK_MAGICIAN_STATE_DIR".into(),
+        f.state.clone().into_os_string(),
+    ));
+    let previous: Vec<_> = settings
+        .iter()
+        .map(|(k, _)| (k, std::env::var_os(k)))
+        .collect();
+    for (k, v) in &settings {
+        std::env::set_var(k, v)
+    }
+    let uri = "gs://private/unsure-archive-20261228/linux/test/payload.bin#42";
+    for scenario in [
+        "success",
+        "wrong-run",
+        "manual",
+        "fresh",
+        "mutated",
+        "new-hold",
+        "no-recovery",
+        "no-approval",
+        "lost-backup",
+        "revoked",
+        "wrong-hash",
+    ] {
+        let age = if scenario == "fresh" {
+            now_ns()
+        } else {
+            OLD_NS
+        };
+        let (path, id) = f.bundle(scenario, exited_owner(), age);
+        f.hold_journal(&path, &id, "handoff_required", OLD_NS);
+        let held = f.state.join("evidence-holds.json");
+        if scenario == "manual" {
+            fs::write(
+                &held,
+                serde_json::to_vec(&json!({(path.to_str().unwrap()):"manual:keep"})).unwrap(),
+            )
+            .unwrap();
+        }
+        if scenario == "wrong-hash" {
+            fs::write(path.join("payload.bin"), b"wrong evidence").unwrap();
+            set_old(&path.join("payload.bin"), OLD_NS);
+        }
+        let manifest = owner_manifest(
+            &f,
+            &path,
+            if scenario == "wrong-run" {
+                "run-999-888"
+            } else {
+                &id
+            },
+            if scenario == "no-recovery" {
+                "discard"
+            } else {
+                uri
+            },
+        );
+        let ack = f
+            .state
+            .join("owner-clearances")
+            .join(format!("{id}.sha256"));
+        fs::create_dir_all(ack.parent().unwrap()).unwrap();
+        if scenario != "no-approval" {
+            fs::write(
+                &ack,
+                format!(
+                    "APPROVED {:x}\n",
+                    Sha256::digest(fs::read(&manifest).unwrap())
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&ack, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let mut run = handoff_run(&f, &path);
+        let loaded = run.load_handoff(&manifest);
+        if !matches!(
+            scenario,
+            "success" | "mutated" | "new-hold" | "lost-backup" | "revoked"
+        ) {
+            assert!(loaded.is_err(), "{scenario}");
+            assert!(path.exists());
+            continue;
+        }
+        loaded.unwrap();
+        if scenario == "mutated" {
+            run.hooks.after_stage =
+                Box::new(|_, item| fs::write(item.join("payload.bin"), b"changed").unwrap());
+        }
+        if scenario == "new-hold" {
+            let target = path.join("payload.bin");
+            run.hooks.before_finish = Box::new(move |_| {
+                fs::write(
+                    &held,
+                    serde_json::to_vec(&json!({(target.to_str().unwrap()):"manual:keep"})).unwrap(),
+                )
+                .unwrap()
+            });
+        }
+        if scenario == "revoked" {
+            run.hooks.before_finish = Box::new(move |_| fs::write(&ack, "revoked").unwrap());
+        }
+        let gcloud = f.state.join("bin/gcloud");
+        let script = fs::read(&gcloud).unwrap();
+        if scenario == "lost-backup" {
+            let cmd = gcloud.clone();
+            run.hooks.before_finish =
+                Box::new(move |_| fs::write(&cmd, "#!/bin/sh\nexit 1\n").unwrap());
+        }
+        let report = scratch_expired::sweep(&run).unwrap();
+        fs::write(&gcloud, script).unwrap();
+        let success = scenario == "success";
+        assert_eq!(
+            report.removed.len(),
+            usize::from(success),
+            "{scenario} {:?} {:?}",
+            report.kept,
+            report.deferred
+        );
+        assert_eq!(path.exists(), !success);
+    }
+    for (k, v) in previous {
+        if let Some(v) = v {
+            std::env::set_var(k, v)
+        } else {
+            std::env::remove_var(k)
+        }
+    }
+    f.root = f.state.parent().unwrap().to_owned();
+}
+
 fn set_old(path: &Path, ns: i64) {
     let time = UNIX_EPOCH + Duration::from_nanos(ns as u64);
     fs::File::open(path).unwrap().set_modified(time).unwrap();

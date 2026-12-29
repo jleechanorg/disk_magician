@@ -250,6 +250,7 @@ pub struct Run {
     pub build_cutoff: Option<i64>,
     pub release_build: bool,
     pub verified_backup: Option<(PathBuf, String)>,
+    handoff: Option<crate::owner_handoff::Handoff>,
     pub clean: bool,
     pub deadline: Instant,
     pub log: PathBuf,
@@ -261,6 +262,68 @@ pub struct Run {
 }
 
 impl Run {
+    // Jeffrey, 2026-12-29: release only this owner's exited run after private recovery proof.
+    pub fn load_handoff(&mut self, manifest: &Path) -> io::Result<()> {
+        let [path] = self.paths.as_slice() else {
+            return Err(io::Error::other("one evidence run required"));
+        };
+        if self.release_build || self.system_tmp || self.outputs || self.verified_backup.is_some() {
+            return Err(io::Error::other("invalid handoff mode"));
+        }
+        let h = crate::owner_handoff::Handoff::load(manifest, path, &self.root)?;
+        let holds = read_hold_entries(&self.holds)?;
+        if !self.cleared(&h, path, &holds) {
+            return Err(io::Error::other(
+                "missing terminal journal or conflicting hold",
+            ));
+        }
+        h.verify(path, self.deadline, true)?;
+        self.handoff = Some(h);
+        Ok(())
+    }
+
+    fn handoff_for(&self, path: &Path) -> Option<&crate::owner_handoff::Handoff> {
+        self.handoff
+            .as_ref()
+            .filter(|h| h.run == path && self.paths.as_slice() == [path])
+    }
+
+    fn cleared(
+        &self,
+        h: &crate::owner_handoff::Handoff,
+        actual: &Path,
+        holds: &BTreeMap<PathBuf, String>,
+    ) -> bool {
+        let Some(state) = self.holds.parent() else {
+            return false;
+        };
+        let reason = format!("diskm-run:{}", h.run_key);
+        h.approved(state)
+            && holds.get(&h.run) == Some(&reason)
+            && !holds
+                .keys()
+                .any(|p| p != &h.run && (held_under(p, &h.run) || held_under(&h.run, p)))
+            && crate::run_hold::terminal(
+                state,
+                &self.root,
+                &h.run,
+                Some(actual),
+                &reason,
+                self.cutoff,
+                self.deadline,
+            )
+            .is_some()
+    }
+
+    fn blocked(&self, path: &Path, actual: &Path, holds: &BTreeMap<PathBuf, String>) -> bool {
+        if let Some(h) = self.handoff_for(path) {
+            return !self.cleared(h, actual, holds);
+        }
+        holds
+            .keys()
+            .any(|p| held_under(p, path) || held_under(path, p))
+    }
+
     pub fn new(root: &Path, device: u64, cutoff: i64) -> Self {
         Self {
             // Use one spelling for probe byte prefixes and staged lease keys.
@@ -272,6 +335,7 @@ impl Run {
             build_cutoff: None,
             release_build: false,
             verified_backup: None,
+            handoff: None,
             clean: false,
             deadline: Instant::now() + crate::time_windows::EXPIRED_SWEEP_DEADLINE,
             log: PathBuf::new(),
@@ -814,7 +878,8 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
     if default_evidence_backup_required(run, original, seen) {
         return Some("private-backup-required");
     }
-    if original.starts_with(run.root.join("runs"))
+    if run.handoff_for(original).is_none()
+        && original.starts_with(run.root.join("runs"))
         && scratch_lease::lookup_bundle_at(
             original,
             &run.root,
@@ -903,6 +968,12 @@ fn protection(
     full: bool,
     seen: &Observation,
 ) -> Option<(String, bool)> {
+    if run.handoff_for(path).is_some() {
+        if run.blocked(path, path, holds) {
+            return Some(("hold".into(), true));
+        }
+        return lease_of(run, path, path, seen).map(|r| (r.into(), true));
+    }
     if holds
         .get(path)
         .is_some_and(|reason| reason.starts_with("diskm-run:"))
@@ -1289,8 +1360,7 @@ fn staged_observation(
         return Ok(Err("fresh-content".into()));
     }
     let holds = read_hold_entries(&run.holds)?;
-    let touches = |h: &PathBuf| held_under(original, h) || held_under(h, original);
-    if holds.iter().any(|(h, _)| touches(h)) {
+    if run.blocked(original, item, &holds) {
         return Ok(Err("hold".into()));
     }
     if intent.build {
@@ -1331,13 +1401,25 @@ fn finish(run: &Run, s: &Path, ip: &Path, i: &mut Intent, r: &mut Report) -> io:
             .holds
             .parent()
             .ok_or_else(|| io::Error::other("hold state directory unavailable"))?;
+        let original = run.root.join(&i.original);
+        let handoff = run.handoff_for(&original);
+        // Network verification must precede the final open/lease checks, outside the holds lock.
+        if let Some(h) = handoff {
+            if i.backup_digest.as_ref() != Some(&h.digest)
+                || h.verify(&item, run.deadline, true).is_err()
+                || staged_ok(run, &item, i)?.is_err()
+            {
+                return restore(run, s, ip, i, "handoff-changed", r);
+            }
+        }
         let hold_lock =
             crate::evidence_holds::UpdateLock::acquire_before(state, Some(run.deadline))?;
-        let holds = read_hold_entries(&run.holds)?;
-        let original = run.root.join(&i.original);
-        let blocked = holds
-            .iter()
-            .any(|(held, _)| held_under(&original, held) || held_under(held, &original));
+        let mut holds = read_hold_entries(&run.holds)?;
+        let blocked = run.blocked(&original, &item, &holds);
+        if handoff.is_some_and(|h| h.verify(&item, run.deadline, false).is_err()) {
+            drop(hold_lock);
+            return restore(run, s, ip, i, "handoff-changed", r);
+        }
         if i.media {
             use sha2::{Digest, Sha256};
             let valid = restore_parent_matches(run, &original, i.parent_identity)
@@ -1382,11 +1464,15 @@ fn finish(run: &Run, s: &Path, ip: &Path, i: &mut Intent, r: &mut Report) -> io:
             fs::remove_file(&item)
         };
         match gone {
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && handoff.is_none() => {
                 return restore(run, s, ip, i, "permission-denied", r);
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             other => other?,
+        }
+        if handoff.is_some() {
+            holds.remove(&original);
+            crate::evidence_holds::write_atomic(&run.holds, &holds)?;
         }
         drop(hold_lock);
     }
@@ -1500,7 +1586,10 @@ fn stage_unit(
         inode: info.ino(),
         parent_identity: identity,
         media: run.outputs,
-        backup_digest,
+        backup_digest: run
+            .handoff_for(path)
+            .map(|h| h.digest.clone())
+            .or(backup_digest),
         build,
         newest: seen.newest,
         bytes: 0,
@@ -1612,7 +1701,20 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
         if !intent.media && intent.parent_identity.is_some() && !in_trash(run, &original) {
             return Err(io::Error::other("foreign Trash transaction"));
         }
-        let cause = if present && intent.state == "deleting" && !intent.media {
+        // An interrupted recursive removal may already have deleted children.
+        // Keep the remaining payload and intent together for explicit recovery.
+        if present && intent.state == "deleting" && !intent.media && intent.backup_digest.is_some()
+        {
+            report
+                .deferred
+                .push((original, "deferred:partial-handoff-recovery".into()));
+            continue;
+        }
+        let cause = if present
+            && intent.state == "deleting"
+            && !intent.media
+            && intent.backup_digest.is_none()
+        {
             staged_ok(run, &item, &intent)?.err()
         } else {
             Some("interrupted-stage".into())
@@ -1750,7 +1852,7 @@ pub fn run(
         None
     };
     let cutoff = observed_now.saturating_sub(i64::from(options.min_hours) * 3600 * 1_000_000_000);
-    let run = Run {
+    let mut run = Run {
         observed_now,
         release_build,
         verified_backup,
@@ -1770,6 +1872,12 @@ pub fn run(
         holds: state.join("evidence-holds.json"),
         ..Run::new(root, device, cutoff)
     };
+    if let Some(manifest) = &options.verified_handoff {
+        run.load_handoff(manifest)?;
+        if let Some(h) = &run.handoff {
+            precondition["verified_handoff"] = json!({"run_key":h.run_key,"manifest_sha256":h.digest,"owner_clearance":h.owner_clearance,"manifest":manifest});
+        }
+    }
     let u = crate::scratch_target::measure_usage;
     let measure = || u(root, device);
     let before = options.clean.then(measure).transpose()?;

@@ -89,6 +89,15 @@ fn parse_scratch_sweep(mut args: impl Iterator<Item = OsString>) -> Result<Opera
                 }
                 release_build = true;
             }
+            Some("--verified-handoff") => {
+                if options
+                    .verified_handoff
+                    .replace(required_value(&mut args, "--verified-handoff")?.into())
+                    .is_some()
+                {
+                    return Err("--verified-handoff requires one manifest".into());
+                }
+            }
             Some("--verified-backup") => {
                 if verified_backup
                     .replace(PathBuf::from(required_value(
@@ -119,6 +128,16 @@ fn parse_scratch_sweep(mut args: impl Iterator<Item = OsString>) -> Result<Opera
                 .push(required_value(&mut args, "--path")?.into()),
             _ => return Err(format!("unexpected scratch-sweep argument {arg:?}")),
         }
+    }
+    if options.verified_handoff.is_some()
+        && (!options.expired
+            || options.system_tmp
+            || options.outputs
+            || release_build
+            || verified_backup.is_some()
+            || options.paths.len() != 1)
+    {
+        return Err("--verified-handoff requires --expired and one exact Scratch path".into());
     }
     if release_build {
         if !options.expired || options.system_tmp || options.paths.is_empty() {

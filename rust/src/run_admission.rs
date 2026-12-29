@@ -11,7 +11,9 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const SAFETY_RESERVE: u64 = 1024 * 1024 * 1024;
+// Jeffrey, 2026-12-29: leave 10 GiB after commitments on every affected pool.
+// Pressure percentages still drive alerts and cleanup, not admission.
+const SAFETY_RESERVE: u64 = 10 << 30;
 
 pub(crate) struct Reservation {
     path: PathBuf,
@@ -179,15 +181,10 @@ pub(crate) fn reserve(root: &Path, id: &str, budget: u64) -> io::Result<Reservat
             "deferred: pressure measurement incomplete",
         ));
     }
-    if projected_critical(&pressure, reserved, budget) {
-        return Err(io::Error::other(
-            "deferred: current pressure is at least 80% and projected capacity reaches 90%",
-        ));
-    }
     let remaining = remaining_capacity(&pressure, available, reserved);
     if budget > remaining {
         return Err(io::Error::other(format!(
-            "insufficient Scratch capacity: requested {budget}, available {remaining}"
+            "insufficient Scratch capacity: requested {budget}, available {remaining} after reserving {reserved} and keeping 10 GiB free"
         )));
     }
     let path = dir.join(format!("{id}.{}.lease", std::process::id()));
@@ -287,24 +284,6 @@ fn remaining_capacity(pressure: &serde_json::Value, available: u64, reserved: u6
         .min(pressure["free_bytes"].as_u64().unwrap_or(0))
         .saturating_sub(SAFETY_RESERVE)
         .saturating_sub(reserved)
-}
-
-fn projected_critical(pressure: &serde_json::Value, reserved: u64, budget: u64) -> bool {
-    let constraints = pressure["constraints"].as_array();
-    constraints.is_some_and(|constraints| {
-        constraints.iter().any(|row| {
-            let capacity = row["capacity_bytes"].as_u64();
-            let used = row["used_bytes"].as_u64();
-            match (capacity, used) {
-                (Some(capacity), Some(used)) if capacity > 0 => {
-                    (used as u128) * 100 >= (capacity as u128) * 80
-                        && ((used as u128 + reserved as u128 + budget as u128) * 100)
-                            >= (capacity as u128) * 90
-                }
-                _ => true,
-            }
-        })
-    })
 }
 
 #[cfg(test)]

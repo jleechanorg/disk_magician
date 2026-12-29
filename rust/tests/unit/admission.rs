@@ -1,40 +1,25 @@
 use super::*;
 use serde_json::json;
 
-fn pressure(percent: f64, constraints: &[(u64, u64)]) -> serde_json::Value {
-    json!({
-        "percent": percent,
-        "constraints": constraints.iter().map(|(capacity, used)| json!({
-            "capacity_bytes": capacity,
-            "used_bytes": used,
-        })).collect::<Vec<_>>(),
-    })
+const GIB: u64 = 1 << 30;
+
+#[test]
+fn high_occupancy_alone_does_not_veto_a_fitting_job() {
+    let mac = json!({"percent":90.2,"free_bytes":90*GIB});
+    assert_eq!(remaining_capacity(&mac, 75 * GIB, GIB), 64 * GIB);
+    let linux = json!({"percent":89.4,"free_bytes":20*GIB});
+    assert_eq!(remaining_capacity(&linux, 20 * GIB, 2 * GIB), 8 * GIB);
 }
 
 #[test]
-fn admission_defers_at_80_only_when_request_reaches_90_on_a_pool() {
-    assert!(!projected_critical(
-        &pressure(79.99, &[(1000, 790)]),
-        0,
-        110
-    ));
-    assert!(!projected_critical(&pressure(80.0, &[(1000, 800)]), 0, 99));
-    assert!(projected_critical(&pressure(80.0, &[(1000, 800)]), 0, 100));
-    assert!(projected_critical(&pressure(96.0, &[(1000, 960)]), 0, 1));
-}
-
-#[test]
-fn admission_checks_each_shared_pool_from_one_sample() {
-    let sample = pressure(82.0, &[(1000, 820), (2000, 1500)]);
-    assert!(!projected_critical(&sample, 0, 79));
-    assert!(projected_critical(&sample, 0, 80));
-}
-
-#[test]
-fn active_budgets_remain_fully_committed_when_samples_may_be_stale() {
-    let sample = pressure(80.0, &[(1000, 800)]);
-    assert!(projected_critical(&sample, 80, 20));
-    assert!(!projected_critical(&sample, 79, 20));
+fn reservations_and_the_full_request_must_leave_ten_gib() {
+    let sample = json!({"free_bytes":12*GIB});
+    let budget = GIB;
+    assert_eq!(remaining_capacity(&sample, 20 * GIB, GIB), budget);
+    assert!(remaining_capacity(&sample, 20 * GIB, GIB + 1) < budget);
+    assert_eq!(remaining_capacity(&sample, 10 * GIB, 0), 0);
+    assert_eq!(remaining_capacity(&sample, 20 * GIB, u64::MAX), 0);
+    assert_eq!(remaining_capacity(&json!({}), 20 * GIB, 0), 0);
 }
 
 #[test]
@@ -171,13 +156,8 @@ fn corrupt_bound_root_uses_full_budget() {
 
 #[test]
 fn separate_backing_free_space_limits_admission_even_below_eighty_percent() {
-    let gib = 1 << 30;
-    let sample = json!({"percent":70, "free_bytes":3*gib});
-    assert!(!projected_critical(
-        &pressure(70., &[(10 * gib, 7 * gib)]),
-        0,
-        4 * gib
-    ));
-    assert_eq!(remaining_capacity(&sample, 30 * gib, 0), 2 * gib);
-    assert_eq!(remaining_capacity(&sample, 30 * gib, gib), gib);
+    let sample = json!({"percent":70, "free_bytes":13*GIB});
+    assert_eq!(remaining_capacity(&sample, 30 * GIB, 0), 3 * GIB);
+    assert_eq!(remaining_capacity(&sample, 30 * GIB, GIB), 2 * GIB);
+    assert_eq!(remaining_capacity(&sample, 11 * GIB, GIB), 0);
 }
