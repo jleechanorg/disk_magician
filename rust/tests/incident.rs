@@ -29,6 +29,98 @@ fn sender(state: &std::path::Path, body: &str) -> PathBuf {
 }
 
 #[test]
+fn drill_replay_never_dispatches_twice() {
+    let (_guard, home) = temp_state("drill-home");
+    let state = home.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let adapter = sender(
+        &state,
+        r#"#!/bin/sh
+read -r request
+echo "$request" >> "$0.requests"
+echo '{"status":"delivered","delivery_id":"fixture-1"}'
+"#,
+    );
+    for _ in 0..2 {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_diskm"))
+            .arg("alert-drill")
+            .env("HOME", &home)
+            .env("DISK_MAGICIAN_STATE_DIR", &state)
+            .env_remove("DISKM_INCIDENT_SENDER")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(receipt["state"], "delivered");
+        assert_eq!(receipt["delivery_id"], "fixture-1");
+    }
+    let requests = fs::read_to_string(adapter.with_extension("requests")).unwrap();
+    assert_eq!(requests.lines().count(), 1);
+    let request: serde_json::Value =
+        serde_json::from_str(requests.lines().next().unwrap()).unwrap();
+    assert_eq!(request["destination"], "text");
+    assert_eq!(request["severity"], "90");
+    assert!(request["message"].as_str().unwrap().contains("Test only"));
+}
+
+#[test]
+fn interrupted_drill_is_not_resent() {
+    let (_guard, home) = temp_state("uncertain-drill");
+    let adapter = sender(
+        &home,
+        r#"#!/bin/sh
+echo sent >> "$0.requests"
+exit 1
+"#,
+    );
+    for _ in 0..2 {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_diskm"))
+            .arg("alert-drill")
+            .env("HOME", &home)
+            .env("DISK_MAGICIAN_STATE_DIR", &home)
+            .env("DISKM_INCIDENT_SENDER", "/does-not-exist")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(75));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["state"],
+            "pending"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(adapter.with_extension("requests")).unwrap(),
+        "sent\n"
+    );
+}
+
+#[test]
+fn muted_drill_consumes_one_shot_without_dispatch() {
+    let (_guard, home) = temp_state("muted-drill-home");
+    let state = home.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let adapter = sender(&state, "#!/bin/sh\necho sent >> \"$0.requests\"\nexit 92\n");
+    fs::write(home.join(".disk-usage-alert.silenced"), b"").unwrap();
+    for _ in 0..2 {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_diskm"))
+            .arg("alert-drill")
+            .env("HOME", &home)
+            .env("DISK_MAGICIAN_STATE_DIR", &state)
+            .env_remove("DISKM_INCIDENT_SENDER")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(75));
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["state"], "pending");
+        assert_eq!(result["reason"], "muted_by_user");
+    }
+    assert!(!adapter.with_extension("requests").exists());
+}
+
+#[test]
 fn incident_escalates_once_and_closes_only_below_recovery_boundary() {
     let (_guard, state) = temp_state("escalation");
     let sample = |percent| json!({"host":"host-a","percent":percent,"free_bytes":200,"owners":["agent-a"],"surfaces":["cmux:agent-a"],"muted":["agent-a","cmux:agent-a","text"]});

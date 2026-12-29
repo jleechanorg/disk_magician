@@ -56,6 +56,7 @@ pub(crate) struct Outcome {
     pub status: u8,
     pub peak: u64,
     pub reason: Option<&'static str>,
+    pub channels: serde_json::Value,
 }
 
 /// Runs a command in a fresh process group and stops that group if its output
@@ -119,6 +120,7 @@ pub(crate) fn supervise(
                     status: 128u8.saturating_add(signal as u8),
                     peak,
                     reason: Some("interrupted"),
+                    channels: serde_json::Value::Null,
                 });
             }
         }
@@ -164,6 +166,7 @@ pub(crate) fn supervise(
                 status: 74,
                 peak,
                 reason: Some("output_budget_exceeded"),
+                channels: serde_json::Value::Null,
             });
         }
         if let Some(status) = child.try_wait()? {
@@ -181,12 +184,14 @@ pub(crate) fn supervise(
                     status: 74,
                     peak,
                     reason: Some("output_budget_exceeded"),
+                    channels: serde_json::Value::Null,
                 });
             }
             return Ok(Outcome {
                 status: status.code().map_or(128, |code| code.clamp(0, 255) as u8),
                 peak,
                 reason: None,
+                channels: final_usage.channels(),
             });
         }
         thread::sleep(Duration::from_millis(200));
@@ -207,6 +212,10 @@ fn measure_tree(root: &Path, mut before_listing: impl FnMut(&Path)) -> io::Resul
 struct TreeUsage {
     budget_bytes: u64,
     physical_bytes: u64,
+    record: bool,
+    profile: bool,
+    misplaced_record: bool,
+    misplaced_profile: bool,
 }
 
 pub(crate) fn browser_profile(root: &Path) -> std::path::PathBuf {
@@ -217,6 +226,13 @@ pub(crate) fn browser_profile(root: &Path) -> std::path::PathBuf {
 
 pub(crate) fn measured_physical(root: &Path) -> io::Result<u64> {
     Ok(allocated_tree_usage(root, None)?.physical_bytes)
+}
+
+impl TreeUsage {
+    fn channels(&self) -> serde_json::Value {
+        serde_json::json!({"record":self.record,"profile":self.profile,
+        "misplaced_record":self.misplaced_record,"misplaced_profile":self.misplaced_profile})
+    }
 }
 
 fn allocated_tree_usage(root: &Path, record_file: Option<&Path>) -> io::Result<TreeUsage> {
@@ -257,6 +273,22 @@ fn measure_tree_usage_with(
         }
         if meta.file_type().is_symlink() {
             continue;
+        }
+        if meta.is_file() {
+            if record {
+                usage.record = meta.len() > 0;
+            } else if path.starts_with(&profile) {
+                usage.profile = true;
+            } else {
+                usage.misplaced_record |= path
+                    .extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("jsonl"));
+                usage.misplaced_profile |=
+                    matches!(
+                        path.file_name().and_then(|v| v.to_str()),
+                        Some("Cookies" | "Preferences" | "Login Data" | "Web Data")
+                    ) && path.components().any(|part| part.as_os_str() == "Default");
+            }
         }
         if meta.is_dir() {
             before_listing(&path);

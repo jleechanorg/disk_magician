@@ -199,6 +199,11 @@ fn pressure_tick(
         return Err(io::Error::other("hostname unavailable"));
     }
     before["host"] = json!(String::from_utf8_lossy(&host.stdout).trim());
+    let due = before["percent"].as_f64().is_some_and(|p| p >= 70.0);
+    if due {
+        before["unmanaged"] = crate::writers::sample(state, &before["constraints"], false)
+            .unwrap_or_else(|_| json!({"incomplete":true,"writers":[],"reason":"probe_failed"}));
+    }
     // Start the critical warning before a long recovery sweep. Only the
     // remeasurement after cleanup may nominate a managed writer for STOP.
     let warning = before["percent"].as_f64().filter(|p| *p >= 90.).map(|_| {
@@ -209,7 +214,6 @@ fn pressure_tick(
             crate::incident::observe(&dir, &alert)
         })
     });
-    let due = before["percent"].as_f64().is_some_and(|p| p >= 70.0);
     let result = if due {
         sweep(
             state,
@@ -232,6 +236,7 @@ fn pressure_tick(
         before.clone()
     };
     sample["host"] = before["host"].clone();
+    sample["unmanaged"] = before["unmanaged"].take();
     *precondition = json!({"capacity":before,"sweep":precondition.take()});
     let (mut report, mut done, inventory) = result.unwrap_or_else(|e| {
         (

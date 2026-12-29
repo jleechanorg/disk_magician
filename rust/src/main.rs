@@ -18,6 +18,8 @@ const USAGE_ERROR: u8 = 2;
 enum Operation {
     Help,
     TimeWindows,
+    Writers,
+    AlertDrill,
     Snapshot {
         root: PathBuf,
         output: Option<PathBuf>,
@@ -62,6 +64,8 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> 
     match command {
         "-h" | "--help" | "help" => Ok(Operation::Help),
         "snapshot" => parse_snapshot(args),
+        "writers" if args.next().is_none() => Ok(Operation::Writers),
+        "alert-drill" if args.next().is_none() => Ok(Operation::AlertDrill),
         "time-windows" => Ok(Operation::TimeWindows),
         "state-publish" | "state-commit" => parse_state(command, args),
         "evidence-holds" => parse_evidence_holds(args),
@@ -299,6 +303,30 @@ fn run(operation: Operation) -> io::Result<u8> {
                     print_json(&value)?;
                 }
             }
+        }
+        Operation::Writers => {
+            let state = diskm_shadow::job_receipt::state_dir(None)?;
+            let capacity = diskm_shadow::pressure::sample()?;
+            let result = diskm_shadow::writers::sample(&state, &capacity["constraints"], true)?;
+            return print_json_status(
+                &result,
+                if result["incomplete"] == true {
+                    TEMPORARY_FAILURE
+                } else {
+                    0
+                },
+            );
+        }
+        Operation::AlertDrill => {
+            let result = diskm_shadow::incident::drill()?;
+            return print_json_status(
+                &result,
+                if result["state"] == "delivered" {
+                    0
+                } else {
+                    TEMPORARY_FAILURE
+                },
+            );
         }
         Operation::TimeWindows => {
             let windows: serde_json::Map<String, serde_json::Value> = time_windows::listing()

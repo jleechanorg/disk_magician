@@ -183,3 +183,22 @@ fn browser_profile_symlink_is_rejected() {
     fs::remove_dir_all(target).unwrap();
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn mixed_output_is_identified_without_moving_files() {
+    let root = std::env::var_os("OUTPUT_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("mixed-{}", std::process::id()));
+    fs::create_dir_all(root.join("Default/Network")).unwrap();
+    let db = root.join("Default/Network/Cookies");
+    let log = root.join("events.jsonl");
+    fs::write(&db, b"browser").unwrap();
+    fs::write(&log, b"{}\n").unwrap();
+    assert_eq!(
+        allocated_tree_usage(&root, None).unwrap().channels(),
+        serde_json::json!({"record":false,"profile":false,"misplaced_record":true,"misplaced_profile":true})
+    );
+    assert!(db.exists() && log.exists());
+    fs::remove_dir_all(root).unwrap();
+}

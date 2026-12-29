@@ -263,6 +263,9 @@ pub(crate) fn measure(
     }
     let pct = sample["percent"].as_f64().unwrap_or_default();
     let reliable = sample["incomplete"] == false && !pools.is_empty();
+    // Open-file growth is corroborating evidence, never a signal target.
+    // Do not add these observations to the already-counted filesystem delta.
+    let external = &sample["unmanaged"];
     let selected = rows
         .first()
         .filter(|(amount, id)| {
@@ -270,6 +273,13 @@ pub(crate) fn measure(
                 && reliable
                 && fresh
                 && target.is_some()
+                && external["incomplete"] == false
+                && external["baseline"] == false
+                && external["writers"].as_array().is_some_and(|writers| {
+                    writers
+                        .iter()
+                        .all(|w| w["bytes"].as_u64().is_some_and(|bytes| bytes < *amount))
+                })
                 && id.starts_with("run-")
                 && rows.get(1).is_none_or(|next| next.0 < *amount)
         })

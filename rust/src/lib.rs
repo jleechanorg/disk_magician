@@ -50,6 +50,7 @@ pub mod status;
 pub mod time_windows;
 mod volume_config;
 pub mod worktree_hygiene;
+pub mod writers;
 
 #[cfg(target_os = "linux")]
 pub mod volume_linux;

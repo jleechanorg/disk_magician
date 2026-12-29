@@ -1,5 +1,7 @@
 diskm — Disk Magician automatic cleanup and storage management
 
+  diskm writers
+  diskm alert-drill  (one live self-text per host, requires operator approval)
   diskm reclaim-ledger --read-existing [--state-dir DIR]
   diskm run --repo REPO --purpose NAME --kind build|evidence --budget-bytes N [--receipt-fd FD] [--publish-sanitized FILE] -- COMMAND [ARG...]
   diskm scratch-dir [SUBPATH]

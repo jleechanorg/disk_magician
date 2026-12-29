@@ -310,6 +310,22 @@ that approval the database-name protection stays in effect.
 
 ## Scheduled recovery and alerts
 
+Run `diskm writers` twice to compare allocations of regular files still open
+for writing by the current user. The first sample establishes a baseline.
+The manual and timer samples have separate checkpoints. The measured
+process is an observed holder, not proof of exclusive authorship. Closed,
+shared, unreadable or newly opened files cannot supply comparable deltas.
+Only matching device, inode, PID, start time and command pairs contribute.
+These observations can block a pause but never authorize signalling a PID.
+Use `python3 -B scripts/tests/live_writer.py` for the real two-sample check.
+
+`diskm alert-drill` sends a **live** labeled self-text and requires explicit
+operator authorization. It uses the enrolled host route and a durable claim
+before dispatch. Replay reads the same receipt without sending again.
+Pending or uncertain delivery returns exit 75. Verify Messages before
+drawing conclusions. Never remove the claim to retry.
+
+
 On macOS compare APFS container occupancy and the registered Scratch quota
 separately. Data volume usage alone excludes other volumes in the container.
 On Linux check the loop mount and backing filesystem separately. Never sum
@@ -746,3 +762,19 @@ with scripts/render_template.py, setting REPO to the trusted installed helper
 root and GIT_REPO to the single authorized checkout. Check that the stable
 binary supports this command and that the launchd PATH includes zstd. Install
 one job for that checkout only. Boot out its exact label to disable it.
+
+
+### Producer checks
+
+Every managed child receives `DISKM_RECORD_FILE` and
+`DISKM_BROWSER_PROFILE_DIR`. Direct headless Chromium launches without a
+user-data directory get the assigned profile. Wrappers must explicitly pass
+that directory. The deployment writer records the revision, binary hash and
+time in its own JSONL sibling. The browser exercise uses both paths.
+
+Inspect the finished receipt’s `channels` for nonempty `record` and
+`profile` siblings. `misplaced_record` flags JSONL under disposable output
+and `misplaced_profile` flags common Chromium Default profile files there.
+These are observations at completion. An empty channel does not prove a
+producer needed it. A missing measurement is unknown. Existing mixed runs
+stay whole and retain the usual protections.
