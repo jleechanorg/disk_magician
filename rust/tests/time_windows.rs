@@ -289,8 +289,8 @@ fn backup_jobs_can_resolve_the_installed_cloud_client() {
         ] {
             let text = std::fs::read_to_string(repo.join(&path)).unwrap();
             assert!(
-                text.contains("PATH") && text.contains(dir),
-                "{path} lacks {dir}"
+                text.contains("PATH") && text.contains(dir) && text.contains("/usr/sbin"),
+                "{path} must include {dir} and /usr/sbin for cloud and mount tools"
             );
         }
     }
