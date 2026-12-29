@@ -14,7 +14,7 @@ const CONTINUE: &str = "not evidence of no growth. Deeper diagnosis may continue
 
 pub struct ReadRequest(Option<PathBuf>);
 
-/// Other ledger modes still use the compatibility backend.
+/// This reader never regenerates or publishes ledger data.
 pub fn read_request(args: &[OsString]) -> Option<ReadRequest> {
     if !matches!(
         args.first()?.to_str(),

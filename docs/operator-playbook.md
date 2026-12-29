@@ -527,21 +527,13 @@ and deadlines inside the selected filesystem remain gaps and prevent a
 complete history sample.
 
 
-### Trap: the state repo's config copy is overwritten every snapshot
+### Configuration resolution
 
-`scripts/snapshot_commit.sh` (`cp "$CFG" "$STATE_DIR/config/config.json"`) refreshes
-that copy from the **winning config** on every run. Editing the state-repo copy
-therefore silently reverts within two hours (observed 2026-10-22: eight
-`monitored_dirs` additions were lost this way).
-
-The winner is chosen by `scripts/resolve_config.py` —
-`DISK_MAGICIAN_CONFIG` → `~/.config/disk-magician/config.json` → state repo →
-`config.json`/`config.json.template`. **Add monitored directories to the winning
-file** (on this host `~/.config/disk-magician/config.json`), and `monitored_dirs` is
-the one list the reclaim ledger reports over — the ledger's job is to flag growers
-that are missing from it.
-
-
+See [the native resolver](../rust/src/volume_config.rs). An explicit
+`DISK_MAGICIAN_CONFIG` takes precedence. Otherwise check the user config,
+the selected state repository’s `config/config.json` and the packaged defaults.
+A user file containing only state or snapshot settings can point to the
+state repository. Preserve existing host configuration and historical copies.
 
 **Skill (single source of truth):** `~/.claude/skills/fix-completion-deploy/SKILL.md` — durable fix promotion, origin-main verification, tracked templates, and deployed-revision proof.
 
@@ -690,129 +682,28 @@ with sizes, and the threshold you measured them to. "The directories are fresh"
 or "the tree is 0 h old" is not that proof — it is the aggregate this section
 exists to forbid.
 
-## Operational gotchas (learned the hard way — details in roadmap/ and beads)
+## Operational checks
 
-### Removal verdict = no veto AND at least one proof (operator decision 2026-11-12)
-
-"maybe safe set should be OR vs AND" — `artifact_removal_verdict` keeps an entry only
-for a veto: protected/never-delete, `.diskm-ballast` and dot/OS top-level names, symlink,
-live or unknown lease owner, AO ownership, live cwd, open file, volume identity,
-secret-like or ignored user data, an unverified/dependent remote, unreachable Git
-objects, content written within the last hour (`kept:recent-activity`), or
-unmeasurable mtime. Otherwise one
-proof suffices: age (class floor, worktrees at the default content floor, `DISK_MAGICIAN_AGE_FLOOR_MINUTES` >= 120),
-on-origin, rescued (`scripts/lib/rescue_ref.sh` pushes `refs/diskm-rescue/...` first),
-rebuildable, producer-released, operator-named (`DISK_MAGICIAN_OPERATOR_TARGETS`).
-Dirty or unpushed repositories require a successful complete rescue to an
-independent remote; age or producer release alone never preserves those changes.
-Secrets and ignored user data cannot be rescued by this helper. With no proof,
-the result is `kept:no-proof`. Read-only qualification never pushes a rescue ref.
-The original emergency design proposed stepping the age floor from 24 to 2 hours.
-The current default is the single default-content-floor pass described above. Original design:
-`~/roadmap/reclaim-safe-set-or-design-2026-11-12.md`. The bullets below predate this change.
-
-### Why scratch reclaim "reports success" and frees nothing (2026-10-29 → 11-03)
-
-Each of these was measured, and each looked like "the fix" until measurement
-contradicted it. Check them in this order before proposing a reclaim change:
-
-- **The binding cap is `kept:unproven-content`, not the trigger.**
-  `scripts/lib/artifact_verdict.sh` returns it when `c14_ephemeral_retention()`
-  cannot prove a retention rule for the entry's class. Arbitrary agent scratch
-  names (`relocated-tmp`, `test-loc-review`, `advice-primary-pair-*`) are not in
-  that class map, so ~118 GiB of unleased, no-live-owner orphan stays put under
-  *any* trigger/floor/shape/rate setting. Widening the class map is the change
-  that matters; tuning the trigger is not. Row **E8** now exists for the Scratch
-  volume: a direct child of the registered `scratch`-class root (real directory,
-  non-dot, never a symlink, one path component) is declared ephemeral at 1440 min,
-  the same retention as the other volume rows. Deeper paths and top-level files
-  stay `kept:unproven-content`, and lease / live-cwd / open-file / secret /
-  repository / recency gates all still run first.
-- **`scratch_budget_content_mtime --strict` returns 1 for any tree containing a
-  symlink.** Moved-`/tmp` and checkout scratch are full of them, so the largest
-  orphans were never candidates at all (a 32 GiB directory silently excluded).
-  Callers should fall back to the best-effort walk, which reads file mtimes and
-  never traverses a link (`find` without `-L`). With that fallback in a branch
-  (PR #293, since superseded by a redesign of `volume_reclaim.sh`), the candidate
-  set measured 7.2 → 166 GiB — re-measure against current main rather than
-  assuming that landed.
-- **Trim exists — do not grep for the `fstrim` binary.** `scripts/volume.py`
-  issues a raw `FITRIM` ioctl (`fcntl.ioctl(fd, 0xc0185879, …)`). Grepping for
-  "fstrim" finds nothing and yields the false conclusion "there is no trim step".
-  Measured proof it works: `status=trimmed host_free_delta=6.90 GiB` and
-  `+8.90 GiB` on consecutive hourly runs, with `image_reclaimed` matching to
-  225 KB. A manual `sudo fstrim` right afterwards legitimately prints ~4 KiB
-  because there is nothing left to trim.
-- **`--clean` can delete exactly one entry.** The walk breaks once usage is at or
-  below the stop rate. The rate is `DISK_MAGICIAN_SCRATCH_TARGET_PCT`, else config
-  `volumes.classes.scratch.target_pct` (default 50); the trigger is the sibling
-  `trigger_pct` (default 70). Reaching top-level allocations is a *shape* problem,
-  not a knob problem: main still enumerates `find -mindepth 3 -maxdepth 3`, so
-  `relocated-tmp`, `test-loc-review` and `advice-*` are unreachable at any env value.
-- **A scheduled unit pinned to `candidates/<sha>/venv/...` ignores every deploy.**
-  `diskm-scratch-reclaim.service` was pinned that way while its siblings ran
-  `/home/jleechan/.local/bin/diskm`; deploys were invisible to it for days. If a
-  merged fix "does nothing", compare `systemctl --user cat <unit>` against
-  the installed binary and deployment receipt before re-debugging the code.
-- **Never `rm -rf /tmp/*` on this box.** `/tmp` carries fuse mounts of other
-  hosts (`mac-evidence-baseline-mount`, bridge mounts, RustDesk cliprdr). Use
-  `-xdev` and exclude mountpoints explicitly, or a "clean temp" deletes data on
-  the other machine.
-- Snapshot mode holds an mkdir lock (`~/.disk_magician_state/snapshot.lock`);
-  concurrent runs skip, they don't queue.
-- `cleanup_tmp.sh` defaults to DRY-RUN; callers must pass `--clean`.
-- Colima's sparse disk only shrinks via in-VM `fstrim`; when the HOST disk
-  hits ~100% the guest wedges with I/O errors and can't trim — recover with
-  `colima stop && colima start` then `colima ssh -- sudo fstrim -av`.
-  Prevention: pressure policy and native job behavior must be confirmed from
-  the deployed native revision; retired job behavior is not evidence.
-- Snapshot JSON is schema_version 2: coverage_pct is dedup-corrected
-  (raw value preserved at `snapshot_metadata.coverage_pct_raw_v1`);
-  `residual_gb`/`residual_delta_gb` track unmeasured space;
-  `topdown_coverage` embeds the nightly frontier scan when
-  `~/.disk_magician_state/frontier_last.json` is younger than `SNAPSHOT_STALE_AFTER` (`rust/src/time_windows.rs`).
-- Backup/history repo: `~/.disk_magician_backup` (host profile
-  `backup/jeffreys-macbook-pro/`); full history is anchored by branch
-  `archive/pre-reset-20260711` — do not `git gc --prune` there casually.
-- `~/.hermes_prod` and `~/.openclaw.bak` are symlinks to `~/.hermes` —
-  naive `du` over home-dir args triple-counts them.
-- **Deletion log is the reclaim list.** Every deletion path must log to
-  `~/Library/Logs/disk-magician-deletions.log` via `deletion_log`; before any
-  disk investigation or cleanup, read this machine's reclaim ledger
-  (`diskm reclaim-ledger --read-existing`; check the generation date; reading guide `docs/known-reclaim-dirs.md`) and the last
-  7 days of that log: those directories are the known growers; re-clean them
-  first. Log from a removal primitive (`quarantine_remove`, `wrh_remove_now`,
-  `strip_dir`, `rm_logged`), not per script; a caller that already logs the
-  same path sets `DM_DELETION_LOGGED=1` on that one call.
-  `tests/test_deletion_log_coverage.sh` and T18 in `tests/test_removal_sites.sh`
-  fail when a deleter has no logging route.
-
-## Design doc
-
-`roadmap/2026-07-11-total-coverage-snapshot-v2.md` — frontier-BFS coverage
-architecture, critic findings, implementation order. Beads track remaining
-work (`br search disk`).
+- Compare the job’s executable path with the deployment receipt. A job
+  pointing at an old checkout will continue to run that version.
+- Temporary directories may contain mounts from other hosts. Check each
+  mount boundary. Never recursively clear a shared temporary root.
+- Preserve the Mac history branch `archive/pre-reset-20260711` and the
+  host’s [existing ledger](known-reclaim-dirs.md). Check the last seven days
+  of deletion logs alongside current allocation. Avoid counting symlink
+  aliases of the same store more than once.
+- Verify each removal against its canonical log entry and receipt. Compare
+  actual free space independently. See [the recovery example](recovery-2026-12-28.md).
 
 ## Machine-local safety guidelines (safety.local.json)
 
-Machine-specific safety rules live in a gitignored `safety.local.json`
-(repo root or `~/.config/disk-magician/` — schema in
-`safety.local.json.template`): never_delete globs, protected_live_paths
-(dirs owned by running processes), needs_decision (paths awaiting a human
-push-or-discard call), and min_stale_days. The cleanup scripts consult it
-via `scripts/safety_lib.sh` and fail closed on unreadable rules. Before ANY
-manual deletion, run `scripts/safety_check.sh <path>...`.
-
-## Machine-local findings (findings_wiki/ — fork-tracked knowledge)
-
-`findings_wiki/` holds one doc per durable machine finding (hotspots, traps,
-root causes) — git-tracked in each machine's FORK, never upstream (upstream
-carries only README + TEMPLATE; `scripts/findings_lint.sh --upstream` asserts
-purity). At the START of any cleanup or measurement session, read the active
-findings (`scripts/safety_check.sh --findings`). When you discover a new
-hotspot/trap, add BOTH a findings_wiki doc (knowledge, fork commit) and a
-safety.local.json rule when enforcement applies — cross-linked. Keep findings
-commits separate from code commits so code can be cherry-picked upstream.
+Before manual cleanup inspect machine-specific rules in the repository
+or `~/.config/disk-magician/` and the relevant [machine findings](../findings_wiki/).
+Honor never-delete rules, protected live paths, pending decisions and age
+limits. The [local template](../safety.local.json.template) documents the
+format. Native expiry does not load this file. Apply local restrictions
+when selecting exact candidates and retain any path with uncertain ownership.
+Keep machine-specific findings private and separate from code changes.
 
 ## Git temporary packs
 

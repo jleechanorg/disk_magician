@@ -788,7 +788,7 @@ pub fn qualify_queue_with_backup_candidate(
             break;
         }
         let (all, one) = (vec![root.to_path_buf()], Some(root.to_path_buf()));
-        let r = scratch_manifest::qualify_under_roots_with_backup_candidate(
+        let r = scratch_manifest::qualify_under_roots(
             batch,
             cutoff,
             scan::ScanOptions {

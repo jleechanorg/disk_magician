@@ -20,13 +20,15 @@ distinguishes policy from current native behavior.
 2. In parallel check launchd or systemd and existing receipts, if available.
    Distinguish discovered, eligible, held, unsupported and removed. A zero
    candidate count is not a disk inventory. Only consult the native CLI for
-   optional history, policy checks and scoped action. Skip it entirely for
+   available history, policy checks and scoped action. Skip it entirely for
    direct-only inspection requests.
 
-3. Set `state` to the host's backup repository. Read both history scopes.
-   Use the available samples for that filesystem only.
+3. Set `state` to the host’s backup repository. Read the existing report and
+   both history scopes for that filesystem. Treat stale or missing data as a gap.
 
 ```bash
+diskm reclaim-ledger --read-existing --state-dir "${state:?}"
+
 diskm history --state-dir "${state:?}" --days 7 --capacity --json
 diskm history --state-dir "${state:?}" --days 7 --json
 ```

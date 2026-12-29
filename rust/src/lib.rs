@@ -1,4 +1,4 @@
-//! Disk Magician migration candidate.
+//! Disk Magician.
 
 use std::{io, path::PathBuf};
 
@@ -17,8 +17,6 @@ pub fn verified_scratch_volume(
     volume_macos::verified_root(expected, for_reclaim)
 }
 
-pub mod artifact_batch;
-pub mod artifact_discovery;
 pub mod cleanup_health;
 pub mod evidence_holds;
 pub mod expired_report;

@@ -19,7 +19,8 @@ hostname, exact mount, filesystem, total, used and available bytes.
 2. Direct directory allocation: bounded depth-first `du` or an `lstat` walker
    rooted at the requested volume and the relevant configured home roots.
 3. Largest individual files, newest writes, and open-file/process holders.
-4. Existing snapshot history and deletion receipts, if available.
+4. Existing snapshot history and deletion receipts, if available. Read the committed
+   report with `diskm reclaim-ledger --read-existing --state-dir "${state:?}"`.
 
 Include Mac `/System/Volumes/Data`, its registered Scratch volume, and `/private/tmp`.
 Report the APFS container and shared-volume relationship. APFS private bytes are

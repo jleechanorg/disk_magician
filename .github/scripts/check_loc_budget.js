@@ -31,6 +31,7 @@ const SUBSYSTEMS = [
       "rust/src/managed_run.rs",
       "rust/src/run_admission.rs",
       "rust/src/run_supervisor.rs",
+      "rust/src/intervention.rs",
       "rust/src/run_handoff.rs",
       "rust/src/run_hold.rs",
       "rust/src/evidence_holds.rs",
@@ -44,8 +45,6 @@ const SUBSYSTEMS = [
       "rust/src/preview_scopes.rs",
       "rust/src/scan.rs",
       "rust/src/frontier.rs",
-      "rust/src/artifact_discovery.rs",
-      "rust/src/artifact_batch.rs",
       "rust/src/reclaim_report.rs",
     ],
   },
@@ -64,6 +63,7 @@ const SUBSYSTEMS = [
     limit: 4200,
     files: [
       "rust/src/cleanup_health.rs",
+      "rust/src/incident.rs",
       "rust/src/history.rs",
       "rust/src/status.rs",
       "rust/src/state_publish.rs",
@@ -81,6 +81,7 @@ const SUBSYSTEMS = [
       "rust/src/volume_macos.rs",
       "rust/src/volume_linux.rs",
       "rust/src/volume_config.rs",
+      "rust/src/pressure.rs",
     ],
   },
   {

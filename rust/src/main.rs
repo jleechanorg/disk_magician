@@ -1,7 +1,7 @@
 use diskm_shadow::{
-    artifact_batch, artifact_discovery, evidence_holds, frontier, history, preview, reclaim_report,
-    scan, scratch_dir, scratch_manifest, scratch_sweep, scratch_target, snapshot, state_commit,
-    state_publish, status, time_windows,
+    evidence_holds, frontier, history, preview, reclaim_report, scan, scratch_dir,
+    scratch_manifest, scratch_sweep, scratch_target, snapshot, state_commit, state_publish, status,
+    time_windows,
 };
 use serde::Serialize;
 use std::env;
@@ -707,15 +707,12 @@ fn run(operation: Operation) -> io::Result<u8> {
             jobs,
             host_temp,
         } => {
-            if host_temp {
-                print_json(&scratch_manifest::qualify_host_temp(
-                    &paths, cutoff, options, jobs,
-                )?)?;
+            let qualify = if host_temp {
+                scratch_manifest::qualify_host_temp
             } else {
-                print_json(&scratch_manifest::qualify_exact(
-                    &paths, cutoff, options, jobs,
-                )?)?;
-            }
+                scratch_manifest::qualify_exact
+            };
+            print_json(&qualify(&paths, cutoff, options, jobs)?)?;
         }
         Operation::StateCommit(options) => {
             let (report, code) = state_commit::run(&options)?;
@@ -883,48 +880,6 @@ fn main() -> ExitCode {
         return status;
     }
     let command = args.first().and_then(|arg| arg.to_str());
-    if command == Some("scratch-artifact-validate") {
-        return match args.as_slice() {
-            [_, batch] => artifact_batch::validate(
-                std::path::Path::new(batch),
-                io::stdin().lock(),
-                io::stdout().lock(),
-                io::stderr().lock(),
-            ),
-            _ => {
-                let mut stderr = io::stderr().lock();
-                let _ = writeln!(stderr, "malformed-header");
-                ExitCode::from(75)
-            }
-        };
-    }
-    if command == Some("scratch-artifact-discover") {
-        return match args.as_slice() {
-            [_, blocked] => match artifact_discovery::discover_batch(
-                io::stdin().lock(),
-                std::path::Path::new(blocked),
-                None,
-            ) {
-                Ok(frame) => {
-                    if io::stdout().lock().write_all(&frame).is_ok() {
-                        ExitCode::SUCCESS
-                    } else {
-                        ExitCode::FAILURE
-                    }
-                }
-                Err(error) => {
-                    eprintln!("{}", error.reason());
-                    ExitCode::from(match error {
-                        artifact_discovery::DiscoveryError::Deadline => 124,
-                        artifact_discovery::DiscoveryError::LegacyRequired => 76,
-                        artifact_discovery::DiscoveryError::MalformedInput
-                        | artifact_discovery::DiscoveryError::Io(_) => 1,
-                    })
-                }
-            },
-            _ => ExitCode::from(2),
-        };
-    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(status) = native_volume(&args) {
         return status;

@@ -234,6 +234,7 @@ pub fn qualify_exact(
         jobs,
         vec![root.clone()],
         Some(root),
+        false,
     )
 }
 
@@ -252,29 +253,11 @@ pub fn qualify_host_temp(
         jobs,
         roots,
         Some(crate::scratch_lease::temp_path()?),
-    )
-}
-
-pub(crate) fn qualify_under_roots(
-    paths: &[PathBuf],
-    cutoff_epoch_seconds: i64,
-    scan_options: ScanOptions,
-    jobs: usize,
-    roots: Vec<PathBuf>,
-    policy_root: Option<PathBuf>,
-) -> io::Result<QualificationReport> {
-    qualify_under_roots_with_backup_candidate(
-        paths,
-        cutoff_epoch_seconds,
-        scan_options,
-        jobs,
-        roots,
-        policy_root,
         false,
     )
 }
 
-pub(crate) fn qualify_under_roots_with_backup_candidate(
+pub(crate) fn qualify_under_roots(
     paths: &[PathBuf],
     cutoff_epoch_seconds: i64,
     scan_options: ScanOptions,
@@ -461,6 +444,7 @@ fn build_manifest_in(
         1,
         vec![root.clone()],
         None,
+        false,
     )?;
     for verdict in &qualification.entries {
         let path = &verdict.path;

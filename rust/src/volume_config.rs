@@ -63,10 +63,7 @@ pub(crate) fn configuration(home: &Path) -> io::Result<Value> {
 fn packaged_configuration(executable: &Path, source_package: Option<&Path>) -> io::Result<Value> {
     // A relocated installation owns its colocated config. A development
     // build with CARGO_TARGET_DIR outside the tree still belongs to its source package.
-    let is_package = |directory: &&Path| {
-        directory.join("config.json.template").is_file()
-            || directory.join("disk_magician.sh").is_file()
-    };
+    let is_package = |directory: &&Path| directory.join("config.json.template").is_file();
     let package = executable
         .ancestors()
         .skip(1)
