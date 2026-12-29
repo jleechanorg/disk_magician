@@ -245,6 +245,19 @@ fn pressure_tick(
     started: SystemTime,
     precondition: &mut Value,
 ) -> io::Result<(Value, bool)> {
+    // Only one scheduled pass may qualify and publish a decision for this host.
+    use std::os::fd::AsRawFd;
+    fs::create_dir_all(state)?;
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(state.join("pressure.lock"))?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
     let before = crate::pressure::sample()?;
     let due = before["percent"].as_f64().is_some_and(|p| p >= 70.0);
     let result = if due {
@@ -281,7 +294,7 @@ fn pressure_tick(
         report["capacity_gap"] = sample.clone();
         done = false;
     }
-    crate::intervention::measure(state, &mut sample, done)?;
+    crate::intervention::measure(state, &mut sample, &report, done)?;
     crate::incident::routes(&mut sample);
     let incident = crate::incident::observe(state, &sample)?;
     if incident["collect"] == true {

@@ -1373,11 +1373,7 @@ fn cleanup_policy(
         });
     }
     check_build_lease(&root.path, relative)?;
-    let cutoff = if !verified && !scratch_lease::is_temp_root(&root.path) {
-        ordinary_cutoff(cutoff).map_err(|_| "deferred:clock")?
-    } else {
-        cutoff
-    };
+    let cutoff = ordinary_cutoff(cutoff).map_err(|_| "deferred:clock")?;
     let metadata = match restored_entry_metadata(root, &entry.path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Err("already-absent"),

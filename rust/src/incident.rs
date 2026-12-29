@@ -4,12 +4,13 @@
 //! one request on stdin and returns an acknowledgement on stdout; no shell is
 //! involved. Missing routing inventories remain visible as pending records.
 
+use crate::scratch_file_transaction::run_capture;
 use serde_json::{json, Map, Value};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_STATE: u64 = 1 << 20;
@@ -253,27 +254,18 @@ fn delivery(
         }
         return Ok(json!({"recipient":recipient,"state":"pending","reason":"sender_unavailable"}));
     };
-    let mut child = match Command::new(exe)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(_) => {
-            return Ok(
-                json!({"recipient":recipient,"state":"pending","reason":"sender_unavailable"}),
-            )
-        }
-    };
     let request = json!({"operation":"deliver_or_reconcile","idempotency_key":format!("{incident}:{severity}:{recipient}"),"host":host,"incident":incident,"severity":severity,"destination":recipient,"message":message(sample, host, severity),"cmux_requirements":{"two_samples_lines":1500,"sample_gap_seconds":[20,30],"never_queue_busy_codex":true}});
-    serde_json::to_writer(child.stdin.as_mut().unwrap(), &request).map_err(io::Error::other)?;
-    child.stdin.take();
-    let output = child.wait_with_output()?;
-    if !output.status.success() || output.stdout.len() > 65536 {
-        return Ok(json!({"recipient":recipient,"state":"pending","reason":"sender_failed"}));
-    }
-    let ack: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    let result = run_capture(
+        &mut Command::new(exe),
+        Some(format!("{request}\n")),
+        crate::time_windows::GIT_REMOTE_PROBE_TIMEOUT,
+    );
+    let ack: Value = match result {
+        Ok((status, bytes, _)) if status.success() && bytes.len() <= 65536 => {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        }
+        _ => return Ok(json!({"recipient":recipient,"state":"pending","reason":"sender_failed"})),
+    };
     if ack["status"] == "delivered" && ack["delivery_id"].as_str().is_some() {
         Ok(
             json!({"recipient":recipient,"state":"delivered","delivery_id":ack["delivery_id"],"picked_up":ack["picked_up"],"owner_report":ack["owner_report"]}),
@@ -385,15 +377,17 @@ fn read_state(path: &Path) -> io::Result<Value> {
 // Use cmux's notification inbox. Never inject text or keystrokes into a terminal.
 fn cmux(args: &[&str]) -> Option<Value> {
     let tool = std::path::PathBuf::from(std::env::var_os("HOME")?).join(".local/bin/cmux");
-    let output = Command::new(tool)
-        .args(args)
-        .args(["--json", "--id-format", "both"])
-        .output()
-        .ok()?;
-    output
-        .status
+    let (status, bytes, _) = run_capture(
+        Command::new(tool)
+            .args(args)
+            .args(["--json", "--id-format", "both"]),
+        None,
+        crate::time_windows::RECORDER_PROBE_TIMEOUT,
+    )
+    .ok()?;
+    status
         .success()
-        .then(|| serde_json::from_slice(&output.stdout).ok())
+        .then(|| serde_json::from_slice(&bytes).ok())
         .flatten()
 }
 

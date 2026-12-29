@@ -9,7 +9,6 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::SystemTime;
 
 /// Values written by a refresh; any other value is a manual hold and is kept.
 pub const AUTO: &str = "auto:";
@@ -234,24 +233,6 @@ fn civil(days: i64) -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
     format!("{year:04}-{month:02}-{day:02}")
-}
-
-/// RFC3339 UTC timestamp for `now - resolved_content_floor_hours()`.
-pub fn cutoff_iso_at(now: SystemTime) -> io::Result<String> {
-    let floor = u64::from(crate::time_windows::resolved_content_floor_hours()) * 3600;
-    let secs = now
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(io::Error::other)?
-        .as_secs()
-        .saturating_sub(floor);
-    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
-    Ok(format!(
-        "{}T{:02}:{:02}:{:02}Z",
-        civil(days),
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    ))
 }
 
 /// Every open pull request whose creation date falls in `from..=to` (days

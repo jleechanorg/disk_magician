@@ -297,7 +297,6 @@ pub struct Hooks {
     pub before_finish: Box<dyn Fn(&Path)>,
     pub crash: Box<dyn Fn(&str) -> bool>,
     pub before_observe: Option<fn(&Path)>,
-    pub offload: Box<dyn Fn(&Path, &str) -> io::Result<String>>,
 }
 
 impl Default for Hooks {
@@ -309,9 +308,6 @@ impl Default for Hooks {
             before_finish: Box::new(|_| {}),
             crash: Box::new(|_| false),
             before_observe: None,
-            offload: Box::new(|p, u| {
-                crate::run_handoff::offload_evidence_dir_with(p, u, Path::new("gcloud"))
-            }),
         }
     }
 }
@@ -400,7 +396,6 @@ fn probe_open(run: &Run, paths: &[&Path]) -> io::Result<bool> {
 pub struct Plan {
     pub removals: Vec<PathBuf>,
     pub metadata: BTreeMap<PathBuf, (u64, bool)>, // digest and required completed lease
-    pub offload: BTreeMap<PathBuf, u64>,          // >12h auto-PR-held units -> expected digest
     pub kept: Vec<(PathBuf, String)>,
     pub timed_out: bool,
     pub units: Vec<Value>,
@@ -422,15 +417,6 @@ fn read_hold_entries(path: &Path) -> io::Result<BTreeMap<PathBuf, String>> {
     }
     let bytes = fs::read(path)?;
     serde_json::from_slice(&bytes).map_err(io::Error::other)
-}
-
-fn offload_cutoff_ns(run: &Run) -> i64 {
-    let floor = i64::from(crate::time_windows::CONTENT_FLOOR_HOURS) * 3600 * 1_000_000_000;
-    run.cutoff.min(
-        epoch_ns(SystemTime::now())
-            .unwrap_or(0)
-            .saturating_sub(floor),
-    )
 }
 
 fn sorted_children(dir: &Path) -> io::Result<Vec<PathBuf>> {
@@ -898,7 +884,6 @@ fn protection(
     path: &Path,
     full: bool,
     seen: &Observation,
-    allow_auto_hold: bool,
 ) -> Option<(String, bool)> {
     if holds.keys().any(|held| held_under(path, held)) {
         return Some(("pr-evidence".into(), true));
@@ -932,7 +917,7 @@ fn judge(
     let stale = obs.complete
         && obs.newest.max(obs.newest_file) < obs.start
         && (build || content_time(&obs) < run.cutoff);
-    let held = protection(run, holds, &path, stale, &obs, false);
+    let held = protection(run, holds, &path, stale, &obs);
     if stale && held.is_none() {
         if let Err(reason) = run.validate_home(&path, &path) {
             plan.kept.push((path, reason.into()));
@@ -1076,7 +1061,6 @@ pub struct Intent {
 #[derive(Default)]
 pub struct Report {
     pub removed: Vec<(PathBuf, u64)>,
-    pub offloaded: Vec<(PathBuf, u64, String)>,
     pub would_remove: Vec<PathBuf>,
     pub deferred: Vec<(PathBuf, String)>,
     pub kept: BTreeMap<String, usize>,
@@ -1106,11 +1090,6 @@ impl Report {
         };
         let t = |p: &Path| p.to_string_lossy().into_owned();
         let rem: Vec<_> = self.removed.iter().map(|(p, b)| json!([t(p), b])).collect();
-        let off: Vec<_> = self
-            .offloaded
-            .iter()
-            .map(|(p, b, u)| json!([t(p), b, u]))
-            .collect();
         let wr: Vec<_> = self.would_remove.iter().map(|p| json!(t(p))).collect();
         let reasons = self.deferred.iter();
         let def = reasons.clone().map(|(p, w)| json!([t(p), w])).collect();
@@ -1139,7 +1118,7 @@ impl Report {
         let (recorders, probe) = crate::recorder::orphaned(&units, _deadline);
         #[cfg(not(target_os = "linux"))]
         let (recorders, probe) = (Vec::new(), "unsupported");
-        json!({"removed": cap("removed", rem), "offloaded": cap("offloaded", off),
+        json!({"removed": cap("removed", rem),
             "would_remove": cap("would_remove", wr),
             "deferred": cap("deferred", def), "interrupted": cap("interrupted", int),
             "units": cap("units", units), "kept": self.kept, "timed_out": self.timed_out,
@@ -1199,18 +1178,13 @@ fn make_writable(path: &Path) -> io::Result<()> {
 
 type Verdict = Result<Vec<PathBuf>, String>;
 
-fn staged_ok(
-    run: &Run,
-    item: &Path,
-    intent: &Intent,
-    allow_auto_hold: bool,
-) -> io::Result<Verdict> {
+fn staged_ok(run: &Run, item: &Path, intent: &Intent) -> io::Result<Verdict> {
     let original = run.root.join(&intent.original);
     // Bind both probes and the last walk to the same lease and completion.
     // The final read is metadata only. Never launch a process after it.
     let read = || scratch_lease::bundle_data(&original, &run.root, Some(item)).ok();
     let receipt = intent.build.then(read);
-    let seen = match staged_observation(run, item, &original, intent, None, allow_auto_hold)? {
+    let seen = match staged_observation(run, item, &original, intent, None)? {
         Ok(seen) => seen,
         Err(reason) => return Ok(Err(reason)),
     };
@@ -1229,14 +1203,7 @@ fn staged_ok(
     if intent.build && completed_build_ready(run, &original, item, &seen) != Some(true) {
         return Ok(Err("completed-lease-changed".into()));
     }
-    let after = staged_observation(
-        run,
-        item,
-        &original,
-        intent,
-        Some(seen.digest),
-        allow_auto_hold,
-    )?;
+    let after = staged_observation(run, item, &original, intent, Some(seen.digest))?;
     if receipt.is_some_and(|old| !matches!(old, Some((_, Some(_)))) || read() != old) {
         return Ok(Err("completed-lease-changed".into()));
     }
@@ -1249,7 +1216,6 @@ fn staged_observation(
     original: &Path,
     intent: &Intent,
     expected_digest: Option<u64>,
-    allow_auto_hold: bool,
 ) -> io::Result<Result<Observation, String>> {
     let info = fs::symlink_metadata(item)?;
     if in_trash(run, original)
@@ -1290,9 +1256,6 @@ fn staged_observation(
     if holds.iter().any(|(h, _)| touches(h)) {
         return Ok(Err("hold".into()));
     }
-    if allow_auto_hold && content_time(&seen) >= offload_cutoff_ns(run) {
-        return Ok(Err("fresh-content".into()));
-    }
     if !intent.build {
         if let Some(reason) = lease_of(run, original, item, &seen) {
             let short = reason.split_once(':').map_or(reason, |(_, s)| s);
@@ -1322,14 +1285,7 @@ fn crashed(run: &Run, point: &str) -> io::Result<()> {
 
 /// Delete the staged item, then make the receipt durable, then drop the
 /// intent. Replaying skips a row already in the log.
-fn finish(
-    run: &Run,
-    s: &Path,
-    ip: &Path,
-    i: &mut Intent,
-    gcs_uri: Option<&str>,
-    r: &mut Report,
-) -> io::Result<()> {
+fn finish(run: &Run, s: &Path, ip: &Path, i: &mut Intent, r: &mut Report) -> io::Result<()> {
     let item = s.join("item");
     if let Some(info) = existing(&item)? {
         let state = run
@@ -1342,7 +1298,7 @@ fn finish(
         let original = run.root.join(&i.original);
         let blocked = holds
             .iter()
-            .any(|(held, _)| (held_under(&original, held) || held_under(held, &original)));
+            .any(|(held, _)| held_under(&original, held) || held_under(held, &original));
         if blocked {
             drop(hold_lock);
             return restore(run, s, ip, i, "hold", r);
@@ -1357,13 +1313,7 @@ fn finish(
                 .replace('\n', "\\n");
             let nonce = s.file_name().unwrap_or_default().to_string_lossy();
             let kb = i.bytes.div_ceil(1024);
-            i.row = match gcs_uri {
-                Some(uri) => {
-                    let uri = uri.replace(['\t', '\r', '\n'], " ");
-                    format!("{timestamp}\tdiskm-expired\tremove\t{kb}\t{path}\t{uri}\t{nonce}\n")
-                }
-                None => format!("{timestamp}\tdiskm-expired\tremove\t{kb}\t{path}\t{nonce}\n"),
-            };
+            i.row = format!("{timestamp}\tdiskm-expired\tremove\t{kb}\t{path}\t{nonce}\n");
             i.state = "deleting".into();
             write_intent(ip, i)?;
         }
@@ -1444,16 +1394,14 @@ fn stage_unit(
     run: &Run,
     meta: Option<&(u64, bool)>,
     path: &Path,
-    allow_auto_hold: bool,
     report: &mut Report,
 ) -> io::Result<Option<Staged>> {
     let owner = trash_owner(run, path);
     let seen = inspect(path, run.device, run.deadline, run.cutoff, owner);
     let holds = read_hold_entries(&run.holds)?;
     let build = completed_build_ready(run, path, path, &seen) == Some(true);
-    let fresh_offload = allow_auto_hold && content_time(&seen) >= offload_cutoff_ns(run);
-    let stale = seen.complete && meta == Some(&(seen.digest, build)) && !fresh_offload;
-    let prot = protection(run, &holds, path, true, &seen, allow_auto_hold);
+    let stale = seen.complete && meta == Some(&(seen.digest, build));
+    let prot = protection(run, &holds, path, true, &seen);
     let gone = || existing(path).map(|found| found.is_none());
     let vanished = || (path.into(), "deferred:vanished".into());
     if let Some(why) = match prot.as_ref().map(|(r, _)| r.as_str()) {
@@ -1509,15 +1457,7 @@ fn stage_unit(
         .ok_or_else(|| io::Error::other("hold state directory unavailable"))?;
     let hold_lock =
         crate::evidence_holds::UpdateLock::acquire_before(hold_state, Some(run.deadline))?;
-    let unheld = protection(
-        run,
-        &read_hold_entries(&run.holds)?,
-        path,
-        true,
-        &seen,
-        allow_auto_hold,
-    )
-    .is_none();
+    let unheld = protection(run, &read_hold_entries(&run.holds)?, path, true, &seen).is_none();
     // Check for concurrent payload restores before publishing our own intent.
     write_intent(&intent_path, &intent)?;
     let item = stage.join("item");
@@ -1627,13 +1567,13 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
             return Err(io::Error::other("foreign Trash transaction"));
         }
         let cause = if present && intent.state == "deleting" {
-            staged_ok(run, &item, &intent, false)?.err()
+            staged_ok(run, &item, &intent)?.err()
         } else {
             Some("interrupted-stage".into())
         };
         if intent.state == "deleting" && (!present || cause.is_none()) {
             (run.hooks.before_finish)(&original);
-            finish(run, &stage, &intent_path, &mut intent, None, report)?;
+            finish(run, &stage, &intent_path, &mut intent, report)?;
         } else if present {
             let c = cause.unwrap_or_default();
             restore(run, &stage, &intent_path, &intent, &c, report)?;
@@ -1655,9 +1595,6 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
         ..Report::default()
     };
     for (path, reason) in &plan.kept {
-        if run.clean && plan.offload.contains_key(path) {
-            continue;
-        }
         if !run.clean && reason.starts_with("deferred:") {
             report.deferred.push((path.clone(), reason.clone()));
         } else {
@@ -1671,42 +1608,16 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
         report.would_remove = plan.removals.clone();
         return Ok(report);
     }
-    let queue = plan
-        .removals
-        .iter()
-        .map(|p| (p, false))
-        .chain(plan.offload.keys().map(|p| (p, true)));
-    for (path, is_offload) in queue {
-        let keep_pr = |r: &mut Report| {
-            let why = "kept:protected-subtree:pr-evidence";
-            *r.kept.entry(why.into()).or_default() += 1;
-            let k = path.to_string_lossy();
-            if let Some(u) = r.units.iter_mut().find(|u| u["path"] == k.as_ref()) {
-                u["disposition"] = json!(why);
-            }
-        };
+    for path in &plan.removals {
         if Instant::now() >= run.deadline {
             report.timed_out = true;
-            if is_offload {
-                keep_pr(&mut report);
-                continue;
-            } else {
-                break;
-            }
+            break;
         }
-        let meta = if is_offload {
-            plan.offload.get(path).map(|&d| (d, false))
-        } else {
-            plan.metadata.get(path).copied()
-        };
-        let mut u = match stage_unit(run, meta.as_ref(), path, is_offload, &mut report) {
+        let meta = plan.metadata.get(path).copied();
+        let mut u = match stage_unit(run, meta.as_ref(), path, &mut report) {
             Ok(Some(u)) => u,
             Ok(None) => continue,
-            Err(e)
-                if !is_offload
-                    && e.kind() == io::ErrorKind::PermissionDenied
-                    && in_trash(run, path) =>
-            {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && in_trash(run, path) => {
                 report
                     .deferred
                     .push((path.clone(), "deferred:incomplete".into()));
@@ -1715,9 +1626,7 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
             Err(e) => return Err(e),
         };
         let (s, p, item) = (&u.stage, &u.intent_path, u.stage.join("item"));
-        match staged_ok(run, &item, &u.intent, is_offload)
-            .unwrap_or_else(|e| Err(format!("check-error:{e}")))
-        {
+        match staged_ok(run, &item, &u.intent).unwrap_or_else(|e| Err(format!("check-error:{e}"))) {
             Ok(_) if Instant::now() >= run.deadline => {
                 report.timed_out = true;
                 restore(run, s, p, &u.intent, "deadline", &mut report)?;
@@ -1729,34 +1638,9 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
             {
                 restore(run, s, p, &u.intent, "push-failed", &mut report)?;
             }
-            Ok(_) if is_offload => match (run.hooks.offload)(
-                &item,
-                path.file_name().and_then(|n| n.to_str()).unwrap_or("unit"),
-            ) {
-                Ok(uri) => {
-                    (run.hooks.before_finish)(path);
-                    finish(run, s, p, &mut u.intent, Some(&uri), &mut report)?;
-                    report
-                        .offloaded
-                        .push((path.clone(), u.intent.bytes, uri.clone()));
-                    let k = path.to_string_lossy();
-                    if let Some(unit) = report.units.iter_mut().find(|u| u["path"] == k.as_ref()) {
-                        (unit["disposition"], unit["gcs_uri"], unit["eligible_bytes"]) =
-                            (json!("offloaded"), json!(uri), json!(u.intent.bytes));
-                    }
-                }
-                Err(_) if rename_noreplace(&item, path).is_ok() => {
-                    fs::remove_file(p)?;
-                    let _ = fs::remove_dir(s);
-                    keep_pr(&mut report);
-                }
-                Err(_) => report
-                    .deferred
-                    .push((path.clone(), "deferred:restore-blocked".into())),
-            },
             Ok(_) => {
                 (run.hooks.before_finish)(path);
-                finish(run, s, p, &mut u.intent, None, &mut report)?
+                finish(run, s, p, &mut u.intent, &mut report)?
             }
             Err(c) => restore(run, s, p, &u.intent, &c, &mut report)?,
         }
@@ -1795,6 +1679,8 @@ pub fn run(
         release_build,
         build_cutoff: if options.system_tmp || options.home_godot_cache {
             None
+        } else if release_build {
+            Some(epoch_ns(SystemTime::now()).map_err(io::Error::other)?)
         } else {
             Some(crate::preview::current_cutoff(options.build_hours)? * 1_000_000_000)
         },

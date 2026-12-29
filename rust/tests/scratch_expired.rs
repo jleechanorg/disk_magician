@@ -894,7 +894,7 @@ fn hold_added_after_staged_validation_is_rechecked_before_removal() {
     run.hooks.before_finish = Box::new(move |_| {
         fs::write(
             &holds_path,
-            serde_json::json!({held_path: "late PR hold"}).to_string(),
+            serde_json::json!({held_path.clone(): "late PR hold"}).to_string(),
         )
         .unwrap();
     });
@@ -4914,8 +4914,8 @@ fn check_unknown_origin(folder: &str, leaf: &str) {
 }
 
 #[test]
-fn stale_auto_held_pr_evidence_stays_local_even_when_a_backup_is_available() {
-    let fx = Fx::new("offload-ok");
+fn stale_auto_held_pr_evidence_stays_local() {
+    let fx = Fx::new("held-auto-evidence");
     let file = fx.file("evidence/old-run/report.png");
     let unit = fx.root.join("evidence/old-run");
     let old_ns = now_ns() - 13 * 3600 * 1_000_000_000;
@@ -4929,63 +4929,12 @@ fn stale_auto_held_pr_evidence_stays_local_even_when_a_backup_is_available() {
             .to_string(),
     )
     .unwrap();
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(PathBuf, String)>::new()));
-    let seen_hook = seen.clone();
-    run.hooks.offload = Box::new(move |staged, name| {
-        seen_hook
-            .lock()
-            .unwrap()
-            .push((staged.to_path_buf(), name.to_owned()));
-        Ok("gs://wa-test-evidence/agent-evidence-7d/fixture/held/".to_owned())
-    });
-
     let report = sweep(&run).unwrap();
     let _ = fs::remove_file(&run.holds);
     assert!(unit.is_dir(), "a backup does not release a held unit");
     assert!(file.is_file());
-    assert!(seen.lock().unwrap().is_empty());
-    assert!(report.offloaded.is_empty());
     assert!(report.removed.is_empty());
     assert!(rows(&fx).is_empty());
-    let summary = report.summary();
-    assert!(summary["offloaded"].as_array().unwrap().is_empty());
-    let entry = summary["units"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|u| u["path"] == unit.to_string_lossy().as_ref())
-        .unwrap();
-    assert_eq!(entry["disposition"], "kept:protected-subtree:pr-evidence");
-}
-
-#[test]
-fn offload_failure_fails_closed_and_keeps_pr_evidence_unit() {
-    let fx = Fx::new("offload-fail");
-    let file = fx.file("evidence/fail-run/report.png");
-    let unit = fx.root.join("evidence/fail-run");
-    set_mtime(&file, now_ns() - 13 * 3600 * 1_000_000_000);
-    let cutoff = age();
-
-    let mut run = clean_run(&fx, cutoff);
-    fs::write(
-        &run.holds,
-        serde_json::json!({ unit.to_str().unwrap(): "auto:https://github.com/org/repo/pull/2" })
-            .to_string(),
-    )
-    .unwrap();
-    run.hooks.offload =
-        Box::new(|_, _| Err(std::io::Error::other("gcloud unavailable or upload failed")));
-
-    let report = sweep(&run).unwrap();
-    let _ = fs::remove_file(&run.holds);
-    assert_eq!(fs::read(&file).unwrap(), b"x");
-    assert!(report.removed.is_empty());
-    assert!(report.offloaded.is_empty());
-    assert!(rows(&fx).is_empty());
-    assert_eq!(
-        report.kept.get("kept:protected-subtree:pr-evidence"),
-        Some(&1)
-    );
     let summary = report.summary();
     let entry = summary["units"]
         .as_array()
@@ -4997,8 +4946,8 @@ fn offload_failure_fails_closed_and_keeps_pr_evidence_unit() {
 }
 
 #[test]
-fn manual_hold_and_fresh_auto_hold_are_never_offloaded() {
-    let fx = Fx::new("offload-skip");
+fn manual_and_auto_holds_stay_local() {
+    let fx = Fx::new("held-evidence-kinds");
     let manual_file = fx.file("evidence/manual-old/report.png");
     let fresh_file = fx.file("evidence/auto-fresh/report.png");
     let mixed_keep = fx.file("evidence/mixed-old/keep.png");
@@ -5026,18 +4975,9 @@ fn manual_hold_and_fresh_auto_hold_are_never_offloaded() {
         .to_string(),
     )
     .unwrap();
-    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let calls_hook = calls.clone();
-    run.hooks.offload = Box::new(move |_, _| {
-        calls_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok("gs://should-not-happen/".into())
-    });
-
     let report = sweep(&run).unwrap();
     let _ = fs::remove_file(&run.holds);
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert!(report.removed.is_empty());
-    assert!(report.offloaded.is_empty());
     assert!(manual_file.exists() && fresh_file.exists() && mixed_keep.exists());
     assert_eq!(
         report.kept.get("kept:protected-subtree:pr-evidence"),
@@ -5046,8 +4986,8 @@ fn manual_hold_and_fresh_auto_hold_are_never_offloaded() {
 }
 
 #[test]
-fn offload_skipped_when_live_owner_or_open_file() {
-    let fx = Fx::new("offload-guards");
+fn held_live_owner_and_open_file_evidence_stay_local() {
+    let fx = Fx::new("held-owner-open-evidence");
     let live_file = fx.file("runs/2026-12-25/repo/live-run/report.png");
     let open_file = fx.file("evidence/open-run/report.png");
     let old_ns = now_ns() - 13 * 3600 * 1_000_000_000;
@@ -5073,18 +5013,9 @@ fn offload_skipped_when_live_owner_or_open_file() {
     });
     let open_target = open_unit.clone();
     run.hooks.open = Box::new(move |paths, _| Ok(paths.contains(&open_target.as_path())));
-    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let calls_hook = calls.clone();
-    run.hooks.offload = Box::new(move |_, _| {
-        calls_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok("gs://should-not-happen/".into())
-    });
-
     let report = sweep(&run).unwrap();
     let _ = fs::remove_file(&run.holds);
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert!(live_file.exists() && open_file.exists());
-    assert!(report.offloaded.is_empty());
     // Automatic evidence holds veto removal before any staging or open-file probe.
     assert!(report.removed.is_empty());
     assert!(
@@ -5094,95 +5025,6 @@ fn offload_skipped_when_live_owner_or_open_file() {
             .copied()
             .unwrap_or_default()
             >= 1
-    );
-}
-
-#[test]
-fn offload_evidence_dir_verifies_lifecycle_excludes_secrets_and_fails_closed() {
-    let fx = Fx::new("offload-gcloud-stub");
-    let unit = fx.root.join("evidence/sample-run");
-    for rel in [
-        "report.png",
-        "sub/data.json",
-        ".env",
-        ".env.local",
-        "server.key",
-        "cert.pem",
-        "my_secret.txt",
-        "sub/credentials.json",
-        "secrets/token.txt",
-        ".envdir/config.txt",
-        ".GIT/HEAD",
-    ] {
-        let p = unit.join(rel);
-        fs::create_dir_all(p.parent().unwrap()).unwrap();
-        fs::write(&p, b"content").unwrap();
-    }
-    let log = fx.root.join("gcloud.log");
-    let stub = fx.root.join("fake-gcloud");
-    let script = format!(
-        "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$2\" = \"buckets\" ]; then\n  if [ \"${{BAD_LIFECYCLE:-0}}\" = \"1\" ]; then\n    echo '{{\"lifecycle_config\":{{\"rule\":[]}}}}'\n  else\n    echo '{{\"lifecycle_config\":{{\"rule\":[{{\"action\":{{\"type\":\"Delete\"}},\"condition\":{{\"age\":7,\"matchesPrefix\":[\"agent-evidence-7d/\"]}}}}]}}}}'\n  fi\n  exit 0\nfi\nif [ \"${{FAIL_CP:-0}}\" = \"1\" ]; then\n  echo 'upload error' >&2\n  exit 1\nfi\nexit 0\n",
-        log.display()
-    );
-    fs::write(&stub, script).unwrap();
-    fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
-
-    // 1. Bad lifecycle fails closed before any upload.
-    std::env::set_var("BAD_LIFECYCLE", "1");
-    let bad = diskm_shadow::run_handoff::offload_evidence_dir_with(&unit, "sample-run", &stub);
-    std::env::remove_var("BAD_LIFECYCLE");
-    assert!(bad.is_err());
-    let text = fs::read_to_string(&log).unwrap();
-    assert!(!text.contains("storage cp"));
-
-    // 2. Upload failure fails closed.
-    fs::write(&log, "").unwrap();
-    std::env::set_var("FAIL_CP", "1");
-    let failed = diskm_shadow::run_handoff::offload_evidence_dir_with(&unit, "sample-run", &stub);
-    std::env::remove_var("FAIL_CP");
-    assert!(failed.is_err());
-
-    // 3. Valid lifecycle uploads only non-secret regular files with --if-generation-match=0.
-    fs::write(&log, "").unwrap();
-    let uri =
-        diskm_shadow::run_handoff::offload_evidence_dir_with(&unit, "sample-run", &stub).unwrap();
-    assert!(uri.starts_with("gs://wa-test-evidence/agent-evidence-7d/expired-evidence/sample-run-"));
-    assert!(uri.ends_with('/'));
-    let calls = fs::read_to_string(&log).unwrap();
-    assert!(calls.contains(
-        "storage buckets describe gs://wa-test-evidence --format=json(lifecycle_config)"
-    ));
-    assert!(calls.contains("--if-generation-match=0"));
-    assert!(calls.contains("report.png"));
-    assert!(calls.contains("sub/data.json"));
-    for secret in [
-        ".env",
-        "server.key",
-        "cert.pem",
-        "my_secret.txt",
-        "credentials.json",
-        "secrets/token.txt",
-        ".envdir/config.txt",
-        ".GIT/HEAD",
-    ] {
-        assert!(
-            !calls.contains(secret),
-            "secret leaked into upload: {secret}\n{calls}"
-        );
-    }
-
-    // 4. Symlink evidence root and empty/symlink-only dir fail closed.
-    let link_root = fx.root.join("evidence/link-root");
-    std::os::unix::fs::symlink(&unit, &link_root).unwrap();
-    assert!(
-        diskm_shadow::run_handoff::offload_evidence_dir_with(&link_root, "link-root", &stub)
-            .is_err()
-    );
-    let empty_dir = fx.root.join("evidence/empty-dir");
-    fs::create_dir_all(&empty_dir).unwrap();
-    assert!(
-        diskm_shadow::run_handoff::offload_evidence_dir_with(&empty_dir, "empty-dir", &stub)
-            .is_err()
     );
 }
 

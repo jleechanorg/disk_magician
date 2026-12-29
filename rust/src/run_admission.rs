@@ -29,7 +29,7 @@ impl Reservation {
             return Ok(());
         }
         self.last_recorded = Instant::now();
-        lock(self.ledger_lock.as_raw_fd(), libc::LOCK_EX)?;
+        lock(self.ledger_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)?;
         let result = (|| {
             let temp = self
                 .path
@@ -82,6 +82,9 @@ pub(crate) fn live_allocations(
 
 impl Drop for Reservation {
     fn drop(&mut self) {
+        if lock(self.ledger_lock.as_raw_fd(), libc::LOCK_EX).is_err() {
+            return;
+        }
         let _ = fs::remove_file(&self.path);
         let _ = fs::remove_file(self.path.with_extension("usage"));
     }

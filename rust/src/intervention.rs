@@ -29,12 +29,17 @@ fn rank(previous: &Value, current: &BTreeMap<String, u64>, growth: u64) -> Vec<(
     rows
 }
 
-pub(crate) fn measure(state: &Path, sample: &mut Value, completed: bool) -> io::Result<()> {
+pub(crate) fn measure(
+    state: &Path,
+    sample: &mut Value,
+    report: &Value,
+    completed: bool,
+) -> io::Result<()> {
     let path = state.join("pressure-observation.json");
     let old: Value = job_receipt::read_json_if_exists(&path, 1 << 20)?.unwrap_or(Value::Null);
     let now = epoch()?;
     let mut owners = BTreeMap::new();
-    let current = match run_admission::live_allocations(&mut owners) {
+    let mut current = match run_admission::live_allocations(&mut owners) {
         Ok(rows) => rows,
         Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
         Err(e) => return Err(e),
@@ -43,6 +48,46 @@ pub(crate) fn measure(state: &Path, sample: &mut Value, completed: bool) -> io::
     let pools = measured
         .as_array()
         .ok_or_else(|| io::Error::other("missing pressure constraints"))?;
+    // Reuse the expiry inventory for live producer leases outside diskm run.
+    // These jobs can be attributed and contacted, never signalled by PID.
+    if let Some(root) = pools
+        .iter()
+        .find(|p| p["scratch"] == true)
+        .and_then(|p| p["path"].as_str())
+        .map(Path::new)
+    {
+        for unit in report["report"]["units"].as_array().into_iter().flatten() {
+            let (Some(path), Some(bytes)) =
+                (unit["path"].as_str().map(Path::new), unit["bytes"].as_u64())
+            else {
+                continue;
+            };
+            if bytes == 0 || !path.starts_with(root.join("runs")) {
+                continue;
+            }
+            let Ok(bundle) = crate::scratch_lease::lookup_bundle_under_root(path, root) else {
+                continue;
+            };
+            if bundle.owner_process_state != crate::scratch_lease::OwnerProcessState::Live
+                || bundle.finish.is_some()
+            {
+                continue;
+            }
+            let lease = bundle.lease;
+            let prefix = format!("run-{}-", lease.owner.pid);
+            if current.keys().any(|key| key.starts_with(&prefix)) {
+                continue;
+            }
+            let key = format!("lease-{}-{}", lease.owner.pid, lease.created_epoch_nanos);
+            if let Some(surface) = lease
+                .creator
+                .and_then(|c| c.hints.get("CMUX_SURFACE_ID").cloned())
+            {
+                owners.insert(key.clone(), format!("cmux:{surface}"));
+            }
+            current.insert(key, bytes);
+        }
+    }
     let elapsed = now.saturating_sub(old["at"].as_u64().unwrap_or(now));
     let fresh = elapsed > 0
         && elapsed <= 2 * crate::time_windows::SCRATCH_PRESSURE_INTERVAL.as_secs()
@@ -86,7 +131,7 @@ pub(crate) fn measure(state: &Path, sample: &mut Value, completed: bool) -> io::
                 && fresh
                 && delta > 0
                 && scratch.is_some_and(|s| s["percent"].as_f64().is_some_and(|p| p >= 90.))
-                && !id.is_empty()
+                && id.starts_with("run-")
                 && rows.get(1).is_none_or(|next| next.0 < *amount)
         })
         .map(|(_, id)| id);
