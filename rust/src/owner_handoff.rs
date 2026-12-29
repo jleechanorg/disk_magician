@@ -63,6 +63,10 @@ impl Handoff {
         if doc.run != rp
             || doc.run_key.is_empty()
             || !doc.run_key.starts_with("run-")
+            || !doc
+                .run_key
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
             || doc.owner_clearance.trim().is_empty()
             || doc.files.is_empty()
         {
@@ -87,6 +91,22 @@ impl Handoff {
         })
     }
 
+    // The owner supplies this separate acknowledgement after reviewing the
+    // exact recovery and discard inventory. Never infer consent from age.
+    pub(crate) fn approved(&self, state: &Path) -> bool {
+        let ack = state
+            .join("owner-clearances")
+            .join(format!("{}.sha256", self.run_key));
+        fs::symlink_metadata(&ack).is_ok_and(|m| {
+            m.is_file()
+                && m.nlink() == 1
+                && m.uid() == unsafe { libc::geteuid() }
+                && m.mode() & 0o077 == 0
+        }) && ack.canonicalize().is_ok_and(|p| p == ack)
+            && crate::job_receipt::read_bounded(&ack, 128)
+                .is_ok_and(|b| b == format!("APPROVED {}\n", self.digest).as_bytes())
+    }
+
     pub(crate) fn verify(&self, actual: &Path, end: Instant, remote: bool) -> io::Result<()> {
         if Instant::now() >= end
             || format!(
@@ -94,7 +114,6 @@ impl Handoff {
                 Sha256::digest(crate::job_receipt::read_bounded(&self.manifest, 32 << 20)?)
             ) != self.digest
             || actual.canonicalize()? != actual
-            || (remote && actual != self.run)
         {
             return Err(bad("handoff identity or deadline changed"));
         }

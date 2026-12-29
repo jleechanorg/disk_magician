@@ -279,6 +279,9 @@ fn owner_handoff_binds_approval_to_the_exact_staged_run() {
         "mutated",
         "new-hold",
         "no-recovery",
+        "no-approval",
+        "lost-backup",
+        "revoked",
         "wrong-hash",
     ] {
         let age = if scenario == "fresh" {
@@ -314,9 +317,28 @@ fn owner_handoff_binds_approval_to_the_exact_staged_run() {
                 uri
             },
         );
+        let ack = f
+            .state
+            .join("owner-clearances")
+            .join(format!("{id}.sha256"));
+        fs::create_dir_all(ack.parent().unwrap()).unwrap();
+        if scenario != "no-approval" {
+            fs::write(
+                &ack,
+                format!(
+                    "APPROVED {:x}\n",
+                    Sha256::digest(fs::read(&manifest).unwrap())
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&ack, fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let mut run = handoff_run(&f, &path);
         let loaded = run.load_handoff(&manifest);
-        if !matches!(scenario, "success" | "mutated" | "new-hold") {
+        if !matches!(
+            scenario,
+            "success" | "mutated" | "new-hold" | "lost-backup" | "revoked"
+        ) {
             assert!(loaded.is_err(), "{scenario}");
             assert!(path.exists());
             continue;
@@ -336,7 +358,18 @@ fn owner_handoff_binds_approval_to_the_exact_staged_run() {
                 .unwrap()
             });
         }
+        if scenario == "revoked" {
+            run.hooks.before_finish = Box::new(move |_| fs::write(&ack, "revoked").unwrap());
+        }
+        let gcloud = f.state.join("bin/gcloud");
+        let script = fs::read(&gcloud).unwrap();
+        if scenario == "lost-backup" {
+            let cmd = gcloud.clone();
+            run.hooks.before_finish =
+                Box::new(move |_| fs::write(&cmd, "#!/bin/sh\nexit 1\n").unwrap());
+        }
         let report = scratch_expired::sweep(&run).unwrap();
+        fs::write(&gcloud, script).unwrap();
         let success = scenario == "success";
         assert_eq!(
             report.removed.len(),

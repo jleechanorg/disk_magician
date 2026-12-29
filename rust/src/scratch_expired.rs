@@ -298,7 +298,8 @@ impl Run {
             return false;
         };
         let reason = format!("diskm-run:{}", h.run_key);
-        holds.get(&h.run) == Some(&reason)
+        h.approved(state)
+            && holds.get(&h.run) == Some(&reason)
             && !holds
                 .keys()
                 .any(|p| p != &h.run && (held_under(p, &h.run) || held_under(&h.run, p)))
@@ -1400,19 +1401,24 @@ fn finish(run: &Run, s: &Path, ip: &Path, i: &mut Intent, r: &mut Report) -> io:
             .holds
             .parent()
             .ok_or_else(|| io::Error::other("hold state directory unavailable"))?;
+        let original = run.root.join(&i.original);
+        let handoff = run.handoff_for(&original);
+        // Network verification must precede the final open/lease checks, outside the holds lock.
+        if let Some(h) = handoff {
+            if i.backup_digest.as_ref() != Some(&h.digest)
+                || h.verify(&item, run.deadline, true).is_err()
+                || staged_ok(run, &item, i)?.is_err()
+            {
+                return restore(run, s, ip, i, "handoff-changed", r);
+            }
+        }
         let hold_lock =
             crate::evidence_holds::UpdateLock::acquire_before(state, Some(run.deadline))?;
         let mut holds = read_hold_entries(&run.holds)?;
-        let original = run.root.join(&i.original);
-        let handoff = run.handoff_for(&original);
         let blocked = run.blocked(&original, &item, &holds);
-        if let Some(h) = handoff {
-            if i.backup_digest.as_ref() != Some(&h.digest)
-                || h.verify(&item, run.deadline, false).is_err()
-            {
-                drop(hold_lock);
-                return restore(run, s, ip, i, "handoff-changed", r);
-            }
+        if handoff.is_some_and(|h| h.verify(&item, run.deadline, false).is_err()) {
+            drop(hold_lock);
+            return restore(run, s, ip, i, "handoff-changed", r);
         }
         if i.media {
             use sha2::{Digest, Sha256};
@@ -1458,7 +1464,7 @@ fn finish(run: &Run, s: &Path, ip: &Path, i: &mut Intent, r: &mut Report) -> io:
             fs::remove_file(&item)
         };
         match gone {
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && handoff.is_none() => {
                 return restore(run, s, ip, i, "permission-denied", r);
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -1694,6 +1700,15 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
         let original = run.root.join(&intent.original);
         if !intent.media && intent.parent_identity.is_some() && !in_trash(run, &original) {
             return Err(io::Error::other("foreign Trash transaction"));
+        }
+        // An interrupted recursive removal may already have deleted children.
+        // Keep the remaining payload and intent together for explicit recovery.
+        if present && intent.state == "deleting" && !intent.media && intent.backup_digest.is_some()
+        {
+            report
+                .deferred
+                .push((original, "deferred:partial-handoff-recovery".into()));
+            continue;
         }
         let cause = if present
             && intent.state == "deleting"

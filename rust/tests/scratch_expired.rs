@@ -5094,3 +5094,24 @@ fn pressure_inventory_outlives_receipt_truncation() {
     assert_eq!(receipt["truncated"]["units"], 1);
     assert_eq!(inventory[500]["bytes"], 500);
 }
+
+#[test]
+fn interrupted_owner_removal_never_restores_a_partial_tree_as_complete() {
+    let fx = Fx::new("interrupted-handoff");
+    let original = "runs/2026-11-22/repo/run1";
+    fs::create_dir_all(fx.root.join(original).parent().unwrap()).unwrap();
+    let (item, nonce) = stage(&fx, dead_pid(), "deleting", original, true);
+    let record = fx.root.join(format!(".diskm-expired/{nonce}.intent"));
+    let mut intent: Intent = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    intent.backup_digest = Some("a".repeat(64));
+    fs::write(&record, serde_json::to_vec(&intent).unwrap()).unwrap();
+    fs::write(item.join("partial"), b"x").unwrap();
+    fs::remove_file(item.join("partial")).unwrap();
+    let report = sweep(&clean_run(&fx, age())).unwrap();
+    assert!(report
+        .deferred
+        .iter()
+        .any(|(_, why)| why == "deferred:partial-handoff-recovery"));
+    assert!(item.join("f").exists() && record.exists());
+    assert!(!fx.root.join(original).exists() && rows(&fx).is_empty());
+}
