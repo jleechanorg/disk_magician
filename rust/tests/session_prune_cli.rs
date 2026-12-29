@@ -417,26 +417,30 @@ esac
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
+    // The rename precedes the first digest check. Wait for its receipt
+    // so the rewrite exercises the final check under the hold lock.
+    let intents = state.join("session-prune-intent");
     let staged = loop {
-        let found = fs::read_dir(session.parent().unwrap())
-            .unwrap()
-            .filter_map(Result::ok)
+        if let Some(receipt) = fs::read_dir(&intents)
+            .into_iter()
+            .flatten()
+            .flatten()
             .map(|entry| entry.path())
-            .find(|path| {
-                path.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with(".diskm-prune.")
-            });
-        if let Some(path) = found {
-            break Some(path);
+            .find(|p| p.extension().is_some_and(|ext| ext == "recovery"))
+        {
+            let intent: Value =
+                serde_json::from_slice(&fs::read(receipt.with_extension("json")).unwrap()).unwrap();
+            break session
+                .parent()
+                .unwrap()
+                .join(intent["stage_rel"].as_str().unwrap());
         }
-        if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
-            break None;
-        }
+        assert!(
+            child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+            "session should have a recovery receipt before hold lock is released"
+        );
         std::thread::sleep(Duration::from_millis(5));
     };
-    let staged = staged.expect("session should stage before hold lock is released");
     let staged_ino = fs::metadata(&staged).unwrap().ino();
     let cpath = std::ffi::CString::new(staged.to_str().unwrap()).unwrap();
     let old_sec = original_meta.mtime() as libc::time_t;
