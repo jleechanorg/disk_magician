@@ -281,7 +281,7 @@ fn message(sample: &Value, host: &str, severity: &str) -> String {
     if severity == "recovery" {
         return format!("{host} disk capacity recovered. {} bytes free. Check outstanding pause records before reporting resumed jobs.",sample["free_bytes"]);
     }
-    format!("{host} disk pressure {severity}%. {} bytes free. Growth: {}. Largest writers: {}. Release unused leases, clean disposable outputs with diskm, preserve work on GitHub and evidence in private GCS, then report bytes and blockers.", sample["free_bytes"].as_u64().map_or_else(|| "unknown".into(), |n| n.to_string()), growth(sample), sample["largest_writers"])
+    format!("CLEAN DISK NOW on {host}: {severity}% pressure, {} bytes free. Run `diskm scratch-sweep --expired` preview then `diskm scratch-sweep --expired --clean` (or `diskm` cleanup commands) to reclaim disposable builds and cached outputs; release unused leases, preserve work on GitHub and evidence in private GCS, then report bytes and blockers. Growth: {}. Largest writers: {}.", sample["free_bytes"].as_u64().map_or_else(|| "unknown".into(), |n| n.to_string()), growth(sample), sample["largest_writers"])
 }
 fn growth(sample: &Value) -> String {
     sample["growth"]
@@ -391,7 +391,7 @@ fn cmux(args: &[&str]) -> Option<Value> {
         .flatten()
 }
 
-pub(crate) fn routes(sample: &mut Value) {
+pub fn routes(sample: &mut Value) {
     let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
         return;
     };
@@ -402,21 +402,33 @@ pub(crate) fn routes(sample: &mut Value) {
         return;
     }
     if let Some(tree) = cmux(&["tree", "--all"]) {
-        let mut surfaces = Vec::new();
-        for window in tree["windows"].as_array().into_iter().flatten() {
-            for workspace in window["workspaces"].as_array().into_iter().flatten() {
-                for pane in workspace["panes"].as_array().into_iter().flatten() {
-                    for surface in pane["surfaces"].as_array().into_iter().flatten() {
-                        if surface["type"] == "terminal" {
-                            if let Some(id) = surface["id"].as_str() {
-                                surfaces.push(format!("cmux:{id}"));
-                            }
-                        }
-                    }
-                }
-            }
+        // One target only: the disk workspace's selected/focused terminal.
+        // Never fan out a 90% alert to every terminal surface on the host.
+        let selected = tree["windows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|window| window["workspaces"].as_array().into_iter().flatten())
+            .filter(|workspace| workspace["title"].as_str() == Some("disk"))
+            .flat_map(|workspace| workspace["panes"].as_array().into_iter().flatten())
+            .find_map(|pane| {
+                pane["surfaces"]
+                    .as_array()?
+                    .iter()
+                    .filter(|surface| surface["type"] == "terminal")
+                    .find(|surface| surface["selected"] == true || surface["focused"] == true)
+                    .or_else(|| {
+                        pane["surfaces"]
+                            .as_array()?
+                            .iter()
+                            .find(|surface| surface["type"] == "terminal")
+                    })
+                    .and_then(|surface| surface["id"].as_str())
+                    .map(|id| format!("cmux:{id}"))
+            });
+        if let Some(target) = selected {
+            sample["surfaces"] = json!([target]);
         }
-        sample["surfaces"] = json!(surfaces);
     }
 }
 

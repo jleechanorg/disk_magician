@@ -158,3 +158,71 @@ fn missing_pool_suppresses_pressure_incident() {
     assert!(result["incident"].is_null());
     assert!(result["state"]["active"].is_null());
 }
+
+#[test]
+fn routes_targets_only_disk_workspace_surface() {
+    let _guard = SENDER_ENV.lock().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let home = temp_state("routes-single-target");
+    let bin = home.join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let fake = bin.join("cmux");
+    fs::write(
+        &fake,
+        "#!/bin/sh\nprintf '%s' '{\"windows\":[{\"workspaces\":[{\"title\":\"battler\",\"panes\":[{\"surfaces\":[{\"type\":\"terminal\",\"id\":\"AAA\",\"selected\":true}]}]},{\"title\":\"disk\",\"panes\":[{\"surfaces\":[{\"type\":\"terminal\",\"id\":\"DISK\",\"selected\":true,\"focused\":true},{\"type\":\"terminal\",\"id\":\"OTHER\",\"selected\":false}]}]},{\"title\":\"other\",\"panes\":[{\"surfaces\":[{\"type\":\"terminal\",\"id\":\"BBB\"}]}]}]}]}'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    let old_home = std::env::var_os("HOME");
+    std::env::set_var("HOME", &home);
+    let mut sample = json!({"percent":90.0});
+    incident::routes(&mut sample);
+    match old_home {
+        Some(v) => std::env::set_var("HOME", v),
+        None => std::env::remove_var("HOME"),
+    }
+    let surfaces = sample["surfaces"].as_array().unwrap();
+    assert_eq!(surfaces.len(), 1, "single target only: {surfaces:?}");
+    assert_eq!(surfaces[0], "cmux:DISK");
+}
+
+#[test]
+fn pressure_message_leads_with_diskm_cleanup_and_recovery_is_unchanged() {
+    let _guard = SENDER_ENV.lock().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let state = temp_state("message-capture");
+    let capture = state.join("captured.jsonl");
+    let adapter = state.join("fixture-sender");
+    fs::write(
+        &adapter,
+        format!(
+            "#!/bin/sh\ncat >> '{}'\nprintf '{{\"status\":\"delivered\",\"delivery_id\":\"fixture-1\",\"picked_up\":true,\"owner_report\":\"received\"}}\n",
+            capture.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
+    std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
+    let result = incident::observe(
+        &state,
+        &json!({"host":"fixture","percent":90,"free_bytes":7,"surfaces":["cmux:one"],"growth":"1 GiB/20s"}),
+    )
+    .unwrap();
+    std::env::remove_var("DISKM_INCIDENT_SENDER");
+    let rows: Vec<serde_json::Value> = fs::read_to_string(&capture)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2, "one surface + text only: {rows:?}");
+    for row in &rows {
+        let msg = row["message"].as_str().unwrap();
+        assert!(msg.starts_with("CLEAN DISK NOW"), "message must lead with action: {msg}");
+        assert!(msg.contains("diskm scratch-sweep --expired --clean"), "message must name the cleaner: {msg}");
+    }
+    assert!(result["state"]["active"]["recipients"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .all(|k| k.ends_with("cmux:one") || k.ends_with("text")));
+}
