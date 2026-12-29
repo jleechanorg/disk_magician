@@ -72,6 +72,31 @@ impl Fixture {
         fs::write(&path, b"image bytes").unwrap();
         path
     }
+
+    fn run(&self, clean: bool) -> crate::scratch_expired::Run {
+        let mut run = crate::scratch_expired::Run::new(
+            &self.root,
+            fs::metadata(&self.root).unwrap().dev(),
+            epoch_ns(SystemTime::now()) - 4 * 3600 * 1_000_000_000,
+        );
+        run.outputs = true;
+        run.clean = clean;
+        run.holds = self.state.join("evidence-holds.json");
+        run.deadline = std::time::Instant::now() + Duration::from_secs(15);
+        run.log = self.state.join("deletions.log");
+        run
+    }
+}
+
+fn epoch_ns(time: SystemTime) -> i64 {
+    i64::try_from(time.duration_since(UNIX_EPOCH).unwrap().as_nanos()).unwrap()
+}
+
+fn age(path: &Path, hours: u64) {
+    std::fs::File::open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(hours * 3600))
+        .unwrap();
 }
 
 impl Drop for Fixture {
@@ -153,4 +178,87 @@ fn media_lease_and_staged_identity_checks_remain_active() {
     fs::create_dir_all(staged.parent().unwrap()).unwrap();
     fs::write(&staged, b"image bytes").unwrap();
     assert_eq!(check(&f, &path, &staged), Ok(()));
+}
+
+#[test]
+fn expired_sweep_removes_49h_media_and_keeps_unproven_fresh_held_and_build_files() {
+    let _env = TEST_ENV_LOCK.lock().unwrap();
+    let f = Fixture::new("expiry-policy");
+    let old = f.capture("old-49h.png");
+    let unproven = f.capture("unproven-5h.png");
+    let fresh = f.capture("fresh-1h.png");
+    let held = f.capture("held-49h.png");
+    age(&old, 49);
+    age(&unproven, 5);
+    age(&fresh, 1);
+    age(&held, 49);
+    fs::write(
+        f.state.join("evidence-holds.json"),
+        json!({held.to_string_lossy().into_owned(): "manual:keep"}).to_string(),
+    )
+    .unwrap();
+
+    let build_dir = f.root.join("media/review/build");
+    fs::create_dir_all(&build_dir).unwrap();
+    let build_media = f.capture("build/report.png");
+    age(&build_media, 49);
+    let metadata = fs::metadata(&build_dir).unwrap();
+    fs::write(
+        f.state.join("worktree_leases/build.json"),
+        json!({
+            "path": build_dir,
+            "checkout_dev": metadata.dev(),
+            "checkout_ino": metadata.ino(),
+            "kind": "build",
+            "owners": [{"pid": std::process::id()}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut run = f.run(false);
+    let plan = crate::scratch_expired::plan(&run).unwrap();
+    assert!(plan.removals.contains(&old), "{:?}", plan.kept);
+    for (path, reason) in [
+        (&unproven, "private-backup-required"),
+        (&fresh, "fresh"),
+        (&held, "pr-evidence"),
+        (&build_media, "live-or-unknown-owner"),
+    ] {
+        assert!(!plan.removals.contains(path), "{path:?} removed");
+        assert!(
+            plan.kept
+                .iter()
+                .any(|(kept, why)| kept == path && why.contains(reason)),
+            "{path:?}: {:?}",
+            plan.kept
+        );
+    }
+
+    run = f.run(true);
+    let plan = crate::scratch_expired::plan(&run).unwrap();
+    let report = crate::scratch_expired::apply(&run, &plan).unwrap();
+    assert!(report.removed.iter().any(|(path, _)| path == &old));
+    assert!(!old.exists());
+    assert!(unproven.exists() && fresh.exists() && held.exists() && build_media.exists());
+}
+
+#[test]
+fn media_changed_after_staging_is_restored() {
+    let _env = TEST_ENV_LOCK.lock().unwrap();
+    let f = Fixture::new("stage-restore");
+    let path = f.capture("restore-49h.png");
+    age(&path, 49);
+    let mut run = f.run(true);
+    run.hooks.after_stage =
+        Box::new(|_, staged| fs::write(staged, b"changed after staging").unwrap());
+    let plan = crate::scratch_expired::plan(&run).unwrap();
+    assert!(plan.removals.contains(&path));
+    let report = crate::scratch_expired::apply(&run, &plan).unwrap();
+    assert!(path.is_file());
+    assert_eq!(fs::read(&path).unwrap(), b"changed after staging");
+    assert!(report.removed.is_empty());
+    assert!(report.deferred.iter().any(|(candidate, reason)| {
+        candidate == &path && (reason.contains("changed") || reason.contains("media"))
+    }));
 }

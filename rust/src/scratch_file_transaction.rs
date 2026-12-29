@@ -424,28 +424,6 @@ pub(crate) fn open_file_processes_until(path: &Path, deadline: Instant) -> io::R
     }
 }
 
-pub(crate) fn open_file_processes_batch_until(
-    paths: &[&Path],
-    deadline: Instant,
-) -> io::Result<Vec<Vec<u32>>> {
-    #[cfg(target_os = "linux")]
-    {
-        open_pids_in_proc_batch_until(Path::new("/proc"), paths, Some(deadline))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        // Only an unambiguous no-match clears the batch. Mixed listings and
-        // failed probes still require individual checks within the same deadline.
-        if paths.len() > 1 && matches!(scoped_lsof(paths, deadline), Ok(None)) {
-            return Ok(vec![Vec::new(); paths.len()]);
-        }
-        paths
-            .iter()
-            .map(|path| open_file_processes_until(path, deadline))
-            .collect()
-    }
-}
-
 pub(crate) fn bounded_probe_deadline(operation_deadline: Option<Instant>) -> Instant {
     let probe_deadline = Instant::now() + crate::time_windows::OPEN_FILE_PROBE_TIMEOUT;
     operation_deadline.map_or(probe_deadline, |deadline| deadline.min(probe_deadline))

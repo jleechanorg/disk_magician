@@ -937,7 +937,7 @@ fn judge(
         Some((reason, _))
             if !stale
                 && obs.complete
-                && path.starts_with(run.root.join("evidence"))
+                && (run.outputs || path.starts_with(run.root.join("evidence")))
                 && reason == "private-backup-required" =>
         {
             "kept:fresh".into()
@@ -1100,10 +1100,6 @@ const LIST_CAP: usize = 500;
 impl Report {
     /// Printable report: capped lists for removed/would_remove/deferred, counts for kept.
     pub fn summary(&self) -> Value {
-        self.summary_until(Instant::now() + crate::time_windows::RECORDER_PROBE_TIMEOUT)
-    }
-
-    fn summary_until(&self, _deadline: Instant) -> Value {
         let mut truncated = serde_json::Map::new();
         let mut cap = |n: &str, v: Vec<Value>| {
             if v.len() > LIST_CAP {
@@ -1137,16 +1133,11 @@ impl Report {
             .map(|(k, &v)| (k, v as f64 / 1_073_741_824.0))
             .collect();
         let totals = crate::expired_report::totals(&units);
-        #[cfg(target_os = "linux")]
-        let (recorders, probe) = crate::recorder::orphaned(&units, _deadline);
-        #[cfg(not(target_os = "linux"))]
-        let (recorders, probe) = (Vec::new(), "unsupported");
         json!({"removed": cap("removed", rem),
             "would_remove": cap("would_remove", wr),
             "deferred": cap("deferred", def), "interrupted": cap("interrupted", int),
             "units": cap("units", units), "kept": self.kept, "timed_out": self.timed_out,
             "blocked_bytes_by_reason": blocked, "blocked_gib_by_reason": gib,
-            "recorder_probe":probe, "suspected_orphan_recorders": cap("suspected_orphan_recorders", recorders),
             "holder_pids": self.holder_pids.iter().map(|(p, pids)| (t(p), json!(pids))).collect::<serde_json::Map<_, _>>(),
             "totals": totals, "truncated": truncated,
             "unreadable_sources": self.unreadable_sources})
@@ -1734,6 +1725,6 @@ pub fn run(
         _ => "partial",
     };
     let body = json!({"status": status, "clean": options.clean, "used_before_bytes": before,
-        "used_after_bytes": after, "freed_bytes": freed, "report": report.summary_until(deadline)});
+        "used_after_bytes": after, "freed_bytes": freed, "report": report.summary()});
     Ok((body, ok))
 }

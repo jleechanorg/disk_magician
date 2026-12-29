@@ -21,7 +21,7 @@ pub mod cleanup_health;
 pub mod evidence_holds;
 pub mod expired_report;
 pub mod git_temp_packs;
-pub mod history;
+mod history;
 pub mod incident;
 mod intervention;
 pub mod job_receipt;
@@ -30,8 +30,6 @@ pub mod pressure;
 mod preview;
 pub mod preview_scopes;
 pub mod reclaim_report;
-#[cfg(target_os = "linux")]
-mod recorder;
 mod run_admission;
 pub mod run_handoff;
 mod run_hold;

@@ -64,7 +64,6 @@ const SUBSYSTEMS = [
       "rust/src/state_publish.rs",
       "rust/src/state_commit.rs",
       "rust/src/job_receipt.rs",
-      "rust/src/recorder.rs",
       "rust/src/snapshot.rs",
     ],
   },

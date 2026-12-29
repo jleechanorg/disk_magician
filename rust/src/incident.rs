@@ -382,7 +382,7 @@ fn cmux(args: &[&str]) -> Option<Value> {
             .args(args)
             .args(["--json", "--id-format", "both"]),
         None,
-        crate::time_windows::RECORDER_PROBE_TIMEOUT,
+        crate::time_windows::CMUX_PROBE_TIMEOUT,
     )
     .ok()?;
     status

@@ -337,12 +337,9 @@ Totals include units omitted from capped detail lists. An open file found
 during apply replaces the initial eligibility decision. Incomplete scans
 can undercount. This excludes directory and symlink allocation. Shared blocks can reduce actual recovery.
 
-On Linux, `suspected_orphan_recorders` lists matching cast paths and PIDs
-for observed units, including fresh ones, when the recording terminal disappeared and its tmux server confirms the pane
-is gone. Missing or inaccessible process evidence can leave the list empty.
-Check `recorder_probe` for best-effort Linux results, a partial tmux query, deadline, unavailable procfs or an unsupported platform. No result proves that every process was visible. A hint does not establish abandonment.
-Verify the producer and live processes before acting. Disk Magician never
-signals a recorder or releases a hold on the strength of this diagnostic.
+For a blocked recording, check the reported holder PIDs with `ps` and
+`lsof`, then confirm its owner and tmux pane before acting. A missing
+pane alone does not establish abandonment.
 
 ## Standing agent session-store retention
 

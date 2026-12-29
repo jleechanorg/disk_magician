@@ -1,6 +1,5 @@
 //! Commit native state into the backup repository for bounded publication.
 
-use crate::history::{LEDGER_PATH, MAX_LEDGER_BYTES};
 use crate::job_receipt::{self, Completion};
 use crate::state_publish;
 use serde_json::{json, Value};
@@ -57,15 +56,6 @@ pub fn commit(
             return hold("source_unreadable");
         };
         copies.push((*relative, repo.join(relative), bytes));
-    }
-    if let Ok(bytes) = job_receipt::read_bounded(&state.join(LEDGER_PATH), MAX_LEDGER_BYTES) {
-        let eligible = serde_json::from_slice::<Value>(&bytes)
-            .ok()
-            .and_then(|ledger| crate::history::qualifying_sample(&ledger, "", 30))
-            .is_some();
-        if eligible && inside_without_links(repo, Path::new(LEDGER_PATH))? {
-            copies.push((LEDGER_PATH, repo.join(LEDGER_PATH), bytes));
-        }
     }
     let staged = state_publish::git(repo, &["diff", "--cached", "--name-only", "-z"])?;
     if staged
