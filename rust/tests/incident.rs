@@ -506,7 +506,8 @@ fn legacy_critical_incident_reuses_delivered_cmux_surface_before_selecting() {
             "peak_stage": 90,
             "pools": ["host"],
             "recipients": {
-                "legacy-id:90:cmux:A": {"recipient":"cmux:A","state":"delivered","delivery_id":"old"},
+                "legacy-id:90:cmux:PENDING": {"recipient":"cmux:PENDING","state":"pending","reason":"transport_failed"},
+                "legacy-id:90:cmux:B": {"recipient":"cmux:B","state":"delivered","delivery_id":"old"},
                 "legacy-id:90:text": {"recipient":"text","state":"delivered","delivery_id":"old"}
             }
         },
@@ -524,14 +525,21 @@ fn legacy_critical_incident_reuses_delivered_cmux_surface_before_selecting() {
     std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
     let result = incident::observe(
         &state,
-        &json!({"host":"legacy-host","percent":90,"free_bytes":5,"surfaces":["cmux:B"],"constraints":[{"path":"/disk/a","percent":90}]}),
+        &json!({"host":"legacy-host","percent":90,"free_bytes":5,"surfaces":["cmux:C"],"constraints":[{"path":"/disk/a","percent":90}]}),
     )
     .unwrap();
     std::env::remove_var("DISKM_INCIDENT_SENDER");
     assert_eq!(result["incident"], "legacy-id");
     let records = result["state"]["active"]["recipients"].as_object().unwrap();
-    assert!(!records.contains_key("legacy-id:90:cmux:B"));
-    assert_eq!(result["state"]["active"]["critical_surface"], "cmux:A");
+    assert_eq!(result["state"]["active"]["critical_surface"], "cmux:B");
+    assert!(
+        !records.contains_key("legacy-id:90:cmux:C"),
+        "new routed surface must not be added: {records:?}"
+    );
+    assert_eq!(
+        records["legacy-id:90:cmux:PENDING"]["state"], "pending",
+        "pending legacy surface must not be retried"
+    );
 }
 
 #[test]

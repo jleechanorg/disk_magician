@@ -202,7 +202,10 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                     .or_else(|| {
-                        incident
+                        // Prefer an already-delivered 90% cmux destination over
+                        // a pending one, so an upgraded incident never adds a
+                        // second surface.
+                        let existing: Vec<(&String, &Value)> = incident
                             .get("recipients")
                             .and_then(Value::as_object)
                             .into_iter()
@@ -213,7 +216,12 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
                                         .as_str()
                                         .is_some_and(|r| r.starts_with("cmux:"))
                             })
-                            .find_map(|(_, row)| row["recipient"].as_str().map(str::to_owned))
+                            .collect();
+                        existing
+                            .iter()
+                            .find(|(_, row)| row["state"] == "delivered")
+                            .or_else(|| existing.first())
+                            .and_then(|(_, row)| row["recipient"].as_str().map(str::to_owned))
                     })
                     .or_else(|| {
                         recipients(sample, "surfaces")
