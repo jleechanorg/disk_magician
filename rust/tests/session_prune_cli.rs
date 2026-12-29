@@ -823,9 +823,13 @@ fn holds_open_file_and_fails_on_unwritable_audit_or_state_and_marks_unreadable_p
     let log = home.join("deletions.log");
     let state = home.join("state");
 
-    // 1. Open >30d file must be preserved while closed sibling is removed
-    let open_old = home.join(".codex/sessions/open-old.jsonl");
-    let closed_old = home.join(".codex/sessions/closed-old.jsonl");
+    // Exercise open-file and permission checks on disposable outputs.
+    // Unarchived conversations are held before staging.
+    let generated = home.join(
+        ".gemini/antigravity-cli/brain/123e4567-e89b-12d3-a456-426614174000/.system_generated",
+    );
+    let open_old = generated.join("tasks/task-1.log");
+    let closed_old = generated.join("tasks/task-2.log");
     write_aged(&open_old, &[b'a'; 4096], 100);
     write_aged(&closed_old, &[b'b'; 4096], 100);
     let _held = File::open(&open_old).unwrap();
@@ -848,7 +852,7 @@ fn holds_open_file_and_fails_on_unwritable_audit_or_state_and_marks_unreadable_p
         "open >30d file must be held and restored"
     );
     assert!(!closed_old.exists(), "closed >30d sibling must be removed");
-    let leftovers: Vec<_> = fs::read_dir(home.join(".codex/sessions"))
+    let leftovers: Vec<_> = fs::read_dir(generated.join("tasks"))
         .unwrap()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().starts_with(".diskm-prune."))
@@ -859,7 +863,7 @@ fn holds_open_file_and_fails_on_unwritable_audit_or_state_and_marks_unreadable_p
     // 2. Unwritable deletion log (directory path) fails before deleting anything
     let bad_log = home.join("log-is-a-dir");
     fs::create_dir_all(&bad_log).unwrap();
-    let victim = home.join(".hermes/sessions/old.jsonl");
+    let victim = generated.join("tasks/task-3.log");
     write_aged(&victim, b"old", 100);
     let log_fail = diskm(
         &home,
@@ -915,8 +919,8 @@ fn holds_open_file_and_fails_on_unwritable_audit_or_state_and_marks_unreadable_p
     );
 
     // 5. Readable-only (0555) directory causes unlinkat EACCES -> exit 75 + unreadable >= 1
-    let ro_dir = home.join(".pi/agent/sessions/ro-child");
-    let ro_file = ro_dir.join("aged.jsonl");
+    let ro_dir = generated.join("steps/4");
+    let ro_file = ro_dir.join("output.txt");
     write_aged(&ro_file, b"stuck", 100);
     fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
     let unlink_fail = diskm(
