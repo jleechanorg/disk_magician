@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 // Jeffrey, 2026-12-29: leave 10 GiB after commitments on every affected pool.
 // Pressure percentages still drive alerts and cleanup, not admission.
-const SAFETY_RESERVE: u64 = 10 << 30;
+pub(crate) const SAFETY_RESERVE: u64 = 10 << 30;
 
 pub(crate) struct Reservation {
     path: PathBuf,
