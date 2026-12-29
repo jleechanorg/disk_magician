@@ -220,21 +220,34 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
             }
             for inventory in inventories {
                 for recipient in recipients(sample, inventory) {
+                    // At 90 percent, one cmux destination only: the routed
+                    // surface. Writer owner inventories can carry many cmux
+                    // surfaces; their non-cmux owners stay reachable.
+                    if stage >= 90 && recipient.starts_with("cmux:") {
+                        if inventory == "owners"
+                            || seen
+                                .iter()
+                                .any(|chosen: &String| chosen.starts_with("cmux:"))
+                        {
+                            continue;
+                        }
+                    }
                     if seen.insert(recipient.clone()) {
                         targets.push(recipient);
                     }
                 }
             }
             // Growth can stop before the next retry. Keep the original destination.
-            // Never replay a pending cmux surface: the current route chose one
-            // target only, and old fan-out incidents must not widen again.
+            // At critical stage never replay a pending cmux surface: the route
+            // chose one target only and old fan-out incidents must not widen
+            // again. Owner cmux retries at 80 percent remain intact.
             for (key, row) in records.iter() {
                 if row["state"] != "pending" || !key.starts_with(&format!("{id}:{severity}:")) {
                     continue;
                 }
                 if let Some(recipient) = row["recipient"].as_str() {
                     if !recipient.starts_with("inventory:")
-                        && !recipient.starts_with("cmux:")
+                        && !(severity == "90" && recipient.starts_with("cmux:"))
                         && seen.insert(recipient.to_owned())
                     {
                         targets.push(recipient.to_owned());
@@ -378,7 +391,7 @@ fn message(sample: &Value, host: &str, severity: &str) -> String {
     if severity == "recovery" {
         return format!("{host} disk capacity recovered. {} bytes free. Check outstanding pause records before reporting resumed jobs.",sample["free_bytes"]);
     }
-    format!("CLEAN DISK NOW on {host}: {severity}% pressure, {} bytes free. Run `diskm scratch-sweep --expired` preview then `diskm scratch-sweep --expired --clean` (or `diskm` cleanup commands) to reclaim disposable builds and cached outputs; release unused leases, preserve work on GitHub and evidence in private GCS, then report bytes and blockers. Growth: {}. Largest writers: {}. Open-file growth (observed): {}.", sample["free_bytes"].as_u64().map_or_else(|| "unknown".into(), |n| n.to_string()), growth(sample), sample["largest_writers"], sample["unmanaged"]["writers"].as_array().map(|v| json!(v.iter().take(3).collect::<Vec<_>>())).unwrap_or(Value::Null))
+    format!("CLEAN DISK NOW on {host}: run `diskm scratch-sweep --expired` to preview and `diskm scratch-sweep --expired --clean` (or `/diskm`) to reclaim disposable builds and cached outputs. {severity}% pressure, {} bytes free. Release unused leases, preserve work on GitHub and evidence in private GCS, then report bytes and blockers. Growth: {}. Largest writers: {}. Open-file growth (observed): {}.", sample["free_bytes"].as_u64().map_or_else(|| "unknown".into(), |n| n.to_string()), growth(sample), sample["largest_writers"], sample["unmanaged"]["writers"].as_array().map(|v| json!(v.iter().take(3).collect::<Vec<_>>())).unwrap_or(Value::Null))
 }
 fn growth(sample: &Value) -> String {
     sample["growth"]

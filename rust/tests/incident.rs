@@ -484,9 +484,10 @@ fn direct_critical_jump_notifies_owners_surfaces_and_text_once_per_destination()
         .filter(|row| row["state"] == "delivered")
         .map(|row| row["recipient"].as_str().unwrap().to_owned())
         .collect();
+    // One cmux destination only at critical stage, plus non-cmux owners and text.
     assert_eq!(
         recipients,
-        ["agent-b", "cmux:surface-a", "cmux:surface-c", "text"]
+        ["agent-b", "cmux:surface-a", "text"]
             .map(String::from)
             .into()
     );
@@ -495,7 +496,7 @@ fn direct_critical_jump_notifies_owners_surfaces_and_text_once_per_destination()
             .as_object()
             .unwrap()
             .len(),
-        4
+        3
     );
 }
 
@@ -616,6 +617,34 @@ fn failed_eighty_percent_owner_alert_retries_without_growth_data() {
         .as_str()
         .unwrap()
         .contains("Growth: unknown."));
+}
+
+#[test]
+fn pending_cmux_owner_still_retries_at_eighty_percent_without_growth() {
+    let (_guard, state) = temp_state("retry-80-cmux-owner");
+    let adapter = sender(&state, "#!/bin/sh\nread -r request\nprintf '%s\\n' \"$request\" >> \"$0.requests\"\ncount=$(wc -l < \"$0.requests\")\nif [ \"$count\" -eq 1 ]; then echo '{\"status\":\"pending\",\"reason\":\"transport_failed\"}'; else echo '{\"status\":\"delivered\",\"delivery_id\":\"retried-cmux\"}'; fi\n");
+    std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
+    let first = incident::observe(
+        &state,
+        &json!({"host":"retry-cmux","percent":80,"free_bytes":8,"owners":["cmux:surface-z"]}),
+    )
+    .unwrap();
+    assert!(first["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["recipient"] == "cmux:surface-z"));
+    let second = incident::observe(
+        &state,
+        &json!({"host":"retry-cmux","percent":80,"free_bytes":7,"owners":[]}),
+    )
+    .unwrap();
+    std::env::remove_var("DISKM_INCIDENT_SENDER");
+    let id = second["incident"].as_str().unwrap();
+    assert_eq!(
+        second["state"]["active"]["recipients"][&format!("{id}:80:cmux:surface-z")]["state"],
+        "delivered"
+    );
 }
 
 #[test]
