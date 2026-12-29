@@ -1470,6 +1470,140 @@ fn archive_rejects_non_github_origin_without_removing_checkout() {
 }
 
 #[test]
+fn archive_normalizes_git_suffix_between_fetch_and_push_urls() {
+    let root = temp_root("archive-git-suffix");
+    let state = root.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |wt: &Path| {
+        run_diskm(
+            &[
+                "worktree-archive",
+                "--root",
+                wt.to_str().unwrap(),
+                "--state-dir",
+                state.to_str().unwrap(),
+                "--clean",
+            ],
+            &[
+                ("WORKTREE_APPROVED", "1"),
+                ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
+            ],
+            None,
+        )
+    };
+
+    // Fetch omits .git while push includes .git.
+    let (_o1, r1) = init_origin_and_repo(&root.0, "suffix-fp");
+    let wt1 = root.0.join("worktrees/suffix-fp/wt");
+    add_worktree(&r1, &wt1, "topic-fp");
+    age_files(&wt1, 10);
+    git(
+        &wt1,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "git@github.com:disk-magician-tests/suffix-fp",
+        ],
+    );
+    git(
+        &wt1,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "git@github.com:disk-magician-tests/suffix-fp.git",
+        ],
+    );
+    let out1 = run(&wt1);
+    assert_eq!(find_wt(&out1, &wt1)["status"], "archived", "{out1}");
+    assert!(!wt1.exists());
+
+    // Fetch includes .git while push omits .git.
+    let (_o2, r2) = init_origin_and_repo(&root.0, "suffix-pf");
+    let wt2 = root.0.join("worktrees/suffix-pf/wt");
+    add_worktree(&r2, &wt2, "topic-pf");
+    age_files(&wt2, 10);
+    git(
+        &wt2,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "git@github.com:disk-magician-tests/suffix-pf",
+        ],
+    );
+    let out2 = run(&wt2);
+    assert_eq!(find_wt(&out2, &wt2)["status"], "archived", "{out2}");
+    assert!(!wt2.exists());
+
+    // Mismatched repo names must still be rejected.
+    let (_o3, r3) = init_origin_and_repo(&root.0, "suffix-mismatch");
+    let wt3 = root.0.join("worktrees/suffix-mismatch/wt");
+    add_worktree(&r3, &wt3, "topic-mismatch");
+    age_files(&wt3, 10);
+    git(
+        &wt3,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "git@github.com:disk-magician-tests/suffix-mismatch",
+        ],
+    );
+    git(
+        &wt3,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "git@github.com:disk-magician-tests/other-repo.git",
+        ],
+    );
+    let out3 = run(&wt3);
+    assert_eq!(find_wt(&out3, &wt3)["reason"], "remote_not_github");
+    assert!(wt3.exists());
+
+    // Non-GitHub push URL must still be rejected.
+    git(
+        &wt3,
+        &["remote", "set-url", "--push", "origin", "../local.git"],
+    );
+    let out4 = run(&wt3);
+    assert_eq!(find_wt(&out4, &wt3)["reason"], "remote_not_github");
+    assert!(wt3.exists());
+
+    // Multi-URL fetch remote must still be rejected.
+    git(
+        &wt3,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "git@github.com:disk-magician-tests/suffix-mismatch.git",
+        ],
+    );
+    git(
+        &wt3,
+        &[
+            "remote",
+            "set-url",
+            "--add",
+            "origin",
+            "git@github.com:disk-magician-tests/suffix-mismatch.git",
+        ],
+    );
+    let out5 = run(&wt3);
+    assert_eq!(find_wt(&out5, &wt3)["reason"], "remote_not_github");
+    assert!(wt3.exists());
+}
+
+#[test]
 fn archive_accepts_lfs_worktree_once_github_has_the_commit() {
     let root = temp_root("archive-lfs-unverified");
     let state = root.0.join("state");

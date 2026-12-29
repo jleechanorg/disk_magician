@@ -686,18 +686,11 @@ fn check_private_refs(wt: &Path, source_head: &str, deadline: Instant) -> Result
     Ok(())
 }
 
-fn github_origin(wt: &Path, deadline: Instant) -> Option<String> {
-    let remote = git_out(wt, &["remote", "get-url", "--all", "origin"], deadline)?;
-    if remote.lines().count() != 1
-        || git_out(
-            wt,
-            &["remote", "get-url", "--push", "--all", "origin"],
-            deadline,
-        )? != remote
-    {
+fn parse_github_repo(raw: &str) -> Option<String> {
+    if raw.lines().count() != 1 {
         return None;
     }
-    let url = remote.trim();
+    let url = raw.trim();
     let path = url
         .strip_prefix("https://github.com/")
         .or_else(|| url.strip_prefix("git@github.com:"))?;
@@ -711,6 +704,20 @@ fn github_origin(wt: &Path, deadline: Instant) -> Option<String> {
     };
     let (org, name) = repo.split_once('/')?;
     (valid(org) && valid(name)).then(|| repo.to_owned())
+}
+
+fn github_origin(wt: &Path, deadline: Instant) -> Option<String> {
+    let fetch = parse_github_repo(&git_out(
+        wt,
+        &["remote", "get-url", "--all", "origin"],
+        deadline,
+    )?)?;
+    let push = parse_github_repo(&git_out(
+        wt,
+        &["remote", "get-url", "--push", "--all", "origin"],
+        deadline,
+    )?)?;
+    (fetch == push).then_some(fetch)
 }
 
 fn verify_github_ref(
