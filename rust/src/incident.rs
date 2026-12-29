@@ -338,6 +338,12 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
         }
         incident_id = Some(id.clone());
         if percent < 75.0 && pools_recovered(&Value::Object(incident.clone()), sample) {
+            // One cmux destination per incident: recovery reaches the pinned
+            // cmux surface only. Non-cmux recipients keep the existing path.
+            let pinned_cmux = incident
+                .get("critical_surface")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             let reached: std::collections::BTreeSet<String> = incident
                 .get("recipients")
                 .and_then(Value::as_object)
@@ -345,6 +351,10 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
                 .flat_map(|m| m.values())
                 .filter(|r| r["state"] == "delivered")
                 .filter_map(|r| r["recipient"].as_str().map(str::to_owned))
+                .filter(|recipient| {
+                    !recipient.starts_with("cmux:")
+                        || pinned_cmux.as_deref() == Some(recipient.as_str())
+                })
                 .collect();
             let mut recovery = Vec::new();
             let mut recovery_pending = Vec::new();

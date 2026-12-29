@@ -411,7 +411,7 @@ fn pressure_message_leads_with_diskm_cleanup_and_recovery_is_unchanged() {
 }
 
 #[test]
-fn pending_cmux_surface_is_not_replayed_on_a_later_critical_sample() {
+fn pending_pinned_cmux_is_replayed_and_never_widened() {
     use std::os::unix::fs::PermissionsExt;
     let (_guard, state) = temp_state("pending-cmux-single");
     let adapter = state.join("fixture-sender");
@@ -634,6 +634,92 @@ fn escalation_notifies_pinned_surface_even_when_it_leaves_the_inventory() {
 }
 
 #[test]
+fn recovery_reaches_only_the_pinned_cmux_surface_for_legacy_fanout() {
+    let (_guard, state) = temp_state("legacy-recovery-pin");
+    fs::create_dir_all(state.join("incidents")).unwrap();
+    let legacy = json!({
+        "schema_version": 1,
+        "last_percent": 90.0,
+        "last_stage": 90,
+        "active": {
+            "id": "legacy-recover",
+            "peak_stage": 90,
+            "pools": ["host"],
+            "critical_surface": "cmux:A",
+            "recipients": {
+                "legacy-recover:90:cmux:A": {"recipient":"cmux:A","state":"delivered","delivery_id":"a"},
+                "legacy-recover:90:cmux:B": {"recipient":"cmux:B","state":"delivered","delivery_id":"b"},
+                "legacy-recover:90:text": {"recipient":"text","state":"delivered","delivery_id":"t"}
+            }
+        },
+        "recovered": []
+    });
+    fs::write(
+        state.join("incidents/recover-host.json"),
+        serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
+    let adapter = sender(
+        &state,
+        "#!/bin/sh\ncat >/dev/null\nprintf '{\"status\":\"delivered\",\"delivery_id\":\"recovered\"}'\n",
+    );
+    std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
+    let result = incident::observe(
+        &state,
+        &json!({"host":"recover-host","percent":70,"free_bytes":900}),
+    )
+    .unwrap();
+    std::env::remove_var("DISKM_INCIDENT_SENDER");
+    assert!(result["incident"].is_null());
+    let recovered: Vec<_> = result["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["kind"] == "recovery")
+        .flat_map(|a| a["deliveries"].as_array().cloned().unwrap_or_default())
+        .map(|d| d["recipient"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(recovered.contains(&"cmux:A".to_owned()));
+    assert!(recovered.contains(&"text".to_owned()));
+    assert!(
+        !recovered.contains(&"cmux:B".to_owned()),
+        "legacy fan-out must not recover to a second cmux surface: {recovered:?}"
+    );
+}
+
+#[test]
+fn direct_critical_deduplicates_same_cmux_in_owner_and_surface_inventory() {
+    let (_guard, state) = temp_state("direct-dedupe");
+    let adapter = sender(
+        &state,
+        "#!/bin/sh\ncat >/dev/null\nprintf '{\"status\":\"delivered\",\"delivery_id\":\"fixture\"}'\n",
+    );
+    std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
+    let result = incident::observe(
+        &state,
+        &json!({
+            "host":"host-dedupe","percent":90,"free_bytes":9,
+            "owners":["cmux:surface-a","agent-b"],
+            "surfaces":["cmux:surface-a"]
+        }),
+    )
+    .unwrap();
+    std::env::remove_var("DISKM_INCIDENT_SENDER");
+    let delivered: Vec<_> = result["state"]["active"]["recipients"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter(|row| row["state"] == "delivered")
+        .map(|row| row["recipient"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        delivered.iter().filter(|r| **r == "cmux:surface-a").count(),
+        1,
+        "duplicate cmux id across inventories must deliver once: {delivered:?}"
+    );
+}
+
+#[test]
 fn critical_route_uses_cmux_owner_when_no_disk_terminal_exists() {
     let (_guard, state) = temp_state("owner-fallback-cmux");
     let adapter = sender(
@@ -662,7 +748,7 @@ fn critical_surface_is_persisted_before_dispatch() {
     let adapter = sender(
         &state,
         &format!(
-            "#!/bin/sh\ncat >/dev/null\nif grep -q critical_surface '{}'; then echo yes > '{}'; else echo no > '{}'; fi\nprintf '{{\"status\":\"delivered\",\"delivery_id\":\"fixture\"}}\n'",
+            "#!/bin/sh\ncat >/dev/null\nif grep -q critical_surface '{}'; then echo yes >> '{}'; else echo no >> '{}'; fi\nprintf '{{\"status\":\"delivered\",\"delivery_id\":\"fixture\"}}\n'",
             state_file.display(),
             capture.display(),
             capture.display()
@@ -675,7 +761,16 @@ fn critical_surface_is_persisted_before_dispatch() {
     )
     .unwrap();
     std::env::remove_var("DISKM_INCIDENT_SENDER");
-    assert_eq!(fs::read_to_string(&capture).unwrap().trim(), "yes");
+    let lines: Vec<String> = fs::read_to_string(&capture)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(!lines.is_empty());
+    assert!(
+        lines.iter().all(|line| line == "yes"),
+        "pin must exist before every dispatch: {lines:?}"
+    );
 }
 
 #[test]
