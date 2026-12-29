@@ -24,6 +24,8 @@ pub struct Observation {
     owner: Option<u32>,
     trash_dirs: std::collections::HashSet<u64>,
     protected_data: bool,
+    jsonl_data: bool,
+    dot_git: bool,
     rust_object_collision: bool,
     pub newest: i64,
     pub newest_file: i64,
@@ -130,23 +132,29 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
                 continue;
             }
         };
+        let base = collision_base(name).to_ascii_lowercase();
+        let object = found.owner.is_none()
+            && info.is_file()
+            && !name.starts_with('.')
+            && name.ends_with(".rcgu.o")
+            && crate::session_prune::has_db_ext(&name.to_ascii_lowercase())
+            && mach_object(&path);
+        found.rust_object_collision |= object;
+        if base.ends_with(".jsonl") {
+            found.jsonl_data = true;
+        }
+        if name.eq_ignore_ascii_case(".git") {
+            found.dot_git = true;
+        }
         if !found.protected_data {
-            // A rustc codegen object can collide with a `.db` extension name.
-            // Only explicit build release distinguishes verified Mach-O objects.
-            let object = found.owner.is_none()
-                && info.is_file()
-                && !name.starts_with('.')
-                && name.ends_with(".rcgu.o")
-                && crate::session_prune::has_db_ext(&name.to_ascii_lowercase())
-                && mach_object(&path);
-            found.rust_object_collision |= object;
-            let path = PathBuf::from(path.as_os_str().to_ascii_lowercase());
+            let lowered = PathBuf::from(path.as_os_str().to_ascii_lowercase());
             let mut stores = crate::session_prune::STORES.iter();
-            found.protected_data = (protected_data(name) && !object)
-                || name.eq_ignore_ascii_case(".git")
-                || stores.any(|s| path.ends_with(s))
-                || path.ends_with(".codex/log")
-                || path.ends_with(".gemini/antigravity-cli/conversations");
+            let hard_name = base == "memory"
+                || (crate::session_prune::protected_data(&base) && !object);
+            found.protected_data = hard_name
+                || stores.any(|s| lowered.ends_with(s))
+                || lowered.ends_with(".codex/log")
+                || lowered.ends_with(".gemini/antigravity-cli/conversations");
         }
         if let Some(uid) = found.owner {
             if uid != info.uid() {
@@ -156,8 +164,8 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
             if info.is_dir() {
                 found.trash_dirs.insert(info.ino());
             }
-        } else if name == ".git" {
-            if info.is_dir() {
+        } else if name.eq_ignore_ascii_case(".git") {
+            if info.is_dir() || info.is_file() {
                 found.repos.push(path);
             }
             continue;
@@ -313,20 +321,38 @@ impl Run {
                     &h.run,
                     Some(actual),
                     &reason,
-                    self.observed_now,
+                    self.cutoff,
                     self.deadline,
                 )
                 .is_some()
         } else {
             let staged = (actual != h.run).then_some(actual);
             scratch_lease::lookup_bundle_at(&h.run, &self.root, staged).is_ok_and(|bundle| {
-                matches!(
+                let exited = matches!(
                     bundle.owner_process_state,
                     OwnerProcessState::Exited | OwnerProcessState::IdentityChanged
-                ) && (h.run_key == bundle.lease.bundle_id
-                    || h.run_key == format!("run-{}", bundle.lease.bundle_id))
-                    && (!matches!(bundle.lease.kind, BundleKind::Build)
-                        || bundle.finish.is_some())
+                );
+                let key_ok = h.run_key == bundle.lease.bundle_id
+                    || h.run_key == format!("run-{}", bundle.lease.bundle_id);
+                let age_ok = match bundle.lease.kind {
+                    BundleKind::Evidence => {
+                        bundle.lease.created_epoch_nanos < self.cutoff
+                            && bundle
+                                .finish
+                                .as_ref()
+                                .is_none_or(|f| f.finished_epoch_nanos <= self.cutoff)
+                    }
+                    BundleKind::Build => {
+                        let bcut = self.build_cutoff.unwrap_or(self.cutoff);
+                        bundle.lease.created_epoch_nanos < bcut
+                            && bundle
+                                .finish
+                                .as_ref()
+                                .is_some_and(|f| f.finished_epoch_nanos <= bcut)
+                    }
+                    _ => false,
+                };
+                exited && key_ok && age_ok
             })
         }
     }
@@ -874,11 +900,16 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
     if let Some(reason) = unit_protection(run, original) {
         return Some(reason);
     }
-    let handoff = run.handoff_for(original).is_some();
-    if seen.protected_data && !handoff {
+    let handoff = run.handoff_for(original);
+    if seen.protected_data {
         return Some("protected-data");
     }
-    if !seen.repos.is_empty() && !handoff {
+    if (seen.jsonl_data || seen.dot_git) && handoff.is_none() {
+        return Some("protected-data");
+    }
+    if !seen.repos.is_empty()
+        && !handoff.is_some_and(|h| h.repos_approved(actual, &seen.repos))
+    {
         return Some("protected-repository");
     }
     if run.outputs {
@@ -967,10 +998,11 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
     let Ok(info) = fs::symlink_metadata(actual) else {
         return (is_run || is_tmp).then_some("deferred:lease-unavailable");
     };
-    if !handoff {
-        if let Some(ready) = completed_build_ready(run, original, actual, seen) {
-            return (!ready).then_some("build-not-ready");
-        }
+    if handoff.is_some() {
+        return None;
+    }
+    if let Some(ready) = completed_build_ready(run, original, actual, seen) {
+        return (!ready).then_some("build-not-ready");
     }
     ((is_run && info.is_dir()) || (is_tmp && info.is_file()))
         .then(|| (run.hooks.lease)(&run.root, original, actual))
@@ -1028,10 +1060,9 @@ fn judge(
         return Ok(());
     }
     let build = completed_build_ready(run, &path, &path, &obs) == Some(true);
-    let handoff = run.handoff_for(&path).is_some();
     let stale = obs.complete
         && obs.newest.max(obs.newest_file) < obs.start
-        && (build || handoff || content_time(&obs) <= run.cutoff);
+        && (build || content_time(&obs) <= run.cutoff);
     let held = protection(run, holds, &path, stale, &obs);
     let reason = match held {
         _ if !obs.complete && in_trash(run, &path) => "deferred:incomplete".into(),

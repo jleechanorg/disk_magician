@@ -595,15 +595,20 @@ pub(crate) fn verify_tar_stream<R: io::Read>(
     use sha2::{Digest, Sha256};
     let mut full = Sha256::new();
     let mut matched = std::collections::BTreeSet::new();
+    let mut seen_required = std::collections::BTreeSet::new();
     let mut long_name: Option<String> = None;
     let mut pax_path: Option<String> = None;
     let mut pax_size: Option<u64> = None;
+    let mut zero_blocks = 0u8;
     let mut hdr = [0u8; 512];
     let mut buf = [0u8; 65536];
 
     loop {
         if std::time::Instant::now() >= end {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "archive verification deadline"));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "archive verification deadline",
+            ));
         }
         let n = read_full_or_eof(&mut reader, &mut hdr)?;
         if n == 0 {
@@ -614,38 +619,56 @@ pub(crate) fn verify_tar_stream<R: io::Read>(
             return Err(invalid("truncated tar header"));
         }
         if hdr.iter().all(|&b| b == 0) {
+            zero_blocks = zero_blocks.saturating_add(1);
+            if zero_blocks >= 2 {
+                drain_zero_tail(&mut reader, &mut full, &mut buf, end)?;
+                break;
+            }
             continue;
         }
+        if zero_blocks > 0 {
+            return Err(invalid("unexpected data after zero tar block"));
+        }
         let raw_size = parse_tar_size(&hdr[124..136])?;
+        let tflag = hdr[156];
+
+        if tflag == b'L' || tflag == b'K' || tflag == b'x' || tflag == b'g' {
+            if raw_size > (1 << 20) {
+                return Err(invalid("oversized tar metadata entry"));
+            }
+            let pad = (512 - (raw_size % 512)) % 512;
+            let mut data = vec![0u8; raw_size as usize];
+            read_exact_hashed(&mut reader, &mut data, &mut full, end)?;
+            discard_hashed(&mut reader, pad, &mut full, &mut buf, end)?;
+            if tflag == b'L' {
+                let s = std::str::from_utf8(&data)
+                    .map_err(|_| invalid("non-utf8 gnu long name"))?;
+                long_name = Some(s.trim_end_matches('\0').to_string());
+            } else if tflag == b'x' {
+                parse_pax_records(&data, &mut pax_path, &mut pax_size)?;
+            }
+            continue;
+        }
+
         let size = pax_size.take().unwrap_or(raw_size);
         let pad = (512 - (size % 512)) % 512;
-        let tflag = hdr[156];
+        let skip_total = size
+            .checked_add(pad)
+            .ok_or_else(|| invalid("tar entry size overflow"))?;
         let name = pax_path
             .take()
             .or_else(|| long_name.take())
             .unwrap_or_else(|| parse_tar_name(&hdr));
 
-        if tflag == b'L' || tflag == b'x' || tflag == b'g' {
-            if size > (1 << 20) {
-                return Err(invalid("oversized tar metadata entry"));
+        let norm = normalize_tar_member(&name)?;
+        let is_reg = tflag == b'0' || tflag == 0;
+        if let Some((exp_sha, exp_size)) = required.get(&norm) {
+            if !is_reg {
+                return Err(invalid("non-regular archive entry shadows required member"));
             }
-            let mut data = vec![0u8; size as usize];
-            read_exact_hashed(&mut reader, &mut data, &mut full, end)?;
-            discard_hashed(&mut reader, pad, &mut full, &mut buf, end)?;
-            if tflag == b'L' {
-                let s = String::from_utf8_lossy(&data);
-                long_name = Some(s.trim_end_matches('\0').to_string());
-            } else if tflag == b'x' {
-                parse_pax_records(&data, &mut pax_path, &mut pax_size);
+            if !seen_required.insert(norm.clone()) {
+                return Err(invalid("duplicate archive entry for required member"));
             }
-            continue;
-        }
-
-        let norm = normalize_tar_member(&name);
-        let check_member = (tflag == b'0' || tflag == 0)
-            .then(|| required.get(&norm))
-            .flatten();
-        if let Some((exp_sha, exp_size)) = check_member {
             if *exp_size != size {
                 return Err(invalid("archive member size mismatch"));
             }
@@ -653,9 +676,12 @@ pub(crate) fn verify_tar_stream<R: io::Read>(
             let mut rem = size;
             while rem > 0 {
                 if std::time::Instant::now() >= end {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "archive member deadline"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "archive member deadline",
+                    ));
                 }
-                let want = (rem as usize).min(buf.len());
+                let want = rem.min(buf.len() as u64) as usize;
                 let got = reader.read(&mut buf[..want])?;
                 if got == 0 {
                     return Err(invalid("truncated tar member"));
@@ -670,7 +696,7 @@ pub(crate) fn verify_tar_stream<R: io::Read>(
             }
             matched.insert(norm);
         } else {
-            discard_hashed(&mut reader, size + pad, &mut full, &mut buf, end)?;
+            discard_hashed(&mut reader, skip_total, &mut full, &mut buf, end)?;
         }
     }
 
@@ -681,6 +707,31 @@ pub(crate) fn verify_tar_stream<R: io::Read>(
         return Err(invalid("archive missing required recovery members"));
     }
     Ok(())
+}
+
+fn drain_zero_tail<R: io::Read>(
+    r: &mut R,
+    full: &mut sha2::Sha256,
+    buf: &mut [u8],
+    end: std::time::Instant,
+) -> io::Result<()> {
+    use sha2::Digest;
+    loop {
+        if std::time::Instant::now() >= end {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "archive tail deadline",
+            ));
+        }
+        let n = r.read(buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        if buf[..n].iter().any(|&b| b != 0) {
+            return Err(invalid("non-zero trailing data after tar EOF"));
+        }
+        full.update(&buf[..n]);
+    }
 }
 
 fn read_full_or_eof<R: io::Read>(r: &mut R, dst: &mut [u8]) -> io::Result<usize> {
@@ -705,7 +756,10 @@ fn read_exact_hashed<R: io::Read>(
     let mut off = 0;
     while off < dst.len() {
         if std::time::Instant::now() >= end {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "archive metadata deadline"));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "archive metadata deadline",
+            ));
         }
         let n = r.read(&mut dst[off..])?;
         if n == 0 {
@@ -727,9 +781,12 @@ fn discard_hashed<R: io::Read>(
     use sha2::Digest;
     while rem > 0 {
         if std::time::Instant::now() >= end {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "archive skip deadline"));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "archive skip deadline",
+            ));
         }
-        let want = (rem as usize).min(buf.len());
+        let want = rem.min(buf.len() as u64) as usize;
         let n = r.read(&mut buf[..want])?;
         if n == 0 {
             return Err(invalid("truncated tar payload"));
@@ -742,8 +799,11 @@ fn discard_hashed<R: io::Read>(
 
 fn parse_tar_size(field: &[u8]) -> io::Result<u64> {
     if field.first().is_some_and(|&b| b & 0x80 != 0) {
+        if field.len() != 12 || field[0] != 0x80 || field[1..4].iter().any(|&b| b != 0) {
+            return Err(invalid("unsupported or negative base-256 tar size"));
+        }
         let mut v = 0u64;
-        for &b in &field[1..] {
+        for &b in &field[4..] {
             v = (v << 8) | u64::from(b);
         }
         return Ok(v);
@@ -771,40 +831,58 @@ fn parse_tar_name(hdr: &[u8; 512]) -> String {
     }
 }
 
-fn parse_pax_records(data: &[u8], path: &mut Option<String>, size: &mut Option<u64>) {
+fn parse_pax_records(
+    data: &[u8],
+    path: &mut Option<String>,
+    size: &mut Option<u64>,
+) -> io::Result<()> {
     let mut i = 0;
     while i < data.len() {
-        let Some(sp) = data[i..].iter().position(|&b| b == b' ') else {
-            break;
-        };
-        let Ok(len_str) = std::str::from_utf8(&data[i..i + sp]) else {
-            break;
-        };
-        let Ok(len) = len_str.parse::<usize>() else {
-            break;
-        };
-        if len == 0 || i + len > data.len() {
-            break;
+        let sp = data[i..]
+            .iter()
+            .position(|&b| b == b' ')
+            .ok_or_else(|| invalid("malformed pax record"))?;
+        let len_str = std::str::from_utf8(&data[i..i + sp])
+            .map_err(|_| invalid("non-utf8 pax length"))?;
+        let len = len_str
+            .parse::<usize>()
+            .map_err(|_| invalid("invalid pax length"))?;
+        let end_idx = i
+            .checked_add(len)
+            .ok_or_else(|| invalid("pax length overflow"))?;
+        if len <= sp + 2 || end_idx > data.len() || data[end_idx - 1] != b'\n' {
+            return Err(invalid("invalid pax record bounds"));
         }
-        let rec = &data[i + sp + 1..i + len];
-        let rec = rec.strip_suffix(b"\n").unwrap_or(rec);
+        let rec = &data[i + sp + 1..end_idx - 1];
         if let Some(rest) = rec.strip_prefix(b"path=") {
-            *path = Some(String::from_utf8_lossy(rest).into_owned());
+            let s = std::str::from_utf8(rest)
+                .map_err(|_| invalid("non-utf8 pax path"))?;
+            *path = Some(s.to_string());
         } else if let Some(rest) = rec.strip_prefix(b"size=") {
-            if let Ok(v) = String::from_utf8_lossy(rest).parse::<u64>() {
-                *size = Some(v);
-            }
+            let s = std::str::from_utf8(rest)
+                .map_err(|_| invalid("non-utf8 pax size"))?;
+            let v = s
+                .parse::<u64>()
+                .map_err(|_| invalid("invalid pax size"))?;
+            *size = Some(v);
         }
-        i += len;
+        i = end_idx;
     }
+    Ok(())
 }
 
-fn normalize_tar_member(raw: &str) -> String {
-    let mut s = raw.trim_start_matches('/');
-    while let Some(rest) = s.strip_prefix("./") {
-        s = rest;
+pub(crate) fn normalize_tar_member(raw: &str) -> io::Result<String> {
+    let mut parts = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(invalid("parent traversal in tar member path"));
+        }
+        parts.push(seg);
     }
-    s.to_string()
+    Ok(parts.join("/"))
 }
 
 fn recovery_uri(uri: &str) -> io::Result<(&str, &str, u64)> {

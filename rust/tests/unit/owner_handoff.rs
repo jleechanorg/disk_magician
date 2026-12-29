@@ -122,8 +122,78 @@ fn verifies_tar_stream_members_and_rejects_mismatch() {
         crate::run_handoff::verify_tar_stream(tar.as_slice(), &"0".repeat(64), &req, end).is_err()
     );
     // Missing member rejected.
-    req.insert("missing.png".to_string(), (a_sha, 5));
+    req.insert("missing.png".to_string(), (a_sha.clone(), 5));
     assert!(crate::run_handoff::verify_tar_stream(tar.as_slice(), &tar_sha, &req, end).is_err());
+
+    // Trailing non-zero data after EOF zero blocks rejected.
+    let mut bad_tail = make_tar_entry("sub/a.png", b"alpha");
+    bad_tail.extend(std::iter::repeat_n(0u8, 1024));
+    bad_tail.push(1u8);
+    let bad_tail_sha = format!("{:x}", Sha256::digest(&bad_tail));
+    let mut single = BTreeMap::new();
+    single.insert("sub/a.png".to_string(), (a_sha.clone(), 5));
+    assert!(
+        crate::run_handoff::verify_tar_stream(bad_tail.as_slice(), &bad_tail_sha, &single, end)
+            .is_err()
+    );
+
+    // Shadowing symlink entry at same path rejected.
+    let mut shadow = make_tar_entry("sub/a.png", b"alpha");
+    let mut sym_hdr = make_tar_entry("sub/a.png", b"");
+    sym_hdr[156] = b'2';
+    shadow.extend(sym_hdr);
+    shadow.extend(std::iter::repeat_n(0u8, 1024));
+    let shadow_sha = format!("{:x}", Sha256::digest(&shadow));
+    assert!(
+        crate::run_handoff::verify_tar_stream(shadow.as_slice(), &shadow_sha, &single, end).is_err()
+    );
+}
+
+#[test]
+fn rejects_conflicting_archive_members_and_protected_stores() {
+    let (base, root, run) = setup();
+    fs::write(run.join("a.bin"), b"one").unwrap();
+    fs::write(run.join("b.bin"), b"two").unwrap();
+    let manifest = base.join("conflict.json");
+    fs::write(
+        &manifest,
+        serde_json::to_vec(&serde_json::json!({
+            "run": run,
+            "run_key": "run-conflict-1",
+            "owner_clearance": "owner:ack",
+            "archives": { "a": { "uri": "gs://private/unsure-archive-20261228/linux/x/a.tar#1", "sha256": "0".repeat(64) } },
+            "files": {
+                "a.bin": { "sha256": format!("{:x}", Sha256::digest(b"one")), "recovery": "archive:a:dup.bin" },
+                "b.bin": { "sha256": format!("{:x}", Sha256::digest(b"two")), "recovery": "archive:a:dup.bin" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
+    let h = Handoff::load(&manifest, &run, &root).unwrap();
+    assert!(h
+        .verify(&run, Instant::now() + Duration::from_secs(2), false)
+        .is_err());
+
+    // Protected stores and collision_base DB variants remain rejected even for discard.
+    for forbidden in [".codex/log/run.jsonl", ".claude/projects/a.jsonl", "state.db (1)", "MEMORY.md (1)"] {
+        let mpath = base.join("forbid.json");
+        fs::write(
+            &mpath,
+            serde_json::to_vec(&serde_json::json!({
+                "run": run,
+                "run_key": "run-forbid-1",
+                "owner_clearance": "owner:ack",
+                "allow_discard_only": true,
+                "files": { forbidden: { "sha256": format!("{:x}", Sha256::digest(b"x")), "recovery": "discard" } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&mpath, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(Handoff::load(&mpath, &run, &root).is_err(), "must reject {forbidden}");
+    }
 }
 
 #[test]

@@ -2,7 +2,7 @@
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -35,6 +35,8 @@ struct Document {
     #[serde(default)]
     symlinks: BTreeMap<PathBuf, String>,
     #[serde(default)]
+    approved_repos: BTreeSet<PathBuf>,
+    #[serde(default)]
     allow_discard_only: bool,
     files: BTreeMap<PathBuf, Entry>,
 }
@@ -45,6 +47,7 @@ pub(crate) struct Handoff {
     pub(crate) owner_clearance: String,
     pub(crate) archives: BTreeMap<String, Archive>,
     pub(crate) symlinks: BTreeMap<PathBuf, String>,
+    pub(crate) approved_repos: BTreeSet<PathBuf>,
     pub(crate) allow_discard_only: bool,
     pub(crate) files: BTreeMap<PathBuf, Entry>,
     root: PathBuf,
@@ -59,6 +62,7 @@ fn bad(s: &str) -> io::Error {
 impl Handoff {
     pub(crate) fn load(manifest: &Path, run: &Path, root: &Path) -> io::Result<Self> {
         let m = fs::symlink_metadata(manifest)?;
+        let rr = root.canonicalize()?;
         if !manifest.is_absolute()
             || !m.is_file()
             || m.file_type().is_symlink()
@@ -66,12 +70,11 @@ impl Handoff {
             || m.uid() != unsafe { libc::geteuid() }
             || m.mode() & 0o077 != 0
             || manifest.canonicalize()? != manifest
-            || manifest.starts_with(root)
+            || crate::scratch_expired::held_under(manifest, &rr)
         {
             return Err(bad("manifest must be a private file outside Scratch"));
         }
         let rp = run.canonicalize()?;
-        let rr = root.canonicalize()?;
         if run != rp || !rp.starts_with(rr.join("runs")) || rp == rr {
             return Err(bad("run must be inside registered Scratch runs"));
         }
@@ -99,6 +102,9 @@ impl Handoff {
             }
             validate_sha(&arch.sha256)?;
         }
+        for repo in &doc.approved_repos {
+            validate_rel_path(repo, true)?;
+        }
         for (p, target) in &doc.symlinks {
             validate_rel_path(p, true)?;
             if target.is_empty() {
@@ -117,11 +123,20 @@ impl Handoff {
             owner_clearance: doc.owner_clearance,
             archives: doc.archives,
             symlinks: doc.symlinks,
+            approved_repos: doc.approved_repos,
             allow_discard_only: doc.allow_discard_only,
             files: doc.files,
             root: rr,
             manifest: manifest.to_path_buf(),
             digest: format!("{:x}", Sha256::digest(bytes)),
+        })
+    }
+
+    pub(crate) fn repos_approved(&self, actual: &Path, repos: &[PathBuf]) -> bool {
+        repos.iter().all(|repo| {
+            repo.strip_prefix(actual)
+                .ok()
+                .is_some_and(|rel| self.approved_repos.contains(rel))
         })
     }
 
@@ -155,7 +170,7 @@ impl Handoff {
         let mut seen_symlinks = 0;
         let mut recoverable = false;
         let mut archive_reqs: BTreeMap<String, BTreeMap<String, (String, u64)>> = BTreeMap::new();
-        let device = fs::metadata(actual)?.dev();
+        let device = fs::symlink_metadata(actual)?.dev();
         let mut stack = vec![actual.to_path_buf()];
         while let Some(dir) = stack.pop() {
             for item in fs::read_dir(dir)? {
@@ -176,7 +191,7 @@ impl Handoff {
                         .get(rel)
                         .ok_or_else(|| bad("undeclared symlink in handoff run"))?;
                     let actual_target = fs::read_link(&p)?;
-                    if actual_target.to_string_lossy() != expected_target.as_str() {
+                    if actual_target.as_os_str().to_str() != Some(expected_target.as_str()) {
                         return Err(bad("symlink target changed in handoff run"));
                     }
                     seen_symlinks += 1;
@@ -197,13 +212,19 @@ impl Handoff {
                     if let Some(local_str) = expected.recovery.strip_prefix("local:") {
                         verify_local_recovery(Path::new(local_str), &self.root, &sha, size, end)?;
                     } else if let Some(rest) = expected.recovery.strip_prefix("archive:") {
-                        let (aname, member) = rest
+                        let (aname, raw_member) = rest
                             .split_once(':')
                             .ok_or_else(|| bad("invalid archive recovery entry"))?;
-                        archive_reqs
+                        let member = crate::run_handoff::normalize_tar_member(raw_member)?;
+                        if let Some(prev) = archive_reqs
                             .entry(aname.to_string())
                             .or_default()
-                            .insert(member.to_string(), (sha, size));
+                            .insert(member, (sha, size))
+                        {
+                            if prev != (expected.sha256.clone(), size) {
+                                return Err(bad("conflicting archive member requirement"));
+                            }
+                        }
                     } else if remote && expected.recovery != "discard" {
                         crate::run_handoff::verify_recovery(&expected.recovery, &sha, size, end)?;
                     }
@@ -246,23 +267,40 @@ fn validate_sha(s: &str) -> io::Result<()> {
         Err(bad("invalid SHA-256"))
     }
 }
+fn collision_base(name: &str) -> &str {
+    name.trim_end_matches(|c: char| c.is_ascii_digit() || ". ()".contains(c))
+}
 fn validate_rel_path(p: &Path, allow_repo_or_jsonl: bool) -> io::Result<()> {
-    if p.as_os_str().is_empty()
-        || p.components().any(|c| !matches!(c, Component::Normal(_)))
-        || p.components().any(|c| {
-            let s = c.as_os_str().to_string_lossy().to_ascii_lowercase();
-            s == "memory"
-                || s == "sessions"
-                || s == "conversations"
-                || s == ".env"
-                || s.starts_with(".env.")
-                || s.contains("credential")
-                || s.contains("secret")
-                || s.contains("token")
-                || (!allow_repo_or_jsonl && (s == ".git" || s.ends_with(".jsonl")))
-                || crate::session_prune::protected_data(&s)
-        })
+    if p.as_os_str().is_empty() || p.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return Err(bad("protected or invalid handoff path"));
+    }
+    let lowered = PathBuf::from(p.as_os_str().to_string_lossy().to_ascii_lowercase());
+    if crate::session_prune::STORES
+        .iter()
+        .any(|s| lowered.ends_with(s) || lowered.to_string_lossy().contains(&format!("{s}/")))
+        || lowered.ends_with(".codex/log")
+        || lowered.to_string_lossy().contains(".codex/log/")
+        || lowered.ends_with(".gemini/antigravity-cli/conversations")
+        || lowered
+            .to_string_lossy()
+            .contains(".gemini/antigravity-cli/conversations/")
     {
+        return Err(bad("protected or invalid handoff path"));
+    }
+    if p.components().any(|c| {
+        let s = c.as_os_str().to_string_lossy().to_ascii_lowercase();
+        let base = collision_base(&s);
+        base == "memory"
+            || s == "sessions"
+            || s == "conversations"
+            || s == ".env"
+            || s.starts_with(".env.")
+            || s.contains("credential")
+            || s.contains("secret")
+            || s.contains("token")
+            || (!allow_repo_or_jsonl && (s == ".git" || base.ends_with(".jsonl")))
+            || crate::session_prune::protected_data(base)
+    }) {
         Err(bad("protected or invalid handoff path"))
     } else {
         Ok(())
@@ -277,17 +315,23 @@ fn validate_recovery(
         return Ok(());
     }
     if let Some(rest) = recovery.strip_prefix("archive:") {
-        let Some((aname, member)) = rest.split_once(':') else {
+        let Some((aname, raw_member)) = rest.split_once(':') else {
             return Err(bad("archive recovery must be archive:<name>:<member>"));
         };
+        let member = crate::run_handoff::normalize_tar_member(raw_member)?;
         if !archives.contains_key(aname) || member.is_empty() {
             return Err(bad("unknown archive name or empty member path"));
         }
-        return validate_rel_path(Path::new(member), true);
+        return validate_rel_path(Path::new(&member), true);
     }
     if let Some(local_str) = recovery.strip_prefix("local:") {
         let lp = Path::new(local_str);
-        if !lp.is_absolute() || lp.starts_with(scratch_root) {
+        if !lp.is_absolute()
+            || lp
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+            || crate::scratch_expired::held_under(lp, scratch_root)
+        {
             return Err(bad("local recovery must be an absolute path outside Scratch"));
         }
         return Ok(());
@@ -311,15 +355,47 @@ fn verify_local_recovery(
         || m.uid() != unsafe { libc::geteuid() }
         || m.mode() & 0o077 != 0
         || path.canonicalize()? != path
-        || path.starts_with(scratch_root)
+        || crate::scratch_expired::held_under(path, scratch_root)
     {
         return Err(bad("local recovery must be a private file outside Scratch"));
     }
-    let (sha, size) = hash_file(path, end)?;
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let fm = f.metadata()?;
+    if !fm.is_file()
+        || fm.nlink() != 1
+        || fm.uid() != unsafe { libc::geteuid() }
+        || fm.mode() & 0o077 != 0
+        || (fm.dev(), fm.ino()) != (m.dev(), m.ino())
+    {
+        return Err(bad("local recovery file identity changed"));
+    }
+    let (sha, size) = hash_reader(&mut f, end)?;
     if sha != expected_sha || size != expected_size {
         return Err(bad("local recovery digest or size mismatch"));
     }
     Ok(())
+}
+fn hash_reader<R: Read>(f: &mut R, end: Instant) -> io::Result<(String, u64)> {
+    let mut h = Sha256::new();
+    let mut total = 0u64;
+    let mut b = [0u8; 65536];
+    loop {
+        if Instant::now() >= end {
+            return Err(bad("handoff hashing deadline"));
+        }
+        let n = f.read(&mut b)?;
+        if n == 0 {
+            break;
+        }
+        total = total
+            .checked_add(n as u64)
+            .ok_or_else(|| bad("file too large"))?;
+        h.update(&b[..n]);
+    }
+    Ok((format!("{:x}", h.finalize()), total))
 }
 fn hash_file(p: &Path, end: Instant) -> io::Result<(String, u64)> {
     let mut f = fs::OpenOptions::new()

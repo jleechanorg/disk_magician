@@ -5176,6 +5176,7 @@ fn verified_handoff_reclaims_exited_run_with_repo_jsonl_and_symlink() {
     fs::set_permissions(&lease_dir, fs::Permissions::from_mode(0o700)).unwrap();
     let meta = fs::symlink_metadata(&run_dir).unwrap();
     let bundle_id = "run-exited-1";
+    let old_ns = now_ns() - 72 * 3600 * 1_000_000_000;
     let lease_json = serde_json::json!({
         "schema_version": 1,
         "bundle_id": bundle_id,
@@ -5185,7 +5186,7 @@ fn verified_handoff_reclaims_exited_run_with_repo_jsonl_and_symlink() {
         "repository": "/tmp/repo",
         "device": meta.dev(),
         "inode": meta.ino(),
-        "created_epoch_nanos": now_ns() - 60_000_000_000i64,
+        "created_epoch_nanos": old_ns,
         "filesystem_created_epoch_nanos": null,
         "filesystem_modified_epoch_nanos": null,
         "filesystem_times_observed_epoch_nanos": now_ns(),
@@ -5200,7 +5201,6 @@ fn verified_handoff_reclaims_exited_run_with_repo_jsonl_and_symlink() {
     .unwrap();
 
     // Normal sweep WITHOUT handoff must refuse protected-data / protected-repository.
-    let old_ns = now_ns() - 72 * 3600 * 1_000_000_000;
     set_mtime(&run_dir.join("counts.jsonl"), old_ns);
     set_mtime(&run_dir.join("assets/repository.git/HEAD"), old_ns);
     set_mtime(&run_dir, old_ns);
@@ -5217,6 +5217,7 @@ fn verified_handoff_reclaims_exited_run_with_repo_jsonl_and_symlink() {
         "run": run_dir.canonicalize().unwrap(),
         "run_key": bundle_id,
         "owner_clearance": "owner:CLEAR-test",
+        "approved_repos": ["assets/repository.git"],
         "symlinks": { "asset-link": ext_dir.to_string_lossy() },
         "files": {
             "counts.jsonl": {
