@@ -110,7 +110,8 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
         .map_err(io::Error::other)?
         .as_nanos();
     let id = std::env::var("DISKM_JOB_ID").unwrap_or_else(|_| format!("run-{pid}-{nonce}"));
-    let mut reservation = match run_admission::reserve(&mount, &id, budget) {
+    let run_key = format!("run-{pid}-{nonce}");
+    let mut reservation = match run_admission::reserve(&mount, &run_key, budget) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("diskm run: {e}");
@@ -159,7 +160,7 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
         run_hold::hold(&root, &id)?;
     }
     emit(
-        json!({"event":"admitted","root":root,"id":id,"budget":budget,"kind":kind,"purpose":purpose}),
+        json!({"event":"admitted","root":root,"id":id,"run_key":run_key,"budget":budget,"kind":kind,"purpose":purpose}),
     )?;
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
@@ -172,7 +173,7 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
         &mut cmd,
         &root,
         budget,
-        &id,
+        &run_key,
         &mut reservation,
         kind == "build",
     ) {

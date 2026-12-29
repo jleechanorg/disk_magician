@@ -260,7 +260,6 @@ pub fn cutoff_iso_at(now: SystemTime) -> io::Result<String> {
 /// holds the refresh.
 fn fetch_range(
     query: &str,
-    cutoff: &str,
     from: i64,
     to: i64,
     requests: &mut Vec<PullRequest>,
@@ -284,8 +283,8 @@ fn fetch_range(
                 return Err(io::Error::other("one day exceeds GitHub's search limit"));
             }
             let middle = from + (to - from) / 2;
-            fetch_range(query, cutoff, from, middle, requests, partitions)?;
-            return fetch_range(query, cutoff, middle + 1, to, requests, partitions);
+            fetch_range(query, from, middle, requests, partitions)?;
+            return fetch_range(query, middle + 1, to, requests, partitions);
         }
         let (nodes, next) = page(search)?;
         for node in nodes.iter().filter(|node| node["url"].is_string()) {
@@ -293,9 +292,6 @@ fn fetch_range(
             let updated_at = node["updatedAt"]
                 .as_str()
                 .ok_or_else(|| io::Error::other("missing updatedAt"))?;
-            if updated_at < cutoff {
-                continue;
-            }
             let mut texts = vec![node["body"].as_str().unwrap_or_default().to_owned()];
             let (comments, mut cursor) = page(&node["comments"])?;
             texts.extend(bodies(&comments));
@@ -335,15 +331,11 @@ fn fetch_range(
     }
 }
 
-/// Active open pull requests for `query` updated within `CONTENT_FLOOR_HOURS`.
+/// Every open pull request for `query`, partitioned by creation date.
 pub fn fetch_github(query: &str) -> io::Result<Fetched> {
-    let now = SystemTime::now();
-    let cutoff = cutoff_iso_at(now)?;
-    let scoped = if query.contains("updated:") {
-        query.to_owned()
-    } else {
-        format!("{query} updated:>={cutoff}")
-    };
+    // Open review holds have no content-age expiry. Search every open PR so an
+    // unchanged review cannot silently lose its path references.
+    let now = std::time::SystemTime::now();
     let today = now
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(io::Error::other)?
@@ -352,14 +344,7 @@ pub fn fetch_github(query: &str) -> io::Result<Fetched> {
     // GitHub launched in 2008; nothing can be older than 2008-01-01.
     let mut requests = Vec::new();
     let mut partitions = Vec::new();
-    fetch_range(
-        &scoped,
-        &cutoff,
-        13_879,
-        today + 1,
-        &mut requests,
-        &mut partitions,
-    )?;
+    fetch_range(query, 13_879, today + 1, &mut requests, &mut partitions)?;
     Ok(Fetched {
         requests,
         partitions,
@@ -409,7 +394,7 @@ pub fn refresh(
     roots: &[Root],
     fetch: Fetcher,
 ) -> io::Result<(Value, u8)> {
-    let started = SystemTime::now();
+    let started = std::time::SystemTime::now();
     let state = job_receipt::state_dir(state_dir)?;
     let path = state.join(HOLDS_FILE);
     let precondition = json!({"query": query, "roots": roots});
@@ -436,6 +421,13 @@ pub fn refresh(
     else {
         return hold("fetch_failed");
     };
+    if partitions.is_empty()
+        || partitions
+            .iter()
+            .any(|partition| partition["reported"].as_u64() != partition["fetched"].as_u64())
+    {
+        return hold("fetch_incomplete");
+    }
     // Re-read after the slow fetch while holding the writer lock so a managed
     // run cannot race this refresh and lose its manual hold.
     let _lock = UpdateLock::acquire(&state)?;
@@ -443,17 +435,9 @@ pub fn refresh(
         return hold("existing_holds_unreadable");
     };
     let existing = existing.unwrap_or_default();
-    let cutoff = cutoff_iso_at(started)?;
     let mut fresh = BTreeMap::new();
     let mut active_prs = 0usize;
     for request in &requests {
-        if request
-            .updated_at
-            .as_deref()
-            .is_some_and(|updated| updated < cutoff.as_str())
-        {
-            continue;
-        }
         active_prs += 1;
         for text in &request.texts {
             for found in extract(text, roots) {

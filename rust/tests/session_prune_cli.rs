@@ -339,6 +339,138 @@ esac
 }
 
 #[test]
+fn same_inode_rewrite_after_backup_is_restored_and_kept() {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+    let home = make_temp_home("private-backup-race");
+    let log = home.join("deletions.log");
+    let state = home.join("state");
+    let session = home.join(".codex/sessions/old.jsonl");
+    let original = b"recoverable private conversation\n";
+    let changed = b"modified private conversation!!!\n";
+    assert_eq!(original.len(), changed.len());
+    write_aged(&session, original, 31);
+    let original_meta = fs::metadata(&session).unwrap();
+    let audience = format!(
+        "{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&(
+                "gs://private",
+                &json!([{"type":"project","id":"test"}]),
+                &vec![json!({"bindings": []}), json!({"bindings": []})],
+            ))
+            .unwrap()
+        )
+    );
+    let config = home.join("config.json");
+    fs::write(
+        &config,
+        serde_json::to_vec(&json!({
+            "session_private_media_offload": {
+                "bucket":"private", "prefix":"sessions", "durable":false,
+                "retention_days":60, "audience_sha256":audience,
+                "reviewed":{"old.jsonl":format!("{:x}", Sha256::digest(original))}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let bin = home.join("mock-bin");
+    fs::create_dir_all(&bin).unwrap();
+    let capture = home.join("uploaded-bytes");
+    let mock = bin.join("gcloud");
+    fs::write(&mock, format!(r##"#!/bin/sh
+set -eu
+case "$*" in
+  *"--raw"*) echo '{{"projectNumber":"123"}}'; exit 0 ;;
+  *get-ancestors*) echo '[{{"type":"project","id":"test"}}]'; exit 0 ;;
+  *managed-folders*) echo '[]'; exit 0 ;;
+  *get-iam-policy*) echo '{{"bindings":[]}}'; exit 0 ;;
+  *"buckets describe"*) echo '{{"public_access_prevention":"enforced","uniform_bucket_level_access":true,"lifecycle_config":{{"rule":[{{"action":{{"type":"Delete"}},"condition":{{"age":60,"matchesPrefix":["sessions/"]}}}}]}}}}'; exit 0 ;;
+  *"storage cp"*) /bin/cat > "{}"; exit 0 ;;
+  *"objects describe"*) echo '{{"generation":"42","size":"{}"}}'; exit 0 ;;
+  *"storage cat"*) /bin/cat "{}"; exit 0 ;;
+  *) exit 1 ;;
+esac
+"##, capture.display(), original.len(), capture.display())).unwrap();
+    let mut permissions = fs::metadata(&mock).unwrap().permissions();
+    permissions.set_mode(0o700);
+    fs::set_permissions(&mock, permissions).unwrap();
+
+    fs::create_dir_all(&state).unwrap();
+    let lock = File::create(state.join("evidence-holds.lock")).unwrap();
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_diskm"))
+        .args([
+            "session-prune",
+            "--clean",
+            "--state-dir",
+            state.to_str().unwrap(),
+        ])
+        .env("HOME", &home)
+        .env("DISK_MAGICIAN_CONFIG", &config)
+        .env("DISK_MAGICIAN_DELETION_LOG", &log)
+        .env("PATH", &bin)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let staged = loop {
+        let found = fs::read_dir(session.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".diskm-prune.")
+            });
+        if let Some(path) = found {
+            break Some(path);
+        }
+        if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let staged = staged.expect("session should stage before hold lock is released");
+    let staged_ino = fs::metadata(&staged).unwrap().ino();
+    let cpath = std::ffi::CString::new(staged.to_str().unwrap()).unwrap();
+    let old_sec = original_meta.mtime() as libc::time_t;
+    let old_nsec = original_meta.mtime_nsec() as libc::c_long;
+    let mut file = File::options().write(true).open(&staged).unwrap();
+    file.write_all(changed).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let times = [libc::timespec {
+        tv_sec: old_sec,
+        tv_nsec: old_nsec,
+    }; 2];
+    assert_eq!(
+        unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), 0) },
+        0
+    );
+    assert_eq!(fs::metadata(&staged).unwrap().ino(), staged_ino);
+    drop(lock);
+
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["totals"]["removed_files"], 0, "report: {report:#}");
+    assert_eq!(fs::read(&session).unwrap(), changed);
+    assert_eq!(fs::metadata(&session).unwrap().ino(), staged_ino);
+    assert_eq!(fs::read(&capture).unwrap(), original);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
 fn failed_private_backup_keeps_staged_session_source() {
     use sha2::{Digest, Sha256};
     let home = make_temp_home("private-backup-failure");

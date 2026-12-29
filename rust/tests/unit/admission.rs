@@ -31,10 +31,8 @@ fn admission_checks_each_shared_pool_from_one_sample() {
 }
 
 #[test]
-fn active_commitment_subtracts_measured_consumption() {
-    assert_eq!(unconsumed(1000, 350).unwrap(), 650);
-    assert_eq!(unconsumed(1000, 0).unwrap(), 1000);
-    assert!(unconsumed(1000, 1001).is_err());
-    let remaining = unconsumed(1000, 350).unwrap() + unconsumed(500, 125).unwrap();
-    assert_eq!(remaining, 1025);
+fn active_budgets_remain_fully_committed_when_samples_may_be_stale() {
+    let sample = pressure(80.0, &[(1000, 800)]);
+    assert!(projected_critical(&sample, 80, 20));
+    assert!(!projected_critical(&sample, 79, 20));
 }

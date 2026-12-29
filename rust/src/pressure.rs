@@ -4,7 +4,6 @@
 //! occupied capacity on relevant physical and constrained volumes.
 
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 
@@ -22,8 +21,8 @@ pub fn sample() -> io::Result<Value> {
     } else {
         incomplete = true;
     }
-    let mut by_device = BTreeMap::new();
-    for path in paths {
+    let mut constraints = Vec::new();
+    for (index, path) in paths.into_iter().enumerate() {
         let meta = match std::fs::metadata(&path) {
             Ok(m) => m,
             Err(_) => {
@@ -45,17 +44,15 @@ pub fn sample() -> io::Result<Value> {
             incomplete = true;
             continue;
         }
-        by_device.entry(meta.dev()).or_insert_with(|| {
-            json!({
-                "path": path, "device":meta.dev(),
-                "capacity_bytes": capacity,
-                "free_bytes": stat.available_bytes,
-                "used_bytes": stat.used_bytes,
-                "percent": stat.used_bytes as f64 * 100.0 / capacity as f64,
-            })
-        });
+        constraints.push(json!({
+            "scratch":index>0,
+            "path": path, "device":meta.dev(),
+            "capacity_bytes": capacity,
+            "free_bytes": stat.available_bytes,
+            "used_bytes": stat.used_bytes,
+            "percent": stat.used_bytes as f64 * 100.0 / capacity as f64,
+        }));
     }
-    let constraints: Vec<Value> = by_device.into_values().collect();
     if constraints.is_empty() {
         return Err(io::Error::other("no measurable storage constraint"));
     }

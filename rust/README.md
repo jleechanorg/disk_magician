@@ -57,51 +57,19 @@ preserves input order and reports age, identity and coverage. Managed files can
 receive an advisory `remove` verdict. Apply rechecks the lease, identity, active
 use, evidence holds, and staging-root protection.
 
-## Managed bundles and capacity snapshots
+## Managed work and deployment
 
-```bash
-diskm scratch-new "$PWD" build-run --kind build
-diskm scratch-lease /path/to/bundle
-diskm scratch-finish /path/to/bundle completed
-diskm scratch-temp-file "$PWD" temporary-log
-diskm snapshot --path / --output capacity.json
-```
+Follow the [managed run procedure](../.agents/skills/scratch-space/SKILL.md).
+Use the admitted `OUTPUT_ROOT` for every worker. Stop on refusal. The supervisor
+finishes the lease after the child exits and evidence handoff succeeds.
+Check a run with `diskm scratch-lease PATH`. A released build is one cleanup
+unit, including all its nested outputs. Automatic cleanup starts at four hours
+and honors longer windows. See the [operator policy](../AGENTS.md).
 
-The allocating owner finishes its bundle explicitly. Lease records store
-the exact path, owner identity, allocation time and observed filesystem
-times. Records are published atomically without application lock files.
-The latest descendant modification time is available through the index.
-
-The temp allocator creates a single leased file. Finish that file using the
-same `scratch-finish` command after use. For an exact host-temp manifest, select
-`--root system-tmp`. Scratch builds use the default root. Apply accepts the
-manifest SHA-256 and a resume file outside the cleanup scope. Keep the resume
-file with the manifest for interrupted-stage recovery.
-
-## Leased runs
-
-`diskm scratch-new <repo> <purpose> --kind build|evidence [--owner-pid PID]` allocates a leased run under `runs/`. Any process of the same user can later run `diskm scratch-finish "$OUT_DIR" completed` (or `abandoned`), so `OUT_DIR="$(diskm scratch-new ...)"` works even though that subshell exits at once. The cleaner removes files in a build run that is completed, abandoned, or never finished, once the recorded owner has exited. Each file still has to pass the default content floor (`CONTENT_FLOOR_HOURS` in `src/time_windows.rs`) and the open-file, live-directory, repository and PR-evidence checks. `--owner-pid` binds the run to a long-lived producer, and the run is kept while that process lives. Evidence runs and ad-hoc `scratch-dir` paths are never removed this way.
-
-## Scheduled runs and installation
-
-Install the built `diskm` as a single executable. The `disk-magician` alias
-can be a symlink to it. Isolated installs on Mac and Linux verified both names
-with no legacy cleaner on PATH. The launchd and systemd templates invoke the
-native binary directly.
-
-`diskm scratch-sweep` previews by default. An explicit `--clean` run uses
-Scratch quota pressure or the selected system-temp age cutoff.
-`diskm snapshot --path / --state-dir DIR` publishes a local capacity sample
-and a terminal receipt. Capacity-only coverage is marked partial.
-
-Before enabling the timers, verify the installed executable and confirm the
-filesystem root protects its staging entries. The current Mac Scratch mount
-is group-writable and returns `kept:unsafe-staging-root`. Installed timer
-activation, automatic external evidence discovery, Git state publication and
-older unmanaged cleanup remain pending.
-
-See the [reimplementation plan](../docs/rust-reimplementation-plan.md) for
-the remaining policy, recovery and deployment work.
+After testing and the two independent reviews, fast-forward the verified
+commit to main. Run `scripts/deploy_native.sh --budget-bytes BYTES` on each
+host. The script allocates its own managed build. Check the installed hashes,
+source revision and loaded jobs on each host.
 
 ## Observed disk capacity is not classified inventory
 
@@ -111,8 +79,7 @@ volumes. After the existing state-commit job saves scoped snapshots, run
 `diskm history --capacity --state-dir BACKUP_REPO --days 7` (or `--days 30`).
 The minimum is over observed captures for the reported host, filesystem source
 and mountpoint, not over every moment or every day. Default `history` still
-requires a complete top-down ledger; the retired frontier/observer commands
-do not produce one in native Disk Magician. No old samples are rewritten.
+requires a complete top-down ledger; scheduled snapshots attempt one paired directory capture. No old samples are rewritten.
 
 For bounded expiry preview, run `diskm scratch-sweep --expired --path ABSOLUTE_PATH`
 on a whole eligible Scratch unit. The original content floor and all holds

@@ -24,8 +24,9 @@ review, source, specification, trace, and verification.
   verified private seven-day copy. Holds always win.
 - **Keep conversation history private.** After four inactive hours, compress
   only formats that the client can resume losslessly. Keep ordinary history
-  locally for 30 days, then archive privately for 60 more days before local
-  removal. Preserve active and unsupported sessions unchanged.
+  locally for 30 days. At expiration, verify private archival before local removal
+  in that same pass. Retain the GCS copy for 60 days from upload. Preserve
+  active and protected sessions. Unsupported compression leaves the format unchanged.
 - **Keep history and deletion evidence.** Retain capacity, directory,
   reclaim-report, and removal records by their original references across
   upgrades and rollback. Report removals separately from measured free-space

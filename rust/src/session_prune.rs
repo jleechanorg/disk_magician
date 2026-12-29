@@ -923,6 +923,40 @@ fn probe_open(paths: &[&Path], ctx: &mut Ctx, c: &mut Counts) -> Option<bool> {
     }
 }
 
+fn staged_recovery_digest_matches(s: &Staged, ctx: &Ctx) -> io::Result<bool> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let receipt = s.intent_path.with_extension("recovery");
+    let proof: Value = serde_json::from_slice(&fs::read(receipt)?)?;
+    let Some(expected) = proof["sha256"].as_str() else {
+        return Ok(false);
+    };
+    if proof["retention_days"] != 60 || proof["uri"].as_str().is_none_or(|uri| !uri.contains('#')) {
+        return Ok(false);
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&s.stage_path)?;
+    let before = file.metadata()?;
+    if !before.is_file()
+        || before.dev() != ctx.home_dev
+        || before.uid() != ctx.uid
+        || before.ino() != s.ino
+        || before.nlink() != 1
+    {
+        return Ok(false);
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let after = file.metadata()?;
+    Ok(after.dev() == before.dev()
+        && after.ino() == before.ino()
+        && after.len() == before.len()
+        && after.mtime() == before.mtime()
+        && format!("{:x}", sha2::Sha256::digest(bytes)) == expected)
+}
+
 fn remove_closed(
     root_fd: &File,
     store_rel: &str,
@@ -1091,6 +1125,16 @@ fn remove_closed(
                     Ok(true)
                 );
             if !still_eligible {
+                restore_staged(s, root_fd, c);
+                c.protected_skipped += 1;
+                continue;
+            }
+            // Rebind the private recovery proof after all uploads, open checks,
+            // and hold serialization, immediately before irreversible removal.
+            let generated = s.artifact
+                || (root.ends_with(".gemini/antigravity-cli/brain")
+                    && gemini_artifact(&s.orig_rel));
+            if !generated && !staged_recovery_digest_matches(s, ctx).unwrap_or(false) {
                 restore_staged(s, root_fd, c);
                 c.protected_skipped += 1;
                 continue;

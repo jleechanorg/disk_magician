@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -108,7 +110,7 @@ pub(crate) fn supervise(
                 });
             }
         }
-        let current = match allocated_tree(root) {
+        let usage = match allocated_tree_usage(root) {
             Ok(value) => value,
             Err(error) => {
                 stop_owned_group(child.id());
@@ -116,13 +118,15 @@ pub(crate) fn supervise(
                 return Err(error);
             }
         };
+        let current = usage.budget_bytes;
         peak = peak.max(current);
-        if let Err(error) = reservation.record_consumed(current, budget) {
+        if let Err(error) = reservation.record_consumed(usage.physical_bytes, budget) {
             eprintln!("diskm run: allocation accounting failed for {id}: {error}");
         }
         if report_pressure && last_pressure_poll.elapsed() >= Duration::from_secs(2) {
             last_pressure_poll = std::time::Instant::now();
-            if let Err(error) = crate::intervention::poll(id, child.id(), current, &mut owned_stop)
+            if let Err(error) =
+                crate::intervention::poll(id, child.id(), usage.physical_bytes, &mut owned_stop)
             {
                 eprintln!("diskm run: pressure observation failed for {id}: {error}");
             }
@@ -140,9 +144,10 @@ pub(crate) fn supervise(
             // Reap any helpers left in this invocation's process group.
             stop_owned_group(child.id());
             // Catch files written immediately before child exit.
-            let final_size = allocated_tree(root)?;
+            let final_usage = allocated_tree_usage(root)?;
+            let final_size = final_usage.budget_bytes;
             peak = peak.max(final_size);
-            if let Err(error) = reservation.record_consumed(final_size, budget) {
+            if let Err(error) = reservation.record_consumed(final_usage.physical_bytes, budget) {
                 eprintln!("diskm run: final allocation accounting failed for {id}: {error}");
             }
             if final_size > budget {
@@ -162,12 +167,33 @@ pub(crate) fn supervise(
     }
 }
 
+#[cfg(test)]
 fn allocated_tree(root: &Path) -> io::Result<u64> {
-    measure_tree(root, |_| {})
+    Ok(allocated_tree_usage(root)?.budget_bytes)
 }
 
+#[cfg(test)]
 fn measure_tree(root: &Path, mut before_listing: impl FnMut(&Path)) -> io::Result<u64> {
-    let mut total = 0u64;
+    Ok(measure_tree_usage_with(root, &mut before_listing)?.budget_bytes)
+}
+
+#[derive(Default)]
+struct TreeUsage {
+    budget_bytes: u64,
+    physical_bytes: u64,
+}
+
+fn allocated_tree_usage(root: &Path) -> io::Result<TreeUsage> {
+    measure_tree_usage_with(root, &mut |_| {})
+}
+
+fn measure_tree_usage_with(
+    root: &Path,
+    before_listing: &mut impl FnMut(&Path),
+) -> io::Result<TreeUsage> {
+    let mut usage = TreeUsage::default();
+    #[cfg(unix)]
+    let mut unique_files = HashSet::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(path) = pending.pop() {
         let meta = match fs::symlink_metadata(&path) {
@@ -198,15 +224,22 @@ fn measure_tree(root: &Path, mut before_listing: impl FnMut(&Path)) -> io::Resul
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                total = total.saturating_add(meta.blocks().saturating_mul(512).max(meta.len()));
+                usage.budget_bytes = usage
+                    .budget_bytes
+                    .saturating_add(meta.blocks().saturating_mul(512).max(meta.len()));
+                if meta.nlink() == 1 && unique_files.insert((meta.dev(), meta.ino())) {
+                    usage.physical_bytes = usage
+                        .physical_bytes
+                        .saturating_add(meta.blocks().saturating_mul(512));
+                }
             }
             #[cfg(not(unix))]
             {
-                total = total.saturating_add(meta.len());
+                usage.budget_bytes = usage.budget_bytes.saturating_add(meta.len());
             }
         }
     }
-    Ok(total)
+    Ok(usage)
 }
 
 fn stop_owned_group(pid: u32) {

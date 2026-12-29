@@ -28,6 +28,7 @@ impl Reservation {
         {
             return Ok(());
         }
+        self.last_recorded = Instant::now();
         lock(self.ledger_lock.as_raw_fd(), libc::LOCK_EX)?;
         let result = (|| {
             let temp = self
@@ -47,7 +48,6 @@ impl Reservation {
         lock(self.ledger_lock.as_raw_fd(), libc::LOCK_UN)?;
         if result.is_ok() {
             self.last_consumed = Some(consumed);
-            self.last_recorded = Instant::now();
         }
         result
     }
@@ -136,12 +136,14 @@ pub(crate) fn reserve(root: &Path, id: &str, budget: u64) -> io::Result<Reservat
     validate_file(&ledger_lock)?;
     lock(ledger_lock.as_raw_fd(), libc::LOCK_EX)?;
     let mut reserved = 0u64;
-    scan_records(&dir, true, |other, budget, consumed, _| {
+    scan_records(&dir, true, |other, budget, _consumed, _| {
         if other == id {
             return Err(io::Error::other("run id already active"));
         }
+        // Admission keeps each active job's full declared budget committed.
+        // A prior sample can be stale after a shrink or a failed refresh.
         reserved = reserved
-            .checked_add(unconsumed(budget, consumed)?)
+            .checked_add(budget)
             .ok_or_else(|| io::Error::other("admission overflow"))?;
         Ok(())
     })?;
@@ -228,9 +230,6 @@ fn read_record(mut lease: File, path: &Path) -> io::Result<(u64, u64, Option<Str
         .parse::<u64>()
         .map_err(|_| io::Error::other("corrupt active admission record"))?;
     let consumed = read_consumed(path, budget)?;
-    if consumed > budget {
-        return Err(io::Error::other("corrupt active admission record"));
-    }
     Ok((budget, consumed, lines.next().map(str::to_owned)))
 }
 
@@ -250,12 +249,6 @@ fn projected_critical(pressure: &serde_json::Value, reserved: u64, budget: u64) 
             }
         })
     })
-}
-
-fn unconsumed(budget: u64, consumed: u64) -> io::Result<u64> {
-    budget
-        .checked_sub(consumed)
-        .ok_or_else(|| io::Error::other("corrupt active admission record"))
 }
 
 #[cfg(test)]

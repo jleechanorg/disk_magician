@@ -183,12 +183,19 @@ fn one_request(_: &str) -> io::Result<Fetched> {
             texts: vec!["evidence at /tmp/held/file.txt".into()],
             updated_at: None,
         }],
-        partitions: Vec::new(),
+        partitions: vec![serde_json::json!({"reported": 1, "fetched": 1})],
     })
 }
 
 fn failing(_: &str) -> io::Result<Fetched> {
     Err(io::Error::other("network down"))
+}
+
+fn incomplete(_: &str) -> io::Result<Fetched> {
+    Ok(Fetched {
+        requests: vec![],
+        partitions: vec![serde_json::json!({"reported": 10, "fetched": 9})],
+    })
 }
 
 #[test]
@@ -203,6 +210,11 @@ fn refresh_writes_holds_and_a_failure_keeps_them() {
     assert!(written.contains("/private/tmp/held/file.txt"), "{written}");
     let (_, code) = evidence_holds::refresh(Some(&state), "q", &roots(), failing).unwrap();
     assert_eq!(code, 75);
+    assert_eq!(fs::read_to_string(&path).unwrap(), written);
+    let (incomplete_result, code) =
+        evidence_holds::refresh(Some(&state), "q", &roots(), incomplete).unwrap();
+    assert_eq!(code, 75);
+    assert_eq!(incomplete_result["result"]["reason"], "fetch_incomplete");
     assert_eq!(fs::read_to_string(&path).unwrap(), written);
     fs::write(&path, "not json").unwrap();
     let (_, code) = evidence_holds::refresh(Some(&state), "q", &roots(), one_request).unwrap();
@@ -301,46 +313,64 @@ fn a_manual_hold_written_during_the_fetch_survives() {
     assert!(holds.contains_key(Path::new("/private/tmp/held/file.txt")));
 }
 
-fn stale_and_recent_requests(_: &str) -> io::Result<Fetched> {
-    let now = std::time::SystemTime::now();
-    let floor = std::time::Duration::from_secs(
-        u64::from(diskm_shadow::time_windows::resolved_content_floor_hours()) * 3600,
-    );
-    let recent = evidence_holds::cutoff_iso_at(now + floor)?;
-    let stale = evidence_holds::cutoff_iso_at(now - std::time::Duration::from_secs(60))?;
+fn aged_open_requests(_: &str) -> io::Result<Fetched> {
     Ok(Fetched {
         requests: vec![
             PullRequest {
-                url: "https://pr/stale".into(),
-                texts: vec!["stale evidence at /tmp/stale-pr/file.txt".into()],
-                updated_at: Some(stale),
+                url: "https://pr/5h".into(),
+                texts: vec!["open review at /tmp/review-5h/file.txt".into()],
+                updated_at: Some("2020-01-01T00:00:00Z".into()),
             },
             PullRequest {
-                url: "https://pr/recent".into(),
-                texts: vec!["recent evidence at /tmp/recent-pr/file.txt".into()],
-                updated_at: Some(recent),
+                url: "https://pr/12h".into(),
+                texts: vec!["open review at /tmp/review-12h/file.txt".into()],
+                updated_at: Some("2020-01-01T00:00:00Z".into()),
+            },
+            PullRequest {
+                url: "https://pr/72h".into(),
+                texts: vec!["open review at /tmp/review-72h/file.txt".into()],
+                updated_at: Some("2020-01-01T00:00:00Z".into()),
             },
         ],
-        partitions: Vec::new(),
+        partitions: vec![serde_json::json!({"reported": 3, "fetched": 3})],
     })
 }
 
 #[test]
-fn refresh_skips_stale_open_prs_and_keeps_recent_open_prs() {
-    let root = temp("stale-pr-filter");
+fn refresh_keeps_open_review_paths_regardless_of_age_and_preserves_manual_holds() {
+    let root = temp("aged-open-prs");
     let state = root.0.join("state");
     fs::create_dir_all(&state).unwrap();
+    let path = state.join("evidence-holds.json");
+    fs::write(
+        &path,
+        serde_json::to_vec(&BTreeMap::from([
+            (
+                PathBuf::from("/private/tmp/manual"),
+                "operator note".to_owned(),
+            ),
+            (
+                PathBuf::from("/private/tmp/old-auto"),
+                format!("{AUTO}https://pr/closed"),
+            ),
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
     let (out, code) =
-        evidence_holds::refresh(Some(&state), "q", &roots(), stale_and_recent_requests).unwrap();
+        evidence_holds::refresh(Some(&state), "q", &roots(), aged_open_requests).unwrap();
     assert_eq!(code, 0);
-    assert_eq!(out["result"]["pull_requests"], 1);
-    let holds: Holds =
-        serde_json::from_slice(&fs::read(state.join("evidence-holds.json")).unwrap()).unwrap();
-    assert!(!holds.contains_key(Path::new("/private/tmp/stale-pr/file.txt")));
+    assert_eq!(out["result"]["pull_requests"], 3);
+    let holds: Holds = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     assert_eq!(
-        holds
-            .get(Path::new("/private/tmp/recent-pr/file.txt"))
-            .map(String::as_str),
-        Some("auto:https://pr/recent")
+        holds.get(Path::new("/private/tmp/manual")).unwrap(),
+        "operator note"
     );
+    assert!(!holds.contains_key(Path::new("/private/tmp/old-auto")));
+    for age in ["5h", "12h", "72h"] {
+        assert_eq!(
+            holds.get(Path::new(&format!("/private/tmp/review-{age}/file.txt"))),
+            Some(&format!("{AUTO}https://pr/{age}")),
+        );
+    }
 }

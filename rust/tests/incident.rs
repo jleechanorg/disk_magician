@@ -29,6 +29,10 @@ fn incident_escalates_once_and_closes_only_below_recovery_boundary() {
     let at_70 = incident::observe(&state, &sample(70.0)).unwrap();
     assert_eq!(at_70["collect"], true);
     assert_eq!(at_70["actions"][0]["kind"], "sweep");
+    assert_eq!(
+        incident::observe(&state, &sample(71.0)).unwrap()["collect"],
+        false
+    );
     let at_80 = incident::observe(&state, &sample(80.0)).unwrap();
     let id = at_80["incident"].as_str().unwrap().to_owned();
     assert_eq!(at_80["collect"], true);
@@ -55,6 +59,16 @@ fn incident_escalates_once_and_closes_only_below_recovery_boundary() {
     let recovered = incident::observe(&state, &sample(74.99)).unwrap();
     assert!(recovered["incident"].is_null());
     assert_eq!(recovered["state"]["active"], serde_json::Value::Null);
+    assert_eq!(recovered["state"]["last_closed"]["id"], id);
+    assert_eq!(
+        recovered["state"]["last_closed"]["recipients"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()["state"],
+        "pending"
+    );
     assert_eq!(recovered["collect"], true);
 }
 

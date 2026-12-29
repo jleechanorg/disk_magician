@@ -294,6 +294,7 @@ pub struct Hooks {
     pub lease: Box<dyn Fn(&Path, &Path, &Path) -> Option<&'static str>>,
     pub open: Box<dyn Fn(&[&Path], Duration) -> io::Result<bool>>,
     pub after_stage: Box<dyn Fn(&Path, &Path)>,
+    pub before_finish: Box<dyn Fn(&Path)>,
     pub crash: Box<dyn Fn(&str) -> bool>,
     pub before_observe: Option<fn(&Path)>,
     pub offload: Box<dyn Fn(&Path, &str) -> io::Result<String>>,
@@ -305,6 +306,7 @@ impl Default for Hooks {
             lease: Box::new(run_lease),
             open: Box::new(crate::scratch_file_transaction::open_paths_any_with_timeout),
             after_stage: Box::new(|_, _| {}),
+            before_finish: Box::new(|_| {}),
             crash: Box::new(|_| false),
             before_observe: None,
             offload: Box::new(|p, u| {
@@ -420,17 +422,6 @@ fn read_hold_entries(path: &Path) -> io::Result<BTreeMap<PathBuf, String>> {
     }
     let bytes = fs::read(path)?;
     serde_json::from_slice(&bytes).map_err(io::Error::other)
-}
-
-fn auto_hold_only(holds: &BTreeMap<PathBuf, String>, path: &Path) -> bool {
-    let matching: Vec<_> = holds
-        .iter()
-        .filter(|(h, _)| held_under(path, h) || held_under(h, path))
-        .collect();
-    !matching.is_empty()
-        && matching
-            .iter()
-            .all(|(_, v)| v.starts_with(crate::evidence_holds::AUTO))
 }
 
 fn offload_cutoff_ns(run: &Run) -> i64 {
@@ -783,8 +774,37 @@ fn completed_build_ready(
     }
 }
 
+fn default_evidence_backup_required(run: &Run, path: &Path, seen: &Observation) -> bool {
+    let Ok(relative) = path.strip_prefix(&run.root) else {
+        return false;
+    };
+    if !relative.starts_with("evidence") {
+        return false;
+    }
+    let cutoff = epoch_ns(SystemTime::now())
+        .unwrap_or(0)
+        .saturating_sub(48 * 3600 * 1_000_000_000);
+    content_time(seen) >= cutoff
+}
+
 /// Recheck leases and Trash entry identity at discovery and after staging.
 fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Option<&'static str> {
+    if default_evidence_backup_required(run, original, seen) {
+        return Some("private-backup-required");
+    }
+    if original.starts_with(run.root.join("runs"))
+        && scratch_lease::lookup_bundle_at(
+            original,
+            &run.root,
+            (original != actual).then_some(actual),
+        )
+        .is_ok_and(|bundle| {
+            matches!(bundle.lease.kind, BundleKind::Build)
+                && completed_build_ready(run, original, actual, seen) != Some(true)
+        })
+    {
+        return Some("build-not-ready");
+    }
     if original.starts_with(run.root.join("runs"))
         && scratch_lease::lookup_bundle_at(
             original,
@@ -880,11 +900,10 @@ fn protection(
     seen: &Observation,
     allow_auto_hold: bool,
 ) -> Option<(String, bool)> {
-    let skip_pr = allow_auto_hold && auto_hold_only(holds, path);
-    if !skip_pr && holds.keys().any(|held| held_under(path, held)) {
+    if holds.keys().any(|held| held_under(path, held)) {
         return Some(("pr-evidence".into(), true));
     }
-    let nested = !skip_pr && full && holds.keys().any(|h| held_under(h, path));
+    let nested = full && holds.keys().any(|h| held_under(h, path));
     lease_of(run, path, path, seen)
         .map(|r| (r.into(), true))
         .or_else(|| nested.then(|| ("pr-evidence".into(), false)))
@@ -1268,9 +1287,7 @@ fn staged_observation(
     }
     let holds = read_hold_entries(&run.holds)?;
     let touches = |h: &PathBuf| held_under(original, h) || held_under(h, original);
-    if holds.iter().any(|(h, v)| {
-        touches(h) && !(allow_auto_hold && v.starts_with(crate::evidence_holds::AUTO))
-    }) {
+    if holds.iter().any(|(h, _)| touches(h)) {
         return Ok(Err("hold".into()));
     }
     if allow_auto_hold && content_time(&seen) >= offload_cutoff_ns(run) {
@@ -1315,6 +1332,21 @@ fn finish(
 ) -> io::Result<()> {
     let item = s.join("item");
     if let Some(info) = existing(&item)? {
+        let state = run
+            .holds
+            .parent()
+            .ok_or_else(|| io::Error::other("hold state directory unavailable"))?;
+        let hold_lock =
+            crate::evidence_holds::UpdateLock::acquire_before(state, Some(run.deadline))?;
+        let holds = read_hold_entries(&run.holds)?;
+        let original = run.root.join(&i.original);
+        let blocked = holds
+            .iter()
+            .any(|(held, _)| (held_under(&original, held) || held_under(held, &original)));
+        if blocked {
+            drop(hold_lock);
+            return restore(run, s, ip, i, "hold", r);
+        }
         if i.state != "deleting" {
             i.bytes = allocated(&item);
             let timestamp = crate::job_receipt::timestamp(std::time::SystemTime::now())?;
@@ -1347,6 +1379,7 @@ fn finish(
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             other => other?,
         }
+        drop(hold_lock);
     }
     crashed(run, "removed")?;
     crate::scratch_target::flush_audit(&mut Some((run.log.clone(), i.row.clone())), true)?;
@@ -1470,16 +1503,21 @@ fn stage_unit(
         bytes: 0,
         row: String::new(),
     };
-    let unheld = !guarded
-        || protection(
-            run,
-            &read_hold_entries(&run.holds)?,
-            path,
-            true,
-            &seen,
-            allow_auto_hold,
-        )
-        .is_none();
+    let hold_state = run
+        .holds
+        .parent()
+        .ok_or_else(|| io::Error::other("hold state directory unavailable"))?;
+    let hold_lock =
+        crate::evidence_holds::UpdateLock::acquire_before(hold_state, Some(run.deadline))?;
+    let unheld = protection(
+        run,
+        &read_hold_entries(&run.holds)?,
+        path,
+        true,
+        &seen,
+        allow_auto_hold,
+    )
+    .is_none();
     // Check for concurrent payload restores before publishing our own intent.
     write_intent(&intent_path, &intent)?;
     let item = stage.join("item");
@@ -1493,6 +1531,7 @@ fn stage_unit(
     };
     let ok = unheld && fs::symlink_metadata(path).is_ok_and(|m| sig(path, &m) == expected);
     let moved = ok.then(|| fs::rename(path, &item));
+    drop(hold_lock);
     if let Err(error) = moved.unwrap_or(Err(io::ErrorKind::Other.into())) {
         let _ = fs::remove_file(&intent_path).and(fs::remove_dir(&stage));
         let vanished = error.kind() == io::ErrorKind::NotFound || gone().unwrap_or(false);
@@ -1593,6 +1632,7 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
             Some("interrupted-stage".into())
         };
         if intent.state == "deleting" && (!present || cause.is_none()) {
+            (run.hooks.before_finish)(&original);
             finish(run, &stage, &intent_path, &mut intent, None, report)?;
         } else if present {
             let c = cause.unwrap_or_default();
@@ -1694,6 +1734,7 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
                 path.file_name().and_then(|n| n.to_str()).unwrap_or("unit"),
             ) {
                 Ok(uri) => {
+                    (run.hooks.before_finish)(path);
                     finish(run, s, p, &mut u.intent, Some(&uri), &mut report)?;
                     report
                         .offloaded
@@ -1713,7 +1754,10 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
                     .deferred
                     .push((path.clone(), "deferred:restore-blocked".into())),
             },
-            Ok(_) => finish(run, s, p, &mut u.intent, None, &mut report)?,
+            Ok(_) => {
+                (run.hooks.before_finish)(path);
+                finish(run, s, p, &mut u.intent, None, &mut report)?
+            }
             Err(c) => restore(run, s, p, &u.intent, &c, &mut report)?,
         }
     }

@@ -61,8 +61,9 @@ Use newest meaningful content for atomic units. Never remove their children
 independently. A fresh sibling cannot refresh unrelated loose evidence.
 For held files, authorized sanitized backup is possible without local removal.
 Private conversation history has a separate schedule: retain ordinary history
-locally for 30 days, then archive privately for 60 additional days before
-local removal. Active or unsupported sessions stay intact.
+locally for 30 days. At expiry remove the local copy only after verified private upload.
+Keep the GCS copy for 60 days from upload. No additional local waiting period.
+Active sessions and protected stores stay intact.
 Open use, uncertain ownership, explicit KEEP, protected data and open reviews
 preserve local material under both layers. Verify all needed worktree content,
 including LFS, ignored source, local refs and submodules. A push alone is
@@ -127,7 +128,7 @@ for the exact-file protocol, recovery and limits of the installed implementation
   Keep transcripts, scratch files and other stores on their normal schedule.
 - The installed expiry job uses `EXPIRED_SWEEP_INTERVAL`, and pressure
   reclamation is a separate job. The native worktree archive uses
-  common content floor for every worktree. Its scheduler cadence does not set the cutoff.
+  the common content floor for every worktree. Its scheduler cadence does not set the cutoff.
   Read the [operator playbook](docs/operator-playbook.md#native-cleaner-boundaries)
   for actual cleanup units and differences from the requested policy.
   Do not assume a timer implements a new rule because this page changed.

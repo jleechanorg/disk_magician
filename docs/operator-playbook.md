@@ -252,8 +252,8 @@ lease under the state directory's `evidence-holds.lock` before entering or
 opening the directory. Native lease publishers take this same exclusive lock.
 Keep directories with uncoordinated writers out of the configured roots.
 
-For younger captures, the scheduled unscoped `scratch-sweep --expired --clean`
-checks the Scratch pressure threshold. Add this optional section to the same
+For captures aged four through 48 hours, the hourly unscoped
+`scratch-sweep --expired --clean` runs even at healthy capacity. Add this optional section to the same
 machine configuration only for reviewed and sanitized files. This example
 authorizes no uploads until reviewed paths and hashes are supplied.
 
@@ -280,10 +280,9 @@ folders block transfer. A policy hash cannot detect a membership change within
 an existing group. Reconfirm membership as part of access review.
 
 Temporary backup requires an age-seven Delete rule covering the exact object
-with no conflicting or unverified restrictions. Set `durable` only for an
-explicitly authorized durable destination without applicable Delete rules.
+with no conflicting or unverified restrictions. The temporary handoff rejects durable policies.
 The job uses fresh create-only objects and checks generation-pinned downloads.
-If pressure clears during transfer, the original stays local. Each private
+Pressure changes never waive backup verification or interrupt ordinary expiry. Each private
 attempt records `private-upload.json` beside its manifest before removal.
 Recovery can restore interrupted files. Retrying private removal requires
 new upload proof. The staged file must still match the reviewed digest.
@@ -370,8 +369,8 @@ The deletion audit log is excluded. The Mac rotation job uses
 ## Standing agent session-store retention
 
 The accepted redesign requires ordinary conversation history to remain local
-for 30 days, then remain recoverable in a private archive for 60 additional
-days before local removal. This requirement does not prove that the current
+for 30 days. At expiry, remove an eligible local file after successful private
+backup verification in that pass. GCS keeps it for 60 days from upload. This requirement does not prove that the current
 pruner can archive or restore conversations; verify both paths before claiming
 that behavior is implemented. Preserve active sessions, unsupported formats,
 and any file whose recovery check fails.

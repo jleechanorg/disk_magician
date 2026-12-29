@@ -835,20 +835,80 @@ fn stale_evidence_directory_expires_unless_held_by_evidence_holds() {
     let plan = plan(&run).unwrap();
     let mut removals = plan.removals.clone();
     removals.sort();
-    assert_eq!(
-        removals,
-        vec![
-            fx.root.join("evidence/top"),
-            fx.root.join("tmp/wt2"),
-            fx.root.join("wt"),
-        ]
-    );
+    assert_eq!(removals, vec![fx.root.join("tmp/wt2"), fx.root.join("wt")]);
     assert!(fx.root.join("evidence").is_dir());
+    assert_eq!(
+        kept(&plan, &fx.root.join("evidence/top")),
+        Some("kept:protected-subtree:private-backup-required")
+    );
     assert_eq!(
         kept(&plan, &fx.root.join("evidence_held")),
         Some("kept:protected-subtree:pr-evidence")
     );
     let _ = fs::remove_file(&run.holds);
+}
+
+#[test]
+fn default_evidence_children_wait_48_hours_as_atomic_units() {
+    let fx = Fx::new("default-evidence-backup-window");
+    let old = fx.file("evidence/worldai2d/old/old.bin");
+    let fresh = fx.file("evidence/worldai2d/old/nested/fresh.bin");
+    let other = fx.file("evidence/another/only.bin");
+    let now = now_ns();
+    set_mtime(&old, now - 49 * 3600 * 1_000_000_000);
+    set_mtime(&fresh, now - 5 * 3600 * 1_000_000_000);
+    set_mtime(&other, now - 49 * 3600 * 1_000_000_000);
+    let run = run_for(&fx, now - 4 * 3600 * 1_000_000_000);
+
+    let mixed = plan(&run).unwrap();
+    assert!(mixed.removals.is_empty(), "{:?}", mixed.removals);
+    assert_eq!(
+        kept(&mixed, &fx.root.join("evidence/worldai2d/old")),
+        Some("kept:protected-subtree:private-backup-required")
+    );
+    assert_eq!(
+        kept(&mixed, &fx.root.join("evidence/another")),
+        Some("kept:protected-subtree:private-backup-required")
+    );
+
+    set_mtime(&fresh, now - 49 * 3600 * 1_000_000_000);
+    let aged = plan(&run).unwrap();
+    assert_eq!(
+        aged.removals,
+        vec![
+            fx.root.join("evidence/another"),
+            fx.root.join("evidence/worldai2d/old")
+        ]
+    );
+}
+
+#[test]
+fn hold_added_after_staged_validation_is_rechecked_before_removal() {
+    let fx = Fx::new("late-hold-boundary");
+    let candidate = fx.file("candidate/data");
+    let cutoff = age();
+    let mut run = run_for(&fx, cutoff);
+    run.clean = true;
+    let holds_path = run.holds.clone();
+    let held_path = candidate.to_string_lossy().into_owned();
+    run.hooks.before_finish = Box::new(move |_| {
+        fs::write(
+            &holds_path,
+            serde_json::json!({held_path: "late PR hold"}).to_string(),
+        )
+        .unwrap();
+    });
+    let planned = plan(&run).unwrap();
+    let report = apply(&run, &planned).unwrap();
+    assert!(
+        candidate.exists(),
+        "late hold must preserve the staged unit"
+    );
+    assert!(report.removed.is_empty());
+    assert!(report
+        .deferred
+        .iter()
+        .any(|(_, reason)| reason.contains("hold")));
 }
 
 #[test]

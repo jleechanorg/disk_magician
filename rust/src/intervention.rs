@@ -39,31 +39,35 @@ pub(crate) fn measure(state: &Path, sample: &mut Value, completed: bool) -> io::
         Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
         Err(e) => return Err(e),
     };
-    let mut pools = BTreeMap::new();
-    for c in sample["constraints"].as_array().into_iter().flatten() {
-        if let (Some(name), Some(bytes)) = (c["path"].as_str(), c["used_bytes"].as_u64()) {
-            pools.insert(name.to_owned(), bytes);
-        }
-    }
-    let delta = pools
-        .iter()
-        .filter_map(|(k, v)| Some(v.saturating_sub(old["pools"][k].as_u64()?)))
-        .max()
-        .unwrap_or_default();
-    let rows = rank(&old["runs"], &current, delta);
+    let measured = sample["constraints"].clone();
+    let pools = measured
+        .as_array()
+        .ok_or_else(|| io::Error::other("missing pressure constraints"))?;
     let elapsed = now.saturating_sub(old["at"].as_u64().unwrap_or(now));
     let fresh = elapsed > 0
         && elapsed <= 2 * crate::time_windows::SCRATCH_PRESSURE_INTERVAL.as_secs()
-        && !pools.is_empty()
-        && old["pools"]
-            .as_object()
-            .is_some_and(|o| o.len() == pools.len() && pools.keys().all(|p| o.contains_key(p)));
+        && same_constraints(&old["pools"], &measured);
+    // Managed output belongs to the verified Scratch path. Growth elsewhere
+    // warrants escalation but cannot by itself authorize a process stop.
+    let scratch = pools.iter().find(|p| p["scratch"] == true);
+    let delta = scratch
+        .and_then(|s| growth_on(s, &old["pools"]))
+        .unwrap_or_default();
+    let rows = rank(&old["runs"], &current, delta);
     if fresh {
         sample["owners"] = json!(rows
             .iter()
             .filter_map(|(_, id)| owners.get(id))
             .collect::<std::collections::BTreeSet<_>>());
-        sample["growth"] = json!(format!("{delta} bytes over {elapsed}s"));
+        sample["growth"] = json!(pools
+            .iter()
+            .filter_map(|p| Some(format!(
+                "{}: {} bytes over {elapsed}s",
+                p["path"].as_str()?,
+                growth_on(p, &old["pools"])?
+            )))
+            .collect::<Vec<_>>()
+            .join(", "));
         sample["largest_writers"] = json!(rows
             .iter()
             .take(5)
@@ -80,7 +84,8 @@ pub(crate) fn measure(state: &Path, sample: &mut Value, completed: bool) -> io::
             completed
                 && reliable
                 && fresh
-                && pct >= 90.
+                && delta > 0
+                && scratch.is_some_and(|s| s["percent"].as_f64().is_some_and(|p| p >= 90.))
                 && !id.is_empty()
                 && rows.get(1).is_none_or(|next| next.0 < *amount)
         })
@@ -117,6 +122,13 @@ pub(crate) fn poll(id: &str, pid: u32, current: u64, owned_stop: &mut bool) -> i
     // A receipt alone cannot authorize a signal. Only the still-live supervisor
     // holding the unreaped child knows that its STOP was successfully sent.
     let resume = *owned_stop && decision["resume"] == true;
+    if *owned_stop && was_continued(pid)? {
+        *owned_stop = false;
+        return preview::write_checkpoint(
+            &record,
+            &json!({"owner":owner,"child":pid,"id":id,"at":at,"status":"externally_resumed"}),
+        );
+    }
     if *owned_stop && !resume {
         return Ok(());
     }
@@ -146,7 +158,8 @@ pub(crate) fn poll(id: &str, pid: u32, current: u64, owned_stop: &mut bool) -> i
         return Err(io::Error::other("external stop or resume, reconcile owner"));
     }
     let capacity = crate::pressure::sample()?;
-    if capacity["incomplete"] != false
+    if !same_constraints(&decision["pools"], &capacity["constraints"])
+        || capacity["incomplete"] != false
         || !capacity["percent"]
             .as_f64()
             .is_some_and(|v| if resume { v < 75. } else { v >= 90. })
@@ -166,15 +179,60 @@ pub(crate) fn poll(id: &str, pid: u32, current: u64, owned_stop: &mut bool) -> i
             &json!({"owner":owner,"child":pid,"id":id,"at":at,"status":status,"constraints":capacity["constraints"]}),
         )
     };
+    if pause {
+        // Drain old continue notifications while the group is still running.
+        was_continued(pid as u32)?;
+        if !capacity["constraints"].as_array().is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row["scratch"] == true && row["percent"].as_f64().is_some_and(|p| p >= 90.0)
+            })
+        }) {
+            return Ok(());
+        }
+    }
     save(if resume { "resuming" } else { "pausing" })?;
+    if group_stopped(pid)? != resume || (resume && was_continued(pid as u32)?) {
+        *owned_stop = false;
+        return save("owner_reconciliation_required");
+    }
     if unsafe { libc::kill(-pid, if resume { libc::SIGCONT } else { libc::SIGSTOP }) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    *owned_stop = pause;
+    *owned_stop = false;
     if group_stopped(pid)? != pause {
-        return Err(io::Error::other("unconfirmed pressure action"));
+        return save("owner_reconciliation_required");
     }
+    *owned_stop = pause;
     save(if resume { "resumed" } else { "paused" })
+}
+
+fn growth_on(row: &Value, previous: &Value) -> Option<u64> {
+    let old = previous
+        .as_array()?
+        .iter()
+        .find(|p| p["path"] == row["path"] && p["device"] == row["device"])?;
+    Some(
+        row["used_bytes"]
+            .as_u64()?
+            .saturating_sub(old["used_bytes"].as_u64()?),
+    )
+}
+
+fn was_continued(pid: u32) -> io::Result<bool> {
+    // Do not consume exit status. Child::try_wait owns that transition.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WCONTINUED | libc::WNOHANG,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.si_signo != 0)
 }
 
 fn same_constraints(old: &Value, new: &Value) -> bool {

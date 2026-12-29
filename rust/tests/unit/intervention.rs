@@ -25,3 +25,20 @@ fn missing_or_changed_mount_does_not_authorize_resume() {
         &json!([{"path":"/","device":1},{"path":"/scratch","device":3}])
     ));
 }
+
+#[test]
+fn scratch_growth_does_not_inherit_other_volume_activity() {
+    let scratch = json!({"path":"scratch","device":2,"used_bytes":55});
+    let old = json!([{"path":"data","device":1,"used_bytes":0},{"path":"scratch","device":2,"used_bytes":55}]);
+    assert_eq!(growth_on(&scratch, &old), Some(0));
+    let replaced = json!({"path":"scratch","device":3,"used_bytes":150});
+    assert_eq!(growth_on(&replaced, &old), None);
+    assert_eq!(
+        rank(
+            &json!({"run-1-101":2}),
+            &BTreeMap::from([("run-1-102".into(), 18)]),
+            16
+        ),
+        vec![(16, String::new())]
+    );
+}

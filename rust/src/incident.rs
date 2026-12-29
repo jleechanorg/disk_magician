@@ -206,6 +206,10 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
                     records.push(json!({"id":id,"at":timestamp(),"pending":recovery_pending}));
                 }
             }
+            // Never deliver an expired warning after recovery. Preserve
+            // failed alerts for the operator independently of confirmations.
+            saved["last_closed"] =
+                json!({"id":id,"recipients":incident["recipients"],"closed_at":timestamp()});
             active = None;
             incident_id = None;
         }
