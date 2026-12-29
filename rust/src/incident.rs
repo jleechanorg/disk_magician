@@ -36,6 +36,46 @@ pub fn observe(state: &Path, sample: &Value) -> io::Result<Value> {
     observe_locked(&path, &host, sample)
 }
 
+/// Send one durable, host-local delivery drill through the enrolled text route.
+/// A claimed attempt is never repeated, including after ambiguous failure.
+pub fn drill() -> io::Result<Value> {
+    let state = crate::job_receipt::state_dir(None)?;
+    let host = std::process::Command::new("hostname").output()?;
+    if !host.status.success() {
+        return Err(io::Error::other("hostname unavailable"));
+    }
+    let host = safe_id(String::from_utf8_lossy(&host.stdout).trim())?;
+    let sender = state.join("text-sender");
+    let muted = std::env::var_os("HOME")
+        .is_some_and(|home| Path::new(&home).join(".disk-usage-alert.silenced").exists());
+    drill_with(&state, &host, &sender, muted)
+}
+
+fn drill_with(state: &Path, host: &str, sender: &Path, muted: bool) -> io::Result<Value> {
+    let id = format!("diskm-drill-20261228-{host}");
+    fs::create_dir_all(state)?;
+    let path = state.join(format!("{id}.json"));
+    let _lock = crate::evidence_holds::UpdateLock::try_named(state, &format!("{id}.lock"))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "drill already running"))?;
+    if let Some(previous) = crate::job_receipt::read_json_if_exists::<Value>(&path, MAX_STATE)? {
+        return Ok(previous);
+    }
+    let claimed = json!({"incident":id,"recipient":"text","severity":"90","state":"pending","reason":"attempt_claimed"});
+    crate::preview::write_checkpoint(&path, &claimed)?;
+    let mut result = deliver(
+        &json!({"drill":true,"muted":if muted {vec!["text"]}else{vec![]}}),
+        host,
+        &id,
+        "90",
+        "text",
+        sender,
+    )?;
+    result["incident"] = json!(id);
+    result["severity"] = json!("90");
+    crate::preview::write_checkpoint(&path, &result)?;
+    Ok(result)
+}
+
 fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> {
     let mut saved = read_state(path)?;
     // Host-local text transport must never intercept cmux deliveries.
@@ -283,9 +323,13 @@ fn deliver(
     if muted {
         return Ok(json!({"recipient":recipient,"state":"pending","reason":"muted_by_user"}));
     }
-    let Some(exe) = std::env::var_os("DISKM_INCIDENT_SENDER").or_else(|| {
-        (recipient == "text" && text_sender.is_file()).then(|| text_sender.as_os_str().to_owned())
-    }) else {
+    let Some(exe) = std::env::var_os("DISKM_INCIDENT_SENDER")
+        .filter(|_| sample["drill"] != true)
+        .or_else(|| {
+            (recipient == "text" && text_sender.is_file())
+                .then(|| text_sender.as_os_str().to_owned())
+        })
+    else {
         if let Some(surface) = recipient.strip_prefix("cmux:") {
             return Ok(
                 notify_surface(sample, host, incident, severity, surface).unwrap_or_else(
@@ -307,7 +351,11 @@ fn deliver(
         }
         _ => return Ok(json!({"recipient":recipient,"state":"pending","reason":"sender_failed"})),
     };
-    if ack["status"] == "delivered" && ack["delivery_id"].as_str().is_some() {
+    if ack["status"] == "delivered"
+        && ack["delivery_id"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty())
+    {
         Ok(
             json!({"recipient":recipient,"state":"delivered","delivery_id":ack["delivery_id"],"picked_up":ack["picked_up"],"owner_report":ack["owner_report"]}),
         )
@@ -319,10 +367,13 @@ fn deliver(
 }
 
 fn message(sample: &Value, host: &str, severity: &str) -> String {
+    if sample["drill"] == true {
+        return format!("Disk Magician delivery drill ({host}). Test only. No disk emergency.");
+    }
     if severity == "recovery" {
         return format!("{host} disk capacity recovered. {} bytes free. Check outstanding pause records before reporting resumed jobs.",sample["free_bytes"]);
     }
-    format!("CLEAN DISK NOW on {host}: {severity}% pressure, {} bytes free. Run `diskm scratch-sweep --expired` preview then `diskm scratch-sweep --expired --clean` (or `diskm` cleanup commands) to reclaim disposable builds and cached outputs; release unused leases, preserve work on GitHub and evidence in private GCS, then report bytes and blockers. Growth: {}. Largest writers: {}.", sample["free_bytes"].as_u64().map_or_else(|| "unknown".into(), |n| n.to_string()), growth(sample), sample["largest_writers"])
+    format!("CLEAN DISK NOW on {host}: {severity}% pressure, {} bytes free. Run `diskm scratch-sweep --expired` preview then `diskm scratch-sweep --expired --clean` (or `diskm` cleanup commands) to reclaim disposable builds and cached outputs; release unused leases, preserve work on GitHub and evidence in private GCS, then report bytes and blockers. Growth: {}. Largest writers: {}. Open-file growth (observed): {}.", sample["free_bytes"].as_u64().map_or_else(|| "unknown".into(), |n| n.to_string()), growth(sample), sample["largest_writers"], sample["unmanaged"]["writers"].as_array().map(|v| json!(v.iter().take(3).collect::<Vec<_>>())).unwrap_or(Value::Null))
 }
 fn growth(sample: &Value) -> String {
     sample["growth"]

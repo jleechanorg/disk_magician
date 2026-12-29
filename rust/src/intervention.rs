@@ -165,6 +165,24 @@ fn pressure_target<'a>(pools: &'a [Value], old: &Value) -> Option<&'a Value> {
     })
 }
 
+fn uncontested(external: &Value, device: u64, amount: u64) -> bool {
+    external["incomplete"] == false
+        && external["baseline"] == false
+        && external["uncertain_devices"]
+            .as_array()
+            .is_some_and(|v| !v.contains(&json!(device)))
+        && external["writers"].as_array().is_some_and(|rows| {
+            rows.iter().all(|row| {
+                row["device"]
+                    .as_str()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|d| {
+                        d != device || row["bytes"].as_u64().is_some_and(|bytes| bytes < amount)
+                    })
+            })
+        })
+}
+
 pub(crate) fn measure(
     state: &Path,
     sample: &mut Value,
@@ -248,7 +266,7 @@ pub(crate) fn measure(
             .iter()
             .filter_map(|p| Some(format!(
                 "{}: {} bytes over {elapsed}s",
-                p["path"].as_str()?,
+                pool_label(p),
                 growth_on(p, &old["pools"])?
             )))
             .collect::<Vec<_>>()
@@ -263,13 +281,21 @@ pub(crate) fn measure(
     }
     let pct = sample["percent"].as_f64().unwrap_or_default();
     let reliable = sample["incomplete"] == false && !pools.is_empty();
+    // Open-file growth is corroborating evidence, never a signal target.
+    // Do not add these observations to the already-counted filesystem delta.
+    let external = &sample["unmanaged"];
     let selected = rows
         .first()
         .filter(|(amount, id)| {
             completed
                 && reliable
                 && fresh
-                && target.is_some()
+                && target.is_some_and(|pool| {
+                    [Some(pool), scratch].into_iter().all(|p| {
+                        p.and_then(|v| v["device"].as_u64())
+                            .is_some_and(|d| uncontested(external, d, *amount))
+                    })
+                })
                 && id.starts_with("run-")
                 && rows.get(1).is_none_or(|next| next.0 < *amount)
         })
@@ -399,6 +425,18 @@ fn confirm_signal(
     } else {
         "resumed"
     })
+}
+
+fn pool_label(pool: &Value) -> &'static str {
+    if pool["scratch"] == true {
+        "Scratch"
+    } else if pool["scope"] == "apfs_container" {
+        "APFS container"
+    } else if pool["image_inode"].is_number() {
+        "backing filesystem"
+    } else {
+        "host filesystem"
+    }
 }
 
 fn same_pool(a: &Value, b: &Value) -> bool {

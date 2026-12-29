@@ -55,7 +55,7 @@ case "$1" in
     platform=${FAKE_PLATFORM:-Linux}
     printf 'start|%s|%s|%s|%s|%s|%s\n' "$repo" "$purpose" "$kind" "$budget" "$platform" "$root" >> "$DISKM_RUN_LOG"
     set +e
-    OUTPUT_ROOT="$root" DISKM_MANAGED_RUN=1 DISKM_BUDGET_BYTES="$budget" CARGO_TARGET_DIR="$root/target" "$@"
+    OUTPUT_ROOT="$root" DISKM_RECORD_FILE="$root.records.jsonl" DISKM_MANAGED_RUN=1 DISKM_BUDGET_BYTES="$budget" CARGO_TARGET_DIR="$root/target" "$@"
     status=$?
     set -e
     printf 'finish|%s|%s\n' "$root" "$status" >> "$DISKM_RUN_LOG"
@@ -198,6 +198,11 @@ deploy_native
 linux_root=$(awk -F '|' '$1 == "start" && $6 == "Linux" { print $7; exit }' "$DISKM_RUN_LOG")
 test -n "$linux_root"
 grep -Fq "start|$repo|deploy-native-build|build|$DISKM_DEPLOY_TEST_BUDGET_BYTES|Linux|$linux_root" "$DISKM_RUN_LOG"
+python3 - "$linux_root.records.jsonl" "$HOME/.disk_magician_state/deployed.json" <<'RECORD'
+import json, sys
+record, deployed = [json.load(open(p)) for p in sys.argv[1:]]
+assert record == {k: deployed[k] for k in ("source_sha","binary_sha256","deployed_at")}
+RECORD
 grep -Fq "finish|$linux_root|0" "$DISKM_RUN_LOG"
 grep -Fq "$linux_root|1|$linux_root/target" "$fake/cargo.log"
 for unit in diskm-scratch-index.timer diskm-scratch-index.service diskm-cleanup-health.timer diskm-cleanup-health.service; do
@@ -374,7 +379,13 @@ test ! -e "$health_plist"
 grep -Fq '<string>rotate-logs</string>' "$rotate_plist"
 grep -Fq "bootstrap gui/$(id -u) $rotate_plist" "$DISKM_DEPLOY_TEST_ROOT/launchctl.log"
 hygiene_plist="$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-worktree-hygiene.plist"
-grep -Fq 'worktree-archive --clean --root "$HOME/.worktrees" --root "$HOME/scratch"' "$hygiene_plist"
+python3 - "$hygiene_plist" "$HOME" <<'PLIST'
+import plistlib, sys
+home = sys.argv[2]
+with open(sys.argv[1],"rb") as f:
+    args = plistlib.load(f)["ProgramArguments"]
+assert args == [home+"/.local/bin/diskm","worktree-archive","--clean","--root",home+"/.worktrees","--root",home+"/scratch"], args
+PLIST
 old_plist=$(cat "$HOME/Library/LaunchAgents/com.jleechanorg.disk-magician-snapshot.plist")
 old_diskm_hash=$(shasum -a 256 "$HOME/.local/bin/diskm" | awk '{print $1}')
 old_metadata=$(cat "$HOME/.disk_magician_state/deployed.json")

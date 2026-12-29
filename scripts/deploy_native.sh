@@ -306,6 +306,12 @@ value.update({
 with open(temporary, "w", encoding="utf-8") as stream:
     json.dump(value, stream, sort_keys=True)
     stream.write("\n")
+# The launcher's separate protected record survives whole-build cleanup.
+record = os.environ["DISKM_RECORD_FILE"]
+if record != os.environ["OUTPUT_ROOT"] + ".records.jsonl":
+    raise ValueError("unexpected managed record destination")
+with os.fdopen(os.open(record, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
+    print(json.dumps({k: value[k] for k in ("source_sha", "binary_sha256", "deployed_at")}), file=stream)
 os.replace(temporary, destination)
 PY
 committed=1

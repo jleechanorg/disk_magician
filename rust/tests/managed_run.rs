@@ -153,6 +153,11 @@ fn managed_run_exports_leased_output_and_finishes_successful_child() {
         String::from_utf8_lossy(&output.stderr)
     );
     let records = receipt_records(&output);
+    assert_eq!(records.last().unwrap()["channels"]["record"], true);
+    assert_eq!(
+        records.last().unwrap()["channels"]["misplaced_record"],
+        false
+    );
     let admitted = records
         .iter()
         .find(|record| record["event"] == "admitted")
@@ -248,6 +253,11 @@ printf '%s' browser-state > "$DISKM_BROWSER_PROFILE_DIR/Default/Network/Cookies"
         String::from_utf8_lossy(&output.stderr)
     );
     let records = receipt_records(&output);
+    assert_eq!(records.last().unwrap()["channels"]["profile"], true);
+    assert_eq!(
+        records.last().unwrap()["channels"]["misplaced_profile"],
+        false
+    );
     let admitted = records
         .iter()
         .find(|record| record["event"] == "admitted")

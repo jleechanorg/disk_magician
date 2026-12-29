@@ -165,8 +165,34 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
         json!({"event":"admitted","root":root,"browser_profile":profile,"record_file":record_file,"id":id,"run_key":run_key,"budget":budget,"kind":kind,"purpose":purpose}),
     )?;
     let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..])
-        .env("OUTPUT_ROOT", &root)
+    let browser = Path::new(&argv[0])
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            matches!(
+                name.to_ascii_lowercase().as_str(),
+                "chrome"
+                    | "chromium"
+                    | "chromium-browser"
+                    | "google-chrome"
+                    | "google chrome for testing"
+                    | "google chrome"
+                    | "google-chrome-stable"
+            )
+        });
+    let headless = argv
+        .iter()
+        .any(|arg| arg == "--headless" || arg.to_string_lossy().starts_with("--headless="));
+    let explicit_profile = argv.iter().any(|arg| {
+        arg == "--user-data-dir" || arg.to_string_lossy().starts_with("--user-data-dir=")
+    });
+    if browser && headless && !explicit_profile {
+        let mut option = OsString::from("--user-data-dir=");
+        option.push(&profile);
+        cmd.arg(option);
+    }
+    cmd.args(&argv[1..]);
+    cmd.env("OUTPUT_ROOT", &root)
         .env("DISKM_RECORD_FILE", &record_file)
         .env("DISKM_BROWSER_PROFILE_DIR", &profile)
         .env("DISKM_JOB_ID", &id)
@@ -189,6 +215,7 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
                 status: 74,
                 peak: 0,
                 reason: Some("supervision_failed"),
+                channels: serde_json::Value::Null,
             }
         }
     };
@@ -228,7 +255,7 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
         run_hold::release(&root, &run_key)?;
     }
     emit(
-        json!({"event":"finished","id":id,"root":root,"result":result,"peak":peak,"child_status":status,"reason":outcome.reason}),
+        json!({"event":"finished","id":id,"root":root,"result":result,"peak":peak,"child_status":status,"reason":outcome.reason,"channels":outcome.channels}),
     )?;
     Ok(status)
 }

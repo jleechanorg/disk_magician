@@ -1,6 +1,7 @@
 """Exercise both producer paths with a new, isolated headless Chromium profile."""
 import json
 import os
+import sys
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
@@ -13,7 +14,7 @@ assert not profile.exists() and not record.exists()
 os.umask(0o077)
 with sync_playwright() as browser:
     context = browser.chromium.launch_persistent_context(
-        profile, headless=True, args=["--disable-background-networking"]
+        profile, headless=True, executable_path=sys.argv[1] if len(sys.argv) > 1 else None, args=["--disable-background-networking"]
     )
     try:
         page = context.new_page()
