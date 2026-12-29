@@ -1680,7 +1680,10 @@ pub fn run(
         build_cutoff: if options.system_tmp || options.home_godot_cache {
             None
         } else if release_build {
-            Some(epoch_ns(SystemTime::now()).map_err(io::Error::other)?)
+            Some(
+                epoch_ns(SystemTime::now())
+                    .ok_or_else(|| io::Error::other("invalid release time"))?,
+            )
         } else {
             Some(crate::preview::current_cutoff(options.build_hours)? * 1_000_000_000)
         },
