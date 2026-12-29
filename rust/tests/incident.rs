@@ -698,10 +698,9 @@ fn legacy_recovery_pending_retry_keeps_only_one_cmux_surface() {
         "recovered": [{
             "id": "legacy-pending-id",
             "at": "2026-12-28T00:00:00Z",
-            "critical_surface": "cmux:A",
             "pending": [
-                {"recipient":"cmux:A","severity":"recovery","reason":"transport_failed"},
                 {"recipient":"cmux:B","severity":"recovery","reason":"transport_failed"},
+                {"recipient":"cmux:A","severity":"recovery","reason":"transport_failed"},
                 {"recipient":"text","severity":"recovery","reason":"transport_failed"}
             ]
         }]
@@ -732,9 +731,10 @@ fn legacy_recovery_pending_retry_keeps_only_one_cmux_surface() {
         .filter_map(|r| r["destination"].as_str())
         .filter(|d| d.starts_with("cmux:"))
         .collect();
+    // Legacy unpinned state keeps only the first recorded cmux recipient.
     assert_eq!(
         cmux,
-        ["cmux:A"],
+        ["cmux:B"],
         "one cmux recovery retry only: {requests:?}"
     );
     assert!(requests.iter().any(|r| r["destination"] == "text"));
