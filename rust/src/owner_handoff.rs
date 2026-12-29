@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
     time::Instant,
 };
@@ -35,6 +35,8 @@ struct Document {
     #[serde(default)]
     symlinks: BTreeMap<PathBuf, String>,
     #[serde(default)]
+    fifos: BTreeSet<PathBuf>,
+    #[serde(default)]
     approved_repos: BTreeSet<PathBuf>,
     #[serde(default)]
     allow_discard_only: bool,
@@ -47,6 +49,7 @@ pub(crate) struct Handoff {
     pub(crate) owner_clearance: String,
     pub(crate) archives: BTreeMap<String, Archive>,
     pub(crate) symlinks: BTreeMap<PathBuf, String>,
+    pub(crate) fifos: BTreeSet<PathBuf>,
     pub(crate) approved_repos: BTreeSet<PathBuf>,
     pub(crate) allow_discard_only: bool,
     pub(crate) files: BTreeMap<PathBuf, Entry>,
@@ -113,6 +116,9 @@ impl Handoff {
                 return Err(bad("empty symlink target"));
             }
         }
+        for p in &doc.fifos {
+            validate_rel_path(p, true, true)?;
+        }
         for (p, e) in &doc.files {
             let allow_repo_or_jsonl = !e.recovery.starts_with("gs://");
             let allow_discard_tokens = e.recovery == "discard";
@@ -126,6 +132,7 @@ impl Handoff {
             owner_clearance: doc.owner_clearance,
             archives: doc.archives,
             symlinks: doc.symlinks,
+            fifos: doc.fifos,
             approved_repos: doc.approved_repos,
             allow_discard_only: doc.allow_discard_only,
             files: doc.files,
@@ -174,6 +181,7 @@ impl Handoff {
         }
         let mut seen = 0;
         let mut seen_symlinks = 0;
+        let mut seen_fifos = 0;
         let mut recoverable = false;
         let mut archive_reqs: BTreeMap<String, BTreeMap<String, (String, u64)>> = BTreeMap::new();
         let device = fs::symlink_metadata(actual)?.dev();
@@ -237,6 +245,12 @@ impl Handoff {
                     }
                     seen += 1;
                     recoverable |= expected.recovery != "discard" && size > 0;
+                } else if m.file_type().is_fifo() {
+                    validate_rel_path(rel, true, true)?;
+                    if !self.fifos.contains(rel) {
+                        return Err(bad("undeclared fifo in handoff run"));
+                    }
+                    seen_fifos += 1;
                 } else {
                     return Err(bad("unsupported handoff entry"));
                 }
@@ -245,6 +259,7 @@ impl Handoff {
         if (!recoverable && !self.allow_discard_only)
             || seen != self.files.len()
             || seen_symlinks != self.symlinks.len()
+            || seen_fifos != self.fifos.len()
         {
             return Err(bad("handoff manifest does not cover the complete run"));
         }
@@ -305,7 +320,8 @@ fn validate_rel_path(
             || s == "sessions"
             || s == "conversations"
             || s == ".env"
-            || s.starts_with(".env.")
+            || (s.starts_with(".env.")
+                && !(allow_discard_tokens && crate::worktree_hygiene::is_env_template(&s)))
             || (!allow_discard_tokens
                 && (s.contains("credential") || s.contains("secret") || s.contains("token")))
             || (!allow_repo_or_jsonl && (s == ".git" || base.ends_with(".jsonl")))

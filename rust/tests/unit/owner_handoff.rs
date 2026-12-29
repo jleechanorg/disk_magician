@@ -239,6 +239,129 @@ fn rejects_conflicting_archive_members_and_protected_stores() {
     .unwrap();
     fs::set_permissions(&tok_upload, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(Handoff::load(&tok_upload, &run, &root).is_err());
+
+    // .env template files are allowed for discard only; real .env files and GCS uploads remain rejected.
+    let env_discard = base.join("env-template-discard.json");
+    fs::write(
+        &env_discard,
+        serde_json::to_vec(&serde_json::json!({
+            "run": run,
+            "run_key": "run-env-1",
+            "owner_clearance": "owner:ack",
+            "allow_discard_only": true,
+            "files": {
+                "repo/.env.example": { "sha256": tok_sha, "recovery": "discard" },
+                "repo/.env.sample": { "sha256": tok_sha, "recovery": "discard" },
+                "repo/.env.template": { "sha256": tok_sha, "recovery": "discard" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&env_discard, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(Handoff::load(&env_discard, &run, &root).is_ok());
+
+    for bad_env in ["repo/.env", "repo/.env.local", "repo/.env.production"] {
+        let mpath = base.join("env-bad.json");
+        fs::write(
+            &mpath,
+            serde_json::to_vec(&serde_json::json!({
+                "run": run,
+                "run_key": "run-env-bad",
+                "owner_clearance": "owner:ack",
+                "allow_discard_only": true,
+                "files": { bad_env: { "sha256": tok_sha, "recovery": "discard" } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&mpath, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            Handoff::load(&mpath, &run, &root).is_err(),
+            "must reject {bad_env}"
+        );
+    }
+
+    let env_upload = base.join("env-template-upload.json");
+    fs::write(
+        &env_upload,
+        serde_json::to_vec(&serde_json::json!({
+            "run": run,
+            "run_key": "run-env-up",
+            "owner_clearance": "owner:ack",
+            "files": { "repo/.env.example": { "sha256": tok_sha, "recovery": "gs://private/unsure-archive-20261228/mac/x/a.env#1" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&env_upload, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(Handoff::load(&env_upload, &run, &root).is_err());
+
+    // Declared named FIFOs pass verify(); undeclared or missing FIFOs are rejected.
+    let (fbase, froot, frun) = setup();
+    fs::write(frun.join("ok.txt"), b"ok").unwrap();
+    let fifo_path = frun.join("actions");
+    let c_fifo = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    let ok_sha = format!("{:x}", Sha256::digest(b"ok"));
+
+    let undeclared = fbase.join("fifo-undeclared.json");
+    fs::write(
+        &undeclared,
+        serde_json::to_vec(&serde_json::json!({
+            "run": frun,
+            "run_key": "run-fifo-1",
+            "owner_clearance": "owner:ack",
+            "allow_discard_only": true,
+            "files": { "ok.txt": { "sha256": ok_sha, "recovery": "discard" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&undeclared, fs::Permissions::from_mode(0o600)).unwrap();
+    let h_bad = Handoff::load(&undeclared, &frun, &froot).unwrap();
+    assert!(h_bad
+        .verify(&frun, Instant::now() + Duration::from_secs(2), false)
+        .is_err());
+
+    let declared = fbase.join("fifo-declared.json");
+    fs::write(
+        &declared,
+        serde_json::to_vec(&serde_json::json!({
+            "run": frun,
+            "run_key": "run-fifo-2",
+            "owner_clearance": "owner:ack",
+            "allow_discard_only": true,
+            "fifos": ["actions"],
+            "files": { "ok.txt": { "sha256": ok_sha, "recovery": "discard" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&declared, fs::Permissions::from_mode(0o600)).unwrap();
+    let h_ok = Handoff::load(&declared, &frun, &froot).unwrap();
+    h_ok.verify(&frun, Instant::now() + Duration::from_secs(2), false)
+        .unwrap();
+
+    let extra_decl = fbase.join("fifo-extra.json");
+    fs::write(
+        &extra_decl,
+        serde_json::to_vec(&serde_json::json!({
+            "run": frun,
+            "run_key": "run-fifo-3",
+            "owner_clearance": "owner:ack",
+            "allow_discard_only": true,
+            "fifos": ["actions", "missing_pipe"],
+            "files": { "ok.txt": { "sha256": ok_sha, "recovery": "discard" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&extra_decl, fs::Permissions::from_mode(0o600)).unwrap();
+    let h_extra = Handoff::load(&extra_decl, &frun, &froot).unwrap();
+    assert!(h_extra
+        .verify(&frun, Instant::now() + Duration::from_secs(2), false)
+        .is_err());
 }
 
 #[test]

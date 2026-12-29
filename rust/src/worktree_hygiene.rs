@@ -555,7 +555,7 @@ fn archive_one(
     Ok(json!({"path": reported_path, "status": "archived", "reason": null, "ref": rref}))
 }
 
-fn is_env_template(n: &str) -> bool {
+pub(crate) fn is_env_template(n: &str) -> bool {
     [
         ".env.test",
         ".env.schema",
