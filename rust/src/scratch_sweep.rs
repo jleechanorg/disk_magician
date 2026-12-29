@@ -154,7 +154,7 @@ fn run_root(options: &Options) -> io::Result<(Value, bool)> {
     {
         Ok((json!({"status":"below_trigger","removed":0}), true))
     } else {
-        sweep(&state, options, &mut precondition)
+        sweep(&state, options, &mut precondition).map(|(body, done, _)| (body, done))
     };
     let reason;
     let (postcondition, completion) = match &result {
@@ -220,7 +220,11 @@ fn pressure_tick(
             precondition,
         )
     } else {
-        Ok((json!({"status":"below_trigger","removed":0}), true))
+        Ok((
+            json!({"status":"below_trigger","removed":0}),
+            true,
+            Vec::new(),
+        ))
     };
     let mut sample = if due {
         crate::pressure::sample()?
@@ -229,17 +233,18 @@ fn pressure_tick(
     };
     sample["host"] = before["host"].clone();
     *precondition = json!({"capacity":before,"sweep":precondition.take()});
-    let (mut report, mut done) = result.unwrap_or_else(|e| {
+    let (mut report, mut done, inventory) = result.unwrap_or_else(|e| {
         (
             json!({"status":"sweep_failed","error":e.to_string()}),
             false,
+            Vec::new(),
         )
     });
     if sample["incomplete"] == true {
         report["capacity_gap"] = sample.clone();
         done = false;
     }
-    crate::intervention::measure(state, &mut sample, &report, done)?;
+    crate::intervention::measure(state, &mut sample, &inventory, done)?;
     drop(lock);
     let warning = warning.map(|worker| {
         worker
@@ -271,13 +276,18 @@ fn pressure_tick(
     Ok((report, done))
 }
 
-fn sweep(state: &Path, options: &Options, precondition: &mut Value) -> io::Result<(Value, bool)> {
+fn sweep(
+    state: &Path,
+    options: &Options,
+    precondition: &mut Value,
+) -> io::Result<(Value, bool, Vec<Value>)> {
     let _exclusive = if options.clean && !options.system_tmp {
         let Some(lock) = crate::evidence_holds::UpdateLock::try_named(state, "scratch-clean.lock")?
         else {
             return Ok((
                 json!({"status":"scratch_cleanup_already_running","removed":0}),
                 false,
+                Vec::new(),
             ));
         };
         Some(lock)
@@ -309,10 +319,10 @@ fn sweep(state: &Path, options: &Options, precondition: &mut Value) -> io::Resul
     let end = Instant::now() + options.deadline;
     let mut units = options.clone();
     units.deadline = directory_budget(options);
-    let (mut report, complete) =
+    let (mut report, complete, inventory) =
         crate::scratch_expired::run(state, &units, &root, device, precondition)?;
     if !output_followup(options) {
-        return Ok((report, complete));
+        return Ok((report, complete, inventory));
     }
     let files = Options {
         expired: false,
@@ -320,12 +330,19 @@ fn sweep(state: &Path, options: &Options, precondition: &mut Value) -> io::Resul
         deadline: end.saturating_duration_since(Instant::now()),
         ..options.clone()
     };
-    let (outputs, done) =
-        crate::scratch_expired::run(state, &files, &root, device, &mut Value::Null)
-            .unwrap_or_else(|error| (json!({"status":"error","error":error.to_string()}), false));
+    let (outputs, done, _) =
+        crate::scratch_expired::run(state, &files, &root, device, &mut Value::Null).unwrap_or_else(
+            |error| {
+                (
+                    json!({"status":"error","error":error.to_string()}),
+                    false,
+                    Vec::new(),
+                )
+            },
+        );
     report["outputs"] = outputs;
     if !done && complete {
         report["status"] = json!("partial");
     }
-    Ok((report, complete && done))
+    Ok((report, complete && done, inventory))
 }

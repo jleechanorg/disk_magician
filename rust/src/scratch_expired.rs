@@ -1158,8 +1158,14 @@ impl Report {
             "unreadable_sources": self.unreadable_sources})
     }
 
+    /// The receipt is bounded, but pressure attribution needs every measured unit.
+    pub fn into_summary_and_units(self) -> (Value, Vec<Value>) {
+        (self.summary(), self.units)
+    }
+
     pub fn complete(&self) -> bool {
-        !self.timed_out
+        self.unreadable_sources.is_empty()
+            && !self.timed_out
             && !self.kept.keys().any(|k| incomplete_reason(k))
             && !self.deferred.iter().any(|(_, r)| incomplete_reason(r))
     }
@@ -1699,7 +1705,7 @@ pub fn run(
     root: &Path,
     device: u64,
     precondition: &mut Value,
-) -> io::Result<(Value, bool)> {
+) -> io::Result<(Value, bool, Vec<Value>)> {
     let deadline = Instant::now() + options.deadline;
     *precondition = json!({"root":root,"min_hours":options.min_hours,"expired":!options.outputs,"outputs":options.outputs,"paths":options.paths});
     let release_build = options.build_hours == 0;
@@ -1782,7 +1788,8 @@ pub fn run(
         (_, true) => "deadline",
         _ => "partial",
     };
+    let (summary, units) = report.into_summary_and_units();
     let body = json!({"status": status, "clean": options.clean, "used_before_bytes": before,
-        "used_after_bytes": after, "freed_bytes": freed, "report": report.summary()});
-    Ok((body, ok))
+        "used_after_bytes": after, "freed_bytes": freed, "report": summary});
+    Ok((body, ok, units))
 }

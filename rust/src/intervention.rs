@@ -168,7 +168,7 @@ fn pressure_target<'a>(pools: &'a [Value], old: &Value) -> Option<&'a Value> {
 pub(crate) fn measure(
     state: &Path,
     sample: &mut Value,
-    report: &Value,
+    inventory: &[Value],
     completed: bool,
 ) -> io::Result<()> {
     let path = state.join("pressure-observation.json");
@@ -192,7 +192,7 @@ pub(crate) fn measure(
         .and_then(|p| p["path"].as_str())
         .map(Path::new)
     {
-        for unit in report["report"]["units"].as_array().into_iter().flatten() {
+        for unit in inventory {
             let (Some(path), Some(bytes)) =
                 (unit["path"].as_str().map(Path::new), unit["bytes"].as_u64())
             else {

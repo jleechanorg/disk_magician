@@ -5069,3 +5069,28 @@ fn cargo_db_hash_artifacts_are_not_protected_data() {
         assert!(trash_files.join(name).exists(), "must preserve {name}");
     }
 }
+
+#[test]
+fn held_and_vanished_units_do_not_hide_scan_gaps() {
+    for reason in ["kept:protected-subtree:protected-data", "deferred:vanished"] {
+        let mut report = diskm_shadow::scratch_expired::Report::default();
+        report.kept.insert(reason.into(), 1);
+        assert!(report.complete());
+        report
+            .unreadable_sources
+            .push("fixture: permission denied".into());
+        assert!(!report.complete(), "{reason}");
+    }
+}
+
+#[test]
+fn pressure_inventory_outlives_receipt_truncation() {
+    let mut report = diskm_shadow::scratch_expired::Report::default();
+    report.units = (0..501)
+        .map(|i| serde_json::json!({"path":format!("/scratch/runs/{i}"),"bytes":i,"gaps":[]}))
+        .collect();
+    let (receipt, inventory) = report.into_summary_and_units();
+    assert_eq!(receipt["units"].as_array().unwrap().len(), 500);
+    assert_eq!(receipt["truncated"]["units"], 1);
+    assert_eq!(inventory[500]["bytes"], 500);
+}
