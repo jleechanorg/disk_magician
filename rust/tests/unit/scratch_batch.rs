@@ -79,6 +79,10 @@ fn setup_temp_manifest(
         let name = format!("diskm-temp-batch-{i:03}");
         let path = user_tmp.join(&name);
         fs::write(&path, format!("payload-{i}")).unwrap();
+        File::open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(5 * 3600))
+            .unwrap();
         let meta = fs::metadata(&path).unwrap();
         let owner = json!({"pid": pid, "start_epoch": 1, "comm": "codex"});
         let record = json!({
