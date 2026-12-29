@@ -3,6 +3,7 @@ Description=Disk Magician expired Scratch units and individual build outputs
 After=local-fs.target
 
 [Service]
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin:/snap/bin
 Type=oneshot
 Environment=DISK_MAGICIAN_CONFIG=@CONFIG_PATH@
 Environment=DISK_MAGICIAN_STATE_DIR=@STATE_PATH@

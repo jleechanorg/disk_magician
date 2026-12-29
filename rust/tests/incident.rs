@@ -158,3 +158,35 @@ fn missing_pool_suppresses_pressure_incident() {
     assert!(result["incident"].is_null());
     assert!(result["state"]["active"].is_null());
 }
+
+#[test]
+fn local_text_adapter_only_runs_at_critical_pressure_and_reconciles_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = SENDER_ENV.lock().unwrap();
+    let state = temp_state("local-text");
+    let sender = state.join("text-sender");
+    fs::write(
+        &sender,
+        r#"#!/bin/sh
+read -r request
+printf '%s\n' "$request" >> "$0.requests"
+echo '{"status":"delivered","delivery_id":"proof-1"}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&sender, fs::Permissions::from_mode(0o700)).unwrap();
+    let sample = |n| json!({"host":"disk-fixture","percent":n,"free_bytes":500});
+    incident::observe(&state, &sample(89)).unwrap();
+    assert!(!sender.with_extension("requests").exists());
+    let r = incident::observe(&state, &sample(90)).unwrap();
+    let key = format!("{}:90:text", r["incident"].as_str().unwrap());
+    assert_eq!(
+        r["state"]["active"]["recipients"][&key]["delivery_id"],
+        "proof-1"
+    );
+    incident::observe(&state, &sample(92)).unwrap();
+    let request: serde_json::Value =
+        serde_json::from_slice(&fs::read(sender.with_extension("requests")).unwrap()).unwrap();
+    assert_eq!(request["destination"], "text");
+    assert_eq!(request["idempotency_key"], key);
+}

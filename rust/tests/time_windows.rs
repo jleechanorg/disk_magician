@@ -271,3 +271,27 @@ fn expired_service_has_terminal_receipt_headroom() {
     assert!(template.contains("TimeoutStartSec=@EXPIRED_SWEEP_SERVICE_TIMEOUT_SECONDS@"));
     assert!(listing["EXPIRED_SWEEP_SERVICE_TIMEOUT"] > listing["EXPIRED_SWEEP_DEADLINE"]);
 }
+
+#[test]
+fn backup_jobs_can_resolve_the_installed_cloud_client() {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    for (mac, linux) in [
+        ("scratch-expired", "scratch-expired"),
+        ("scratch-pressure", "scratch-reclaim"),
+        ("session-prune", "session-prune"),
+    ] {
+        for (path, dir) in [
+            (
+                format!("launchd/com.jleechanorg.disk-magician-{mac}.plist.template"),
+                "/opt/homebrew/bin",
+            ),
+            (format!("systemd/diskm-{linux}.service.in"), "/snap/bin"),
+        ] {
+            let text = std::fs::read_to_string(repo.join(&path)).unwrap();
+            assert!(
+                text.contains("PATH") && text.contains(dir),
+                "{path} lacks {dir}"
+            );
+        }
+    }
+}

@@ -38,6 +38,15 @@ pub fn observe(state: &Path, sample: &Value) -> io::Result<Value> {
 
 fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> {
     let mut saved = read_state(path)?;
+    // Host-local text transport must never intercept cmux deliveries.
+    let text_sender = path
+        .parent()
+        .and_then(Path::parent)
+        .unwrap()
+        .join("text-sender");
+    let delivery = |sample: &Value, host: &str, id: &str, severity: &str, recipient: &str| {
+        deliver(sample, host, id, severity, recipient, &text_sender)
+    };
     let percent = sample["percent"]
         .as_f64()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "sample.percent is required"))?;
@@ -231,12 +240,13 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
     )
 }
 
-fn delivery(
+fn deliver(
     sample: &Value,
     host: &str,
     incident: &str,
     severity: &str,
     recipient: &str,
+    text_sender: &Path,
 ) -> io::Result<Value> {
     let muted = sample["muted"]
         .as_array()
@@ -244,7 +254,9 @@ fn delivery(
     if muted {
         return Ok(json!({"recipient":recipient,"state":"pending","reason":"muted_by_user"}));
     }
-    let Some(exe) = std::env::var_os("DISKM_INCIDENT_SENDER") else {
+    let Some(exe) = std::env::var_os("DISKM_INCIDENT_SENDER").or_else(|| {
+        (recipient == "text" && text_sender.is_file()).then(|| text_sender.as_os_str().to_owned())
+    }) else {
         if let Some(surface) = recipient.strip_prefix("cmux:") {
             return Ok(
                 notify_surface(sample, host, incident, severity, surface).unwrap_or_else(

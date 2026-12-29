@@ -111,3 +111,75 @@ fn optional_sibling_record_file_counts_toward_budget_and_physical_usage() {
     fs::remove_file(record).unwrap();
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn browser_profile_and_record_file_share_bundle_budget() {
+    use std::os::unix::fs::MetadataExt;
+
+    let base = std::env::var_os("OUTPUT_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let root = base.join(format!("accounting-browser-{}-bundle", std::process::id()));
+    let record = root.with_file_name(format!(
+        "{}.records.jsonl",
+        root.file_name().unwrap().to_string_lossy()
+    ));
+    let profile = root.with_file_name(format!(
+        "{}.browser-profile",
+        root.file_name().unwrap().to_string_lossy()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("output"), [1; 4096]).unwrap();
+    assert!(
+        !profile.exists(),
+        "browser profile is lazy until the child uses it"
+    );
+    fs::write(&record, b"{\"event\":\"producer\"}\n").unwrap();
+    fs::create_dir_all(profile.join("Default/Network")).unwrap();
+    fs::write(profile.join("Default/Network/Cookies"), [2; 32 * 1024]).unwrap();
+
+    let usage = allocated_tree_usage(&root, Some(&record)).unwrap();
+    let output_meta = fs::metadata(root.join("output")).unwrap();
+    let record_meta = fs::metadata(&record).unwrap();
+    let cookie_meta = fs::metadata(profile.join("Default/Network/Cookies")).unwrap();
+    assert!(usage.budget_bytes >= output_meta.len() + record_meta.len() + cookie_meta.len());
+    assert_eq!(
+        usage.physical_bytes,
+        output_meta.blocks().saturating_mul(512)
+            + record_meta.blocks().saturating_mul(512)
+            + cookie_meta.blocks().saturating_mul(512)
+    );
+    fs::remove_file(record).unwrap();
+    fs::remove_dir_all(profile).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn browser_profile_symlink_is_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let base = std::env::var_os("OUTPUT_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let root = base.join(format!(
+        "accounting-browser-symlink-{}-bundle",
+        std::process::id()
+    ));
+    let target = base.join(format!("accounting-browser-target-{}", std::process::id()));
+    let profile = root.with_file_name(format!(
+        "{}.browser-profile",
+        root.file_name().unwrap().to_string_lossy()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("Cookies"), [2; 32 * 1024]).unwrap();
+    symlink(&target, &profile).unwrap();
+
+    assert!(
+        allocated_tree_usage(&root, None).is_err(),
+        "profile traversal must fail closed on a symlink"
+    );
+    fs::remove_file(profile).unwrap();
+    fs::remove_dir_all(target).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}

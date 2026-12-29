@@ -1155,3 +1155,28 @@ fn finished_builds_expire_after_four_hours_while_evidence_waits_48_hours() {
     let expired = in_fixture_env(&f, || sweep(&expired_evidence).unwrap());
     assert_eq!(expired.would_remove, vec![evidence]);
 }
+
+#[test]
+fn browser_profile_inherits_live_lease_before_database_creation() {
+    let mut f = fixture("browser-owner");
+    let pid = std::process::id().to_string();
+    let build = allocate(&mut f, "build", &["--owner-pid", &pid]);
+    let root = PathBuf::from(lease(&f, &build)["lease"]["root"].as_str().unwrap());
+    let profile = PathBuf::from(format!("{}.browser-profile", build.display()));
+    fs::create_dir(&profile).unwrap();
+    f.runs.push(profile.clone());
+    fs::write(profile.join("Preferences"), b"active").unwrap();
+    let mut run = Run::new(
+        &root,
+        fs::metadata(&root).unwrap().dev(),
+        future_cutoff_ns(),
+    );
+    run.holds = f.state.join("evidence-holds.json");
+    run.paths = vec![profile.clone()];
+    let report = in_fixture_env(&f, || sweep(&run).unwrap());
+    assert!(
+        report.would_remove.is_empty(),
+        "live profile nominated for expiry: {:?}",
+        report.would_remove
+    );
+}

@@ -220,6 +220,50 @@ fn managed_run_exports_leased_output_and_finishes_successful_child() {
 }
 
 #[test]
+fn managed_run_offers_a_lazy_browser_profile_sibling() {
+    let fixture = Fixture::new("browser-profile");
+    if fixture.registered_root().is_none() {
+        let output = fixture.invoke(
+            "browser-profile",
+            Some(1_000_000_000),
+            "test -n \"${DISKM_BROWSER_PROFILE_DIR:-}\"",
+        );
+        assert_eq!(output.status.code(), Some(75));
+        return;
+    }
+    let child = r#"
+set -eu
+test -n "$OUTPUT_ROOT"
+expected="${OUTPUT_ROOT}.browser-profile"
+test "$DISKM_BROWSER_PROFILE_DIR" = "$expected"
+test ! -e "$DISKM_BROWSER_PROFILE_DIR"
+mkdir -p "$DISKM_BROWSER_PROFILE_DIR/Default/Network"
+printf '%s' browser-state > "$DISKM_BROWSER_PROFILE_DIR/Default/Network/Cookies"
+"#;
+    let output = fixture.invoke("browser-profile", Some(1_000_000_000), child);
+    assert!(
+        output.status.success(),
+        "status={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let records = receipt_records(&output);
+    let admitted = records
+        .iter()
+        .find(|record| record["event"] == "admitted")
+        .expect("admission receipt");
+    let root = PathBuf::from(admitted["root"].as_str().unwrap());
+    let profile = root.with_file_name(format!(
+        "{}.browser-profile",
+        root.file_name().unwrap().to_string_lossy()
+    ));
+    assert_eq!(
+        fs::read(profile.join("Default/Network/Cookies")).unwrap(),
+        b"browser-state"
+    );
+}
+
+#[test]
 fn managed_run_refuses_missing_budget_before_starting_child() {
     let fixture = Fixture::new("missing-budget");
     let marker = fixture.marker("must-not-start");

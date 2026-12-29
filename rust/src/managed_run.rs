@@ -156,17 +156,19 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
         return Err(io::Error::other("invalid producer lease"));
     }
     let record_file = root.with_file_name(format!("{}.records.jsonl", bundle.lease.bundle_id));
+    let profile = run_supervisor::browser_profile(&root);
     let evidence = kind == "evidence";
     if evidence {
         run_hold::hold(&root, &run_key)?;
     }
     emit(
-        json!({"event":"admitted","root":root,"record_file":record_file,"id":id,"run_key":run_key,"budget":budget,"kind":kind,"purpose":purpose}),
+        json!({"event":"admitted","root":root,"browser_profile":profile,"record_file":record_file,"id":id,"run_key":run_key,"budget":budget,"kind":kind,"purpose":purpose}),
     )?;
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .env("OUTPUT_ROOT", &root)
         .env("DISKM_RECORD_FILE", &record_file)
+        .env("DISKM_BROWSER_PROFILE_DIR", &profile)
         .env("DISKM_JOB_ID", &id)
         .env("DISKM_MANAGED_RUN", "1")
         .env("DISKM_BUDGET_BYTES", budget.to_string())

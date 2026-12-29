@@ -192,6 +192,12 @@ struct TreeUsage {
     physical_bytes: u64,
 }
 
+pub(crate) fn browser_profile(root: &Path) -> std::path::PathBuf {
+    let mut path = root.as_os_str().to_owned();
+    path.push(".browser-profile");
+    path.into()
+}
+
 fn allocated_tree_usage(root: &Path, record_file: Option<&Path>) -> io::Result<TreeUsage> {
     measure_tree_usage_with(root, record_file, &mut |_| {})
 }
@@ -205,7 +211,8 @@ fn measure_tree_usage_with(
     let root_meta = fs::symlink_metadata(root)?;
     #[cfg(unix)]
     let mut unique_files = HashSet::new();
-    let mut pending = vec![root.to_path_buf()];
+    let profile = browser_profile(root);
+    let mut pending = vec![root.to_path_buf(), profile.clone()];
     if let Some(path) = record_file {
         pending.push(path.to_path_buf());
     }
@@ -215,16 +222,16 @@ fn measure_tree_usage_with(
             Err(error) if path != root && error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        let is_record_file = record_file == Some(path.as_path());
-        if is_record_file
-            && (!meta.is_file()
-                || meta.file_type().is_symlink()
-                || meta.dev() != root_meta.dev()
-                || meta.uid() != root_meta.uid())
+        let record = record_file == Some(path.as_path());
+        if (record || path == profile)
+            && (meta.dev() != root_meta.dev()
+                || meta.uid() != root_meta.uid()
+                || (record && !meta.is_file())
+                || (path == profile && !meta.is_dir()))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "producer record path is not a same-device regular file",
+                "invalid managed record or profile sibling",
             ));
         }
         if meta.file_type().is_symlink() {
