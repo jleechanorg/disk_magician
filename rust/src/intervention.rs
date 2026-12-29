@@ -66,7 +66,8 @@ fn watch_once(
     sample: impl FnOnce() -> io::Result<Value>,
     wake: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    let Some(_lock) = crate::scratch_sweep::try_lock(state, "writer-watch.lock")? else {
+    let Some(_lock) = crate::evidence_holds::UpdateLock::try_named(state, "writer-watch.lock")?
+    else {
         return Ok(());
     };
     let path = state.join("writer-watch.json");

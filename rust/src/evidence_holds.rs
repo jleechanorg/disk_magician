@@ -33,6 +33,23 @@ impl UpdateLock {
         state: &Path,
         deadline: Option<std::time::Instant>,
     ) -> io::Result<Self> {
+        Self::named(state, "evidence-holds.lock", deadline)
+    }
+
+    pub(crate) fn try_named(state: &Path, name: &str) -> io::Result<Option<Self>> {
+        match Self::named(state, name, Some(std::time::Instant::now())) {
+            Ok(lock) => Ok(Some(lock)),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_clone(&self) -> io::Result<fs::File> {
+        self.0.try_clone()
+    }
+
+    fn named(state: &Path, name: &str, deadline: Option<std::time::Instant>) -> io::Result<Self> {
         fs::create_dir_all(state)?;
         let file = fs::OpenOptions::new()
             .truncate(false)
@@ -41,7 +58,7 @@ impl UpdateLock {
             .write(true)
             .create(true)
             .mode(0o600)
-            .open(state.join("evidence-holds.lock"))?;
+            .open(state.join(name))?;
         let flags = libc::LOCK_EX | if deadline.is_some() { libc::LOCK_NB } else { 0 };
         while unsafe { libc::flock(file.as_raw_fd(), flags) } != 0 {
             let err = io::Error::last_os_error();

@@ -113,13 +113,23 @@ fn writer_crossings_wake_one_service_even_when_another_pool_is_already_hot() {
     assert_eq!(count.get(), 3);
     tick(250, 74.99);
     assert_eq!(count.get(), 4);
-    let held = crate::scratch_sweep::try_lock(&state, "scratch-clean.lock")
+    let held = crate::evidence_holds::UpdateLock::try_named(&state, "scratch-clean.lock")
         .unwrap()
         .unwrap();
-    assert!(crate::scratch_sweep::try_lock(&state, "scratch-clean.lock")
-        .unwrap()
-        .is_none());
+    assert!(
+        crate::evidence_holds::UpdateLock::try_named(&state, "scratch-clean.lock")
+            .unwrap()
+            .is_none()
+    );
+    // A parallel fork may keep the open file description alive past Drop.
+    let inherited = held.try_clone().unwrap();
     drop(held);
+    assert!(
+        crate::evidence_holds::UpdateLock::try_named(&state, "scratch-clean.lock")
+            .unwrap()
+            .is_some()
+    );
+    drop(inherited);
     std::fs::remove_dir_all(state).unwrap();
 }
 

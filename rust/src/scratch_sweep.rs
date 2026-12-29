@@ -1,9 +1,9 @@
 //! Pressure and hourly jobs share the same transactional cleaner.
 use crate::{job_receipt, preview, scratch_lease};
 use serde_json::{json, Value};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -130,27 +130,6 @@ pub fn run(options: &Options) -> io::Result<(Value, bool)> {
     })
 }
 
-pub(crate) fn try_lock(state: &Path, name: &str) -> io::Result<Option<fs::File>> {
-    use std::os::fd::AsRawFd;
-    fs::create_dir_all(state)?;
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(state.join(name))?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let e = io::Error::last_os_error();
-        return if e.kind() == io::ErrorKind::WouldBlock {
-            Ok(None)
-        } else {
-            Err(e)
-        };
-    }
-    Ok(Some(lock))
-}
-
 fn run_root(options: &Options) -> io::Result<(Value, bool)> {
     let started = SystemTime::now();
     let state = job_receipt::state_dir(None)?;
@@ -208,7 +187,7 @@ fn pressure_tick(
     options: &Options,
     precondition: &mut Value,
 ) -> io::Result<(Value, bool)> {
-    let Some(lock) = try_lock(state, "pressure.lock")? else {
+    let Some(lock) = crate::evidence_holds::UpdateLock::try_named(state, "pressure.lock")? else {
         return Ok((
             json!({"status":"pressure_already_running","removed":0}),
             false,
@@ -294,7 +273,8 @@ fn pressure_tick(
 
 fn sweep(state: &Path, options: &Options, precondition: &mut Value) -> io::Result<(Value, bool)> {
     let _exclusive = if options.clean && !options.system_tmp {
-        let Some(lock) = try_lock(state, "scratch-clean.lock")? else {
+        let Some(lock) = crate::evidence_holds::UpdateLock::try_named(state, "scratch-clean.lock")?
+        else {
             return Ok((
                 json!({"status":"scratch_cleanup_already_running","removed":0}),
                 false,
