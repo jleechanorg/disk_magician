@@ -1,5 +1,18 @@
 # Disk Magician agent instructions
 
+## Land directly on origin/main and deploy
+
+Jeffrey authorized direct landing for this repository on 2026-12-28. Do not
+open a pull request or wait for a PR merge. This overrides the shared PR workflow.
+Fetch `origin/main`, test the exact change and get two independent approvals
+on that diff. Recheck the remote head and push a normal fast-forward to
+`origin/main`. If main moved, refresh, retest and renew review. Never force push.
+
+Whenever `origin/main` advances, immediately deploy the verified revision on
+the Mac and `jeff-ubuntu` without asking, using
+`scripts/deploy_native.sh --budget-bytes BYTES`. Verify each installed binary
+and scheduled jobs. Report any blocked host separately.
+
 Keep `AGENTS.md` <= 200 lines and < 24,000 bytes (extract overflow detail into repo-local `.claude/skills/<name>/SKILL.md`), and keep `CLAUDE.md` and `GEMINI.md` directly symlinked to `AGENTS.md`. Edit `AGENTS.md` only; never replace either symlink with a copy.
 
 ## Primary goal — find and reclaim disposable agent-generated data
@@ -145,13 +158,6 @@ for the exact-file protocol, recovery and limits of the installed implementation
   supplies no deletion authority or exception to safety checks.
 
 ## Before operating or changing Disk Magician
-
-- Whenever `origin/main` advances, reinstall that verified revision on the Mac and `jeff-ubuntu` without asking, then verify both installed binaries and scheduled jobs.
-
-- Direct-to-main policy (Jeffrey, 2026-12-28). This repo requires no pull request. Code lands on `origin/main` through a normal expected-head fast-forward only
-  after tests pass and two independent reviews approve the exact diff. Never
-  force push. After it lands, deploy and verify the landed revision on both
-  hosts with `scripts/deploy_native.sh --budget-bytes BYTES`.
 
 - Use [diskm](.agents/skills/diskm/SKILL.md) for cleanup and
   [disk-root-cause](skills/disk-root-cause/SKILL.md) for disk attribution.
