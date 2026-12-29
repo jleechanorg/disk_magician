@@ -55,6 +55,8 @@ pub(crate) struct Handoff {
     pub(crate) digest: String,
 }
 
+const MAX_HANDOFF_MANIFEST_BYTES: u64 = 128 << 20;
+
 fn bad(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, s)
 }
@@ -78,7 +80,7 @@ impl Handoff {
         if run != rp || !rp.starts_with(rr.join("runs")) || rp == rr {
             return Err(bad("run must be inside registered Scratch runs"));
         }
-        let bytes = crate::job_receipt::read_bounded(manifest, 32 << 20)?;
+        let bytes = crate::job_receipt::read_bounded(manifest, MAX_HANDOFF_MANIFEST_BYTES)?;
         let doc: Document = serde_json::from_slice(&bytes).map_err(bad_json)?;
         if doc.run != rp
             || doc.run_key.is_empty()
@@ -161,7 +163,10 @@ impl Handoff {
         if Instant::now() >= end
             || format!(
                 "{:x}",
-                Sha256::digest(crate::job_receipt::read_bounded(&self.manifest, 32 << 20)?)
+                Sha256::digest(crate::job_receipt::read_bounded(
+                    &self.manifest,
+                    MAX_HANDOFF_MANIFEST_BYTES,
+                )?)
             ) != self.digest
             || actual.canonicalize()? != actual
         {
