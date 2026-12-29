@@ -15,14 +15,28 @@ pub fn sample() -> io::Result<Value> {
     #[cfg(not(target_os = "macos"))]
     let mut paths = vec![std::path::PathBuf::from("/")];
     let mut incomplete = false;
-    let scratch = crate::verified_scratch_volume(None, false)?;
-    if let Some(path) = scratch {
-        paths.push(path);
+    #[cfg(target_os = "linux")]
+    let verified = crate::volume_linux::pressure_paths();
+    #[cfg(target_os = "macos")]
+    let verified = crate::verified_scratch_volume(None, false)
+        .map(|p| p.map(|p| (p, None::<std::path::PathBuf>)));
+    let scratch_error = verified.as_ref().err().map(ToString::to_string);
+    let mut scratch_path = None;
+    if let Ok(Some((mount, backing))) = verified {
+        scratch_path = Some(mount.clone());
+        paths.push(mount);
+        if let Some(path) = backing {
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.dev() != std::fs::metadata(&paths[0])?.dev() => paths.push(path),
+                Ok(_) => {}
+                Err(_) => incomplete = true,
+            }
+        }
     } else {
         incomplete = true;
     }
     let mut constraints = Vec::new();
-    for (index, path) in paths.into_iter().enumerate() {
+    for path in paths {
         let meta = match std::fs::metadata(&path) {
             Ok(m) => m,
             Err(_) => {
@@ -45,7 +59,7 @@ pub fn sample() -> io::Result<Value> {
             continue;
         }
         constraints.push(json!({
-            "scratch":index>0,
+            "scratch":scratch_path.as_deref() == Some(path.as_path()),
             "path": path, "device":meta.dev(),
             "capacity_bytes": capacity,
             "free_bytes": stat.available_bytes,
@@ -66,6 +80,6 @@ pub fn sample() -> io::Result<Value> {
         .min()
         .unwrap_or(0);
     Ok(
-        json!({ "percent": percent, "free_bytes": free_bytes, "incomplete": incomplete, "constraints": constraints }),
+        json!({ "percent": percent, "free_bytes": free_bytes, "incomplete": incomplete, "scratch_error":scratch_error, "constraints": constraints }),
     )
 }

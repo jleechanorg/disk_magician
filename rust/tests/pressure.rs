@@ -6,7 +6,15 @@ fn capacity_sample_is_measured_and_consistent() {
     assert!(value["constraints"]
         .as_array()
         .is_some_and(|rows| !rows.is_empty()));
-    for row in value["constraints"].as_array().unwrap() {
+    let constraints = value["constraints"].as_array().unwrap();
+    let has_scratch = constraints.iter().any(|row| row["scratch"] == true);
+    if !has_scratch {
+        assert_eq!(
+            value["incomplete"], true,
+            "missing Scratch registration is visible"
+        );
+    }
+    for row in constraints {
         let capacity = row["capacity_bytes"].as_u64().unwrap();
         let free = row["free_bytes"].as_u64().unwrap();
         let used = row["used_bytes"].as_u64().unwrap();

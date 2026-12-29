@@ -261,6 +261,7 @@ fn confirm_absence(home: &Path, configured: Option<&Scratch<'_>>) -> io::Result<
 
 struct VerifiedMount {
     path: PathBuf,
+    backing_path: PathBuf,
     directory: File,
     uuid: String,
 }
@@ -341,6 +342,7 @@ fn verified_mount(expected: Option<&Path>) -> io::Result<Option<VerifiedMount>> 
     }
     Ok(Some(VerifiedMount {
         path: scratch.mount.to_path_buf(),
+        backing_path: scratch.image.to_path_buf(),
         directory,
         uuid: image_uuid,
     }))
@@ -348,6 +350,10 @@ fn verified_mount(expected: Option<&Path>) -> io::Result<Option<VerifiedMount>> 
 
 pub fn verified_root(expected: Option<&Path>) -> io::Result<Option<PathBuf>> {
     Ok(verified_mount(expected)?.map(|mount| mount.path))
+}
+
+pub(crate) fn pressure_paths() -> io::Result<Option<(PathBuf, Option<PathBuf>)>> {
+    Ok(verified_mount(None)?.map(|mount| (mount.path, Some(mount.backing_path))))
 }
 
 fn allocated_bytes(

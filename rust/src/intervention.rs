@@ -243,12 +243,24 @@ pub(crate) fn poll(id: &str, pid: u32, current: u64, owned_stop: &mut bool) -> i
     if unsafe { libc::kill(-pid, if resume { libc::SIGCONT } else { libc::SIGSTOP }) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    *owned_stop = false;
-    if group_stopped(pid)? != pause {
-        return save("owner_reconciliation_required");
-    }
+    save(confirm_signal(owned_stop, pause, || group_stopped(pid))?)
+}
+
+// The signal succeeded. A process-table failure or a delayed transition
+// must not erase the supervisor's authority to undo its own stop.
+fn confirm_signal(
+    owned_stop: &mut bool,
+    pause: bool,
+    probe: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<&'static str> {
     *owned_stop = pause;
-    save(if resume { "resumed" } else { "paused" })
+    Ok(if probe()? != pause {
+        "owner_reconciliation_required"
+    } else if pause {
+        "paused"
+    } else {
+        "resumed"
+    })
 }
 
 fn growth_on(row: &Value, previous: &Value) -> Option<u64> {

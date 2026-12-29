@@ -42,3 +42,18 @@ fn scratch_growth_does_not_inherit_other_volume_activity() {
         vec![(16, String::new())]
     );
 }
+
+#[test]
+fn successful_stop_survives_delayed_or_failed_observation() {
+    for observation in [Ok(false), Err(io::Error::other("mixed states"))] {
+        let mut owned = false;
+        let status = confirm_signal(&mut owned, true, || observation);
+        assert_ne!(status.ok(), Some("paused"));
+        assert!(owned);
+        assert_eq!(
+            confirm_signal(&mut owned, false, || Ok(false)).unwrap(),
+            "resumed"
+        );
+        assert!(!owned);
+    }
+}
