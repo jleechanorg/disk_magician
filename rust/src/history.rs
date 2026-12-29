@@ -1,22 +1,10 @@
-//! Read-only floor selection from the canonical Git-backed top-down ledger.
+//! Minimal validation for preserving the existing canonical ledger during state commits.
 
 use serde::Serialize;
 use serde_json::Value;
-use std::path::Path;
-use std::process::Command;
 
 pub(crate) const LEDGER_PATH: &str = "ledger/topdown-5g.json";
-const SNAPSHOT_PATH: &str = "snapshots/disk_snapshot.json";
 pub(crate) const MAX_LEDGER_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum HistoryAvailability {
-    Available,
-    NoValidFloor,
-    IncompleteHistory,
-}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FloorSample {
@@ -25,278 +13,12 @@ pub struct FloorSample {
     pub disk_used_kb: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct HistoryReport {
-    pub scope: Option<Scope>,
-    pub source: &'static str,
-    pub requested_days: u32,
-    pub availability: HistoryAvailability,
-    pub floor: Option<FloorSample>,
-    pub valid_samples: usize,
-    pub incompatible_samples: usize,
-    pub observed_dates: Vec<String>,
-    pub observed_span_days: Option<f64>,
-    pub coverage_status: &'static str,
-    pub reason: Option<&'static str>,
-}
-
-#[derive(Debug)]
-struct Candidate {
-    sample: FloorSample,
-    captured_epoch: i64,
-    scope: Scope,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Scope {
-    mounted_at: String,
-    hostname: String,
-    filesystem: Option<String>,
-}
-
-/// Read only complete top-down ledger observations.
-pub fn history(state_repo: &Path, days: u32) -> std::io::Result<HistoryReport> {
-    read_history(state_repo, days, LEDGER_PATH, 128)
-}
-
-pub fn capacity_history(state_repo: &Path, days: u32) -> std::io::Result<HistoryReport> {
-    read_history(state_repo, days, SNAPSHOT_PATH, 256)
-}
-
-fn read_history(
-    state_repo: &Path,
-    days: u32,
-    source: &'static str,
-    max_commits: usize,
-) -> std::io::Result<HistoryReport> {
-    if days != 7 && days != 30 {
-        return Ok(empty_report(
-            source,
-            days,
-            HistoryAvailability::NoValidFloor,
-            "history_window_unsupported",
-        ));
-    }
-
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(state_repo)
-        .args([
-            "log",
-            "--since-as-filter",
-            &format!("{days}.days.ago"),
-            "-n",
-            &(max_commits + 1).to_string(),
-            "--format=%H",
-        ])
-        .arg("--")
-        .arg(source)
-        .output()?;
-    if !output.status.success() {
-        return Err(std::io::Error::other(
-            "cannot read Disk Magician Git history",
-        ));
-    }
-
-    let text = String::from_utf8_lossy(&output.stdout);
-    let commits: Vec<&str> = text.lines().filter(|line| !line.is_empty()).collect();
-    let history_truncated = commits.len() > max_commits;
-    let mut total_bytes = 0_u64;
-    let mut candidates = Vec::new();
-
-    for commit in commits.iter().take(max_commits) {
-        let object = format!("{commit}:{source}");
-        let size = git_blob_size(state_repo, &object)?;
-        if size > MAX_LEDGER_BYTES || total_bytes.saturating_add(size) > MAX_TOTAL_BYTES {
-            return Ok(incomplete_report(source, days, candidates));
-        }
-        total_bytes += size;
-        let ledger = git_blob_json(state_repo, &object)?;
-        let candidate = if source == SNAPSHOT_PATH {
-            capacity_sample(&ledger, commit, days)
-        } else {
-            qualifying_candidate(&ledger, commit, days)
-        };
-        if let Some(candidate) = candidate {
-            candidates.push(candidate);
-        }
-    }
-
-    if history_truncated {
-        return Ok(incomplete_report(source, days, candidates));
-    }
-    if candidates.is_empty() {
-        return Ok(empty_report(
-            source,
-            days,
-            HistoryAvailability::NoValidFloor,
-            if source == LEDGER_PATH {
-                "no_complete_comparable_ledger"
-            } else {
-                "no_comparable_capacity_sample"
-            },
-        ));
-    }
-
-    let scope = candidates
-        .iter()
-        .rev()
-        .max_by_key(|candidate| candidate.captured_epoch)
-        .map(|candidate| candidate.scope.clone())
-        .expect("candidates is non-empty");
-    let before_scope_filter = candidates.len();
-    candidates.retain(|candidate| candidate.scope == scope);
-    let incompatible_samples = before_scope_filter - candidates.len();
-
-    if source == LEDGER_PATH {
-        let stale_hours = std::env::var("DISK_MAGICIAN_LEDGER_STALE_HOURS")
-            .ok()
-            .and_then(|value| value.trim().parse::<f64>().ok())
-            .filter(|hours| hours.is_finite() && *hours > 0.0)
-            .unwrap_or(crate::time_windows::LEDGER_STALE_HOURS);
-        let newest = candidates
-            .iter()
-            .map(|candidate| candidate.captured_epoch)
-            .max()
-            .unwrap_or(0);
-        if (unix_now() - newest) as f64 > stale_hours * 3600.0 {
-            return Ok(report_from_candidates(
-                source,
-                days,
-                HistoryAvailability::NoValidFloor,
-                candidates,
-                incompatible_samples,
-                Some("stale_ledger"),
-            ));
-        }
-    }
-
-    candidates.sort_by(|left, right| {
-        left.sample
-            .disk_used_kb
-            .cmp(&right.sample.disk_used_kb)
-            .then_with(|| left.sample.commit.cmp(&right.sample.commit))
-    });
-    Ok(report_from_candidates(
-        source,
-        days,
-        HistoryAvailability::Available,
-        candidates,
-        incompatible_samples,
-        None,
-    ))
-}
-
-fn empty_report(
-    source: &'static str,
-    days: u32,
-    availability: HistoryAvailability,
-    reason: &'static str,
-) -> HistoryReport {
-    report_from_candidates(source, days, availability, Vec::new(), 0, Some(reason))
-}
-
-fn incomplete_report(source: &'static str, days: u32, candidates: Vec<Candidate>) -> HistoryReport {
-    report_from_candidates(
-        source,
-        days,
-        HistoryAvailability::IncompleteHistory,
-        candidates,
-        0,
-        Some("history_read_budget_exceeded"),
-    )
-}
-
-fn report_from_candidates(
-    source: &'static str,
-    days: u32,
-    availability: HistoryAvailability,
-    candidates: Vec<Candidate>,
-    incompatible_samples: usize,
-    reason: Option<&'static str>,
-) -> HistoryReport {
-    let mut observed_dates: Vec<String> = candidates
-        .iter()
-        .map(|candidate| candidate.sample.captured_at[..10].to_owned())
-        .collect();
-    observed_dates.sort();
-    observed_dates.dedup();
-    let epochs = || candidates.iter().map(|candidate| candidate.captured_epoch);
-    let observed_span_days = epochs()
-        .min()
-        .zip(epochs().max())
-        .map(|(first, last)| (last - first) as f64 / 86_400.0);
-    let floor = if availability == HistoryAvailability::Available {
-        candidates.first().map(|candidate| FloorSample {
-            commit: candidate.sample.commit.clone(),
-            captured_at: candidate.sample.captured_at.clone(),
-            disk_used_kb: candidate.sample.disk_used_kb,
-        })
-    } else {
-        None
-    };
-    let coverage_status = if availability == HistoryAvailability::Available {
-        "observed_samples_only"
-    } else if candidates.is_empty() {
-        "none"
-    } else {
-        "incomplete"
-    };
-    HistoryReport {
-        source,
-        scope: candidates
-            .first()
-            .filter(|_| floor.is_some())
-            .map(|c| c.scope.clone()),
-        requested_days: days,
-        availability,
-        floor,
-        valid_samples: candidates.len(),
-        incompatible_samples,
-        observed_dates,
-        observed_span_days,
-        coverage_status,
-        reason,
-    }
-}
-
-fn git_blob_size(state_repo: &Path, object: &str) -> std::io::Result<u64> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(state_repo)
-        .args(["cat-file", "-s", object])
-        .output()?;
-    if !output.status.success() {
-        return Ok(MAX_LEDGER_BYTES + 1);
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse()
-        .unwrap_or(MAX_LEDGER_BYTES + 1))
-}
-
-fn git_blob_json(state_repo: &Path, object: &str) -> std::io::Result<Value> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(state_repo)
-        .args(["show", object])
-        .output()?;
-    if !output.status.success() {
-        return Ok(Value::Null);
-    }
-    Ok(serde_json::from_slice(&output.stdout).unwrap_or(Value::Null))
-}
-
 pub fn qualifying_sample(ledger: &Value, commit: &str, days: u32) -> Option<FloorSample> {
-    qualifying_candidate(ledger, commit, days).map(|candidate| candidate.sample)
-}
-
-fn qualifying_candidate(ledger: &Value, commit: &str, days: u32) -> Option<Candidate> {
     if !complete_and_balanced(ledger) {
         return None;
     }
     let captured_at = ledger.get("captured_at")?.as_str()?.to_owned();
-    let captured_epoch = captured_in_window(&captured_at, days)?;
+    let _captured_epoch = captured_in_window(&captured_at, days)?;
     let disk_used_kb = ledger.get("disk_used_kb")?.as_u64()?;
     let scope_root = ledger
         .get("scope")
@@ -309,8 +31,7 @@ fn qualifying_candidate(ledger: &Value, commit: &str, days: u32) -> Option<Candi
     {
         return None;
     }
-    let root = scope_root.or(ledger_root)?.to_owned();
-
+    let root = scope_root.or(ledger_root)?;
     let scope_hostname = ledger
         .get("scope")
         .and_then(|scope| scope.get("hostname"))
@@ -322,22 +43,14 @@ fn qualifying_candidate(ledger: &Value, commit: &str, days: u32) -> Option<Candi
     {
         return None;
     }
-    let hostname = scope_hostname.or(ledger_hostname)?.to_owned();
+    let hostname = scope_hostname.or(ledger_hostname)?;
     if !root.starts_with('/') || hostname.is_empty() {
         return None;
     }
-    Some(Candidate {
-        sample: FloorSample {
-            commit: commit.to_owned(),
-            captured_at,
-            disk_used_kb,
-        },
-        captured_epoch,
-        scope: Scope {
-            mounted_at: root,
-            hostname,
-            filesystem: None,
-        },
+    Some(FloorSample {
+        commit: commit.to_owned(),
+        captured_at,
+        disk_used_kb,
     })
 }
 
@@ -346,36 +59,6 @@ fn captured_in_window(captured_at: &str, days: u32) -> Option<i64> {
     (0..=i64::from(days) * 86_400)
         .contains(&unix_now().checked_sub(epoch)?)
         .then_some(epoch)
-}
-
-fn capacity_sample(value: &Value, commit: &str, days: u32) -> Option<Candidate> {
-    let metadata = value.get("snapshot_metadata")?;
-    let text = |key| {
-        metadata
-            .get(key)?
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
-    };
-    let captured_at = value.get("timestamp")?.as_str()?.to_owned();
-    let captured_epoch = captured_in_window(&captured_at, days)?;
-    let mounted_at = text("mounted_at")?;
-    if text("scope")?.as_str() != "capacity_only" || !mounted_at.starts_with('/') {
-        return None;
-    }
-    Some(Candidate {
-        sample: FloorSample {
-            commit: commit.to_owned(),
-            captured_at,
-            disk_used_kb: metadata.get("used_kib")?.as_u64()?,
-        },
-        captured_epoch,
-        scope: Scope {
-            mounted_at,
-            hostname: text("hostname")?,
-            filesystem: Some(text("filesystem")?),
-        },
-    })
 }
 
 fn complete_and_balanced(ledger: &Value) -> bool {

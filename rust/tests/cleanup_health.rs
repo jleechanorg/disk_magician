@@ -1,6 +1,4 @@
-use serde_json::Value;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,26 +26,6 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
-}
-
-fn run(args: &[&str]) -> (Option<i32>, Value) {
-    let output = Command::new(env!("CARGO_BIN_EXE_diskm"))
-        .args(args)
-        .output()
-        .unwrap();
-    (
-        output.status.code(),
-        serde_json::from_slice(&output.stdout).unwrap_or(Value::Null),
-    )
-}
-
-#[test]
-fn cleanup_health_cli_reports_degraded_empty_state() {
-    let f = Fixture::new("empty");
-    let (status, value) = run(&["cleanup-health", "--state-dir", f.0.to_str().unwrap()]);
-    assert_eq!(status, Some(0), "{value}");
-    assert_eq!(value["status"], "degraded");
-    assert_eq!(value["receipts_observation"], "absent");
 }
 
 #[test]

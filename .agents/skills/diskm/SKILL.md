@@ -12,32 +12,7 @@ distinguishes policy from current native behavior.
 
 ## Measure both hosts in parallel
 
-1. Start with direct [filesystem inspection](../../../skills/disk-root-cause/SKILL.md).
-   Run `df -kP` on affected mounts, then bounded per-root walks using native
-   tools. Include paths outside managed roots. Rank allocated bytes, show
-   apparent size, newest content, old-file subtotal, producer and open use.
-   Parent age and old-file totals alone cannot qualify a whole build.
-2. In parallel check launchd or systemd and existing receipts, if available.
-   Distinguish discovered, eligible, held, unsupported and removed. A zero
-   candidate count is not a disk inventory. Only consult the native CLI for
-   available history, policy checks and scoped action. Skip it entirely for
-   direct-only inspection requests.
-
-3. Set `state` to the host’s backup repository. Read the existing report and
-   both history scopes for that filesystem. Treat stale or missing data as a gap.
-
-```bash
-diskm reclaim-ledger --read-existing --state-dir "${state:?}"
-
-diskm history --state-dir "${state:?}" --days 7 --capacity --json
-diskm history --state-dir "${state:?}" --days 7 --json
-```
-
-Repeat with 30 days. Capacity history answers how much changed. Comparable
-complete directory inventories identify where. When those are absent, use
-bounded direct file inspection and report current sizes without claiming a
-historical delta. Record allocation, hard-link sharing, recent writers and
-coverage gaps. Never equate parent dates with file activity.
+Use direct read-only inventory from [disk-root-cause](../../../skills/disk-root-cause/SKILL.md): `df -kP`, bounded `du`/`find`, and `lsof`. Read existing ledger and snapshot files from the host state repository; the supported ledger command is `diskm reclaim-ledger --read-existing`. Do not use retired scan, status, history, frontier, or preview commands. Keep current measurement separate from historical inference and report coverage gaps.
 
 ## Preview only the relevant units
 

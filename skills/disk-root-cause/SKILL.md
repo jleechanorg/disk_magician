@@ -10,43 +10,17 @@ prerequisite for answering where current bytes reside. Read-only system tools
 are valid for inventory. Use `diskm` for cleaner qualification and any removal.
 State observations, historical context, and inferences separately.
 
-## Parallel first pass
+## Read-only inventory
 
-On each host, collect these independent views concurrently. Capture timestamp,
-hostname, exact mount, filesystem, total, used and available bytes.
-
-1. Physical capacity and mount map: `df -kP`, plus `mount` or `findmnt`.
-2. Direct directory allocation: bounded depth-first `du` or an `lstat` walker
-   rooted at the requested volume and the relevant configured home roots.
-3. Largest individual files, newest writes, and open-file/process holders.
-4. Existing snapshot history and deletion receipts, if available. Read the committed
-   report with `diskm reclaim-ledger --read-existing --state-dir "${state:?}"`.
-
-Include Mac `/System/Volumes/Data`, its registered Scratch volume, and `/private/tmp`.
-Report the APFS container and shared-volume relationship. APFS private bytes are
-not the same as apparent size or allocated blocks. Do not sum shared siblings.
-On Linux include `/`, registered Scratch, `/tmp`, and requested home roots. State
-when the Scratch image is a file consuming root capacity. Verify mount identity.
-
-Example safe probes:
-
-```bash
-date -u
-hostname
-df -kP
-findmnt -T "$HOME"             # Linux
-mount                            # mount boundaries
-du -x -k -d 2 /Volumes/diskm-scratch 2>&1 | sort -nr | head -80  # macOS
-du -x -k --max-depth=2 /home/jleechan/Scratch 2>&1 | sort -nr | head -80 # Linux
-lsof -nP                         # open paths and processes
-```
-
-Prefer bounded, concurrent scans of independent roots, with low priority under
-load. Record each command, start/end time, root and limits. Do not send large
-walks through an overloaded host. A timeout is partial coverage, not zero use.
-Never cross a mount unless it is a separately requested root. Never follow
-symlinks as directory traversal. Report permission failures, protected roots,
-stopped paths, depth/entry/time limits, and changing data explicitly.
+On each host, record timestamp, hostname, mount and filesystem, total, used
+and available bytes with `df -kP` and `mount`/`findmnt`. Use bounded `du`,
+`find`, and `lsof` to inventory requested roots and identify large files and
+open users. Read existing ledger and snapshot files from the state repository
+through Git history or the supported `diskm reclaim-ledger --read-existing`
+reader. Use GitHub/GCS only for verified recovery checks. Do not invoke retired
+native scan, status, history, frontier or preview commands. A timeout or
+permission failure is partial coverage, never zero use. Preserve APFS shared
+volume distinctions and Linux loop backing; do not sum overlapping roots.
 
 ## Measure entities correctly
 
@@ -76,18 +50,11 @@ nothing.
 
 ## Historical attribution
 
-After the live inventory, compare it with the best existing snapshot at the
-same mount and host. Read the ledger's capture time, coverage, exclusions,
-floor definition and component set. A stale or incomplete history cannot say
-what grew or establish a floor. Show current use even when history is absent.
-
-For comparable snapshots compute per-root deltas using the same coverage
-boundary and allocation measure. Distinguish genuine growth from newly measured
-paths, missing subtrees, filesystem changes, APFS purgeable accounting and
-shared-volume movement. Preserve non-overlapping bucket boundaries. Keep a
+Compare existing snapshots only when host, mount, coverage boundary and
+allocation measure match. Distinguish current measurements from historical
+inference. Missing or incomplete history cannot establish growth. Keep a
 residual when measured leaves do not reconcile with `df`; it is unexplained
-space, not reclaimable data. If files change during the scan, record before and
-after `df` and call the inventory non-atomic.
+space, not reclaimable data.
 
 ## Answer
 

@@ -1267,6 +1267,8 @@ fn stage(fx: &Fx, pid: u32, state: &str, original: &str, with_item: bool) -> (Pa
     let info = fs::symlink_metadata(if with_item { &item } else { &fx.root }).unwrap();
     let intent = Intent {
         build: false,
+        media: false,
+        backup_digest: None,
         state: state.into(),
         original: original.into(),
         device: info.dev(),
@@ -1768,7 +1770,7 @@ fn expired_with_a_conflicting_option_is_a_usage_error() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2), "{args:?}");
     let message = String::from_utf8_lossy(&output.stderr);
-    assert!(message.contains("--expired works only"), "{message}");
+    assert!(message.contains("--max-candidates"), "{message}");
 }
 
 #[test]
@@ -3419,31 +3421,6 @@ fn legacy_home_scratch_is_swept_beside_tmp() {
 }
 
 #[test]
-fn per_user_temp_root_is_indexed_under_its_own_key() {
-    let (base, _) = user_tmp_fixture("per-user-index");
-    let index = |root: &str| {
-        Command::new(env!("CARGO_BIN_EXE_diskm"))
-            .args(["scratch-index", "refresh", "--root", root])
-            .env("DISK_MAGICIAN_STATE_DIR", &base)
-            .env(
-                "DISK_MAGICIAN_DARWIN_USER_TEMP_DIR_OVERRIDE",
-                base.join("user-tmp"),
-            )
-            .output()
-            .unwrap()
-    };
-    let out = index("user-tmp");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(body["root"], base.join("user-tmp").to_str().unwrap());
-    fs::remove_dir_all(&base).unwrap();
-}
-
-#[test]
 fn lsof_var_alias_of_a_private_path_counts_as_open() {
     let fx = Fx::new("fake-lsof-private");
     // macOS lsof prints /var/... for sockets under /private/var/...
@@ -3645,6 +3622,8 @@ fn resumed_partial_deletion_logs_its_row_once() {
     let original = fx.root.join("part");
     let intent = Intent {
         build: false,
+        media: false,
+        backup_digest: None,
         state: "deleting".into(),
         original: "part".into(),
         device: info.dev(),

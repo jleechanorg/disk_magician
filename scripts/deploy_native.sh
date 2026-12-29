@@ -50,8 +50,20 @@ backups=()
 committed=0
 touched_jobs=()
 loaded_jobs=()
+enabled_jobs=()
 bin_dir="$home/.local/bin"
 signed_candidate=""
+retire_launch_agent() {
+  local label=$1 plist="$home/Library/LaunchAgents/$1.plist"
+  if [ ! -e "$plist" ] && [ ! -L "$plist" ]; then return 0; fi
+  snapshot "$plist"
+  if launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; then
+    touched_jobs+=("$label")
+    loaded_jobs+=("$label")
+    launchctl bootout "gui/$(id -u)/$label"
+  fi
+  rm -f "$plist"
+}
 snapshot() {
   local target=$1 backup="$1.rollback.$$"
   if [ -e "$target" ] || [ -L "$target" ]; then
@@ -67,9 +79,6 @@ rollback() {
   if [ "$platform" = Linux ] && [ "${first_session_timer:-false}" = true ]; then
     systemctl --user disable --now diskm-session-prune.timer >/dev/null 2>&1 || true
   fi
-  if [ "$platform" = Linux ] && [ "${first_cleanup_health_timer:-false}" = true ]; then
-    systemctl --user disable --now diskm-cleanup-health.timer >/dev/null 2>&1 || true
-  fi
   for backup in ${backups[@]+"${backups[@]}"}; do
     if [[ "$backup" == *.absent ]]; then
       target=${backup%.rollback.$$.absent}
@@ -81,6 +90,9 @@ rollback() {
   done
   if [ "$platform" = Linux ]; then
     systemctl --user daemon-reload || true
+    for job in ${enabled_jobs[@]+"${enabled_jobs[@]}"}; do
+      systemctl --user enable "$job" >/dev/null 2>&1 || true
+    done
     for job in ${loaded_jobs[@]+"${loaded_jobs[@]}"}; do
       systemctl --user start "$job" >/dev/null 2>&1 || true
     done
@@ -181,9 +193,26 @@ if [ "$platform" = Linux ]; then
   fi
   first_session_timer=false
   if [ ! -e "$unit_dir/diskm-session-prune.timer" ]; then first_session_timer=true; fi
-  first_cleanup_health_timer=false
-  if [ ! -e "$unit_dir/diskm-cleanup-health.timer" ]; then first_cleanup_health_timer=true; fi
-  for unit in diskm-scratch-expired.service diskm-scratch-expired.timer diskm-scratch-reclaim.service diskm-scratch-reclaim.timer diskm-temp-clean.service diskm-temp-clean.timer diskm-session-prune.service diskm-session-prune.timer diskm-cleanup-health.service diskm-cleanup-health.timer disk-magician-worktree-hygiene.service disk-magician-worktree-hygiene.timer; do
+  retired_units=(diskm-scratch-index.timer diskm-scratch-index.service diskm-cleanup-health.timer diskm-cleanup-health.service)
+  for unit in "${retired_units[@]}"; do
+    unit_path="$unit_dir/$unit"
+    if [ -e "$unit_path" ] || [ -L "$unit_path" ]; then snapshot "$unit_path"; fi
+  done
+  for timer in diskm-scratch-index.timer diskm-cleanup-health.timer; do
+    if [ -e "$unit_dir/$timer" ] || [ -L "$unit_dir/$timer" ]; then
+      if systemctl --user is-active --quiet "$timer"; then loaded_jobs+=("$timer"); fi
+      if systemctl --user is-enabled --quiet "$timer"; then enabled_jobs+=("$timer"); fi
+      systemctl --user disable --now "$timer"
+    fi
+  done
+  for service in diskm-scratch-index.service diskm-cleanup-health.service; do
+    if [ -e "$unit_dir/$service" ] || [ -L "$unit_dir/$service" ]; then
+      if systemctl --user is-active --quiet "$service"; then loaded_jobs+=("$service"); fi
+      systemctl --user stop "$service"
+    fi
+  done
+  for unit in "${retired_units[@]}"; do rm -f "$unit_dir/$unit"; done
+  for unit in diskm-scratch-expired.service diskm-scratch-expired.timer diskm-scratch-reclaim.service diskm-scratch-reclaim.timer diskm-temp-clean.service diskm-temp-clean.timer diskm-session-prune.service diskm-session-prune.timer disk-magician-worktree-hygiene.service disk-magician-worktree-hygiene.timer; do
     template="$repo/systemd/$unit.in"
     [ -f "$template" ] || continue
     snapshot "$unit_dir/$unit"
@@ -197,33 +226,19 @@ if [ "$platform" = Linux ]; then
       --set DELETION_LOG="$home/.local/state/disk-magician/deletions.log"
   done
   systemctl --user daemon-reload
-  for timer in diskm-scratch-expired.timer diskm-scratch-reclaim.timer diskm-temp-clean.timer diskm-session-prune.timer diskm-cleanup-health.timer disk-magician-worktree-hygiene.timer; do
+  for timer in diskm-scratch-expired.timer diskm-scratch-reclaim.timer diskm-temp-clean.timer diskm-session-prune.timer disk-magician-worktree-hygiene.timer; do
     if [[ " ${loaded_jobs[*]-} " == *" $timer "* ]]; then
       systemctl --user try-restart "$timer"
     elif [ "$timer" = diskm-session-prune.timer ] && [ "$first_session_timer" = true ]; then
-      systemctl --user enable --now "$timer"
-    elif [ "$timer" = diskm-cleanup-health.timer ] && [ "$first_cleanup_health_timer" = true ]; then
       systemctl --user enable --now "$timer"
     fi
   done
 else
   agent_dir="$home/Library/LaunchAgents"
   mkdir -p "$agent_dir"
-  retired_label=com.jleechanorg.disk-magician-home-godot-cache
-  retired_plist="$agent_dir/$retired_label.plist"
-  if [ -f "$retired_plist" ]; then
-    snapshot "$retired_plist"
-    retired_root="$metadata_dir/retired-launch-agents"
-    mkdir -p "$retired_root"
-    retired_dir=$(mktemp -d "$retired_root/$retired_label.XXXXXX")
-    if launchctl print "gui/$(id -u)/$retired_label" >/dev/null 2>&1; then
-      touched_jobs+=("$retired_label")
-      loaded_jobs+=("$retired_label")
-      launchctl bootout "gui/$(id -u)/$retired_label"
-    fi
-    mv "$retired_plist" "$retired_dir/$retired_label.plist"
-  fi
-  for job in snapshot scratch-pressure scratch-expired tmp-scratch evidence-holds state-commit session-prune cleanup-health log-rotate worktree-hygiene; do
+  retire_launch_agent com.jleechanorg.disk-magician-scratch-index
+  retire_launch_agent com.jleechanorg.disk-magician-cleanup-health
+  for job in snapshot scratch-pressure scratch-expired tmp-scratch evidence-holds state-commit session-prune log-rotate worktree-hygiene; do
     if [ "$job" = state-commit ] && [ "${DISK_MAGICIAN_DEPLOY_STATE_COMMIT:-0}" != 1 ]; then
       continue
     fi
@@ -231,7 +246,7 @@ else
     template="$repo/launchd/$label.plist.template"
     [ -f "$template" ] || continue
     first_auto_install=false
-    if { [ "$job" = session-prune ] || [ "$job" = cleanup-health ] || [ "$job" = log-rotate ]; } && [ ! -e "$agent_dir/$label.plist" ]; then first_auto_install=true; fi
+    if { [ "$job" = session-prune ] || [ "$job" = log-rotate ]; } && [ ! -e "$agent_dir/$label.plist" ]; then first_auto_install=true; fi
     snapshot "$agent_dir/$label.plist"
     touched_jobs+=("$label")
     if launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; then loaded_jobs+=("$label"); fi

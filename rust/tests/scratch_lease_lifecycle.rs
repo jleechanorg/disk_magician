@@ -1,5 +1,4 @@
 use diskm_shadow::scratch_expired::{sweep, Hooks, Run};
-use diskm_shadow::scratch_target::check_completed_build;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -9,7 +8,7 @@ use std::process::{Command, Output};
 
 const DISKM: &str = env!("CARGO_BIN_EXE_diskm");
 
-/// `check_completed_build` reads the process-wide state-dir variable.
+/// Scratch planning reads the process-wide state-dir variable.
 static STATE_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// A private state directory plus every run this test allocated.
@@ -74,7 +73,7 @@ fn diskm(f: &Fixture, args: &[&str]) -> Output {
         .unwrap()
 }
 
-/// Runs `check_completed_build` with this fixture's process-wide environment.
+/// Plans the exact lease with the real expired-sweep policy.
 fn in_fixture_env<T>(f: &Fixture, action: impl FnOnce() -> T) -> T {
     let _guard = STATE_ENV
         .lock()
@@ -124,8 +123,45 @@ fn lease(f: &Fixture, run: &Path) -> serde_json::Value {
 }
 
 fn verdict(f: &Fixture, run: &Path) -> Result<(), &'static str> {
-    let root = PathBuf::from(lease(f, run)["lease"]["root"].as_str().unwrap());
-    in_fixture_env(f, || check_completed_build(&root, run))
+    let inspection = lease(f, run);
+    let root = PathBuf::from(inspection["lease"]["root"].as_str().unwrap());
+    let mut sweep = Run::new(
+        &root,
+        fs::metadata(&root).unwrap().dev(),
+        future_cutoff_ns(),
+    );
+    sweep.build_cutoff = Some(future_cutoff_ns());
+    sweep.system_tmp = inspection["lease"]["kind"] == "temp_file";
+    sweep.owner_uid = Some(unsafe { libc::geteuid() });
+    sweep.paths = vec![run.to_path_buf()];
+    sweep.holds = f.state.join("evidence-holds.json");
+    sweep.hooks = Hooks {
+        open: Box::new(|_, _| Ok(false)),
+        ..Hooks::default()
+    };
+    in_fixture_env(f, || {
+        let planned = diskm_shadow::scratch_expired::plan(&sweep).unwrap();
+        if planned.removals.contains(&run.to_path_buf()) {
+            return Ok(());
+        }
+        let reason = planned
+            .kept
+            .iter()
+            .find(|(path, _)| path == run)
+            .map(|(_, reason)| reason.as_str())
+            .unwrap_or("kept:missing-plan-verdict");
+        if reason.contains("producer-still-live") || reason.contains("live-or-unknown-owner") {
+            Err("kept:producer-still-live")
+        } else if reason.contains("private-backup-required") {
+            Err("kept:private-backup-required")
+        } else if reason.contains("build-not-ready") {
+            Err("kept:build-not-ready")
+        } else if reason.contains("protected-bundle-kind") {
+            Err("kept:protected-bundle-kind")
+        } else {
+            Err("kept:protected")
+        }
+    })
 }
 
 fn finish(f: &Fixture, run: &Path, outcome: &str) -> Output {
@@ -190,11 +226,11 @@ fn owner_pid_rejects_a_missing_process() {
 }
 
 #[test]
-fn unfinished_build_with_exited_owner_qualifies() {
+fn unfinished_build_with_exited_owner_is_kept() {
     let mut f = fixture("abandoned");
     let run = allocate(&mut f, "build", &[]);
     assert_eq!(lease(&f, &run)["owner_process_state"], "exited");
-    assert_eq!(verdict(&f, &run), Ok(()));
+    assert_eq!(verdict(&f, &run), Err("kept:build-not-ready"));
 }
 
 #[test]
@@ -501,7 +537,7 @@ fn linux_reclaims_old_completed_build_after_owner_exits() {
 fn unfinished_evidence_run_is_kept() {
     let mut f = fixture("evidence");
     let run = allocate(&mut f, "evidence", &[]);
-    assert_eq!(verdict(&f, &run), Err("kept:protected-bundle-kind"));
+    assert_eq!(verdict(&f, &run), Err("kept:private-backup-required"));
 }
 
 #[test]
@@ -574,7 +610,7 @@ fn completed_build_still_qualifies() {
 }
 
 #[test]
-fn unfinished_temp_file_is_kept() {
+fn system_temp_open_file_is_kept_by_expired_sweep() {
     let f = fixture("tempfile");
     let output = Command::new("sh")
         .arg("-c")
@@ -591,10 +627,22 @@ fn unfinished_temp_file_is_kept() {
         String::from_utf8_lossy(&output.stderr)
     );
     let file = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
-    let root = PathBuf::from(lease(&f, &file)["lease"]["root"].as_str().unwrap());
-    let verdict = in_fixture_env(&f, || check_completed_build(&root, &file));
+    let root_meta = fs::metadata(&root).unwrap();
+    let mut run = Run::new(&root, root_meta.dev(), future_cutoff_ns());
+    run.system_tmp = true;
+    run.owner_uid = Some(unsafe { libc::geteuid() });
+    run.paths = vec![file.clone()];
+    run.hooks = Hooks {
+        open: Box::new(|_, _| Ok(true)),
+        ..Hooks::default()
+    };
+    let planned = in_fixture_env(&f, || diskm_shadow::scratch_expired::plan(&run).unwrap());
+    assert!(!planned.removals.contains(&file));
+    assert!(planned
+        .kept
+        .iter()
+        .any(|(path, reason)| path == &file && reason.contains("open-file")));
     let _ = fs::remove_file(&file);
-    assert_eq!(verdict, Err("kept:build-not-completed"));
 }
 
 fn mutate_lease_record(f: &Fixture, field: &str, delta: u64) {

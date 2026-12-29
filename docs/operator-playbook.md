@@ -344,22 +344,6 @@ Check `recorder_probe` for best-effort Linux results, a partial tmux query, dead
 Verify the producer and live processes before acting. Disk Magician never
 signals a recorder or releases a hold on the strength of this diagnostic.
 
-## Reading cleanup health
-
-`diskm cleanup-health [--state-dir DIR] [--root PATH] [--log-dir DIR]` summarizes
-the last terminal receipt for every job under `receipts/`, consecutive
-non-success streaks, unreadable or truncated receipt counts, stale valid
-receipts, freed bytes, blocked GiB by reason and holder PIDs. Three consecutive
-non-success runs, a valid receipt older than the staleness window, or an owned
-`disk-magician-*.log` over the default 64 MiB limit sets `status: alert` and
-exits 75. Unreadable receipts, missing or empty receipt directories, stale or
-partial snapshot/ledger coverage, and unreadable log directories appear as
-`status: degraded` (or `coverage_warnings` / `log_dir_error`) and exit 0 without
-an alert. `diskm rotate-logs --dir DIR --clean` truncates over-limit owned
-single-link job logs in place, preserving the inode for open append writers.
-The deletion audit log is excluded. The Mac rotation job uses
-`CLEANUP_HEALTH_INTERVAL`. Linux health output goes to journald.
-
 ## Standing agent session-store retention
 
 The accepted redesign requires ordinary conversation history to remain local
@@ -378,26 +362,14 @@ Under the 2026-12-03 standing operator rule (floor lowered on 2026-12-24), `disk
 - Conversation files within `SESSION_STORE_FLOOR_DAYS`, Claude auto-memory (`*/memory/*` and `MEMORY.md`), SQLite/database files (`*.sqlite*`, `*.db*`), `~/.codex/state*.sqlite`, `~/.codex/log`, `~/.gemini/antigravity-cli/conversations`, config files (`settings.json`, `settings.local.json`, `.gitignore`), symlinks, and cross-device or non-user-owned entries are always preserved.
 - Removals are logged to the canonical deletion log and recorded as a terminal receipt under `receipts/session-prune/`.
 
-## Investigation methodology — fleet, existing ledger, floor/buckets, bounded audit
+## Investigation methodology
 
-Check the host schedule and receipts before attributing a missed cleanup.
-Use `diskm reclaim-ledger --read-existing` only for optional historical context. Missing, stale or partial
-reports are a measurement gap. Never extrapolate old directory sizes to today.
-Use [the history commands](../.agents/skills/diskm/SKILL.md) with the actual
-state repository. Report the lowest observed used bytes across seven and
-thirty days separately, including sample count and coverage. A sampled low
-can be transient. Subtract it from current used bytes on the same filesystem.
-This is neither a cleanup target nor a measure of safe deletions.
-
-Use non-overlapping bucket deltas only with comparable complete inventories.
-Otherwise inspect current roots directly, including children of mixed-age
-directories and recent deletion-log entries. Measure file allocation, age,
-hard links, open files, working directories and producer leases. Check mount
-boundaries, APFS volume sharing, Linux loop backing and concurrent growth.
-Preserve hidden infrastructure, shared caches and unknown writers. Check CPU,
-memory and I/O before deep scans. Time-box each walk and name inaccessible,
-timed-out and unexamined roots. Only a complete root frontier can support a
-new historical directory comparison.
+Use direct read-only `df -kP`, bounded `du`/`find` and `lsof` measurements.
+Read existing state and historical records through Git; the native ledger
+reader is `diskm reclaim-ledger --read-existing`. Do not use retired scan,
+status, history, frontier, preview, growth, cleanup-health, scratch-index,
+search, manifest, qualify, target-apply, or large-files commands. Report
+incomplete coverage and distinguish current observations from history.
 
 ## Native cleaner boundaries
 
@@ -469,7 +441,7 @@ Do not write or run ad-hoc cleanup scripts. Use the canonical `diskm` cleaner so
 
 ## Content age and worktree activity
 
-Check `diskm time-windows` on the execution host. The worktree floor is
+The worktree floor is
 derived from the content floor in [time_windows.rs](../rust/src/time_windows.rs).
 Use meaningful content changes, excluding Git metadata. Do not confuse the
 history window, worktree scheduler interval or Gemini retention with cleanup
@@ -484,7 +456,7 @@ only place the per-host ledger, snapshots and config copy exist.
 
 | | |
 |---|---|
-| Find it | `diskm history --state-dir DIR --days 7 --capacity --json` reads capacity history |
+| Find it | Read the existing state repository and its Git history; inspect snapshots directly. |
 | State selection | Resolve the host state directory from its installed configuration and verify the directory before querying it |
 | Linux (XDG default) | `$XDG_STATE_HOME/disk-magician` → `~/.local/state/disk-magician` |
 | Mac (grandfathered) | `~/.disk_magician_backup` |
@@ -500,32 +472,17 @@ XDG default.
 | Source | Native reader | Meaning |
 | --- | --- | --- |
 | `reclaim/known-reclaim-dirs.md` | `diskm reclaim-ledger --read-existing` | Existing report only. Check generation date. |
-| `snapshots/disk_snapshot.json` | `diskm history --state-dir DIR --days 7 --capacity --json` | Capacity samples. No directory attribution. |
-| `ledger/topdown-5g.json` | `diskm history --state-dir DIR --days 7 --json` | Comparable complete frontier samples only. |
+| `snapshots/disk_snapshot.json` | Existing snapshot file and its Git history | Capacity samples. No directory attribution. |
+| `ledger/topdown-5g.json` | Existing ledger file and its Git history | Historical directory observations only. |
 | `config/config.json` | Config chain fallback | A copy, not a reliable edit target. |
 
-The snapshot job alone cannot refresh the directory ledger. If history says
-`no_valid_floor`, report the missing evidence, measure current roots directly
-and check for a separate frontier collector. A partial scan is diagnostic
-only. Never label an observed capacity delta as directory growth.
+Capacity snapshots do not provide directory attribution. Report missing
+historical evidence and measure current roots directly. Never label a capacity
+delta as directory growth.
 
-For an optional native directory history sample, run `diskm frontier --state-dir <runtime-state-dir>`
-without an alternate root, then run the existing `diskm state-commit --repo
-<backup-repo> --state-dir <runtime-state-dir>` workflow. Check
-`diskm history --state-dir <backup-repo> --days 7 --json` for the observed
-span and sample count. Use `--output <diagnostic-report>` for an alternate
-root. Partial scans identify the paths they could not measure and cannot
-substitute for a complete history sample. The operator runs the frontier
-collector explicitly unless a host has a configured collector.
-
-The native frontier measures one filesystem: macOS defaults to
-`/System/Volumes/Data`, and Linux defaults to `/`. A child whose metadata
-reports a different filesystem is listed in `excluded_mounts` and is not
-traversed; these boundaries do not by themselves make the selected filesystem
-scan partial. Unreadable directories, metadata failures, enumeration errors,
-and deadlines inside the selected filesystem remain gaps and prevent a
-complete history sample.
-
+Historical directory records are read from the existing state repository and
+its Git history. Do not generate replacement history through retired native
+commands. Capacity snapshots remain separate from directory attribution.
 
 ### Configuration resolution
 

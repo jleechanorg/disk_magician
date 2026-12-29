@@ -1,5 +1,4 @@
-//! Identity-bound transaction for removing one selected Scratch file.
-//! The caller persists the unique stage name in its intent before invoking us.
+//! File identity, process inspection, and bounded command helpers.
 
 use serde::Serialize;
 use std::ffi::{CString, OsStr};
@@ -43,17 +42,6 @@ impl FileIdentity {
         }
     }
 
-    fn matches(self, current: Self) -> bool {
-        self.device == current.device
-            && self.inode == current.inode
-            && self.size == current.size
-            && self.modified_seconds == current.modified_seconds
-            && self.modified_nanoseconds == current.modified_nanoseconds
-            && self.changed_seconds == current.changed_seconds
-            && self.changed_nanoseconds == current.changed_nanoseconds
-            && self.link_count == current.link_count
-    }
-
     pub(crate) fn matches_after_rename(self, current: Self) -> bool {
         self.device == current.device
             && self.inode == current.inode
@@ -90,8 +78,7 @@ pub enum Outcome {
     },
 }
 
-/// Remove one nominated single-link regular file within the remaining sweep
-/// budget. This helper neither qualifies age nor establishes lease or evidence policy.
+/// Remove one previously qualified pack after binding its unique recovery stage.
 pub(crate) fn remove_exact(
     root: &Path,
     root_identity: (u64, u64),
@@ -101,377 +88,139 @@ pub(crate) fn remove_exact(
     operation_deadline: Option<Instant>,
     bind_stage: impl FnOnce((u64, u64)) -> io::Result<()>,
 ) -> io::Result<Outcome> {
-    let item = BatchItem {
-        relative,
-        expected,
-        stage_name,
-        media: false,
-        reviewed_sha256: None,
-    };
-    let mut outcomes = remove_batch(root, root_identity, &[item], operation_deadline, |b| {
-        if let Some(&(_, id)) = b.first() {
-            bind_stage(id)?;
-        }
-        Ok(())
-    })?;
-    Ok(outcomes
-        .pop()
-        .unwrap_or_else(|| recovery("missing transaction outcome")))
-}
-
-pub(crate) struct BatchItem<'a> {
-    pub(crate) relative: &'a Path,
-    pub(crate) expected: FileIdentity,
-    pub(crate) stage_name: &'a OsStr,
-    pub(crate) media: bool,
-    pub(crate) reviewed_sha256: Option<&'a str>,
-}
-
-struct Staged<'a> {
-    index: usize,
-    item: &'a BatchItem<'a>,
-    parent: File,
-    private: File,
-    original: CString,
-    stage: CString,
-    parent_id: (u64, u64),
-    stage_id: (u64, u64),
-    captured: Option<FileIdentity>,
-}
-
-/// Remove nominated single-link regular files using one open-file scan per batch.
-pub(crate) fn remove_batch(
-    root: &Path,
-    root_identity: (u64, u64),
-    items: &[BatchItem<'_>],
-    operation_deadline: Option<Instant>,
-    bind_batch: impl FnOnce(&[(usize, (u64, u64))]) -> io::Result<()>,
-) -> io::Result<Vec<Outcome>> {
-    remove_batch_with_probe(
-        root,
-        root_identity,
-        items,
-        operation_deadline,
-        bind_batch,
-        open_file_processes_batch_until,
-    )
-}
-
-fn stage_one<'a>(
-    anchor: &File,
-    root: &Path,
-    root_dev: u64,
-    index: usize,
-    item: &'a BatchItem<'a>,
-    deadline: Option<Instant>,
-) -> io::Result<Result<Staged<'a>, Outcome>> {
-    if deadline.is_some_and(|limit| Instant::now() >= limit) {
-        return Ok(Err(Outcome::DeferredCheck {
+    validate_basename(stage_name)?;
+    if operation_deadline.is_some_and(|limit| Instant::now() >= limit) {
+        return Ok(Outcome::DeferredCheck {
             reason: "deadline".into(),
-        }));
+        });
     }
-    validate_basename(item.stage_name)?;
-    if item.expected.device != root_dev || item.expected.link_count != 1 {
-        let reason = "only nominated single-link files on the Scratch device are supported".into();
-        return Ok(Err(Outcome::Unsupported { reason }));
-    }
-    let nf = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
-    let (parent, original) = match open_parent_from(anchor, item.relative) {
-        Ok(res) => res,
-        Err(e) if nf(&e) => return Ok(Err(Outcome::AlreadyAbsent)),
-        Err(e) => return Err(e),
-    };
-    let source = match open_regular(parent.as_raw_fd(), &original) {
-        Ok(f) => f,
-        Err(e) if nf(&e) => return Ok(Err(Outcome::AlreadyAbsent)),
-        Err(e) => return Err(e),
-    };
-    let source_id = FileIdentity::read(&source.metadata()?);
-    drop(source);
-    if !item.expected.matches(source_id) {
-        return Ok(Err(Outcome::Changed));
-    }
-    if let Err(e) = verify_parent(root, item.relative, &parent) {
-        return if nf(&e) {
-            Ok(Err(Outcome::AlreadyAbsent))
-        } else {
-            Err(e)
-        };
-    }
-    let stage = CString::new(item.stage_name.as_bytes())?;
-    if unsafe { libc::mkdirat(anchor.as_raw_fd(), stage.as_ptr(), 0o700) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let private = open_private(anchor.as_raw_fd(), item.stage_name).inspect_err(|_| {
-        unsafe { libc::unlinkat(anchor.as_raw_fd(), stage.as_ptr(), libc::AT_REMOVEDIR) };
-    })?;
-    let (pm, sm) = (parent.metadata()?, private.metadata()?);
-    Ok(Ok(Staged {
-        index,
-        item,
-        parent,
-        private,
-        original,
-        stage,
-        parent_id: (pm.dev(), pm.ino()),
-        stage_id: (sm.dev(), sm.ino()),
-        captured: None,
-    }))
-}
-
-fn restore_or_recover(anchor: &File, e: &Staged<'_>, out: Outcome) -> Outcome {
-    restore_private(anchor, &e.parent, &e.private, &e.stage, &e.original).map_or_else(
-        |err| recovery(&format!("cannot restore captured entry: {err}")),
-        |()| out,
-    )
-}
-
-fn staged_meta_matches(private: &File, expected: FileIdentity) -> Option<fs::Metadata> {
-    open_regular(private.as_raw_fd(), c"item")
-        .and_then(|f| f.metadata())
-        .ok()
-        .filter(|m| expected.matches_after_rename(FileIdentity::read(m)))
-}
-
-pub(crate) fn remove_batch_with_probe(
-    root: &Path,
-    root_identity: (u64, u64),
-    items: &[BatchItem<'_>],
-    operation_deadline: Option<Instant>,
-    bind_batch: impl FnOnce(&[(usize, (u64, u64))]) -> io::Result<()>,
-    probe: impl FnOnce(&[&Path], Instant) -> io::Result<Vec<Vec<u32>>>,
-) -> io::Result<Vec<Outcome>> {
-    if items.is_empty() {
-        return Ok(Vec::new());
-    }
-    let anchor = open_directory(root)
-        .map_err(|e| io::Error::other(format!("registered Scratch root unavailable: {e}")))?;
-    let am = anchor.metadata()?;
-    if !am.is_dir() || (am.dev(), am.ino()) != root_identity {
+    let anchor = open_directory(root)?;
+    let metadata = anchor.metadata()?;
+    if !metadata.is_dir() || (metadata.dev(), metadata.ino()) != root_identity {
         return Err(io::Error::other("registered Scratch root identity changed"));
     }
     if !protected_anchor(&anchor)? {
-        return Ok(vec![
-            Outcome::Unsupported {
-                reason: "unsafe-staging-root".into()
-            };
-            items.len()
-        ]);
-    }
-    let unlink_stage =
-        |s: &CString| unsafe { libc::unlinkat(anchor.as_raw_fd(), s.as_ptr(), libc::AT_REMOVEDIR) };
-    let cleanup = |entries: &[Staged<'_>]| {
-        for e in entries {
-            unlink_stage(&e.stage);
-        }
-        let _ = anchor.sync_all();
-    };
-    let mut outcomes: Vec<Option<Outcome>> = vec![None; items.len()];
-    let mut staged: Vec<Staged<'_>> = Vec::with_capacity(items.len());
-    for (index, item) in items.iter().enumerate() {
-        match stage_one(
-            &anchor,
-            root,
-            root_identity.0,
-            index,
-            item,
-            operation_deadline,
-        ) {
-            Ok(Ok(s)) => staged.push(s),
-            Ok(Err(o)) => outcomes[index] = Some(o),
-            Err(e) => {
-                cleanup(&staged);
-                return Err(e);
-            }
-        }
-    }
-    if staged.is_empty() {
-        return Ok(outcomes
-            .into_iter()
-            .map(|o| o.unwrap_or(Outcome::AlreadyAbsent))
-            .collect());
-    }
-    anchor.sync_all()?;
-    let bindings: Vec<_> = staged.iter().map(|e| (e.index, e.stage_id)).collect();
-    if let Err(err) = bind_batch(&bindings) {
-        cleanup(&staged);
-        return Err(err);
-    }
-    let mut renamed = Vec::with_capacity(staged.len());
-    for (pos, e) in staged.iter_mut().enumerate() {
-        if let Err(err) = rename_exclusive(
-            e.parent.as_raw_fd(),
-            &e.original,
-            e.private.as_raw_fd(),
-            c"item",
-        ) {
-            unlink_stage(&e.stage);
-            outcomes[e.index] = Some(match err.kind() {
-                io::ErrorKind::NotFound => Outcome::AlreadyAbsent,
-                io::ErrorKind::PermissionDenied => Outcome::PermissionDenied,
-                _ => recovery(&format!("cannot stage entry: {err}")),
-            });
-            continue;
-        }
-        renamed.push(pos);
-    }
-    let mut parent_sync: std::collections::HashMap<(u64, u64), Option<String>> =
-        std::collections::HashMap::new();
-    for pos in renamed {
-        let e = &mut staged[pos];
-        let parent_err = parent_sync
-            .entry(e.parent_id)
-            .or_insert_with(|| e.parent.sync_all().err().map(|err| err.to_string()));
-        if let Some(err) = parent_err.clone() {
-            outcomes[e.index] = Some(restore_or_recover(
-                &anchor,
-                e,
-                Outcome::DeferredCheck {
-                    reason: format!("cannot sync parent directory: {err}"),
-                },
-            ));
-            continue;
-        }
-        if let Err(err) = e.private.sync_all() {
-            outcomes[e.index] = Some(restore_or_recover(
-                &anchor,
-                e,
-                Outcome::DeferredCheck {
-                    reason: format!("cannot sync staging directory: {err}"),
-                },
-            ));
-            continue;
-        }
-        // Finish the expensive read before the final producer and opener
-        // checks. Carry the post-rename identity, including ctime, to commit.
-        let Some(meta) = staged_meta_matches(&e.private, e.item.expected) else {
-            outcomes[e.index] = Some(restore_or_recover(&anchor, e, Outcome::RestoredMismatch));
-            continue;
-        };
-        if let Some(digest) = e.item.reviewed_sha256 {
-            let verified = (|| -> io::Result<bool> {
-                use sha2::{Digest, Sha256};
-                let mut file = open_regular(e.private.as_raw_fd(), c"item")?;
-                let before = FileIdentity::read(&meta);
-                let mut hash = Sha256::new();
-                io::copy(&mut file, &mut hash)?;
-                Ok(format!("{:x}", hash.finalize()) == digest
-                    && FileIdentity::read(&file.metadata()?) == before
-                    && staged_meta_matches(&e.private, e.item.expected)
-                        .is_some_and(|m| FileIdentity::read(&m) == before))
-            })();
-            if !matches!(verified, Ok(true)) {
-                outcomes[e.index] = Some(restore_or_recover(&anchor, e, Outcome::RestoredMismatch));
-                continue;
-            }
-        }
-        e.captured = Some(FileIdentity::read(&meta));
-    }
-    let captured: Vec<_> = staged.iter().filter(|e| e.captured.is_some()).collect();
-    if captured.is_empty() {
-        let _ = anchor.sync_all();
-        return Ok(outcomes
-            .into_iter()
-            .map(|o| o.unwrap_or_else(|| recovery("missing batch outcome")))
-            .collect());
-    }
-    let paths: Vec<_> = captured
-        .iter()
-        .map(|e| root.join(e.item.stage_name).join("item"))
-        .collect();
-    let refs: Vec<&Path> = paths.iter().map(Path::new).collect();
-    let probe_res = probe(&refs, bounded_probe_deadline(operation_deadline)).and_then(|lists| {
-        if lists.len() != captured.len() {
-            return Err(io::Error::other(format!(
-                "open-file probe returned {} entries for {} paths",
-                lists.len(),
-                captured.len()
-            )));
-        }
-        Ok(lists)
-    });
-    let (self_pid, mut removed) = (std::process::id(), Vec::new());
-    for (i, e) in captured.into_iter().enumerate() {
-        let defer = match &probe_res {
-            Err(err) => Some(Outcome::DeferredCheck {
-                reason: err.to_string(),
-            }),
-            Ok(lists) => {
-                let pids: Vec<u32> = lists
-                    .get(i)
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .filter(|&p| p != self_pid)
-                    .collect();
-                (!pids.is_empty()).then_some(Outcome::DeferredOpen { open_pids: pids })
-            }
-        };
-        if let Some(out) = defer {
-            outcomes[e.index] = Some(restore_or_recover(&anchor, e, out));
-            continue;
-        }
-        let stage_item = Path::new(e.item.stage_name).join("item");
-        // The source name is detached. Keep the hold lock through commit
-        // and reject any change since hashing, including same-size rewrites.
-        let _guard = if e.item.media {
-            match crate::scratch_target::staged_media_guard(
-                root,
-                e.item.relative,
-                &root.join(&stage_item),
-                operation_deadline,
-            ) {
-                Ok(lock) => Some(lock),
-                Err(reason) => {
-                    outcomes[e.index] = Some(restore_or_recover(
-                        &anchor,
-                        e,
-                        Outcome::DeferredCheck {
-                            reason: reason.into(),
-                        },
-                    ));
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
-        let meta = (verify_parent(root, e.item.relative, &e.parent).is_ok()
-            && verify_parent(root, &stage_item, &e.private).is_ok())
-        .then(|| staged_meta_matches(&e.private, e.item.expected))
-        .flatten()
-        .filter(|m| Some(FileIdentity::read(m)) == e.captured);
-        let Some(meta) = meta else {
-            outcomes[e.index] = Some(restore_or_recover(&anchor, e, Outcome::RestoredMismatch));
-            continue;
-        };
-        let allocated_bytes = meta.blocks().saturating_mul(512);
-        if unsafe { libc::unlinkat(e.private.as_raw_fd(), c"item".as_ptr(), 0) } != 0 {
-            let err = io::Error::last_os_error();
-            outcomes[e.index] = Some(if err.kind() == io::ErrorKind::NotFound {
-                unlink_stage(&e.stage);
-                Outcome::AlreadyAbsent
-            } else {
-                recovery(&format!("unlink failed: {err}"))
-            });
-            continue;
-        }
-        let dir_ok = e.private.sync_all().is_ok()
-            && (unlink_stage(&e.stage) == 0
-                || io::Error::last_os_error().kind() == io::ErrorKind::NotFound);
-        removed.push((e.index, allocated_bytes, dir_ok));
-    }
-    let anchor_synced = anchor.sync_all().is_ok();
-    for (index, allocated_bytes, dir_ok) in removed {
-        outcomes[index] = Some(Outcome::Removed {
-            allocated_bytes,
-            parent_synced: dir_ok && anchor_synced,
+        return Ok(Outcome::Unsupported {
+            reason: "unsafe-staging-root".into(),
         });
     }
-    Ok(outcomes
-        .into_iter()
-        .map(|o| o.unwrap_or_else(|| recovery("missing batch outcome")))
-        .collect())
+    if expected.device != root_identity.0 || expected.link_count != 1 {
+        return Ok(Outcome::Unsupported {
+            reason: "only nominated single-link files on the Scratch device are supported".into(),
+        });
+    }
+    let (parent, original) = match open_parent_from(&anchor, relative) {
+        Ok(pair) => pair,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Outcome::AlreadyAbsent),
+        Err(error) => return Err(error),
+    };
+    let source = match open_regular(parent.as_raw_fd(), &original) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Outcome::AlreadyAbsent),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok(Outcome::PermissionDenied);
+        }
+        Err(error) => return Err(error),
+    };
+    if FileIdentity::read(&source.metadata()?) != expected {
+        return Ok(Outcome::Changed);
+    }
+    drop(source);
+    verify_parent(root, relative, &parent)?;
+
+    let stage = CString::new(stage_name.as_bytes())?;
+    if unsafe { libc::mkdirat(anchor.as_raw_fd(), stage.as_ptr(), 0o700) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let private = match open_private(anchor.as_raw_fd(), stage_name) {
+        Ok(file) => file,
+        Err(error) => {
+            let _ = remove_stage_dir(&anchor, &stage);
+            return Err(error);
+        }
+    };
+    let stage_meta = private.metadata()?;
+    if let Err(error) = bind_stage((stage_meta.dev(), stage_meta.ino())) {
+        let _ = remove_stage_dir(&anchor, &stage);
+        return Err(error);
+    }
+    if let Err(error) =
+        rename_exclusive(parent.as_raw_fd(), &original, private.as_raw_fd(), c"item")
+    {
+        let _ = remove_stage_dir(&anchor, &stage);
+        return Ok(match error.kind() {
+            io::ErrorKind::NotFound => Outcome::AlreadyAbsent,
+            io::ErrorKind::PermissionDenied => Outcome::PermissionDenied,
+            _ => Outcome::RecoveryRequired {
+                stage_created: false,
+                reason: format!("cannot stage entry: {error}"),
+            },
+        });
+    }
+    if let Err(error) = parent.sync_all().and_then(|()| private.sync_all()) {
+        return Ok(
+            restore_private(&anchor, &parent, &private, &stage, &original).map_or_else(
+                |restore| Outcome::RecoveryRequired {
+                    stage_created: true,
+                    reason: restore.to_string(),
+                },
+                |()| Outcome::DeferredCheck {
+                    reason: format!("cannot sync staged entry: {error}"),
+                },
+            ),
+        );
+    }
+    let staged = open_regular(private.as_raw_fd(), c"item")?;
+    let staged_meta = staged.metadata()?;
+    let captured = FileIdentity::read(&staged_meta);
+    if !expected.matches_after_rename(captured) {
+        let _ = restore_private(&anchor, &parent, &private, &stage, &original);
+        return Ok(Outcome::RestoredMismatch);
+    }
+    drop(staged);
+    let staged_path = root.join(stage_name).join("item");
+    let pids =
+        match open_file_processes_until(&staged_path, bounded_probe_deadline(operation_deadline)) {
+            Ok(pids) => pids
+                .into_iter()
+                .filter(|pid| *pid != std::process::id())
+                .collect::<Vec<_>>(),
+            Err(error) => {
+                let _ = restore_private(&anchor, &parent, &private, &stage, &original);
+                return Ok(Outcome::DeferredCheck {
+                    reason: error.to_string(),
+                });
+            }
+        };
+    if !pids.is_empty() {
+        let _ = restore_private(&anchor, &parent, &private, &stage, &original);
+        return Ok(Outcome::DeferredOpen { open_pids: pids });
+    }
+    let checked = verify_parent(root, relative, &parent)
+        .and_then(|()| open_regular(private.as_raw_fd(), c"item"))
+        .and_then(|file| file.metadata());
+    let Ok(final_meta) = checked else {
+        let _ = restore_private(&anchor, &parent, &private, &stage, &original);
+        return Ok(Outcome::RestoredMismatch);
+    };
+    if FileIdentity::read(&final_meta) != captured {
+        let _ = restore_private(&anchor, &parent, &private, &stage, &original);
+        return Ok(Outcome::RestoredMismatch);
+    }
+    if unsafe { libc::unlinkat(private.as_raw_fd(), c"item".as_ptr(), 0) } != 0 {
+        return Ok(Outcome::RecoveryRequired {
+            stage_created: true,
+            reason: format!("unlink failed: {}", io::Error::last_os_error()),
+        });
+    }
+    let allocated_bytes = final_meta.blocks().saturating_mul(512);
+    let parent_synced = private.sync_all().is_ok()
+        && remove_stage_dir(&anchor, &stage).is_ok()
+        && anchor.sync_all().is_ok();
+    Ok(Outcome::Removed {
+        allocated_bytes,
+        parent_synced,
+    })
 }
 
 fn remove_stage_dir(parent: &File, stage: &CString) -> io::Result<()> {
@@ -508,67 +257,6 @@ fn open_private(parent: libc::c_int, name: &OsStr) -> io::Result<File> {
     Ok(directory)
 }
 
-/// Restore a captured stage entry to its original basename without replacement.
-pub fn restore_exact(
-    root: &Path,
-    root_device: u64,
-    root_inode: u64,
-    relative: &Path,
-    expected: FileIdentity,
-    stage_name: &OsStr,
-    stage_identity: Option<(u64, u64)>,
-) -> io::Result<Option<FileIdentity>> {
-    validate_basename(stage_name)?;
-    let (root_fd, parent, original) = match open_parent(root, root_device, root_inode, relative) {
-        Ok(result) => result,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let stage = CString::new(stage_name.as_bytes())?;
-    verify_parent(root, relative, &parent)?;
-    let anchored = root_stage(stage_name);
-    let anchor = if anchored { &root_fd } else { &parent };
-    if anchored && !protected_anchor(anchor)? {
-        return Err(io::Error::other("staging root is no longer protected"));
-    }
-    if let Ok(private) = open_private(anchor.as_raw_fd(), stage_name) {
-        let metadata = private.metadata()?;
-        if stage_identity != Some((metadata.dev(), metadata.ino())) {
-            return Err(io::Error::other(
-                "staging directory identity differs from intent",
-            ));
-        }
-        let staged = match open_regular(private.as_raw_fd(), c"item") {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                remove_stage_dir(anchor, &stage)?;
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
-        };
-        let captured = FileIdentity::read(&staged.metadata()?);
-        restore_private(anchor, &parent, &private, &stage, &original)?;
-        return Ok(Some(captured));
-    }
-    if anchored || stage_identity.is_some() {
-        return Ok(None);
-    }
-    let staged = match open_regular(parent.as_raw_fd(), &stage) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    if !expected.matches_after_rename(FileIdentity::read(&staged.metadata()?)) {
-        return Err(io::Error::other(
-            "staged file identity differs from the durable transaction",
-        ));
-    }
-    drop(staged);
-    rename_exclusive(parent.as_raw_fd(), &stage, parent.as_raw_fd(), &original)?;
-    parent.sync_all()?;
-    Ok(Some(expected))
-}
-
 fn open_parent_from(anchor: &File, relative: &Path) -> io::Result<(File, CString)> {
     let mut parent = anchor.try_clone()?;
     let mut components = relative.components().peekable();
@@ -584,129 +272,6 @@ fn open_parent_from(anchor: &File, relative: &Path) -> io::Result<(File, CString
     ))
 }
 
-fn open_parent(
-    root: &Path,
-    root_device: u64,
-    root_inode: u64,
-    relative: &Path,
-) -> io::Result<(File, File, CString)> {
-    let root_fd = open_directory(root).map_err(|error| {
-        io::Error::other(format!("registered Scratch root unavailable: {error}"))
-    })?;
-    let metadata = root_fd.metadata()?;
-    if !metadata.is_dir() || metadata.dev() != root_device || metadata.ino() != root_inode {
-        return Err(io::Error::other("registered Scratch root identity changed"));
-    }
-    let (parent, name) = open_parent_from(&root_fd, relative)?;
-    Ok((root_fd, parent, name))
-}
-
-pub(crate) fn root_stage(name: &OsStr) -> bool {
-    name.to_str()
-        .and_then(|name| name.strip_prefix(".diskm-remove-"))
-        .and_then(|name| name.split_once('-'))
-        .is_some_and(|(_, rest)| rest.starts_with("root-"))
-}
-
-fn protected_anchor(root: &File) -> io::Result<bool> {
-    let metadata = root.metadata()?;
-    #[cfg(target_os = "macos")]
-    {
-        unsafe extern "C" {
-            fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> *mut libc::c_void;
-            fn acl_free(value: *mut libc::c_void) -> libc::c_int;
-        }
-        // The SDK defines ACL_TYPE_EXTENDED as 0x100. APFS reports ENOENT for no ACL.
-        let acl = unsafe { acl_get_fd_np(root.as_raw_fd(), 0x100) };
-        if !acl.is_null() {
-            unsafe { acl_free(acl) };
-            return Ok(false);
-        }
-        if io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT) {
-            return Ok(false);
-        }
-    }
-    Ok(
-        (metadata.uid() == 0 || metadata.uid() == unsafe { libc::geteuid() })
-            && (metadata.mode() & 0o022 == 0 || metadata.mode() & 0o1000 != 0),
-    )
-}
-
-pub(crate) fn staging_root_protected(root: &Path) -> io::Result<bool> {
-    protected_anchor(&open_directory(root)?)
-}
-
-pub(crate) struct PinnedOrphan(File, File, CString);
-
-impl PinnedOrphan {
-    pub(crate) fn remove(self) -> io::Result<()> {
-        if unsafe { libc::unlinkat(self.1.as_raw_fd(), c"item".as_ptr(), 0) } != 0
-            && io::Error::last_os_error().kind() != io::ErrorKind::NotFound
-        {
-            return Err(io::Error::last_os_error());
-        }
-        remove_stage_dir(&self.0, &self.2)
-    }
-}
-
-pub(crate) fn pin_orphaned_root_stage(
-    root_path: &Path,
-    id: (u64, u64),
-    rel: &Path,
-    stage_name: &OsStr,
-    stage_ino: u64,
-) -> io::Result<Option<PinnedOrphan>> {
-    validate_basename(stage_name)?;
-    if !root_stage(stage_name)
-        || rel.as_os_str().is_empty()
-        || !rel.components().all(|c| matches!(c, Component::Normal(_)))
-        || rel.parent().is_none_or(|p| p.as_os_str().is_empty())
-    {
-        return Ok(None);
-    }
-    let root = open_directory(root_path)?;
-    let rm = root.metadata()?;
-    if !rm.is_dir() || (rm.dev(), rm.ino()) != id || !protected_anchor(&root)? {
-        return Ok(None);
-    }
-    if !matches!(open_parent_from(&root, rel), Err(e) if e.kind() == io::ErrorKind::NotFound) {
-        return Ok(None);
-    }
-    let stage = open_private(root.as_raw_fd(), stage_name)?;
-    let sm = stage.metadata()?;
-    if !sm.is_dir() || (sm.dev(), sm.ino()) != (id.0, stage_ino) {
-        return Ok(None);
-    }
-    let dup = unsafe { libc::dup(stage.as_raw_fd()) };
-    if dup < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let dir = unsafe { libc::fdopendir(dup) };
-    if dir.is_null() {
-        unsafe { libc::close(dup) };
-        return Err(io::Error::last_os_error());
-    }
-    let mut only_item = true;
-    while let Some(ent) = std::ptr::NonNull::new(unsafe { libc::readdir(dir) }) {
-        let name = unsafe { std::ffi::CStr::from_ptr((*ent.as_ptr()).d_name.as_ptr()) }.to_bytes();
-        if name != b"." && name != b".." && name != b"item" {
-            only_item = false;
-            break;
-        }
-    }
-    unsafe { libc::closedir(dir) };
-    if !only_item
-        || matches!(open_regular(stage.as_raw_fd(), c"item"), Err(e) if e.kind() != io::ErrorKind::NotFound)
-    {
-        return Ok(None);
-    }
-    Ok(Some(PinnedOrphan(
-        root,
-        stage,
-        CString::new(stage_name.as_bytes())?,
-    )))
-}
-
 fn verify_parent(root: &Path, relative: &Path, descriptor: &File) -> io::Result<()> {
     let parent = root.join(relative.parent().unwrap_or_else(|| Path::new("")));
     let path_metadata = fs::symlink_metadata(parent)?;
@@ -719,20 +284,6 @@ fn verify_parent(root: &Path, relative: &Path, descriptor: &File) -> io::Result<
         return Err(io::Error::other("source parent identity changed"));
     }
     Ok(())
-}
-
-fn recovery(reason: &str) -> Outcome {
-    Outcome::RecoveryRequired {
-        stage_created: true,
-        reason: reason.to_owned(),
-    }
-}
-
-fn open_directory(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
 }
 
 fn open_child(parent_fd: libc::c_int, name: &OsStr) -> io::Result<File> {
@@ -780,6 +331,41 @@ fn validate_basename(value: &OsStr) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+fn protected_anchor(root: &File) -> io::Result<bool> {
+    let metadata = root.metadata()?;
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> *mut libc::c_void;
+            fn acl_free(value: *mut libc::c_void) -> libc::c_int;
+        }
+        // The SDK defines ACL_TYPE_EXTENDED as 0x100. APFS reports ENOENT for no ACL.
+        let acl = unsafe { acl_get_fd_np(root.as_raw_fd(), 0x100) };
+        if !acl.is_null() {
+            unsafe { acl_free(acl) };
+            return Ok(false);
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT) {
+            return Ok(false);
+        }
+    }
+    Ok(
+        (metadata.uid() == 0 || metadata.uid() == unsafe { libc::geteuid() })
+            && (metadata.mode() & 0o022 == 0 || metadata.mode() & 0o1000 != 0),
+    )
+}
+
+pub(crate) fn staging_root_protected(root: &Path) -> io::Result<bool> {
+    protected_anchor(&open_directory(root)?)
+}
+
+fn open_directory(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
 }
 
 pub(crate) fn rename_exclusive(

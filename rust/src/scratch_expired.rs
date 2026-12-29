@@ -254,6 +254,7 @@ pub struct Run {
     pub holds: PathBuf,
     pub hooks: Hooks,
     pub system_tmp: bool,
+    pub outputs: bool,
     pub owner_uid: Option<u32>,
 }
 
@@ -273,6 +274,7 @@ impl Run {
             holds: PathBuf::new(),
             hooks: Hooks::default(),
             system_tmp: false,
+            outputs: false,
             owner_uid: None,
         }
     }
@@ -280,7 +282,7 @@ impl Run {
 
 fn restore_parent_matches(run: &Run, original: &Path, identity: Option<(u64, u64)>) -> bool {
     let trash = in_trash(run, original);
-    if !trash {
+    if !trash && identity.is_none() {
         return true;
     }
     match identity {
@@ -405,6 +407,57 @@ fn trash_items(run: &Run, found: &mut Vec<PathBuf>, gaps: &mut Vec<PathBuf>) {
             _ => {}
         }
     }
+}
+
+// Only independent, explicitly enrolled media may be processed file by file.
+fn media_files(run: &Run) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("missing HOME"))?;
+    let roots = independent_media_roots(Path::new(&home), &run.root)?;
+    let (mut files, mut gaps) = (Vec::new(), Vec::new());
+    let mut pending = Vec::new();
+    for root in roots {
+        match scan_media_root(&run.root, &root, run.device) {
+            Ok(path) => pending.push(path),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => gaps.push(root),
+        }
+    }
+    while let Some(dir) = pending.pop() {
+        if Instant::now() >= run.deadline {
+            gaps.push(dir);
+            break;
+        }
+        if crate::preview::repository_ancestor(&run.root, &dir).is_some() {
+            gaps.push(dir);
+            continue;
+        }
+        let Ok(children) = sorted_children(&dir) else {
+            gaps.push(dir);
+            continue;
+        };
+        for path in children {
+            if !run.paths.is_empty() && !run.paths.iter().any(|p| p.starts_with(&path)) {
+                continue;
+            }
+            match fs::symlink_metadata(&path) {
+                Ok(m) if m.dev() != run.device || m.is_symlink() => gaps.push(path),
+                Ok(m) if m.is_dir() => pending.push(path),
+                Ok(m)
+                    if m.is_file()
+                        && crate::scratch_sweep::disposable_output(
+                            path.strip_prefix(&run.root).map_err(io::Error::other)?,
+                        ) =>
+                {
+                    files.push(path)
+                }
+                Ok(_) => {}
+                Err(_) => gaps.push(path),
+            }
+        }
+    }
+    files.sort();
+    files.dedup();
+    Ok((files, gaps))
 }
 
 fn candidates(run: &Run) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
@@ -669,6 +722,46 @@ fn completed_build_ready(
     }
 }
 
+fn backup_needed(modified: i64) -> bool {
+    modified
+        >= epoch_ns(SystemTime::now())
+            .unwrap_or(0)
+            .saturating_sub(48 * 3600 * 1_000_000_000)
+}
+
+// Verify the reviewed source before staging. Persist its pinned URI and digest
+// before removal so an interrupted upload cannot count as a successful backup.
+fn backup_media(run: &Run, path: &Path, meta: &fs::Metadata) -> io::Result<Option<String>> {
+    if !run.outputs || !backup_needed(mtime(meta)) {
+        return Ok(None);
+    }
+    let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("missing HOME"))?;
+    let mut config = crate::volume_config::configuration(Path::new(&home))?;
+    let policy: crate::run_handoff::PrivateMedia =
+        serde_json::from_value(config["scratch_private_media_offload"].take())?;
+    let rel = path.strip_prefix(&run.root).map_err(io::Error::other)?;
+    let digest = policy
+        .reviewed
+        .get(rel)
+        .ok_or_else(|| io::Error::other("no reviewed digest"))?;
+    let object = policy.upload(
+        &run.root,
+        rel,
+        Path::new("gcloud"),
+        run.deadline,
+        crate::scratch_file_transaction::FileIdentity::read(meta),
+    )?;
+    let state = run
+        .holds
+        .parent()
+        .ok_or_else(|| io::Error::other("missing state"))?;
+    crate::preview::write_checkpoint(
+        &state.join(format!("media-{}-{}.json", meta.ino(), digest)),
+        &json!({"path":rel,"sha256":digest,"object":object}),
+    )?;
+    Ok(Some(digest.clone()))
+}
+
 fn default_evidence_backup_required(run: &Run, path: &Path, seen: &Observation) -> bool {
     let Ok(relative) = path.strip_prefix(&run.root) else {
         return false;
@@ -676,10 +769,7 @@ fn default_evidence_backup_required(run: &Run, path: &Path, seen: &Observation) 
     if !relative.starts_with("evidence") {
         return false;
     }
-    let cutoff = epoch_ns(SystemTime::now())
-        .unwrap_or(0)
-        .saturating_sub(48 * 3600 * 1_000_000_000);
-    content_time(seen) >= cutoff
+    backup_needed(content_time(seen))
 }
 
 fn unit_protection(run: &Run, original: &Path) -> Option<&'static str> {
@@ -700,6 +790,17 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
     }
     if !seen.repos.is_empty() {
         return Some("protected-repository");
+    }
+    if run.outputs {
+        if let Err(reason) =
+            crate::scratch_target::check_media(&run.root, original, actual, run.deadline)
+        {
+            return Some(reason);
+        }
+        if !run.clean && backup_needed(content_time(seen)) {
+            return Some("private-backup-required");
+        }
+        return None;
     }
     if default_evidence_backup_required(run, original, seen) {
         return Some("private-backup-required");
@@ -822,7 +923,7 @@ fn judge(
         plan.kept.push((path, "deferred:vanished".into()));
         return Ok(());
     }
-    if intersects_independent_media(&path, media_roots) {
+    if !run.outputs && intersects_independent_media(&path, media_roots) {
         plan.kept.push((path, "kept:independent-media-root".into()));
         return Ok(());
     }
@@ -873,7 +974,11 @@ fn judge(
 
 /// Judge every candidate under the Scratch root. Nothing is changed.
 pub fn plan(run: &Run) -> io::Result<Plan> {
-    let (mut found, incomplete_containers) = candidates(run)?;
+    let (mut found, incomplete_containers) = if run.outputs {
+        media_files(run)?
+    } else {
+        candidates(run)?
+    };
     let home = std::env::var_os("HOME").unwrap_or_default();
     let media_roots = if run.system_tmp {
         Vec::new()
@@ -884,7 +989,7 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
         if run.paths.iter().any(|path| {
             !found.contains(path)
                 || (!run.system_tmp
-                    && ((!path.is_dir() && !in_trash(run, path))
+                    && ((!run.outputs && !path.is_dir() && !in_trash(run, path))
                         || crate::preview::check_path(&run.root, path, run.device).is_some()))
         }) {
             return Err(io::Error::new(
@@ -965,6 +1070,10 @@ pub struct Intent {
     pub inode: u64,
     #[serde(default)]
     pub parent_identity: Option<(u64, u64)>,
+    #[serde(default)]
+    pub media: bool,
+    #[serde(default)]
+    pub backup_digest: Option<String>,
     #[serde(default)]
     pub build: bool,
     pub newest: i64,
@@ -1132,7 +1241,9 @@ fn staged_observation(
     expected_digest: Option<u64>,
 ) -> io::Result<Result<Observation, String>> {
     let info = fs::symlink_metadata(item)?;
-    if in_trash(run, original) && !restore_parent_matches(run, original, intent.parent_identity) {
+    if (intent.media || in_trash(run, original))
+        && !restore_parent_matches(run, original, intent.parent_identity)
+    {
         return Ok(Err("trash-parent".into()));
     }
     if (info.dev(), info.ino()) != (intent.device, intent.inode) {
@@ -1141,7 +1252,7 @@ fn staged_observation(
     // Recovery can run after an interrupted deletion was staged. Re-read the
     // configured boundaries here because the media root may have been
     // registered after the original plan was made.
-    if !run.system_tmp {
+    if !run.system_tmp && !intent.media {
         let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("missing HOME"))?;
         if intersects_independent_media(
             original,
@@ -1213,6 +1324,26 @@ fn finish(run: &Run, s: &Path, ip: &Path, i: &mut Intent, r: &mut Report) -> io:
         let blocked = holds
             .iter()
             .any(|(held, _)| held_under(&original, held) || held_under(held, &original));
+        if i.media {
+            use sha2::{Digest, Sha256};
+            let valid = restore_parent_matches(run, &original, i.parent_identity)
+                && crate::scratch_target::check_media(&run.root, &original, &item, run.deadline)
+                    .is_ok()
+                && match &i.backup_digest {
+                    Some(expected) => fs::read(&item)
+                        .is_ok_and(|b| format!("{:x}", Sha256::digest(b)) == *expected),
+                    None => !backup_needed(mtime(&info)),
+                }
+                && fs::symlink_metadata(&item).is_ok_and(|m| {
+                    (m.dev(), m.ino()) == (i.device, i.inode)
+                        && nanos(m.ctime(), m.ctime_nsec()) <= i.newest
+                        && mtime(&m) < run.cutoff
+                });
+            if !valid {
+                drop(hold_lock);
+                return restore(run, s, ip, i, "media-changed", r);
+            }
+        }
         if blocked {
             drop(hold_lock);
             return restore(run, s, ip, i, "hold", r);
@@ -1326,11 +1457,20 @@ fn stage_unit(
         report.deferred.push(vanished());
         return Ok(None);
     };
+    let backup_digest = match backup_media(run, path, &info) {
+        Ok(d) => d,
+        Err(e) => {
+            report
+                .deferred
+                .push((path.into(), format!("deferred:private-backup-required:{e}")));
+            return Ok(None);
+        }
+    };
     let now = epoch_ns(SystemTime::now()).unwrap_or(0);
     let name = format!("{}-{now}", std::process::id());
     let dir = safe_stages(run, true)?.ok_or_else(|| io::Error::other("missing staging root"))?;
     let (stage, intent_path) = (dir.join(&name), dir.join(format!("{name}.intent")));
-    let guarded = owner.is_some();
+    let guarded = owner.is_some() || run.outputs;
     let identity = guarded.then(|| parent_identity(run, path)).flatten();
     if guarded && identity.is_none() {
         let why = "deferred:incomplete".into();
@@ -1345,6 +1485,8 @@ fn stage_unit(
         device: info.dev(),
         inode: info.ino(),
         parent_identity: identity,
+        media: run.outputs,
+        backup_digest,
         build,
         newest: seen.newest,
         bytes: 0,
@@ -1369,7 +1511,8 @@ fn stage_unit(
         seen.digest
     };
     let ok = unheld && fs::symlink_metadata(path).is_ok_and(|m| sig(path, &m) == expected);
-    let moved = ok.then(|| fs::rename(path, &item));
+    let moved = (ok && (!run.outputs || restore_parent_matches(run, path, identity)))
+        .then(|| fs::rename(path, &item));
     drop(hold_lock);
     if let Err(error) = moved.unwrap_or(Err(io::ErrorKind::Other.into())) {
         let _ = fs::remove_file(&intent_path).and(fs::remove_dir(&stage));
@@ -1452,10 +1595,10 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
         }
         let present = existing(&item)?.is_some();
         let original = run.root.join(&intent.original);
-        if intent.parent_identity.is_some() && !in_trash(run, &original) {
+        if !intent.media && intent.parent_identity.is_some() && !in_trash(run, &original) {
             return Err(io::Error::other("foreign Trash transaction"));
         }
-        let cause = if present && intent.state == "deleting" {
+        let cause = if present && intent.state == "deleting" && !intent.media {
             staged_ok(run, &item, &intent)?.err()
         } else {
             Some("interrupted-stage".into())
@@ -1490,7 +1633,7 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
             *report.kept.entry(reason.clone()).or_default() += 1;
         }
     }
-    if run.paths.is_empty() {
+    if run.paths.is_empty() && !run.outputs {
         recover(run, &mut report)?;
     }
     if !run.clean {
@@ -1545,8 +1688,7 @@ pub fn run(
     precondition: &mut Value,
 ) -> io::Result<(Value, bool)> {
     let deadline = Instant::now() + options.deadline;
-    *precondition =
-        json!({"root":root,"min_hours":options.min_hours,"expired":true,"paths":options.paths});
+    *precondition = json!({"root":root,"min_hours":options.min_hours,"expired":!options.outputs,"outputs":options.outputs,"paths":options.paths});
     let release_build = options.build_hours == 0;
     if release_build {
         if options.paths.is_empty() || options.system_tmp {
@@ -1571,6 +1713,7 @@ pub fn run(
         },
         clean: options.clean,
         system_tmp: options.system_tmp,
+        outputs: options.outputs,
         paths: options.paths.clone(),
         deadline,
         log: crate::scratch_target::deletion_log_path()?,

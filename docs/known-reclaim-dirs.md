@@ -9,11 +9,11 @@ how a large historical cleanup can coexist with a nearly full disk.
 Use the [host state repository](operator-playbook.md#machine-specific-state-repo--where-the-ledger-lives-read-this-first-in-any-disk-investigation).
 Check the host identity and generation date before relying on any entry.
 
-```bash
-diskm reclaim-ledger --read-existing --state-dir "${state:?}"
-diskm history --state-dir "$state" --days 7 --capacity --json
-diskm history --state-dir "$state" --days 7 --json
-```
+Use `diskm reclaim-ledger --read-existing --state-dir "${state:?}"` for the
+existing report. Read historic snapshot and ledger files through Git history;
+do not invoke retired native history or frontier commands. Preserve the report,
+`reclaim/directory-ledger.json`, snapshots, Git history and deletion logs. A
+missing or stale report is a gap; continue direct measurement.
 
 Repeat the history commands with 30 days for a longer comparison. The reader
 displays the existing `reclaim/known-reclaim-dirs.md`. Preserve the full

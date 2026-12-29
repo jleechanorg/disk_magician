@@ -8,12 +8,10 @@ use std::path::Path;
 use std::time::SystemTime;
 
 pub fn collect(root: &Path) -> io::Result<Value> {
-    format_sample(root, &status::status(root, None)?.capacity)
+    format_sample(root, &status::read_capacity(root)?)
 }
 
-/// Capture one capacity sample and its directory attribution from the same
-/// capacity observation. A partial frontier updates its status sidecar but
-/// preserves the last complete ledger.
+/// Capture and publish one capacity-only incident snapshot.
 pub fn incident(state: &Path) -> io::Result<()> {
     let cwd = std::env::current_dir()?;
     let data = Path::new("/System/Volumes/Data");
@@ -26,27 +24,10 @@ pub fn incident(state: &Path) -> io::Result<()> {
     } else {
         cwd.join(state)
     };
-    let capacity = status::status(&root, None)?.capacity;
-    let snapshot = format_sample(&root, &capacity)?;
+    let capacity = status::read_capacity(&root)?;
+    let sample = format_sample(&root, &capacity)?;
     fs::create_dir_all(state.join("snapshots"))?;
-    publish(&state.join("snapshots/disk_snapshot.json"), &snapshot)?;
-    capture_frontier(&root, &state, capacity)?;
-    Ok(())
-}
-
-fn capture_frontier(
-    root: &Path,
-    state: &Path,
-    capacity: status::CapacityReport,
-) -> io::Result<(Value, bool)> {
-    let options = crate::frontier::Options {
-        root: Some(root.to_path_buf()),
-        min_mb: 5120,
-        deadline: crate::time_windows::SCAN_DEADLINE,
-        output: None,
-        state_dir: Some(state.to_path_buf()),
-    };
-    crate::frontier::run_with_capacity(&options, root, capacity)
+    publish(&state.join("snapshots/disk_snapshot.json"), &sample)
 }
 
 fn format_sample(root: &Path, capacity: &status::CapacityReport) -> io::Result<Value> {
@@ -92,7 +73,7 @@ pub fn publish(path: &Path, snapshot: &Value) -> io::Result<()> {
 }
 
 /// Collect capacity, publish the snapshot locally, and record a native terminal
-/// receipt. The scheduled pass also records directory coverage separately.
+/// receipt. The snapshot contains measured capacity only.
 pub fn run(
     root: &Path,
     state_dir_override: Option<&Path>,
@@ -107,7 +88,7 @@ pub fn run(
     let mut before = None;
     let mut phase = "snapshot_failed";
     let result = (|| -> io::Result<Value> {
-        let capacity = status::status(root, None)?.capacity;
+        let capacity = status::read_capacity(root)?;
         before = Some(capacity.available_bytes);
         let snapshot = format_sample(root, &capacity)?;
         phase = "local_write_failed";
@@ -115,26 +96,13 @@ pub fn run(
             fs::create_dir_all(state_dir.join("snapshots"))?;
         }
         publish(&output, &snapshot)?;
-        let frontier = if std::env::var("DISK_MAGICIAN_TRIGGER").as_deref() == Ok("timer") {
-            match capture_frontier(root, &state_dir, capacity) {
-                Ok((report, complete)) => json!({
-                    "status": if complete { "complete" } else { "partial" },
-                    "trigger": "timer",
-                    "report": report
-                }),
-                Err(error) => {
-                    json!({"status":"unavailable","trigger":"timer","reason":error.to_string()})
-                }
-            }
-        } else {
-            json!({"status":"not_requested"})
-        };
+        let capture = json!({"status":"capacity_only"});
         phase = "local_only";
-        let available_after = status::status(root, None)
+        let available_after = status::read_capacity(root)
             .ok()
-            .map(|report| report.capacity.available_bytes);
+            .map(|report| report.available_bytes);
         Ok(
-            json!({"snapshot":snapshot,"frontier":frontier,"snapshot_path":output,"postcondition":{
+            json!({"snapshot":snapshot,"capture":capture,"snapshot_path":output,"postcondition":{
                 "available_bytes":available_after,"allocated_bytes":null,"freed_bytes":null
             }}),
         )

@@ -1,7 +1,6 @@
 use diskm_shadow::{
-    evidence_holds, frontier, history, preview, reclaim_report, scan, scratch_dir,
-    scratch_manifest, scratch_sweep, scratch_target, snapshot, state_commit, state_publish, status,
-    time_windows,
+    evidence_holds, reclaim_report, scratch_dir, scratch_sweep, snapshot, state_commit,
+    state_publish, time_windows,
 };
 use serde::Serialize;
 use std::env;
@@ -9,9 +8,7 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-mod scratch_index_cli;
+use std::time::Duration;
 
 const USAGE: &str = include_str!("../usage.txt");
 
@@ -26,56 +23,12 @@ enum Operation {
         output: Option<PathBuf>,
         state_dir: Option<PathBuf>,
     },
-    Status {
-        root: PathBuf,
-        state_dir: Option<PathBuf>,
-    },
-    Scan {
-        root: PathBuf,
-        options: scan::ScanOptions,
-    },
-    Frontier(frontier::Options),
-    History {
-        state_dir: PathBuf,
-        days: u32,
-        capacity: bool,
-    },
-    ScratchManifest {
-        cutoff: i64,
-        paths: Vec<PathBuf>,
-        host_temp: bool,
-    },
     ScratchSweep(scratch_sweep::Options),
     StatePublish(state_publish::Options),
     StateCommit(state_commit::Options),
     EvidenceHoldsRefresh {
         state_dir: Option<PathBuf>,
         query: String,
-    },
-    ScratchQualify {
-        cutoff: i64,
-        paths: Vec<PathBuf>,
-        options: scan::ScanOptions,
-        jobs: usize,
-        host_temp: bool,
-    },
-    ScratchTargetApply {
-        manifest: PathBuf,
-        digest: String,
-        resume_state: PathBuf,
-        target_used_bytes: u64,
-        paths: Vec<String>,
-        all_entries: bool,
-        recovery: Option<scratch_target::RecoveryAction>,
-    },
-    Preview {
-        scope: &'static str,
-        state_dir: Option<PathBuf>,
-        min_hours: u32,
-        max_candidates: usize,
-        scan_deadline: Option<Duration>,
-        resume_state: Option<PathBuf>,
-        recheck_paths: Vec<PathBuf>,
     },
 }
 
@@ -107,161 +60,18 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> 
         .to_str()
         .ok_or_else(|| "invalid command".to_owned())?;
     match command {
-        "-h" | "--help" | "help" => return Ok(Operation::Help),
-        "snapshot" => return parse_snapshot(args),
-        "frontier" => return parse_frontier(args),
-        "time-windows" => return Ok(Operation::TimeWindows),
-        "state-publish" | "state-commit" => return parse_state(command, args),
-        "evidence-holds" => return parse_evidence_holds(args),
-        "scratch-manifest" => return parse_scratch_nomination(args, false),
-        "scratch-sweep" => return parse_scratch_sweep(args),
-        "scratch-qualify" => return parse_scratch_nomination(args, true),
-        "scratch-target-apply" => return parse_scratch_target_apply(args),
-        "status" | "scan" | "history" | "preview" => {}
-        _ => return Err(format!("unknown command {command:?}")),
-    }
-
-    let mut root = None;
-    let mut state_dir = None;
-    let mut deadline_ms = time_windows::SCAN_DEADLINE.as_millis() as u64;
-    let mut max_entries = 100_000;
-    let mut days = time_windows::HISTORY_DAYS;
-    let mut capacity = false;
-    let mut preview_scope = "scratch";
-    let mut min_hours = time_windows::resolved_content_floor_hours();
-    let mut max_candidates = None;
-    let mut preview_deadline_ms = None;
-    let mut preview_resume_state = None;
-    let mut recheck_paths = Vec::new();
-    let mut positional_only = false;
-
-    while let Some(arg) = args.next() {
-        let option = if positional_only { None } else { arg.to_str() };
-        match option {
-            Some("--help" | "-h") => return Ok(Operation::Help),
-            Some("--") => positional_only = true,
-            Some("--json") => {}
-            Some("--dry-run") if command == "preview" => {}
-            Some("--scope") if command == "preview" => {
-                preview_scope = match required_value(&mut args, "--scope")?.to_str() {
-                    Some("scratch") => "scratch",
-                    Some("tmp") => "tmp",
-                    Some("worktrees") => "worktrees",
-                    Some("ledger") => "ledger",
-                    Some("all") => "all",
-                    _ => {
-                        return Err(
-                            "--scope must be scratch, tmp, worktrees, ledger, or all".into()
-                        );
-                    }
-                };
-            }
-            Some("--min-hours") if command == "preview" => {
-                min_hours = time_windows::validate_automatic_min_hours(positive(
-                    &mut args,
-                    "--min-hours",
-                )?)?;
-            }
-            Some("--max-candidates") if command == "preview" => {
-                max_candidates = Some(positive(&mut args, "--max-candidates")?);
-            }
-            Some("--deadline-ms") if command == "preview" => {
-                preview_deadline_ms = Some(positive(&mut args, "--deadline-ms")?);
-            }
-            Some("--resume-state") if command == "preview" && preview_resume_state.is_none() => {
-                preview_resume_state =
-                    Some(PathBuf::from(required_value(&mut args, "--resume-state")?));
-            }
-            Some("--recheck") if command == "preview" => {
-                recheck_paths.push(PathBuf::from(required_value(&mut args, "--recheck")?));
-            }
-            Some("--state-dir") if command != "scan" && state_dir.is_none() => {
-                state_dir = Some(PathBuf::from(required_value(&mut args, "--state-dir")?));
-            }
-            Some("--deadline-ms") if command == "scan" => {
-                deadline_ms = positive(&mut args, "--deadline-ms")?;
-            }
-            Some("--max-entries") if command == "scan" => {
-                max_entries = positive(&mut args, "--max-entries")?;
-            }
-            Some("--capacity") if command == "history" => capacity = true,
-            Some("--days") if command == "history" => {
-                days = match required_value(&mut args, "--days")?.to_str() {
-                    Some("7") => 7,
-                    Some("30") => 30,
-                    _ => return Err("--days must be 7 or 30".to_owned()),
-                };
-            }
-            Some(flag) if flag.starts_with('-') => return Err(format!("unexpected option {flag}")),
-            _ if matches!(command, "scan" | "status") && root.is_none() => {
-                root = Some(PathBuf::from(arg))
-            }
-            _ => return Err("unexpected extra path".to_owned()),
-        }
-    }
-
-    match command {
-        "status" => Ok(Operation::Status {
-            root: root
-                .map(Ok)
-                .unwrap_or_else(env::current_dir)
-                .map_err(|error| format!("cannot resolve current directory: {error}"))?,
-            state_dir,
-        }),
-        "scan" => Ok(Operation::Scan {
-            root: root.ok_or("scan requires a path")?,
-            options: scan::ScanOptions {
-                deadline: Duration::from_millis(deadline_ms),
-                max_entries,
-            },
-        }),
-        "history" => Ok(Operation::History {
-            state_dir: state_dir.ok_or("history requires --state-dir")?,
-            days,
-            capacity,
-        }),
-        "preview" => {
-            if preview_resume_state.is_some() && preview_scope != "scratch" {
-                return Err("preview --resume-state requires --scope scratch".into());
-            }
-            if preview_deadline_ms.is_some() && preview_scope != "scratch" {
-                return Err("preview --deadline-ms requires --scope scratch".into());
-            }
-            if !recheck_paths.is_empty() {
-                if preview_resume_state.is_none() || preview_scope != "scratch" {
-                    return Err("preview --recheck requires Scratch and --resume-state".into());
-                }
-                if preview_deadline_ms.is_some() {
-                    return Err(
-                        "preview --deadline-ms bounds scans; --recheck checks exact files".into(),
-                    );
-                }
-            }
-            if recheck_paths.is_empty()
-                && state_dir.is_none()
-                && matches!(preview_scope, "scratch" | "ledger")
-            {
-                return Err("this preview scope requires --state-dir".into());
-            }
-            Ok(Operation::Preview {
-                scope: preview_scope,
-                state_dir,
-                min_hours,
-                max_candidates: max_candidates.unwrap_or(20),
-                scan_deadline: preview_deadline_ms.map(Duration::from_millis),
-                resume_state: preview_resume_state,
-                recheck_paths,
-            })
-        }
-        _ => unreachable!("command already validated"),
+        "-h" | "--help" | "help" => Ok(Operation::Help),
+        "snapshot" => parse_snapshot(args),
+        "time-windows" => Ok(Operation::TimeWindows),
+        "state-publish" | "state-commit" => parse_state(command, args),
+        "evidence-holds" => parse_evidence_holds(args),
+        "scratch-sweep" => parse_scratch_sweep(args),
+        _ => Err(format!("unknown command {command:?}")),
     }
 }
 
 fn parse_scratch_sweep(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> {
-    let mut options = scratch_sweep::Options {
-        limit: 0,
-        ..Default::default()
-    };
+    let mut options = scratch_sweep::Options::default();
     let mut deadline_set = false;
     let mut release_build = false;
     while let Some(arg) = args.next() {
@@ -275,7 +85,6 @@ fn parse_scratch_sweep(mut args: impl Iterator<Item = OsString>) -> Result<Opera
                 release_build = true;
             }
             Some("--outputs") => options.outputs = true,
-            Some("--large-files") => options.large_files = true,
             Some("--expired") => options.expired = true,
             Some("--root") => options.system_tmp = parse_temp_root(&mut args)?,
             Some("--min-hours") => {
@@ -285,7 +94,6 @@ fn parse_scratch_sweep(mut args: impl Iterator<Item = OsString>) -> Result<Opera
                 )?)?;
                 options.build_hours = options.min_hours.max(time_windows::COMPLETED_BUILD_HOURS);
             }
-            Some("--max-candidates") => options.limit = positive(&mut args, "--max-candidates")?,
             Some("--deadline-ms") => {
                 deadline_set = true;
                 options.deadline = Duration::from_millis(positive(&mut args, "--deadline-ms")?)
@@ -304,24 +112,11 @@ fn parse_scratch_sweep(mut args: impl Iterator<Item = OsString>) -> Result<Opera
         }
         options.build_hours = 0;
     }
-    if options.outputs && (options.expired || options.system_tmp || options.large_files) {
-        return Err(
-            "--outputs requires registered Scratch without --expired or --large-files".into(),
-        );
+    if options.outputs && (options.expired || options.system_tmp) {
+        return Err("--outputs requires registered Scratch without --expired".into());
     }
-    if options.large_files && (options.expired || options.system_tmp) {
-        return Err("--large-files requires registered Scratch without --expired".into());
-    }
-    if options.expired {
-        if options.limit != 0 {
-            return Err("--expired works only without --max-candidates".into());
-        }
-        if !deadline_set {
-            options.deadline = time_windows::EXPIRED_SWEEP_DEADLINE;
-        }
-    }
-    if options.limit == 0 {
-        options.limit = scratch_sweep::Options::default().limit;
+    if options.expired && !deadline_set {
+        options.deadline = time_windows::EXPIRED_SWEEP_DEADLINE;
     }
     Ok(Operation::ScratchSweep(options))
 }
@@ -450,190 +245,12 @@ fn parse_snapshot(mut args: impl Iterator<Item = OsString>) -> Result<Operation,
     })
 }
 
-fn parse_frontier(mut args: impl Iterator<Item = OsString>) -> Result<Operation, String> {
-    let (mut root, mut min_mb, mut output, mut state_dir) = (None, 5120_u64, None, None);
-    let mut deadline_ms = time_windows::EXPIRED_SWEEP_DEADLINE.as_millis() as u64;
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("--help" | "-h") => return Ok(Operation::Help),
-            Some("--json") => {}
-            Some("--root") if root.is_none() => root = Some(PathBuf::from(required_value(&mut args, "--root")?)),
-            Some("--root") => return Err("frontier requires one root per scan".into()),
-            Some("--min-mb") => min_mb = positive(&mut args, "--min-mb")?,
-            Some("--deadline-ms") => deadline_ms = positive(&mut args, "--deadline-ms")?,
-            Some("--output") if output.is_none() => output = Some(PathBuf::from(required_value(&mut args, "--output")?)),
-            Some("--state-dir") if state_dir.is_none() => state_dir = Some(PathBuf::from(required_value(&mut args, "--state-dir")?)),
-            _ => return Err("frontier accepts --root PATH, --min-mb N, --deadline-ms N, --output FILE or --state-dir DIR, --json".into()),
-        }
-    }
-    if output.is_some() && state_dir.is_some() {
-        return Err("frontier --output and --state-dir are mutually exclusive".into());
-    }
-    Ok(Operation::Frontier(frontier::Options {
-        root,
-        min_mb,
-        deadline: Duration::from_millis(deadline_ms),
-        output,
-        state_dir,
-    }))
-}
-
-fn relative_age_cutoff(value: OsString) -> Result<i64, String> {
-    let hours = value
-        .to_str()
-        .and_then(|value| value.strip_suffix("h"))
-        .and_then(|value| value.parse::<i64>().ok())
-        .filter(|value| *value > 0)
-        .ok_or("--older-than expects a positive number of hours such as 6h")?;
-    let seconds = hours.checked_mul(3600).ok_or("age is out of range")?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| error.to_string())?;
-    i64::try_from(now.as_secs())
-        .ok()
-        .and_then(|now| now.checked_sub(seconds))
-        .filter(|cutoff| *cutoff > 0)
-        .ok_or_else(|| "age cutoff must be after the Unix epoch".to_owned())
-}
-
 fn parse_temp_root(args: &mut impl Iterator<Item = OsString>) -> Result<bool, String> {
     match required_value(args, "--root")?.to_str() {
         Some("scratch") => Ok(false),
         Some("system-tmp") => Ok(true),
         _ => Err("--root must be scratch or system-tmp".into()),
     }
-}
-
-fn parse_scratch_nomination(
-    mut args: impl Iterator<Item = OsString>,
-    qualify: bool,
-) -> Result<Operation, String> {
-    let mut cutoff = None;
-    let mut paths = Vec::new();
-    let mut jobs = 1;
-    let mut host_temp = false;
-    let mut deadline_ms = time_windows::SCAN_DEADLINE.as_millis() as u64;
-    let mut max_entries = 100_000;
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("--before-epoch") if cutoff.is_none() => {
-                cutoff = Some(positive(&mut args, "--before-epoch")?);
-            }
-            Some("--older-than") if cutoff.is_none() => {
-                cutoff = Some(relative_age_cutoff(required_value(&mut args, "--older-than")?)?);
-            }
-            Some("--path") => paths.push(PathBuf::from(required_value(&mut args, "--path")?)),
-            Some("--jobs") if qualify => jobs = positive(&mut args, "--jobs")?,
-            Some("--root") => host_temp = parse_temp_root(&mut args)?,
-            Some("--deadline-ms") if qualify => deadline_ms = positive(&mut args, "--deadline-ms")?,
-            Some("--max-entries") if qualify => max_entries = positive(&mut args, "--max-entries")?,
-            Some("--paths-from") => {
-                let list = PathBuf::from(required_value(&mut args, "--paths-from")?);
-                let bytes = std::fs::read(&list)
-                    .map_err(|error| format!("cannot read {}: {error}", list.display()))?;
-                let paths_bytes = bytes.strip_suffix(&[0]).ok_or("--paths-from requires a NUL-terminated path list")?;
-                for item in paths_bytes.split(|byte| *byte == 0) {
-                    let path = std::str::from_utf8(item).map_err(|_| "--paths-from contains a non-UTF-8 path")?;
-                    if path.is_empty() {
-                        return Err("--paths-from contains an empty path".into());
-                    }
-                    paths.push(PathBuf::from(path));
-                }
-            }
-            Some("--help" | "-h") => return Ok(Operation::Help),
-            _ => {
-                return Err(
-                    "scratch-manifest accepts --before-epoch or --older-than, and --path or --paths-from".into(),
-                )
-            }
-        }
-    }
-    if paths.is_empty() {
-        return Err("Scratch nomination requires --path or --paths-from".into());
-    }
-    let cutoff = cutoff.ok_or("Scratch nomination requires --before-epoch or --older-than")?;
-    if qualify {
-        return Ok(Operation::ScratchQualify {
-            cutoff,
-            paths,
-            jobs,
-            host_temp,
-            options: scan::ScanOptions {
-                deadline: Duration::from_millis(deadline_ms),
-                max_entries,
-            },
-        });
-    }
-    Ok(Operation::ScratchManifest {
-        cutoff,
-        paths,
-        host_temp,
-    })
-}
-
-fn parse_scratch_target_apply(
-    mut args: impl Iterator<Item = OsString>,
-) -> Result<Operation, String> {
-    let mut manifest = None;
-    let mut digest = None;
-    let mut resume_state = None;
-    let mut target_used_bytes = None;
-    let mut paths = Vec::new();
-    let mut all_entries = false;
-    let mut recovery = None;
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("--manifest") if manifest.is_none() => {
-                manifest = Some(PathBuf::from(required_value(&mut args, "--manifest")?));
-            }
-            Some("--manifest-sha256") if digest.is_none() => {
-                let value = required_value(&mut args, "--manifest-sha256")?;
-                let value = value.to_str().ok_or("manifest digest must be UTF-8")?;
-                if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                    return Err("manifest digest must be 64 hexadecimal characters".into());
-                }
-                digest = Some(value.to_ascii_lowercase());
-            }
-            Some("--resume-state") if resume_state.is_none() => {
-                resume_state = Some(PathBuf::from(required_value(&mut args, "--resume-state")?));
-            }
-            Some("--target-used-bytes") if target_used_bytes.is_none() => {
-                target_used_bytes = Some(positive(&mut args, "--target-used-bytes")?);
-            }
-            Some("--path") if !all_entries && recovery.is_none() => {
-                paths.push(
-                    required_value(&mut args, "--path")?
-                        .into_string()
-                        .map_err(|_| "manifest paths must be UTF-8")?,
-                );
-            }
-            Some("--all") if !all_entries && paths.is_empty() && recovery.is_none() => {
-                all_entries = true
-            }
-            Some(option @ ("--ack-restored" | "--restore-staged"))
-                if !all_entries && paths.is_empty() && recovery.is_none() =>
-            {
-                let path = required_value(&mut args, option)?
-                    .into_string()
-                    .map_err(|_| "recovery path must be UTF-8")?;
-                recovery = Some(if option == "--restore-staged" {
-                    scratch_target::RecoveryAction::Restore(path)
-                } else {
-                    scratch_target::RecoveryAction::Acknowledge(path)
-                });
-            }
-            _ => return Err("invalid scratch-target-apply options".into()),
-        }
-    }
-    Ok(Operation::ScratchTargetApply {
-        manifest: manifest.ok_or("--manifest is required")?,
-        digest: digest.ok_or("--manifest-sha256 is required")?,
-        resume_state: resume_state.ok_or("--resume-state is required")?,
-        target_used_bytes: target_used_bytes.ok_or("--target-used-bytes is required")?,
-        paths,
-        all_entries,
-        recovery,
-    })
 }
 
 fn print_json(report: &impl Serialize) -> io::Result<()> {
@@ -682,38 +299,6 @@ fn run(operation: Operation) -> io::Result<u8> {
         Operation::Help => {
             write!(io::stdout().lock(), "{USAGE}")?;
         }
-        Operation::Status { root, state_dir } => {
-            print_json(&status::status(&root, state_dir.as_deref())?)?;
-        }
-        Operation::Scan { root, options } => {
-            let report = scan::scan(&root, options)?;
-            return print_json_status(
-                &report,
-                if report.complete {
-                    0
-                } else {
-                    TEMPORARY_FAILURE
-                },
-            );
-        }
-        Operation::Frontier(options) => {
-            let (report, complete) = frontier::run(&options)?;
-            return print_json_status(&report, if complete { 0 } else { TEMPORARY_FAILURE });
-        }
-        Operation::ScratchQualify {
-            cutoff,
-            paths,
-            options,
-            jobs,
-            host_temp,
-        } => {
-            let qualify = if host_temp {
-                scratch_manifest::qualify_host_temp
-            } else {
-                scratch_manifest::qualify_exact
-            };
-            print_json(&qualify(&paths, cutoff, options, jobs)?)?;
-        }
         Operation::StateCommit(options) => {
             let (report, code) = state_commit::run(&options)?;
             return print_json_status(&report, code);
@@ -741,94 +326,6 @@ fn run(operation: Operation) -> io::Result<u8> {
                 result => result?,
             };
             return print_json_status(&report, if complete { 0 } else { TEMPORARY_FAILURE });
-        }
-        Operation::ScratchManifest {
-            cutoff,
-            paths,
-            host_temp,
-        } => {
-            print_json(&scratch_manifest::create_in(&paths, cutoff, host_temp)?)?;
-        }
-        Operation::ScratchTargetApply {
-            manifest,
-            digest,
-            resume_state,
-            target_used_bytes,
-            paths,
-            all_entries,
-            recovery,
-        } => {
-            let report = scratch_target::apply(
-                &manifest,
-                &digest,
-                &resume_state,
-                target_used_bytes,
-                &paths,
-                all_entries,
-                recovery.as_ref(),
-            )?;
-            let reached = report.target_reached;
-            let acknowledged = recovery.is_some()
-                && report.recovery.is_none()
-                && report.native_recovery_stage.is_none();
-            print_json(&report)?;
-            if !reached && !acknowledged {
-                return Ok(TEMPORARY_FAILURE);
-            }
-        }
-        Operation::History {
-            state_dir,
-            days,
-            capacity,
-        } => {
-            let reader = if capacity {
-                history::capacity_history
-            } else {
-                history::history
-            };
-            print_json(&reader(&state_dir, days)?)?;
-        }
-        Operation::Preview {
-            scope,
-            state_dir,
-            min_hours,
-            max_candidates,
-            scan_deadline,
-            resume_state,
-            recheck_paths,
-        } => {
-            if !recheck_paths.is_empty() {
-                let checkpoint = resume_state
-                    .as_deref()
-                    .expect("recheck requires a checkpoint");
-                let report = preview::recheck_checkpoint_files(
-                    checkpoint,
-                    min_hours,
-                    max_candidates,
-                    &recheck_paths,
-                )?;
-                print_json(&report)?;
-                return Ok(0);
-            }
-            let report = if let Some(checkpoint) = resume_state.as_deref() {
-                preview::scope_report_resumable(
-                    scope,
-                    state_dir.as_deref(),
-                    min_hours,
-                    max_candidates,
-                    scan_deadline.unwrap_or(Duration::MAX),
-                    checkpoint,
-                )?
-            } else {
-                preview::scope_report(
-                    scope,
-                    state_dir.as_deref(),
-                    min_hours,
-                    max_candidates,
-                    scan_deadline.unwrap_or(Duration::MAX),
-                )?
-            };
-            print_json(&report)?;
         }
     }
     Ok(0)
@@ -868,18 +365,20 @@ fn native_volume(args: &[OsString]) -> Option<ExitCode> {
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
+    let command = args.first().and_then(|arg| arg.to_str());
     if let Some(status) = diskm_shadow::managed_run::dispatch(&args)
-        .or_else(|| scratch_index_cli::dispatch(&args))
         .or_else(|| diskm_shadow::scratch_lease::dispatch(&args))
-        .or_else(|| diskm_shadow::cleanup_health::dispatch(&args))
         .or_else(|| diskm_shadow::worktree_hygiene::dispatch(&args))
         .or_else(|| diskm_shadow::session_prune::dispatch(&args))
-        .or_else(|| diskm_shadow::growth::dispatch(&args))
         .or_else(|| diskm_shadow::git_temp_packs::dispatch(&args))
     {
         return status;
     }
-    let command = args.first().and_then(|arg| arg.to_str());
+    if command == Some("rotate-logs") {
+        if let Some(status) = diskm_shadow::cleanup_health::dispatch(&args) {
+            return status;
+        }
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(status) = native_volume(&args) {
         return status;

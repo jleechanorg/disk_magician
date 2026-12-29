@@ -35,26 +35,16 @@ requirements; verify deployed behavior against receipts.
 
 1. Read [operator policy](AGENTS.md) and [the native playbook](docs/operator-playbook.md).
 2. Check live usage with `df -kP` and [attribute growth](skills/disk-root-cause/SKILL.md).
-3. Check `diskm --help`, `diskm time-windows` and `diskm status --json`.
+3. Check the installed `diskm --help`; use only commands listed in the current native command surface.
 4. Use the [managed Scratch procedure](.agents/skills/scratch-space/SKILL.md)
    for builds and [the cleanup checklist](.agents/skills/diskm/SKILL.md) for previews.
 
-## Disk history
+## Existing disk records
 
-Select the [host’s state repository](docs/operator-playbook.md#machine-specific-state-repo--where-the-ledger-lives-read-this-first-in-any-disk-investigation).
-Use its existing Git history. Never create a replacement ledger to fill gaps.
-
-```sh
-diskm history --state-dir "${state:?}" --days 7 --capacity --json
-diskm history --state-dir "$state" --days 7 --json
-diskm reclaim-ledger --read-existing --state-dir "$state"
-```
-
-Repeat the first two commands with 30 days for longer comparisons.
-The capacity samples in `snapshots/disk_snapshot.json` and the directory
-observations in `ledger/topdown-5g.json` answer different questions.
-Keep `reclaim/known-reclaim-dirs.md`, the deletion log and original commits.
-Incomplete coverage cannot establish which directory grew.
+Read the host's existing ledger with `diskm reclaim-ledger --read-existing`,
+and inspect existing capacity snapshots with `diskm snapshot` when needed. Preserve the report, snapshot files,
+Git history and deletion logs; never create a replacement ledger to fill gaps.
+Use direct read-only inventory for current attribution.
 
 ## Engineering
 

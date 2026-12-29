@@ -35,15 +35,8 @@ pub fn resolved_content_floor_hours() -> u32 {
         .unwrap_or(CONTENT_FLOOR_HOURS)
 }
 
-/// Bounded scan budget for `scan`, `scratch-qualify`, `scratch-sweep` and
-/// manifest qualification. `--deadline-ms` overrides it.
+/// Bounded discovery budget for `scratch-sweep`. `--deadline-ms` overrides it.
 pub const SCAN_DEADLINE: Duration = Duration::from_secs(30 * 60);
-
-/// Budget for `scratch-index refresh`. `--deadline-ms` overrides it.
-pub const INDEX_REFRESH_DEADLINE: Duration = Duration::from_secs(30 * 60);
-
-/// Upper bound for one subtree verification inside preview.
-pub const PREVIEW_CHECK_WINDOW: Duration = Duration::from_secs(30 * 60);
 
 /// Open-file probe (`lsof`) timeout during staged removal.
 pub const OPEN_FILE_PROBE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -54,15 +47,9 @@ pub const VOLUME_PROBE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Poll interval while waiting on any probe subprocess.
 pub const PROBE_POLL: Duration = Duration::from_millis(20);
 
-/// Default `history` window in days (7 or 30 are supported).
-pub const HISTORY_DAYS: u32 = 7;
-
 /// Age after which the reclaim report is flagged stale, in hours.
 /// `DISK_MAGICIAN_LEDGER_STALE_HOURS` overrides it.
 pub const LEDGER_STALE_HOURS: f64 = 48.0;
-
-/// A snapshot older than this is reported stale by `status`.
-pub const SNAPSHOT_STALE_AFTER: Duration = Duration::from_secs(36 * 60 * 60);
 
 /// Scheduler cadences and run budgets. Templates in `launchd/` and `systemd/`
 /// carry `@<NAME>_SECONDS@` placeholders that `scripts/render_template.py`
@@ -98,12 +85,6 @@ pub const SESSION_STORE_FLOOR_DAYS: u32 = 30;
 pub const GEMINI_ARTIFACT_FLOOR_DAYS: u32 = 7;
 pub const SESSION_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
-/// Receipts older than this are reported stale by cleanup-health.
-pub const CLEANUP_HEALTH_RECEIPT_STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
-/// Allow small clock differences between a host and its receipt producer.
-pub const CLEANUP_HEALTH_CLOCK_SKEW_TOLERANCE: Duration = Duration::from_secs(5 * 60);
-pub const CLEANUP_HEALTH_INTERVAL: Duration = Duration::from_secs(60 * 60);
-
 /// Every window above, by placeholder name.
 pub fn listing() -> Vec<(&'static str, Duration)> {
     let hours = |h: u32| Duration::from_secs(u64::from(h) * 3600);
@@ -111,20 +92,13 @@ pub fn listing() -> Vec<(&'static str, Duration)> {
         ("CONTENT_FLOOR", hours(CONTENT_FLOOR_HOURS)),
         ("COMPLETED_BUILD_FLOOR", hours(COMPLETED_BUILD_HOURS)),
         ("SCAN_DEADLINE", SCAN_DEADLINE),
-        ("INDEX_REFRESH_DEADLINE", INDEX_REFRESH_DEADLINE),
-        ("PREVIEW_CHECK_WINDOW", PREVIEW_CHECK_WINDOW),
         ("OPEN_FILE_PROBE_TIMEOUT", OPEN_FILE_PROBE_TIMEOUT),
         ("VOLUME_PROBE_TIMEOUT", VOLUME_PROBE_TIMEOUT),
         ("PROBE_POLL", PROBE_POLL),
         (
-            "HISTORY",
-            Duration::from_secs(u64::from(HISTORY_DAYS) * 86_400),
-        ),
-        (
             "LEDGER_STALE",
             Duration::from_secs_f64(LEDGER_STALE_HOURS * 3600.0),
         ),
-        ("SNAPSHOT_STALE_AFTER", SNAPSHOT_STALE_AFTER),
         ("SNAPSHOT_INTERVAL", SNAPSHOT_INTERVAL),
         ("SCRATCH_PRESSURE_INTERVAL", SCRATCH_PRESSURE_INTERVAL),
         ("TEMP_SWEEP_INTERVAL", TEMP_SWEEP_INTERVAL),
@@ -151,14 +125,5 @@ pub fn listing() -> Vec<(&'static str, Duration)> {
             Duration::from_secs(u64::from(GEMINI_ARTIFACT_FLOOR_DAYS) * 86_400),
         ),
         ("SESSION_PRUNE_INTERVAL", SESSION_PRUNE_INTERVAL),
-        (
-            "CLEANUP_HEALTH_RECEIPT_STALE_AFTER",
-            CLEANUP_HEALTH_RECEIPT_STALE_AFTER,
-        ),
-        (
-            "CLEANUP_HEALTH_CLOCK_SKEW_TOLERANCE",
-            CLEANUP_HEALTH_CLOCK_SKEW_TOLERANCE,
-        ),
-        ("CLEANUP_HEALTH_INTERVAL", CLEANUP_HEALTH_INTERVAL),
     ]
 }
