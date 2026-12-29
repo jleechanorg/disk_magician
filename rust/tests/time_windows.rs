@@ -51,6 +51,7 @@ const ACTIVE_TEMPLATES: &[&str] = &[
     "systemd/disk-magician-worktree-hygiene.timer.in",
     "launchd/com.jleechanorg.disk-magician-session-prune.plist.template",
     "launchd/com.jleechanorg.disk-magician-log-rotate.plist.template",
+    "launchd/com.jleechanorg.disk-magician-git-packs.plist.template",
     "systemd/diskm-session-prune.service.in",
     "systemd/diskm-session-prune.timer.in",
 ];
@@ -208,7 +209,7 @@ fn installed_worktree_schedulers_archive_with_standing_approval() {
 #[test]
 fn content_floor_env_var_reaches_a_real_run() {
     // A real subprocess proves the variable is read, without depending on a Scratch
-    // volume being configured (CI has none, and `scratch-qualify` errors out there).
+    // volume being configured.
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let run = |value: Option<&str>| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_diskm"));

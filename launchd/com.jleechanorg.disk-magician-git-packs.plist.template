@@ -22,7 +22,7 @@
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
   </dict>
   <key>StartInterval</key>
-  <integer>@CLEANUP_HEALTH_INTERVAL_SECONDS@</integer>
+  <integer>@EXPIRED_SWEEP_INTERVAL_SECONDS@</integer>
   <key>StandardOutPath</key>
   <string>@HOME@/Library/Logs/disk-magician-git-packs.log</string>
   <key>StandardErrorPath</key>

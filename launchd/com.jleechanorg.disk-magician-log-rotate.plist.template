@@ -21,7 +21,7 @@
     <string>@HOME@</string>
   </dict>
   <key>StartInterval</key>
-  <integer>@CLEANUP_HEALTH_INTERVAL_SECONDS@</integer>
+  <integer>@EXPIRED_SWEEP_INTERVAL_SECONDS@</integer>
   <key>StandardOutPath</key>
   <string>@HOME@/Library/Logs/disk-magician-log-rotate.log</string>
   <key>StandardErrorPath</key>
