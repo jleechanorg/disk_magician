@@ -402,15 +402,11 @@ fn real_linux_expired_sweep_parity_with_controls_and_terminal_receipt() {
         "eligible disposable dir must be removed"
     );
     assert!(
-        !git_dir.exists(),
-        "unpushed git dir must be removed after required archive push"
+        git_dir.join("f.txt").exists(),
+        "Git recovery belongs to worktree-archive"
     );
-    assert_eq!(report.removed.len(), 2);
-    let mut removed: Vec<_> = report.removed.iter().map(|(p, _)| p.clone()).collect();
-    removed.sort();
-    let mut expected = vec![eligible.clone(), git_dir.clone()];
-    expected.sort();
-    assert_eq!(removed, expected);
+    assert_eq!(report.removed.len(), 1);
+    assert_eq!(report.removed[0].0, eligible);
     assert!(
         open_dir.join("f.txt").exists(),
         "open-file control must be retained"

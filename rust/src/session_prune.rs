@@ -1236,7 +1236,7 @@ fn remove_closed(
                     let _ = fs::remove_file(&s.intent_path);
                     c.protected_skipped += 1;
                 }
-                Err(err) => {
+                Err(_) => {
                     restore_staged(s, root_fd, c);
                     c.unreadable += 1;
                 }
