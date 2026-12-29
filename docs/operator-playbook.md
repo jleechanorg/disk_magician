@@ -310,11 +310,22 @@ that approval the database-name protection stays in effect.
 
 ## Scheduled recovery and alerts
 
+During managed runs the supervisors share a capacity check governed by
+`WRITER_SAMPLE_INTERVAL`. A crossing at 70%, 80% or 90%, or recovery below
+75%, wakes the installed pressure job. Its normal timer remains the fallback.
+Check `writer-watch.json` for measured pools and `pressure-observation.json`
+for the latest decision. A wake request does not prove a sweep completed.
+Hourly and pressure cleanup share a lock. A competing pass records partial
+coverage and cannot authorize a pause. Only the live supervisor of a managed
+build can pause its group. Unattributed growth remains visible.
+
 Configure the file actually used by each job. On Linux check the service's
 `DISK_MAGICIAN_CONFIG` override as well as the default config. Only register
 closed, independent media roots. The uploader looks up a previously reviewed
 SHA-256 for each relative path. Use the Scratch-relative name for media and
-the store-relative name for session records. The `session_private_media_offload`
+the home-relative name including the store for session records, such as
+`.codex/sessions/2026/x.jsonl`. A review never transfers to the same filename
+in another store. The `session_private_media_offload`
 section uses the same policy keys as media with `retention_days` set to 60.
 Keep unreviewed, private or unsanitized conversations local. A bucket lifecycle
 clock starts at upload. Soft deletion may retain objects beyond that clock.
@@ -385,9 +396,7 @@ pane alone does not establish abandonment.
 
 The accepted redesign requires ordinary conversation history to remain local
 for 30 days. At expiry, remove an eligible local file after successful private
-backup verification in that pass. GCS keeps it for 60 days from upload. This requirement does not prove that the current
-pruner can archive or restore conversations; verify both paths before claiming
-that behavior is implemented. Preserve active sessions, unsupported formats,
+backup verification in that pass. GCS keeps it for 60 days from upload. Verify the generation-pinned readback and recovery receipt before relying on the archive. Preserve active sessions, unsupported formats,
 and any file whose recovery check fails.
 
 Under the 2026-12-03 standing operator rule (floor lowered on 2026-12-24), `diskm session-prune` manages aged transcript files inside the six explicit agent session roots under `$HOME`: `.codex/sessions`, `.codex/sessions_archive`, `.claude/projects`, `.gemini/antigravity-cli/brain`, `.hermes/sessions`, and `.pi/agent/sessions`.

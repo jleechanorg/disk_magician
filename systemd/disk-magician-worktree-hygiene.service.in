@@ -1,9 +1,9 @@
 [Unit]
-Description=Disk Magician worktree hygiene (sparse slim + archive of idle worktrees)
+Description=Disk Magician worktree hygiene (archive of idle worktrees)
 After=local-fs.target
 
 [Service]
 Type=oneshot
 Environment=DISK_MAGICIAN_TRIGGER=timer
 Environment=WORKTREE_APPROVED=1
-ExecStart=/bin/sh -c '"%h/.local/bin/diskm" worktree-slim --clean && "%h/.local/bin/diskm" worktree-archive --clean'
+ExecStart="%h/.local/bin/diskm" worktree-archive --clean

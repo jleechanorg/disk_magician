@@ -1,6 +1,6 @@
 # Disk Magician
 
-Native disk inventory, history and managed cleanup for macOS and Linux.
+Capacity snapshots, pressure alerts and managed cleanup for macOS and Linux.
 
 ## Current design and delivery policy
 
@@ -26,7 +26,7 @@ two independent reviews before a normal fast-forward push. Never force push.
 After the code lands, deploy and verify the landed revision on both Mac and
 `jeff-ubuntu` with `scripts/deploy_native.sh --budget-bytes BYTES`.
 The accepted cleanup policy uses a four-hour minimum for atomic units, a
-48-hour recovery window for qualifying evidence and unrecoverable worktrees,
+48-hour recovery window for qualifying evidence, GitHub verification before worktree removal,
 and a private 60-day archive after the 30-day local session period. These are
 requirements; verify deployed behavior against receipts.
 

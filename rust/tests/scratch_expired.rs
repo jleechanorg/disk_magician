@@ -3265,7 +3265,7 @@ fn expired_uses_content_mtime_for_age() {
     let e = unit(&summary, &fx.root.join("edge"));
     assert_eq!(
         (e["files"].as_u64(), e["old_files"].as_u64()),
-        (Some(3), Some(1))
+        (Some(3), Some(2))
     );
     assert_eq!(e["newest_content_ns"].as_i64(), Some(cutoff + 1));
     let m = unit(&summary, &fx.root.join("meta"));
@@ -4088,6 +4088,76 @@ fn independent_media_root_expires_loose_files_without_removing_its_container() {
         .env(CHILD, &fx.root)
         .env("DISKM_REGISTRY_TEST_ROOT", &fx.root)
         .env("DISK_MAGICIAN_CONFIG", fx.root.join("media-config.json"))
+        .env("HOME", &fx.root)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn outputs_use_inclusive_four_hour_boundary_and_keep_backup_window_media() {
+    const CHILD: &str = "DISKM_EXACT_AGE_BOUNDARY_TEST_CHILD";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(root);
+        let scratch = root.join("scratch");
+        let exact = scratch.join("media/review/exact-4h.png");
+        let young = scratch.join("media/review/young-4h-plus-1ns.png");
+        let backup = scratch.join("media/review/backup-window.png");
+        let older = scratch.join("media/review/expired.png");
+        fs::create_dir_all(exact.parent().unwrap()).unwrap();
+        let now = now_ns();
+        let floor = 4 * 3600 * 1_000_000_000_i64;
+        for (path, age) in [
+            (&exact, floor),
+            (&young, floor - 1),
+            (&backup, 12 * floor),
+            (&older, 12 * floor + 1),
+        ] {
+            fs::write(path, b"image").unwrap();
+            set_mtime(path, now - age);
+        }
+        let mut run = Run::new(
+            &scratch,
+            fs::symlink_metadata(&scratch).unwrap().dev(),
+            now - floor,
+        );
+        run.outputs = true;
+        run.observed_now = now;
+        run.deadline = far();
+        run.holds = root.join("holds.json");
+        let plan = plan(&run).unwrap();
+        assert!(!plan.removals.contains(&exact));
+        assert!(
+            kept(&plan, &exact).is_some_and(|reason| reason.contains("private-backup-required"))
+        );
+        assert!(!plan.removals.contains(&young));
+        assert_eq!(kept(&plan, &young), Some("kept:fresh"));
+        assert!(!plan.removals.contains(&backup));
+        assert!(
+            kept(&plan, &backup).is_some_and(|reason| reason.contains("private-backup-required"))
+        );
+
+        assert!(plan.removals.contains(&older), "{:?}", plan.kept);
+        return;
+    }
+
+    let fx = Fx::new("exact-age-boundaries");
+    fs::create_dir_all(fx.root.join("scratch/media/review")).unwrap();
+    let config = fx.root.join("media-config.json");
+    fs::write(&config, r#"{"scratch_independent_media_roots":["media"]}"#).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "outputs_use_inclusive_four_hour_boundary_and_keep_backup_window_media",
+        ])
+        .env(CHILD, &fx.root)
+        .env("DISKM_REGISTRY_TEST_ROOT", &fx.root)
+        .env("DISK_MAGICIAN_CONFIG", &config)
         .env("HOME", &fx.root)
         .output()
         .unwrap();

@@ -11,6 +11,103 @@ fn epoch() -> io::Result<u64> {
         .as_secs())
 }
 
+fn wake_needed(old: f64, new: f64) -> bool {
+    [70., 80., 90.]
+        .iter()
+        .any(|&stage| old < stage && new >= stage)
+        || (old >= 75. && new < 75.)
+}
+
+// Wake the installed service, which owns the cleanup configuration, credentials
+// and single-instance lifecycle. Never run a sweep in a producer's environment.
+fn wake_service() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let mut cmd = std::process::Command::new("/usr/bin/systemctl");
+    #[cfg(target_os = "linux")]
+    cmd.args([
+        "--user",
+        "start",
+        "--no-block",
+        "diskm-scratch-reclaim.service",
+    ]);
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("/bin/launchctl");
+    #[cfg(target_os = "macos")]
+    cmd.args([
+        "kickstart",
+        &format!(
+            "gui/{}/com.jleechanorg.disk-magician-scratch-pressure",
+            unsafe { libc::geteuid() }
+        ),
+    ]);
+    let (status, _, _) = crate::scratch_file_transaction::run_capture(
+        &mut cmd,
+        None,
+        crate::time_windows::CMUX_PROBE_TIMEOUT,
+    )?;
+    if !status.success() {
+        return Err(io::Error::other("pressure service unavailable"));
+    }
+    Ok(())
+}
+
+pub(crate) fn watch() -> io::Result<()> {
+    watch_once(
+        &job_receipt::state_dir(None)?,
+        epoch()?,
+        crate::pressure::sample,
+        wake_service,
+    )
+}
+
+fn watch_once(
+    state: &Path,
+    now: u64,
+    sample: impl FnOnce() -> io::Result<Value>,
+    wake: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let Some(_lock) = crate::scratch_sweep::try_lock(state, "writer-watch.lock")? else {
+        return Ok(());
+    };
+    let path = state.join("writer-watch.json");
+    let last: Value = job_receipt::read_json_if_exists(&path, 1 << 20)?.unwrap_or(Value::Null);
+    let interval = crate::time_windows::WRITER_SAMPLE_INTERVAL.as_secs();
+    if last["at"]
+        .as_u64()
+        .is_some_and(|at| at <= now && now - at < interval)
+    {
+        return Ok(());
+    }
+    let current = sample()?;
+    let previous: Value =
+        job_receipt::read_json_if_exists(&state.join("pressure-observation.json"), 1 << 20)?
+            .unwrap_or(Value::Null);
+    let old = if previous["at"].as_u64() > last["at"].as_u64() {
+        &previous
+    } else {
+        &last
+    };
+    let pools = &current["constraints"];
+    let crossing = pools.as_array().is_some_and(|rows| {
+        rows.iter().any(|p| {
+            let prior = old["pools"]
+                .as_array()
+                .and_then(|a| {
+                    a.iter()
+                        .find(|q| q["device"] == p["device"] && q["path"] == p["path"])
+                })
+                .and_then(|q| q["percent"].as_f64())
+                .unwrap_or(0.);
+            let pct = p["percent"].as_f64().unwrap_or(0.);
+            wake_needed(prior, pct) && (pct > prior || current["incomplete"] == false)
+        })
+    });
+    if crossing {
+        wake()?;
+    }
+    preview::write_checkpoint(&path, &json!({"at":now,"pools":pools}))
+}
+
 fn rank(previous: &Value, current: &BTreeMap<String, u64>, growth: u64) -> Vec<(u64, String)> {
     let mut rows: Vec<_> = current
         .iter()

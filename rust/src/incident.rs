@@ -145,43 +145,72 @@ fn observe_locked(path: &Path, host: &str, sample: &Value) -> io::Result<Value> 
             }
         }
         if stage >= 80 {
-            let targets: Vec<(String, String)> = if stage >= 90 {
-                recipients(sample, "surfaces")
-                    .into_iter()
-                    .map(|r| (r, "90".into()))
-                    .chain(std::iter::once(("text".into(), "90".into())))
-                    .collect()
+            let severity = if stage >= 90 { "90" } else { "80" };
+            let inventories: &[&str] = if stage >= 90 {
+                &["owners", "surfaces"]
             } else {
-                recipients(sample, "owners")
-                    .into_iter()
-                    .map(|r| (r, "80".into()))
-                    .collect()
+                &["owners"]
             };
-            let inventory = if stage >= 90 { "surfaces" } else { "owners" };
-            if recipients(sample, inventory).is_empty() {
+            let records = incident
+                .get_mut("recipients")
+                .and_then(Value::as_object_mut)
+                .unwrap();
+            for inventory in inventories {
                 let recipient = format!("inventory:{inventory}");
-                let key = format!("{id}:{}:{recipient}", if stage >= 90 { 90 } else { 80 });
-                let row =
-                    json!({"recipient":recipient,"state":"pending","reason":"inventory_missing"});
-                incident
-                    .get_mut("recipients")
-                    .and_then(Value::as_object_mut)
-                    .unwrap()
-                    .insert(key, row.clone());
-                pending.push(json!({"recipient":recipient,"severity":if stage >= 90 { "90" } else { "80" },"reason":"inventory_missing"}));
+                if recipients(sample, inventory).is_empty() {
+                    let key = format!("{id}:{severity}:{recipient}");
+                    let row = json!({"recipient":recipient,"state":"pending","reason":"inventory_missing"});
+                    records.insert(key, row);
+                    pending.push(json!({"recipient":recipient,"severity":severity,"reason":"inventory_missing"}));
+                } else {
+                    for row in records
+                        .values_mut()
+                        .filter(|row| row["recipient"] == recipient && row["state"] == "pending")
+                    {
+                        row["state"] = json!("resolved");
+                        row["reason"] = json!("inventory_available");
+                    }
+                }
             }
-            for (recipient, severity) in targets {
+            let mut targets = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
+            if stage >= 90 {
+                targets.push("text".to_owned());
+                seen.insert("text".to_owned());
+            }
+            for inventory in inventories {
+                for recipient in recipients(sample, inventory) {
+                    if seen.insert(recipient.clone()) {
+                        targets.push(recipient);
+                    }
+                }
+            }
+            // Growth can stop before the next retry. Keep the original destination.
+            for (key, row) in records.iter() {
+                if row["state"] != "pending" || !key.starts_with(&format!("{id}:{severity}:")) {
+                    continue;
+                }
+                if let Some(recipient) = row["recipient"].as_str() {
+                    if !recipient.starts_with("inventory:") && seen.insert(recipient.to_owned()) {
+                        targets.push(recipient.to_owned());
+                    }
+                }
+            }
+            for recipient in targets {
                 let key = format!("{id}:{severity}:{recipient}");
-                let records = incident
-                    .get_mut("recipients")
-                    .and_then(Value::as_object_mut)
-                    .unwrap();
+                if severity == "80"
+                    && records
+                        .get(&format!("{id}:90:{recipient}"))
+                        .is_some_and(|old| old["state"] == "delivered")
+                {
+                    continue;
+                }
                 if let Some(old) = records.get(&key) {
                     if old["state"] != "pending" {
                         continue;
                     }
                 }
-                let row = delivery(sample, host, &id, &severity, &recipient)?;
+                let row = delivery(sample, host, &id, severity, &recipient)?;
                 if row["state"] == "pending" {
                     pending.push(json!({"key":key,"recipient":recipient,"severity":severity,"reason":row["reason"]}));
                 }
@@ -270,7 +299,7 @@ fn deliver(
     let result = run_capture(
         &mut Command::new(exe),
         Some(format!("{request}\n")),
-        crate::time_windows::GIT_REMOTE_PROBE_TIMEOUT,
+        crate::time_windows::INCIDENT_SENDER_TIMEOUT,
     );
     let ack: Value = match result {
         Ok((status, bytes, _)) if status.success() && bytes.len() <= 65536 => {

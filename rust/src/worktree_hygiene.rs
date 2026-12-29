@@ -861,7 +861,7 @@ fn scan_tree(wt: &Path, cut: SystemTime, deadline: Instant) -> Result<(), &'stat
                 st.push((p, vendored));
             } else {
                 seen = true;
-                if m.modified().map_or(true, |t| t >= cut) {
+                if m.modified().map_or(true, |t| t > cut) {
                     rec = true;
                 }
             }
@@ -871,7 +871,7 @@ fn scan_tree(wt: &Path, cut: SystemTime, deadline: Instant) -> Result<(), &'stat
         || (!seen
             && fs::symlink_metadata(wt)
                 .and_then(|m| m.modified())
-                .map_or(true, |t| t >= cut))
+                .map_or(true, |t| t > cut))
     {
         return Err("too_recent");
     }

@@ -19,9 +19,32 @@ pub(crate) struct Reservation {
     ledger_lock: File,
     last_consumed: Option<u64>,
     last_recorded: Instant,
+    scratch_root: PathBuf,
 }
 
 impl Reservation {
+    pub(crate) fn bind_output_root(&mut self, root: &Path) -> io::Result<()> {
+        let canonical = root.canonicalize()?;
+        if canonical != root
+            || !canonical.is_dir()
+            || !canonical.starts_with(self.scratch_root.join("runs"))
+        {
+            return Err(io::Error::other("invalid managed output root"));
+        }
+        lock(self.ledger_lock.as_raw_fd(), libc::LOCK_EX)?;
+        let result = (|| {
+            let meta = canonical.metadata()?;
+            writeln!(
+                self._lock_file,
+                "{}",
+                serde_json::to_string(&(canonical, meta.dev(), meta.ino()))?
+            )?;
+            self._lock_file.sync_data()
+        })();
+        lock(self.ledger_lock.as_raw_fd(), libc::LOCK_UN)?;
+        result
+    }
+
     pub(crate) fn record_consumed(&mut self, consumed: u64, budget: u64) -> io::Result<()> {
         if self.last_consumed == Some(consumed)
             || self.last_recorded.elapsed() < Duration::from_secs(2)
@@ -29,7 +52,6 @@ impl Reservation {
             return Ok(());
         }
         self.last_recorded = Instant::now();
-        lock(self.ledger_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)?;
         let result = (|| {
             let temp = self
                 .path
@@ -45,7 +67,6 @@ impl Reservation {
             file.sync_all()?;
             fs::rename(temp, self.path.with_extension("usage"))
         })();
-        lock(self.ledger_lock.as_raw_fd(), libc::LOCK_UN)?;
         if result.is_ok() {
             self.last_consumed = Some(consumed);
         }
@@ -69,11 +90,13 @@ pub(crate) fn live_allocations(
     validate_file(&ledger)?;
     lock(ledger.as_raw_fd(), libc::LOCK_EX)?;
     let mut active = BTreeMap::new();
-    scan_records(&dir, false, |id, _, consumed, surface| {
+    scan_records(&dir, None, |id, _budget, measured, surface| {
         if let Some(s) = surface {
             owners.insert(id.to_owned(), format!("cmux:{s}"));
         }
-        active.insert(id.to_owned(), consumed);
+        if let Some(consumed) = measured {
+            active.insert(id.to_owned(), consumed);
+        }
         Ok(())
     })?;
     lock(ledger.as_raw_fd(), libc::LOCK_UN)?;
@@ -139,14 +162,13 @@ pub(crate) fn reserve(root: &Path, id: &str, budget: u64) -> io::Result<Reservat
     validate_file(&ledger_lock)?;
     lock(ledger_lock.as_raw_fd(), libc::LOCK_EX)?;
     let mut reserved = 0u64;
-    scan_records(&dir, true, |other, budget, _consumed, _| {
+    scan_records(&dir, Some(&root), |other, budget, measured, _| {
         if other == id {
             return Err(io::Error::other("run id already active"));
         }
-        // Admission keeps each active job's full declared budget committed.
-        // A prior sample can be stale after a shrink or a failed refresh.
+        // Only a fresh, identity-checked allocation can reduce a commitment.
         reserved = reserved
-            .checked_add(budget)
+            .checked_add(remaining_measurement(budget, measured))
             .ok_or_else(|| io::Error::other("admission overflow"))?;
         Ok(())
     })?;
@@ -177,12 +199,17 @@ pub(crate) fn reserve(root: &Path, id: &str, budget: u64) -> io::Result<Reservat
         .custom_flags(libc::O_NOFOLLOW)
         .open(&path)?;
     lock(lock_file.as_raw_fd(), libc::LOCK_EX)?;
-    writeln!(lock_file, "{budget}")?;
-    if let Ok(surface) = std::env::var("CMUX_SURFACE_ID") {
+    let surface = if let Ok(surface) = std::env::var("CMUX_SURFACE_ID") {
         if !surface.is_empty() && surface.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
-            writeln!(lock_file, "{surface}")?;
+            Some(surface)
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
+    writeln!(lock_file, "{budget}")?;
+    writeln!(lock_file, "{}", surface.as_deref().unwrap_or(""))?;
     lock_file.sync_all()?;
     lock(ledger_lock.as_raw_fd(), libc::LOCK_UN)?;
     Ok(Reservation {
@@ -191,37 +218,15 @@ pub(crate) fn reserve(root: &Path, id: &str, budget: u64) -> io::Result<Reservat
         ledger_lock,
         last_consumed: None,
         last_recorded: Instant::now() - Duration::from_secs(2),
+        scratch_root: root,
     })
 }
 
-fn read_consumed(lease: &Path, budget: u64) -> io::Result<u64> {
-    let mut file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(lease.with_extension("usage"))
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e),
-    };
-    let mut value = String::new();
-    file.read_to_string(&mut value)?;
-    let mut rows = value.lines();
-    let recorded_budget = rows
-        .next()
-        .and_then(|v| v.parse::<u64>().ok())
-        .ok_or_else(|| io::Error::other("corrupt consumption record"))?;
-    let consumed = rows
-        .next()
-        .and_then(|v| v.parse::<u64>().ok())
-        .ok_or_else(|| io::Error::other("corrupt consumption record"))?;
-    if recorded_budget != budget || consumed > budget || rows.next().is_some() {
-        return Err(io::Error::other("corrupt consumption record"));
-    }
-    Ok(consumed)
-}
-
-fn read_record(mut lease: File, path: &Path) -> io::Result<(u64, u64, Option<String>)> {
+fn read_record(
+    mut lease: File,
+    path: &Path,
+    scratch: Option<&Path>,
+) -> io::Result<(u64, Option<u64>, Option<String>)> {
     let mut text = String::new();
     lease.read_to_string(&mut text)?;
     let mut lines = text.lines();
@@ -230,8 +235,51 @@ fn read_record(mut lease: File, path: &Path) -> io::Result<(u64, u64, Option<Str
         .unwrap_or_default()
         .parse::<u64>()
         .map_err(|_| io::Error::other("corrupt active admission record"))?;
-    let consumed = read_consumed(path, budget)?;
-    Ok((budget, consumed, lines.next().map(str::to_owned)))
+    let surface = lines
+        .next()
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let measured = match scratch {
+        None => read_usage(path, budget),
+        Some(mount) => lines.next().and_then(|line| {
+            let (root, dev, ino): (PathBuf, u64, u64) = serde_json::from_str(line).ok()?;
+            let valid = || {
+                root.symlink_metadata()
+                    .is_ok_and(|m| m.is_dir() && (m.dev(), m.ino()) == (dev, ino))
+            };
+            if !root.starts_with(mount.join("runs"))
+                || root.canonicalize().ok()? != root
+                || mount.metadata().ok()?.dev() != dev
+                || !valid()
+            {
+                return None;
+            }
+            let bytes = crate::run_supervisor::measured_physical(&root).ok()?;
+            valid().then_some(bytes)
+        }),
+    };
+    Ok((budget, measured, surface))
+}
+
+fn read_usage(lease: &Path, budget: u64) -> Option<u64> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(lease.with_extension("usage"))
+        .ok()?;
+    let mut value = String::new();
+    file.read_to_string(&mut value).ok()?;
+    let mut rows = value.lines();
+    let recorded_budget = rows.next()?.parse::<u64>().ok()?;
+    let consumed = rows.next()?.parse::<u64>().ok()?;
+    (recorded_budget == budget && consumed <= budget && rows.next().is_none()).then_some(consumed)
+}
+
+fn remaining_measurement(budget: u64, measured: Option<u64>) -> u64 {
+    match measured {
+        Some(consumed) if consumed <= budget => budget - consumed,
+        _ => budget,
+    }
 }
 
 fn remaining_capacity(pressure: &serde_json::Value, available: u64, reserved: u64) -> u64 {
@@ -314,8 +362,8 @@ fn stats(path: &Path) -> io::Result<libc::statvfs> {
 
 fn scan_records(
     dir: &Path,
-    reap: bool,
-    mut visit: impl FnMut(&str, u64, u64, Option<String>) -> io::Result<()>,
+    scratch: Option<&Path>,
+    mut visit: impl FnMut(&str, u64, Option<u64>, Option<String>) -> io::Result<()>,
 ) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -347,7 +395,7 @@ fn scan_records(
             .open(entry.path())?;
         validate_file(&file)?;
         if lock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB).is_ok() {
-            if !reap {
+            if scratch.is_none() {
                 continue;
             }
             fs::remove_file(entry.path())?;
@@ -357,8 +405,8 @@ fn scan_records(
         let (id, _) = name
             .split_once('.')
             .ok_or_else(|| io::Error::other("invalid admission record"))?;
-        let (budget, consumed, surface) = read_record(file, &entry.path())?;
-        visit(id, budget, consumed, surface)?;
+        let (budget, measured, surface) = read_record(file, &entry.path(), scratch)?;
+        visit(id, budget, measured, surface)?;
     }
     Ok(())
 }

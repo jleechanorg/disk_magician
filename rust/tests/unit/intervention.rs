@@ -57,3 +57,68 @@ fn successful_stop_survives_delayed_or_failed_observation() {
         assert!(!owned);
     }
 }
+
+#[test]
+fn wake_scheduler_on_escalation_or_strict_recovery() {
+    for (old, new, expected) in [
+        (69.9, 70., true),
+        (70., 79.9, false),
+        (79., 80., true),
+        (80., 90., true),
+        (69., 95., true),
+        (95., 96., false),
+        (90., 75., false),
+        (75., 74.99, true),
+        (74., 73., false),
+    ] {
+        assert_eq!(wake_needed(old, new), expected);
+    }
+}
+
+#[test]
+fn writer_crossings_wake_one_service_even_when_another_pool_is_already_hot() {
+    use std::cell::Cell;
+    let state = std::env::var_os("OUTPUT_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("writer-watch-{}", std::process::id()));
+    let count = Cell::new(0);
+    let tick = |at, pct| {
+        watch_once(
+            &state,
+            at,
+            || {
+                Ok(json!({"incomplete":false,"constraints":[
+        {"device":1,"path":"/","percent":91.0},{"device":2,"path":"/scratch","percent":pct}]}))
+            },
+            || {
+                count.set(count.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap()
+    };
+    tick(100, 60.);
+    watch_once(
+        &state,
+        101,
+        || panic!("duplicate sample"),
+        || panic!("duplicate wake"),
+    )
+    .unwrap();
+    tick(130, 80.);
+    tick(160, 80.);
+    tick(190, 90.);
+    tick(220, 75.);
+    assert_eq!(count.get(), 3);
+    tick(250, 74.99);
+    assert_eq!(count.get(), 4);
+    let held = crate::scratch_sweep::try_lock(&state, "scratch-clean.lock")
+        .unwrap()
+        .unwrap();
+    assert!(crate::scratch_sweep::try_lock(&state, "scratch-clean.lock")
+        .unwrap()
+        .is_none());
+    drop(held);
+    std::fs::remove_dir_all(state).unwrap();
+}

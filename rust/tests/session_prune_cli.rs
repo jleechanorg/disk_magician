@@ -267,7 +267,7 @@ fn verified_private_sixty_day_backup_allows_staged_session_removal() {
             "session_private_media_offload": {
                 "bucket":"private", "prefix":"sessions", "durable":false,
                 "retention_days":60, "audience_sha256":audience,
-                "reviewed":{"old.jsonl":format!("{:x}", Sha256::digest(content))}
+                "reviewed":{".codex/sessions/old.jsonl":format!("{:x}", Sha256::digest(content))}
             }
         }))
         .unwrap(),
@@ -339,6 +339,99 @@ esac
 }
 
 #[test]
+fn reviewed_session_keys_are_qualified_by_store_root() {
+    use sha2::{Digest, Sha256};
+    let home = make_temp_home("private-backup-store-keys");
+    let log = home.join("deletions.log");
+    let state = home.join("state");
+    let codex = home.join(".codex/sessions/2026/x.jsonl");
+    let claude = home.join(".claude/projects/2026/x.jsonl");
+    let codex_bytes = b"reviewed codex conversation\n";
+    let claude_bytes = b"different claude conversation\n";
+    write_aged(&codex, codex_bytes, 31);
+    write_aged(&claude, claude_bytes, 31);
+    let audience = format!(
+        "{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&(
+                "gs://private",
+                &json!([{"type":"project","id":"test"}]),
+                &vec![json!({"bindings": []}), json!({"bindings": []})],
+            ))
+            .unwrap()
+        )
+    );
+    let config = home.join("config.json");
+    fs::write(
+        &config,
+        serde_json::to_vec(&json!({
+            "session_private_media_offload": {
+                "bucket":"private", "prefix":"sessions", "durable":false,
+                "retention_days":60, "audience_sha256":audience,
+                "reviewed":{".codex/sessions/2026/x.jsonl":format!("{:x}", Sha256::digest(codex_bytes))}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let bin = home.join("mock-bin");
+    fs::create_dir_all(&bin).unwrap();
+    let capture = home.join("uploaded-bytes");
+    let mock = bin.join("gcloud");
+    fs::write(&mock, format!(r##"#!/bin/sh
+set -eu
+case "$*" in
+  *"--raw"*) echo '{{"projectNumber":"123"}}'; exit 0 ;;
+  *get-ancestors*) echo '[{{"type":"project","id":"test"}}]'; exit 0 ;;
+  *managed-folders*) echo '[]'; exit 0 ;;
+  *get-iam-policy*) echo '{{"bindings":[]}}'; exit 0 ;;
+  *"buckets describe"*) echo '{{"public_access_prevention":"enforced","uniform_bucket_level_access":true,"lifecycle_config":{{"rule":[{{"action":{{"type":"Delete"}},"condition":{{"age":60,"matchesPrefix":["sessions/"]}}}}]}}}}'; exit 0 ;;
+  *"storage cp"*) /bin/cat > "{}"; exit 0 ;;
+  *"objects describe"*) echo '{{"generation":"42","size":"{}"}}'; exit 0 ;;
+  *"storage cat"*) /bin/cat "{}"; exit 0 ;;
+  *) exit 1 ;;
+esac
+"##, capture.display(), codex_bytes.len(), capture.display())).unwrap();
+    let mut permissions = fs::metadata(&mock).unwrap().permissions();
+    permissions.set_mode(0o700);
+    fs::set_permissions(&mock, permissions).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_diskm"))
+        .args([
+            "session-prune",
+            "--clean",
+            "--state-dir",
+            state.to_str().unwrap(),
+        ])
+        .env("HOME", &home)
+        .env("DISK_MAGICIAN_CONFIG", &config)
+        .env("DISK_MAGICIAN_DELETION_LOG", &log)
+        .env("PATH", &bin)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["totals"]["removed_files"], 1, "report: {report:#}");
+    assert_eq!(
+        report["totals"]["recovery_verified"], 1,
+        "report: {report:#}"
+    );
+    assert!(
+        !codex.exists(),
+        "the exact store-qualified review should authorize Codex"
+    );
+    assert!(
+        claude.exists(),
+        "the Codex digest must not authorize Claude at the same relative path"
+    );
+    assert_eq!(fs::read(&capture).unwrap(), codex_bytes);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
 fn same_inode_rewrite_after_backup_is_restored_and_kept() {
     use sha2::{Digest, Sha256};
     use std::io::Write;
@@ -371,7 +464,7 @@ fn same_inode_rewrite_after_backup_is_restored_and_kept() {
             "session_private_media_offload": {
                 "bucket":"private", "prefix":"sessions", "durable":false,
                 "retention_days":60, "audience_sha256":audience,
-                "reviewed":{"old.jsonl":format!("{:x}", Sha256::digest(original))}
+                "reviewed":{".codex/sessions/old.jsonl":format!("{:x}", Sha256::digest(original))}
             }
         }))
         .unwrap(),
@@ -491,7 +584,7 @@ fn failed_private_backup_keeps_staged_session_source() {
             "session_private_media_offload": {
                 "bucket":"private", "prefix":"sessions", "durable":false,
                 "retention_days":60, "audience_sha256":audience,
-                "reviewed":{"old.jsonl":format!("{:x}", Sha256::digest(b"different bytes"))}
+                "reviewed":{".codex/sessions/old.jsonl":format!("{:x}", Sha256::digest(b"different bytes"))}
             }
         }))
         .unwrap(),

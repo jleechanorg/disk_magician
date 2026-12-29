@@ -18,6 +18,14 @@ fn temp_state(label: &str) -> PathBuf {
     path
 }
 
+fn sender(state: &std::path::Path, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = state.join("text-sender");
+    fs::write(&path, body).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
 #[test]
 fn incident_escalates_once_and_closes_only_below_recovery_boundary() {
     let state = temp_state("escalation");
@@ -157,6 +165,193 @@ fn missing_pool_suppresses_pressure_incident() {
     .unwrap();
     assert!(result["incident"].is_null());
     assert!(result["state"]["active"].is_null());
+}
+
+#[test]
+fn direct_critical_jump_notifies_owners_surfaces_and_text_once_per_destination() {
+    let _guard = SENDER_ENV.lock().unwrap();
+    let state = temp_state("direct-critical");
+    let adapter = sender(
+        &state,
+        "#!/bin/sh\ncat >/dev/null\nprintf '{\"status\":\"delivered\",\"delivery_id\":\"fixture\"}'\n",
+    );
+    std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
+    let result = incident::observe(
+        &state,
+        &json!({
+            "host":"host-direct","percent":90,"free_bytes":9,
+            "owners":["cmux:surface-a","agent-b"],
+            "surfaces":["cmux:surface-a","cmux:surface-c"]
+        }),
+    )
+    .unwrap();
+    std::env::remove_var("DISKM_INCIDENT_SENDER");
+    let recipients: std::collections::BTreeSet<_> = result["state"]["active"]["recipients"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter(|row| row["state"] == "delivered")
+        .map(|row| row["recipient"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        recipients,
+        ["agent-b", "cmux:surface-a", "cmux:surface-c", "text"]
+            .map(String::from)
+            .into()
+    );
+    assert_eq!(
+        result["state"]["active"]["recipients"]
+            .as_object()
+            .unwrap()
+            .len(),
+        4
+    );
+}
+
+#[test]
+fn newly_affected_owner_is_added_to_an_existing_incident() {
+    let _guard = SENDER_ENV.lock().unwrap();
+    let state = temp_state("new-owner");
+    let adapter = sender(&state, "#!/bin/sh\ncat >/dev/null\nprintf '{\"status\":\"delivered\",\"delivery_id\":\"fixture\"}'\n");
+    std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
+    let first = incident::observe(
+        &state,
+        &json!({"host":"owner-add","percent":80,"free_bytes":5,"owners":["agent-a"]}),
+    )
+    .unwrap();
+    let id = first["incident"].as_str().unwrap();
+    let second = incident::observe(
+        &state,
+        &json!({"host":"owner-add","percent":80,"free_bytes":4,"owners":["agent-a","agent-b"]}),
+    )
+    .unwrap();
+    std::env::remove_var("DISKM_INCIDENT_SENDER");
+    assert_eq!(second["incident"], id);
+    assert!(second["state"]["active"]["recipients"]
+        .as_object()
+        .unwrap()
+        .values()
+        .any(|row| row["recipient"] == "agent-b"));
+}
+
+#[test]
+fn missing_owner_and_surface_inventories_stay_visible_at_critical_stage() {
+    let state = temp_state("critical-inventory");
+    let result = incident::observe(
+        &state,
+        &json!({"host":"no-routes","percent":90,"free_bytes":2}),
+    )
+    .unwrap();
+    let pending: std::collections::BTreeSet<_> = result["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["recipient"].as_str().map(str::to_owned))
+        .collect();
+    assert!(pending.contains("inventory:owners"));
+    assert!(pending.contains("inventory:surfaces"));
+}
+
+#[test]
+fn ambiguous_alert_is_retried_with_the_same_reconciliation_key() {
+    let _guard = SENDER_ENV.lock().unwrap();
+    let state = temp_state("alert-retry");
+    let adapter = sender(&state, "#!/bin/sh\nread -r request\nprintf '%s\\n' \"$request\" >> \"$0.requests\"\ncount=$(wc -l < \"$0.requests\")\nif [ \"$count\" -eq 2 ]; then echo '{\"status\":\"pending\",\"reason\":\"ambiguous\"}'; else echo '{\"status\":\"delivered\",\"delivery_id\":\"fixture-reconciled\"}'; fi\n");
+    std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
+    let sample = json!({"host":"retry-host","percent":90,"free_bytes":3,"owners":["agent-a"]});
+    let first = incident::observe(&state, &sample).unwrap();
+    let key = first["state"]["active"]["recipients"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|row| row["recipient"] == "agent-a")
+        .unwrap();
+    assert_eq!(key["reason"], "ambiguous");
+    let second = incident::observe(&state, &sample).unwrap();
+    std::env::remove_var("DISKM_INCIDENT_SENDER");
+    let row = second["state"]["active"]["recipients"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|row| row["recipient"] == "agent-a")
+        .unwrap();
+    assert_eq!(row["state"], "delivered");
+    let requests: Vec<serde_json::Value> = fs::read_to_string(adapter.with_extension("requests"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(requests[0]["destination"], "text");
+    assert_eq!(requests.len(), 3); // owner retried; missing inventory never dispatches
+    assert!(requests
+        .iter()
+        .all(|request| request["operation"] == "deliver_or_reconcile"));
+    let owner_keys: Vec<_> = requests
+        .iter()
+        .filter(|request| request["destination"] == "agent-a")
+        .map(|request| request["idempotency_key"].clone())
+        .collect();
+    assert_eq!(owner_keys.len(), 2);
+    assert_eq!(owner_keys[0], owner_keys[1]);
+}
+
+#[test]
+fn failed_eighty_percent_owner_alert_retries_without_growth_data() {
+    let _guard = SENDER_ENV.lock().unwrap();
+    let state = temp_state("retry-80-no-growth");
+    let adapter = sender(&state, "#!/bin/sh\nread -r request\nprintf '%s\\n' \"$request\" >> \"$0.requests\"\ncount=$(wc -l < \"$0.requests\")\nif [ \"$count\" -eq 1 ]; then echo '{\"status\":\"pending\",\"reason\":\"transport_failed\"}'; else echo '{\"status\":\"delivered\",\"delivery_id\":\"retried-80\"}'; fi\n");
+    std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
+    let first = incident::observe(&state, &json!({"host":"retry-80","percent":80,"free_bytes":8,"owners":["agent-a"],"growth":"8 MiB"})).unwrap();
+    assert!(first["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["recipient"] == "agent-a"));
+    let second = incident::observe(
+        &state,
+        &json!({"host":"retry-80","percent":80,"free_bytes":7,"owners":[]}),
+    )
+    .unwrap();
+    std::env::remove_var("DISKM_INCIDENT_SENDER");
+    let id = second["incident"].as_str().unwrap();
+    assert_eq!(
+        second["state"]["active"]["recipients"][&format!("{id}:80:agent-a")]["state"],
+        "delivered"
+    );
+    let requests: Vec<serde_json::Value> = fs::read_to_string(adapter.with_extension("requests"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Growth: unknown."));
+}
+
+#[test]
+fn pressure_subsiding_does_not_downgrade_an_owner_already_reached_at_ninety() {
+    let _guard = SENDER_ENV.lock().unwrap();
+    let state = temp_state("no-downgrade");
+    let adapter = sender(&state, "#!/bin/sh\ncat >/dev/null\nprintf '{\"status\":\"delivered\",\"delivery_id\":\"reached\"}'\n");
+    std::env::set_var("DISKM_INCIDENT_SENDER", &adapter);
+    let critical = incident::observe(
+        &state,
+        &json!({"host":"no-downgrade","percent":90,"free_bytes":4,"owners":["agent-a"]}),
+    )
+    .unwrap();
+    let id = critical["incident"].as_str().unwrap();
+    let eased = incident::observe(
+        &state,
+        &json!({"host":"no-downgrade","percent":85,"free_bytes":8,"owners":["agent-a"]}),
+    )
+    .unwrap();
+    std::env::remove_var("DISKM_INCIDENT_SENDER");
+    assert_eq!(eased["incident"], id);
+    let records = eased["state"]["active"]["recipients"].as_object().unwrap();
+    assert_eq!(records[&format!("{id}:90:agent-a")]["state"], "delivered");
+    assert!(!records.contains_key(&format!("{id}:80:agent-a")));
 }
 
 #[test]

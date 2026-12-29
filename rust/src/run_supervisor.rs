@@ -90,6 +90,7 @@ pub(crate) fn supervise(
         ));
     }
 
+    reservation.bind_output_root(root)?;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -104,6 +105,8 @@ pub(crate) fn supervise(
         .spawn()?;
     let mut peak = 0;
     let mut owned_stop = false;
+    let mut watcher: Option<thread::JoinHandle<()>> = None;
+    let mut next_watch = std::time::Instant::now() + Duration::from_secs(2);
     let mut last_pressure_poll = std::time::Instant::now() - Duration::from_secs(2);
     loop {
         #[cfg(unix)]
@@ -132,12 +135,26 @@ pub(crate) fn supervise(
         if let Err(error) = reservation.record_consumed(usage.physical_bytes, budget) {
             eprintln!("diskm run: allocation accounting failed for {id}: {error}");
         }
-        if report_pressure && last_pressure_poll.elapsed() >= Duration::from_secs(2) {
+        if last_pressure_poll.elapsed() >= Duration::from_secs(2) {
             last_pressure_poll = std::time::Instant::now();
-            if let Err(error) =
-                crate::intervention::poll(id, child.id(), usage.physical_bytes, &mut owned_stop)
+            // Volume probes must never delay byte-budget enforcement.
+            if std::time::Instant::now() >= next_watch
+                && watcher.as_ref().is_none_or(thread::JoinHandle::is_finished)
             {
-                eprintln!("diskm run: pressure observation failed for {id}: {error}");
+                next_watch =
+                    std::time::Instant::now() + crate::time_windows::WRITER_SAMPLE_INTERVAL;
+                watcher = Some(thread::spawn(|| {
+                    if let Err(error) = crate::intervention::watch() {
+                        eprintln!("diskm run: pressure watch: {error}");
+                    }
+                }));
+            }
+            if report_pressure {
+                if let Err(error) =
+                    crate::intervention::poll(id, child.id(), usage.physical_bytes, &mut owned_stop)
+                {
+                    eprintln!("diskm run: pressure observation failed for {id}: {error}");
+                }
             }
         }
         if current > budget {
@@ -196,6 +213,10 @@ pub(crate) fn browser_profile(root: &Path) -> std::path::PathBuf {
     let mut path = root.as_os_str().to_owned();
     path.push(".browser-profile");
     path.into()
+}
+
+pub(crate) fn measured_physical(root: &Path) -> io::Result<u64> {
+    Ok(allocated_tree_usage(root, None)?.physical_bytes)
 }
 
 fn allocated_tree_usage(root: &Path, record_file: Option<&Path>) -> io::Result<TreeUsage> {
@@ -259,7 +280,10 @@ fn measure_tree_usage_with(
                 usage.budget_bytes = usage
                     .budget_bytes
                     .saturating_add(meta.blocks().saturating_mul(512).max(meta.len()));
-                if meta.nlink() == 1 && unique_files.insert((meta.dev(), meta.ino())) {
+                if meta.dev() == root_meta.dev()
+                    && meta.nlink() == 1
+                    && unique_files.insert((meta.dev(), meta.ino()))
+                {
                     usage.physical_bytes = usage
                         .physical_bytes
                         .saturating_add(meta.blocks().saturating_mul(512));
