@@ -2,6 +2,8 @@
 
 After the fleet check, read the **existing per-host ledger first** in any disk investigation or cleanup. It names the directories that grew, were cleaned, and will grow again on that machine, so you re-clean them before hunting elsewhere. This file is machine-agnostic; the paths and sizes live in the machine's own state repo.
 
+The [December 2026 recovery notes](recovery-2026-12-28.md) show how to reconcile a stale ledger, a live writer and measured APFS free space.
+
 ## Where the ledger is
 
 | Machine | File |
