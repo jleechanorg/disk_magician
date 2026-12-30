@@ -416,6 +416,7 @@ fn owner(pid: u32) -> ProcessOwner {
                 .unwrap()
                 .trim()
                 .into(),
+            pgid: None,
         };
     }
     #[cfg(target_os = "macos")]
@@ -436,6 +437,7 @@ fn owner(pid: u32) -> ProcessOwner {
             host_boot_id: None,
             started: format!("macos:{started}"),
             command: f.collect::<Vec<_>>().join(" "),
+            pgid: None,
         };
     }
 }

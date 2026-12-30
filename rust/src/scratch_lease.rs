@@ -38,6 +38,11 @@ pub struct ProcessOwner {
     pub host_boot_id: Option<String>,
     pub started: String,
     pub command: String,
+    /// Process group id observed at lease creation. Children keep the group
+    /// alive after the wrapper shell exits, so a missing owner pid alone does
+    /// not prove the run is idle.
+    #[serde(default)]
+    pub pgid: Option<u32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -377,12 +382,18 @@ pub(crate) fn process_owner(pid: u32) -> io::Result<ProcessOwner> {
         return Err(io::Error::other("producer process is unavailable"));
     }
     let (uid, host_boot_id, started, command) = owner_details(pid)?;
+    let raw = unsafe { libc::getpgid(pid as libc::pid_t) };
+    // Only a process that leads its own group owns the group's descendants.
+    // A child spawned inside a shared group (a test harness, an editor shell)
+    // would otherwise keep the run "live" for unrelated siblings.
+    let pgid = (raw > 0 && raw as u32 == pid).then_some(raw as u32);
     Ok(ProcessOwner {
         pid,
         uid,
         host_boot_id,
         started,
         command,
+        pgid,
     })
 }
 
@@ -491,9 +502,67 @@ fn owner_process_state(expected: &ProcessOwner) -> OwnerProcessState {
             if unsafe { libc::kill(expected.pid as libc::pid_t, 0) } == -1
                 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) =>
         {
-            OwnerProcessState::Exited
+            if expected.pgid.is_some_and(group_has_members) {
+                OwnerProcessState::Live
+            } else {
+                OwnerProcessState::Exited
+            }
         }
         Err(_) => OwnerProcessState::Unavailable,
+    }
+}
+
+/// True when any live (non-zombie) process is still in process group `pgid`.
+fn group_has_members(pgid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return true;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(text) = name.to_str() else { continue };
+            if text.parse::<u32>().is_err() {
+                continue;
+            }
+            let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some(end) = stat.rfind(')') else { continue };
+            let fields: Vec<&str> = stat[end + 1..].split_whitespace().collect();
+            // After comm: 0=state, 1=ppid, 2=pgrp.
+            if fields.first() == Some(&"Z") {
+                continue;
+            }
+            if fields.get(2).and_then(|v| v.parse::<u32>().ok()) == Some(pgid) {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(output) = Command::new("/bin/ps")
+            .args(["-axo", "pgid=,stat="])
+            .env("LC_ALL", "C")
+            .output()
+        else {
+            return true;
+        };
+        if !output.status.success() {
+            return true;
+        }
+        String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            let group = fields.next().and_then(|v| v.parse::<u32>().ok());
+            let state = fields.next().unwrap_or("");
+            group == Some(pgid) && !state.starts_with('Z')
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pgid;
+        false
     }
 }
 
