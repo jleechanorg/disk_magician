@@ -4,11 +4,16 @@ use serde_json::json;
 #[test]
 fn recovery_uri_requires_generation_and_exact_owner_prefix() {
     assert_eq!(
-        recovery_uri("gs://private/unsure-archive-20261228/linux/proof/file.tar#42").unwrap(),
+        recovery_uri(
+            "gs://private/unsure-archive-20261228/linux/proof/file.tar#42",
+            "diskm/reviewed-media-7d/linux",
+        )
+        .unwrap(),
         (
             "private",
             "unsure-archive-20261228/linux/proof/file.tar",
-            42
+            42,
+            true,
         )
     );
     for uri in [
@@ -18,8 +23,53 @@ fn recovery_uri_requires_generation_and_exact_owner_prefix() {
         "gs://private/unsure-archive-20261228/linux/../file.tar#42",
         "https://private/unsure-archive-20261228/linux/proof/file.tar#42",
     ] {
-        assert!(recovery_uri(uri).is_err(), "accepted {uri}");
+        assert!(
+            recovery_uri(uri, "diskm/reviewed-media-7d/linux").is_err(),
+            "accepted {uri}"
+        );
     }
+}
+
+#[test]
+fn reviewed_media_uri_matches_the_configured_prefix_and_seven_day_retention() {
+    let prefix = "diskm/reviewed-media-7d/linux";
+    assert_eq!(
+        recovery_uri(
+            "gs://private/diskm/reviewed-media-7d/linux/run/file.tar#43",
+            prefix
+        )
+        .unwrap(),
+        (
+            "private",
+            "diskm/reviewed-media-7d/linux/run/file.tar",
+            43,
+            false,
+        )
+    );
+    for uri in [
+        "gs://private/diskm/reviewed-media-7d/linux-other/run/file.tar#43",
+        "gs://private/diskm/reviewed-media-7d/windows/run/file.tar#43",
+        "gs://private/diskm/reviewed-sessions-60d/linux/run/file.tar#43",
+    ] {
+        assert!(recovery_uri(uri, prefix).is_err(), "accepted {uri}");
+    }
+
+    let info = json!({"lifecycle_config":{"rule":[
+        {"action":{"type":"Delete"},"condition":{"age":7,"matchesPrefix":["diskm/reviewed-media-7d/"]}},
+        {"action":{"type":"Delete"},"condition":{"age":60,"matchesPrefix":["diskm/reviewed-sessions-60d/"]}}
+    ]}});
+    assert!(private_retention(
+        &info,
+        "diskm/reviewed-media-7d/linux/run/file.tar",
+        false,
+        7
+    ));
+    assert!(!private_retention(
+        &info,
+        "diskm/reviewed-media-7d/linux/run/file.tar",
+        false,
+        60
+    ));
 }
 
 #[test]
@@ -37,7 +87,7 @@ fn durable_owner_prefix_rejects_overlapping_delete_rules_only() {
     assert!(!private_retention(
         &info,
         "unsure-archive-20261228/linux/proof/file.tar",
-        false,
+        true,
         60
     ));
     let global = json!({"lifecycle_config":{"rule":[
