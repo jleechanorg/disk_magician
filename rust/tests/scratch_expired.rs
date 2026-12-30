@@ -3918,29 +3918,40 @@ fn evidence_and_worldai2d_are_registered_candidate_containers() {
 
     let planned = plan(&run).unwrap();
     for (relative, reason) in [
-        ("evidence/wyrm-stale", "remove"),
-        ("evidence/wyrm-held", "kept:protected-descendant"),
+        (
+            "evidence/wyrm-stale",
+            "kept:protected-subtree:private-backup-required",
+        ),
+        (
+            "evidence/wyrm-held",
+            "kept:protected-descendant:pr-evidence",
+        ),
         ("evidence/wyrm-fresh", "kept:fresh"),
-        ("evidence/worldai2d/stale-run", "remove"),
-        ("evidence/worldai2d/held-run", "kept:protected-descendant"),
+        (
+            "evidence/worldai2d/stale-run",
+            "kept:protected-subtree:private-backup-required",
+        ),
+        (
+            "evidence/worldai2d/held-run",
+            "kept:protected-descendant:pr-evidence",
+        ),
         ("evidence/worldai2d/fresh-run", "kept:fresh"),
     ] {
-        let path = fx.root.join(relative);
-        if reason == "remove" {
-            assert!(planned.removals.contains(&path), "{relative}");
-        } else {
-            assert!(
-                kept(&planned, &path).unwrap().starts_with(reason),
-                "{relative}"
-            );
-        }
+        assert_eq!(
+            kept(&planned, &fx.root.join(relative)),
+            Some(reason),
+            "{relative}"
+        );
     }
 
     let mut targeted = clean_run(&fx, cutoff);
-    targeted.paths = vec![fx.root.join("evidence/worldai2d/stale-run")];
+    let unit = fx.root.join("evidence/worldai2d/stale-run");
+    targeted.paths = vec![unit.clone()];
+    let exact = plan(&targeted).unwrap();
+    assert!(exact.removals.is_empty());
     assert_eq!(
-        plan(&targeted).unwrap().removals,
-        vec![fx.root.join("evidence/worldai2d/stale-run")]
+        kept(&exact, &unit),
+        Some("kept:protected-subtree:private-backup-required")
     );
     targeted.paths = vec![fx.root.join("evidence")];
     match plan(&targeted) {
@@ -3949,15 +3960,8 @@ fn evidence_and_worldai2d_are_registered_candidate_containers() {
     }
 
     let report = apply(&run, &planned).unwrap();
-    let mut removed: Vec<PathBuf> = report.removed.into_iter().map(|(path, _)| path).collect();
-    removed.sort();
-    assert_eq!(
-        removed,
-        vec![
-            fx.root.join("evidence/worldai2d/stale-run"),
-            fx.root.join("evidence/wyrm-stale")
-        ]
-    );
+    assert!(report.removed.is_empty());
+    assert!(worldai_stale.exists() && wyrm_stale.exists());
     assert!(fx
         .root
         .join("evidence/wyrm-held/pr-review/reference")

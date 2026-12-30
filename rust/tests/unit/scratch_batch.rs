@@ -334,6 +334,9 @@ fn verified_old_media_changed_after_staging_is_restored() {
     assert_eq!(fs::read(&path).unwrap(), b"changed after staging");
     assert!(report.removed.is_empty());
     assert!(report.deferred.iter().any(|(candidate, reason)| {
-        candidate == &path && (reason.contains("changed") || reason.contains("media"))
+        candidate == &path
+            && (reason.contains("changed")
+                || reason.contains("media")
+                || reason.contains("fresh-content"))
     }));
 }

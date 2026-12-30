@@ -1152,10 +1152,10 @@ fn protection(
     if holds.keys().any(|held| held_under(path, held)) {
         return Some(("pr-evidence".into(), true));
     }
-    let nested = full && holds.keys().any(|h| held_under(h, path));
-    lease_of(run, path, path, seen)
-        .map(|r| (r.into(), true))
-        .or_else(|| nested.then(|| ("pr-evidence".into(), false)))
+    if full && holds.keys().any(|h| held_under(h, path)) {
+        return Some(("pr-evidence".into(), false));
+    }
+    lease_of(run, path, path, seen).map(|r| (r.into(), true))
 }
 
 /// Judge one candidate whole: removed when stale, complete and free of
