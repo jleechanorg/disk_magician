@@ -2,7 +2,7 @@
 use crate::{run_admission, run_handoff, run_hold, run_supervisor, scratch_lease};
 use serde_json::{json, Value};
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::fs::OpenOptionsExt;
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const USAGE: &str = "diskm run --repo REPO --purpose NAME --kind build|evidence --budget-bytes N [--receipt-fd FD] [--publish-sanitized FILE] -- COMMAND [ARG...]";
+const USAGE: &str = "diskm run --repo REPO --purpose NAME --kind build|evidence --budget-bytes N [--receipt-fd FD] [--publish-sanitized FILE | --archive-and-release-sanitized FILE ...] -- COMMAND [ARG...]";
 
 pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
     if args.first()? != "run" {
@@ -52,9 +52,14 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
     if argv.is_empty() || split % 2 != 0 {
         return Err(invalid());
     }
+    let mut archive = Vec::new();
     let mut flags = std::collections::HashMap::new();
     for pair in args[..split].chunks_exact(2) {
         let key = pair[0].to_str().ok_or_else(invalid)?;
+        if key == "--archive-and-release-sanitized" {
+            archive.push(PathBuf::from(&pair[1]));
+            continue;
+        }
         if !matches!(
             key,
             "--repo"
@@ -87,7 +92,10 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
     };
     let kind = value("--kind").ok_or_else(invalid)?;
     let publish = flags.get("--publish-sanitized").map(Path::new);
-    if !matches!(kind, "build" | "evidence") || (publish.is_some() && kind != "evidence") {
+    if (!archive.is_empty() && (publish.is_some() || kind != "evidence"))
+        || !matches!(kind, "build" | "evidence")
+        || (publish.is_some() && kind != "evidence")
+    {
         return Err(invalid());
     }
     let repo = Path::new(flags.get("--repo").ok_or_else(invalid)?).canonicalize()?;
@@ -214,6 +222,7 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
             run_supervisor::Outcome {
                 status: 74,
                 peak: 0,
+                evidence_peak: 0,
                 reason: Some("supervision_failed"),
                 channels: serde_json::Value::Null,
             }
@@ -245,7 +254,44 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
                     return Ok(74);
                 }
             }
-        } else if peak >= 10_000_000 {
+        } else if !archive.is_empty() {
+            let state = crate::job_receipt::state_dir(None)?;
+            let key = &bundle.lease.bundle_id;
+            let mut inventory_ready = false;
+            let mut publish = || -> io::Result<PathBuf> {
+                let dir = state.join("owner-clearances");
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&dir)?;
+                if dir.canonicalize()? != dir {
+                    return Err(invalid());
+                }
+                let manifest = dir.join(format!("{key}.json"));
+                crate::owner_handoff::create_sanitized_inventory(
+                    &root, &mount, key, &archive, &manifest, &state,
+                )?;
+                let h = crate::owner_handoff::Handoff::load(&manifest, &root, &mount)?;
+                inventory_ready = true;
+                crate::owner_handoff::archive_private(
+                    &h,
+                    &state,
+                    std::time::Instant::now() + crate::time_windows::EXPIRED_SWEEP_DEADLINE,
+                )
+            };
+            match publish() {
+                Ok(path) => emit(json!({"event":"archived","id":id,"receipt":path}))?,
+                Err(e) => {
+                    eprintln!("diskm run: {e}");
+                    emit(held(if inventory_ready {
+                        "archive_pending"
+                    } else {
+                        "handoff_failed"
+                    }))?;
+                    return Ok(74);
+                }
+            }
+        } else if outcome.evidence_peak >= 10_000_000 {
             emit(held("handoff_required"))?;
             return Ok(74);
         }

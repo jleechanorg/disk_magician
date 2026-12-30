@@ -55,6 +55,7 @@ impl Drop for SignalGuard {
 pub(crate) struct Outcome {
     pub status: u8,
     pub peak: u64,
+    pub evidence_peak: u64,
     pub reason: Option<&'static str>,
     pub channels: serde_json::Value,
 }
@@ -105,6 +106,7 @@ pub(crate) fn supervise(
         .stderr(Stdio::inherit())
         .spawn()?;
     let mut peak = 0;
+    let mut evidence_peak = 0;
     let mut owned_stop = false;
     let mut watcher: Option<thread::JoinHandle<()>> = None;
     let mut next_watch = std::time::Instant::now() + Duration::from_secs(2);
@@ -119,6 +121,7 @@ pub(crate) fn supervise(
                 return Ok(Outcome {
                     status: 128u8.saturating_add(signal as u8),
                     peak,
+                    evidence_peak,
                     reason: Some("interrupted"),
                     channels: serde_json::Value::Null,
                 });
@@ -134,6 +137,7 @@ pub(crate) fn supervise(
         };
         let current = usage.budget_bytes;
         peak = peak.max(current);
+        evidence_peak = evidence_peak.max(usage.apparent_bytes);
         if let Err(error) = reservation.record_consumed(usage.physical_bytes, budget) {
             eprintln!("diskm run: allocation accounting failed for {id}: {error}");
         }
@@ -165,6 +169,7 @@ pub(crate) fn supervise(
             return Ok(Outcome {
                 status: 74,
                 peak,
+                evidence_peak,
                 reason: Some("output_budget_exceeded"),
                 channels: serde_json::Value::Null,
             });
@@ -176,6 +181,7 @@ pub(crate) fn supervise(
             let final_usage = allocated_tree_usage(root, record_file)?;
             let final_size = final_usage.budget_bytes;
             peak = peak.max(final_size);
+            evidence_peak = evidence_peak.max(final_usage.apparent_bytes);
             if let Err(error) = reservation.record_consumed(final_usage.physical_bytes, budget) {
                 eprintln!("diskm run: final allocation accounting failed for {id}: {error}");
             }
@@ -183,6 +189,7 @@ pub(crate) fn supervise(
                 return Ok(Outcome {
                     status: 74,
                     peak,
+                    evidence_peak,
                     reason: Some("output_budget_exceeded"),
                     channels: serde_json::Value::Null,
                 });
@@ -190,6 +197,7 @@ pub(crate) fn supervise(
             return Ok(Outcome {
                 status: status.code().map_or(128, |code| code.clamp(0, 255) as u8),
                 peak,
+                evidence_peak,
                 reason: None,
                 channels: final_usage.channels(),
             });
@@ -212,6 +220,7 @@ fn measure_tree(root: &Path, mut before_listing: impl FnMut(&Path)) -> io::Resul
 struct TreeUsage {
     budget_bytes: u64,
     physical_bytes: u64,
+    apparent_bytes: u64,
     record: bool,
     profile: bool,
     misplaced_record: bool,
@@ -309,13 +318,14 @@ fn measure_tree_usage_with(
         } else if meta.is_file() {
             #[cfg(unix)]
             {
-                usage.budget_bytes = usage
-                    .budget_bytes
-                    .saturating_add(meta.blocks().saturating_mul(512).max(meta.len()));
-                if meta.dev() == root_meta.dev()
-                    && meta.nlink() == 1
-                    && unique_files.insert((meta.dev(), meta.ino()))
-                {
+                let unique = unique_files.insert((meta.dev(), meta.ino()));
+                if unique {
+                    usage.budget_bytes = usage
+                        .budget_bytes
+                        .saturating_add(meta.blocks().saturating_mul(512));
+                    usage.apparent_bytes = usage.apparent_bytes.saturating_add(meta.len());
+                }
+                if meta.dev() == root_meta.dev() && meta.nlink() == 1 && unique {
                     usage.physical_bytes = usage
                         .physical_bytes
                         .saturating_add(meta.blocks().saturating_mul(512));
@@ -324,6 +334,7 @@ fn measure_tree_usage_with(
             #[cfg(not(unix))]
             {
                 usage.budget_bytes = usage.budget_bytes.saturating_add(meta.len());
+                usage.apparent_bytes = usage.apparent_bytes.saturating_add(meta.len());
             }
         }
     }

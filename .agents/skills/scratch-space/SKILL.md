@@ -40,7 +40,13 @@ without run support only, follow the leased procedure in
 
 For aggregate temporary evidence at or above 10,000,000 bytes, stream sanitized
 content to `gs://wa-test-evidence/agent-evidence-7d/<repo>/<unique-run>/`.
-For a managed evidence run at that size, the producer must pass
+For automatic private recovery and whole-run release, repeat
+`--archive-and-release-sanitized RELATIVE_FILE` for **every** reviewed regular
+file in the run. This declares owner clearance after recovery and the inactivity
+floor. Unlisted files, links and failed verification retain the run. Never pass
+unreviewed media, credentials, logs or conversations. The scheduled cleaner
+uses the exact approved inventory and the configured private seven-day prefix.
+For publish-only evidence at that size, pass
 `--publish-sanitized RELATIVE_FILE`, selecting one sanitized file relative to
 `OUTPUT_ROOT`. An absolute path, path outside the run, or missing publication
 does not complete handoff. Leave the hold for the [automatic review](../../../docs/operator-playbook.md#reading-hourly-expiry-holds).

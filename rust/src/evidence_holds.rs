@@ -44,6 +44,14 @@ impl UpdateLock {
         }
     }
 
+    pub(crate) fn acquire_named_before(
+        state: &Path,
+        name: &str,
+        deadline: std::time::Instant,
+    ) -> io::Result<Self> {
+        Self::named(state, name, Some(deadline))
+    }
+
     #[cfg(test)]
     pub(crate) fn try_clone(&self) -> io::Result<fs::File> {
         self.0.try_clone()
@@ -82,6 +90,10 @@ impl Drop for UpdateLock {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/scheduled_lock.rs"]
+mod scheduled_lock_tests;
 
 /// One open pull request and every text in it that may name a path.
 pub struct PullRequest {

@@ -22,10 +22,13 @@ case "$2" in
         ;;
     cp)
         test "$3" = "--if-generation-match=0"
+        test "$4" = "-"
         test "$(cat)" = test
         test "$mode" != upload
+        if [ "$mode" = retry ]; then mkdir "$root/uploaded"; fi
         ;;
     objects)
+        if [ "$mode" = retry ]; then test -d "$root/uploaded"; fi
         test "$mode" != upload
         echo '{"generation":"42","size":"4"}'
         ;;

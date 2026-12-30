@@ -762,12 +762,29 @@ pub(crate) fn capture_stream(
     limit: Duration,
     hash_size: Option<u64>,
 ) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    command.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    capture_configured(command, input, limit, hash_size)
+}
+
+pub(crate) fn capture_file(
+    command: &mut Command,
+    file: std::fs::File,
+    limit: Duration,
+) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    capture_configured(command.stdin(file), None, limit, None)
+}
+
+fn capture_configured(
+    command: &mut Command,
+    input: Option<Vec<u8>>,
+    limit: Duration,
+    hash_size: Option<u64>,
+) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     command
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);

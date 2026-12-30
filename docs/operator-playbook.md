@@ -472,6 +472,58 @@ It contains a JSON path string or null after a complete pass. Discovery and
 all safety checks repeat. A stale hint is harmless, including after rollback.
 A single slow tree may remain incomplete. Check deferred entries in the receipt.
 
+## Managed growth and automatic evidence recovery
+
+The 200 GiB goal is a cleanup trigger. Each managed launch reserves its full
+budget. During execution and at exit the supervisor counts allocated file
+blocks once per device and inode across the root, profile and record. Sparse
+holes cost no blocks. A link outside the tree can contribute a full charge
+but earns no reservation credit. APFS clones may share charged blocks. The
+logical evidence handoff threshold is independent. A sampled limit permits
+overshoot between scans. After exit the budget ends. Never reuse a terminated
+job's target directory for a new writer.
+
+A Battler producer can give a separate job its own output and target paths.
+
+```sh
+diskm run --repo "$PWD" --purpose battler-render --kind build --budget-bytes 6442450944 -- \
+  sh -c 'cargo build --target-dir "$OUTPUT_ROOT/target"'
+```
+
+For a finished, reviewed evidence payload use the following form. Repeat the
+file option for every sanitized file. The owner grants whole-run release only
+after verified private recovery. Ordinary `--publish-sanitized` stays publish-only.
+
+```sh
+diskm run --repo "$PWD" --purpose recovery-probe --kind evidence --budget-bytes 1048576 \
+  --archive-and-release-sanitized check.txt -- \
+  sh -c 'printf "synthetic example" > "$OUTPUT_ROOT/check.txt"'
+```
+
+The native launcher creates an inventory and SHA acknowledgement in
+`~/.disk_magician_state/owner-clearances/` keyed by the lease bundle ID. The
+separate `archive-<bundle-id>.json` receipt lists each generation-pinned URI
+and SHA-256. Uploads require the configured private media policy and its
+reviewed audience. A retry checks the deterministic object before creating
+another. Read back a pinned URI using `gcloud storage cat "$uri"` and compare
+the SHA-256 to the receipt. Seven-day recovery starts at upload time.
+
+For existing finished evidence, the owner can install a complete reviewed
+handoff as `<bundle-id>.json` next to its matching private SHA acknowledgement.
+Never edit an approved file. The timer rechecks lease completion, holds, age,
+open use and recovery, including after staging. It retains uncertain runs.
+Use the existing explicit handoff procedure for build and mixed inventories.
+An empty single-link regular .git cache marker counts as a file. Other Git
+markers and repositories retain their protections.
+
+Scheduled sweeps wait on contention within the original deadline. Manual
+requests return immediately. A timeout preserves the checkpoint. Hourly
+maintenance converts closed historical Scratch sweep JSON to adjacent gzip
+when smaller. It keeps the latest receipt, active resume state and underlying
+ledger. List both .json and .json.gz, use `gzip -dc FILE.json.gz` to read
+compressed records, and check the conversion digest in the deletion log.
+Existing readers that hardcode the old filename must check the .gz suffix too.
+
 ## Native cleaner boundaries
 
 The [two-layer policy](../AGENTS.md#two-layers-for-operator-directed-cleanup)

@@ -25,7 +25,8 @@ fn disappearing_fixture_still_counts_siblings_and_requires_root() {
 }
 
 #[test]
-fn sparse_file_uses_apparent_bytes_for_budget_and_no_physical_credit() {
+fn sparse_file_budget_uses_allocated_bytes_not_apparent_length() {
+    use std::os::unix::fs::MetadataExt;
     let root = std::env::var_os("OUTPUT_ROOT")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
@@ -37,13 +38,16 @@ fn sparse_file_uses_apparent_bytes_for_budget_and_no_physical_credit() {
         .set_len(2 * 1024 * 1024)
         .unwrap();
     let usage = allocated_tree_usage(&root, None).unwrap();
-    assert!(usage.budget_bytes >= 2 * 1024 * 1024);
+    let metadata = fs::metadata(&file).unwrap();
+    assert_eq!(metadata.len(), 2 * 1024 * 1024);
+    assert_eq!(usage.budget_bytes, metadata.blocks() * 512);
     assert_eq!(usage.physical_bytes, 0);
     fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
-fn hardlinks_do_not_receive_physical_credit() {
+fn hardlinks_are_charged_once_and_receive_no_physical_credit() {
+    use std::os::unix::fs::MetadataExt;
     let root = std::env::var_os("OUTPUT_ROOT")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
@@ -55,13 +59,14 @@ fn hardlinks_do_not_receive_physical_credit() {
     fs::hard_link(&first, &second).unwrap();
     let meta = fs::metadata(&first).unwrap();
     let usage = allocated_tree_usage(&root, None).unwrap();
-    assert!(usage.budget_bytes >= meta.len() * 2);
+    assert_eq!(usage.budget_bytes, meta.blocks() * 512);
     assert_eq!(usage.physical_bytes, 0);
     fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn external_hardlink_receives_no_physical_credit() {
+    use std::os::unix::fs::MetadataExt;
     let root = std::env::var_os("OUTPUT_ROOT")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
@@ -75,6 +80,8 @@ fn external_hardlink_receives_no_physical_credit() {
     fs::write(&inside, [7; 8192]).unwrap();
     fs::hard_link(&inside, &outside).unwrap();
     let usage = allocated_tree_usage(&root, None).unwrap();
+    let meta = fs::metadata(&inside).unwrap();
+    assert_eq!(usage.budget_bytes, meta.blocks() * 512);
     assert_eq!(usage.physical_bytes, 0);
     fs::remove_dir_all(&root).unwrap();
     fs::remove_file(outside).unwrap();

@@ -151,7 +151,11 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
         if base.ends_with(".jsonl") {
             found.jsonl_data = true;
         }
-        if name.eq_ignore_ascii_case(".git") {
+        // A cache sentinel has no gitdir pointer. Include its inode in the
+        // ordinary walk so a replacement before staging invalidates the plan.
+        let git_marker = name.eq_ignore_ascii_case(".git")
+            && !(info.is_file() && info.len() == 0 && info.nlink() == 1);
+        if git_marker {
             found.dot_git = true;
         }
         if !found.protected_data {
@@ -172,7 +176,7 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
             if info.is_dir() {
                 found.trash_dirs.insert(info.ino());
             }
-        } else if name.eq_ignore_ascii_case(".git") {
+        } else if git_marker {
             if info.is_dir() || info.is_file() {
                 found.repos.push(path);
             }
@@ -267,6 +271,7 @@ pub struct Run {
     pub release_build: bool,
     pub verified_backup: Option<(PathBuf, String)>,
     handoff: Option<crate::owner_handoff::Handoff>,
+    scheduled: BTreeMap<PathBuf, Option<crate::owner_handoff::Handoff>>,
     pub clean: bool,
     pub deadline: Instant,
     pub log: PathBuf,
@@ -303,6 +308,70 @@ impl Run {
         self.handoff
             .as_ref()
             .filter(|h| h.run == path && self.paths.as_slice() == [path])
+            .or_else(|| self.scheduled.get(path)?.as_ref())
+    }
+
+    // A sealed owner inventory is the only automatic release authority.
+    pub fn discover_handoffs(&mut self) -> io::Result<()> {
+        if !self.clean || self.outputs || self.system_tmp || !self.paths.is_empty() {
+            return Ok(());
+        }
+        let state = self
+            .holds
+            .parent()
+            .ok_or_else(|| io::Error::other("no state"))?;
+        let dir = state.join("owner-clearances");
+        if !dir.try_exists()? {
+            return Ok(());
+        }
+        let holds = read_hold_entries(&self.holds)?;
+        for path in candidates(self)?.0 {
+            if Instant::now() >= self.deadline {
+                break;
+            }
+            if !path.starts_with(self.root.join("runs"))
+                || path.strip_prefix(&self.root).unwrap().components().count() != 4
+            {
+                continue;
+            }
+            let Some(id) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let manifest = dir.join(format!("{id}.json"));
+            if !manifest.try_exists()? {
+                continue;
+            }
+            let load = || -> io::Result<_> {
+                let h = crate::owner_handoff::Handoff::load(&manifest, &path, &self.root)?;
+                let bundle = scratch_lease::lookup_bundle_under_root(&path, &self.root)?;
+                let pending = bundle.finish.is_none()
+                    && holds.contains_key(&path)
+                    && h.files.values().all(|e| e.recovery == "private");
+                if bundle.lease.kind != BundleKind::Evidence
+                    || (!pending
+                        && bundle
+                            .finish
+                            .as_ref()
+                            .is_none_or(|f| f.outcome != scratch_lease::FinishOutcome::Completed))
+                    || !self.cleared(&h, &path, &holds)
+                    || probe_open(self, &[&path])?
+                {
+                    return Err(io::Error::other("unreleased run"));
+                }
+                if h.files.values().any(|e| e.recovery == "private") {
+                    crate::owner_handoff::archive_private(&h, state, self.deadline)?;
+                } else {
+                    h.verify(&path, self.deadline, true)?;
+                }
+                Ok(h)
+            };
+            let result = load();
+            if let Err(e) = &result {
+                eprintln!("diskm: retained {id}: {e}");
+            }
+            self.scheduled.insert(path, result.ok());
+        }
+        Ok(())
     }
 
     fn cleared(
@@ -323,17 +392,22 @@ impl Run {
         }
         let reason = format!("diskm-run:{}", h.run_key);
         if let Some(existing) = holds.get(&h.run) {
-            existing == &reason
-                && crate::run_hold::terminal(
-                    state,
-                    &self.root,
-                    &h.run,
-                    Some(actual),
-                    &reason,
-                    self.cutoff,
-                    self.deadline,
-                )
-                .is_some()
+            // A private producer manifest uses its lease ID. The independently
+            // recorded journal key must also resolve to that very same lease.
+            crate::run_hold::terminal(
+                state,
+                &self.root,
+                &h.run,
+                Some(actual),
+                existing,
+                self.cutoff,
+                self.deadline,
+            )
+            .is_some_and(|lease| {
+                existing == &reason
+                    || (h.run_key == lease.bundle_id
+                        && h.files.values().all(|e| e.recovery == "private"))
+            })
         } else {
             let staged = (actual != h.run).then_some(actual);
             scratch_lease::lookup_bundle_at(&h.run, &self.root, staged).is_ok_and(|bundle| {
@@ -387,6 +461,7 @@ impl Run {
             release_build: false,
             verified_backup: None,
             handoff: None,
+            scheduled: BTreeMap::new(),
             clean: false,
             deadline: Instant::now() + crate::time_windows::EXPIRED_SWEEP_DEADLINE,
             log: PathBuf::new(),
@@ -460,7 +535,7 @@ pub(crate) fn held_under(path: &Path, parent: &Path) -> bool {
         || (cfg!(target_os = "macos") && folded(path).starts_with(folded(parent)))
 }
 
-fn read_hold_entries(path: &Path) -> io::Result<BTreeMap<PathBuf, String>> {
+pub(crate) fn read_hold_entries(path: &Path) -> io::Result<BTreeMap<PathBuf, String>> {
     if existing(path)?.is_none() {
         return Ok(BTreeMap::new());
     }
@@ -923,6 +998,9 @@ fn unit_protection(run: &Run, original: &Path) -> Option<&'static str> {
 fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Option<&'static str> {
     if let Some(reason) = unit_protection(run, original) {
         return Some(reason);
+    }
+    if matches!(run.scheduled.get(original), Some(None)) {
+        return Some("unverified-handoff");
     }
     let handoff = run.handoff_for(original);
     if seen.protected_data {
@@ -1969,6 +2047,9 @@ pub fn run(
             .then(|| state.join("scratch-resume.json")),
         ..Run::new(root, device, cutoff)
     };
+    if run.resume_hint.is_some() {
+        run.discover_handoffs()?;
+    }
     if let Some(manifest) = &options.verified_handoff {
         run.load_handoff(manifest)?;
         if let Some(h) = &run.handoff {

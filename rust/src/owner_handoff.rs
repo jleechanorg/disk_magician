@@ -1,5 +1,6 @@
 //! Exact owner-cleared recovery manifest for one finished evidence run.
 use serde::Deserialize;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -10,14 +11,14 @@ use std::{
     time::Instant,
 };
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Archive {
     pub(crate) uri: String,
     pub(crate) sha256: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Entry {
     pub(crate) sha256: String,
@@ -43,6 +44,14 @@ struct Document {
     files: BTreeMap<PathBuf, Entry>,
 }
 
+#[derive(Serialize)]
+struct GeneratedDocument<'a> {
+    run: &'a Path,
+    run_key: &'a str,
+    owner_clearance: &'a str,
+    files: BTreeMap<PathBuf, Entry>,
+}
+
 pub(crate) struct Handoff {
     pub(crate) run: PathBuf,
     pub(crate) run_key: String,
@@ -58,10 +67,199 @@ pub(crate) struct Handoff {
     pub(crate) digest: String,
 }
 
+#[derive(serde::Serialize, Deserialize)]
+struct ArchiveReceipt {
+    manifest_digest: String,
+    run_key: String,
+    files: BTreeMap<PathBuf, Archive>,
+}
+
+pub(crate) fn archive_private(h: &Handoff, state: &Path, end: Instant) -> io::Result<PathBuf> {
+    if !h.approved(state) {
+        return Err(bad("owner approval missing"));
+    }
+    h.verify(&h.run, end, false)?;
+    let path = archive_record_path(h, state);
+    if path.exists() {
+        verify_archive_record(&path, &h.digest, h, &h.run, end)?;
+        return Ok(path);
+    }
+    let mut files = BTreeMap::new();
+    for (rel, entry) in &h.files {
+        if entry.recovery == "private" {
+            let uri = crate::run_handoff::archive_reviewed(
+                &h.run,
+                &h.run_key,
+                rel,
+                &entry.sha256,
+                &h.digest,
+                end,
+            )?;
+            files.insert(
+                rel.clone(),
+                Archive {
+                    uri,
+                    sha256: entry.sha256.clone(),
+                },
+            );
+        }
+    }
+    let receipt = ArchiveReceipt {
+        manifest_digest: h.digest.clone(),
+        run_key: h.run_key.clone(),
+        files,
+    };
+    let bytes = serde_json::to_vec(&receipt).map_err(bad_json)?;
+    // Each upload has already verified its pinned generation.
+    crate::job_receipt::create_once(&path, &bytes)?;
+    Ok(path)
+}
+
+fn archive_record_path(h: &Handoff, state: &Path) -> PathBuf {
+    state
+        .join("owner-clearances")
+        .join(format!("archive-{}.json", h.run_key))
+}
+
+fn verify_archive_record(
+    path: &Path,
+    digest: &str,
+    h: &Handoff,
+    actual: &Path,
+    end: Instant,
+) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file()
+        || meta.file_type().is_symlink()
+        || meta.nlink() != 1
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o077 != 0
+        || path.canonicalize()? != path
+    {
+        return Err(bad("invalid private archive receipt"));
+    }
+    let r: ArchiveReceipt = serde_json::from_slice(&crate::job_receipt::read_bounded(
+        path,
+        MAX_HANDOFF_MANIFEST_BYTES,
+    )?)
+    .map_err(bad_json)?;
+    if r.manifest_digest != digest || r.run_key != h.run_key {
+        return Err(bad("archive receipt identity mismatch"));
+    }
+    let expected: BTreeMap<_, _> = h
+        .files
+        .iter()
+        .filter(|(_, e)| e.recovery == "private")
+        .map(|(p, e)| (p, &e.sha256))
+        .collect();
+    if expected.len() != r.files.len() {
+        return Err(bad("archive receipt coverage mismatch"));
+    }
+    for (rel, sha) in expected {
+        let a = r
+            .files
+            .get(rel)
+            .ok_or_else(|| bad("archive receipt missing file"))?;
+        if &a.sha256 != sha {
+            return Err(bad("archive receipt digest mismatch"));
+        }
+        let (_, size) = hash_file(&actual.join(rel), end)?;
+        crate::run_handoff::verify_private_recovery(&a.uri, sha, size, end)?;
+    }
+    Ok(())
+}
+
 const MAX_HANDOFF_MANIFEST_BYTES: u64 = 128 << 20;
 
 fn bad(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, s)
+}
+
+/// Create an exact inventory for producer-declared sanitized files and bind
+/// owner consent to its bytes. Files not explicitly listed are never included.
+pub(crate) fn create_sanitized_inventory(
+    run: &Path,
+    root: &Path,
+    run_key: &str,
+    files: &[PathBuf],
+    manifest: &Path,
+    state: &Path,
+) -> io::Result<String> {
+    if files.is_empty()
+        || !run.is_absolute()
+        || !manifest.is_absolute()
+        || !state.is_absolute()
+        || !run
+            .canonicalize()?
+            .starts_with(root.canonicalize()?.join("runs"))
+        || manifest.exists()
+        || !manifest.parent().is_some_and(|p| p.is_dir())
+    {
+        return Err(bad("invalid sanitized inventory target"));
+    }
+    let mut entries = BTreeMap::new();
+    for rel in files {
+        validate_rel_path(rel, false, false, false, false)?;
+        let p = run.join(rel);
+        let meta = fs::symlink_metadata(&p)?;
+        if !meta.is_file()
+            || meta.file_type().is_symlink()
+            || meta.nlink() != 1
+            || meta.uid() != unsafe { libc::geteuid() }
+            || p.canonicalize()? != p
+        {
+            return Err(bad("sanitized inventory requires regular files"));
+        }
+        let (sha, size) = hash_file(&p, Instant::now() + std::time::Duration::from_secs(3600))?;
+        if size != meta.len() {
+            return Err(bad("sanitized file changed"));
+        }
+        entries.insert(
+            rel.clone(),
+            Entry {
+                sha256: sha,
+                recovery: "private".into(),
+            },
+        );
+    }
+    if entries.len() != files.len() {
+        return Err(bad("duplicate sanitized file"));
+    }
+    let listed: BTreeSet<_> = entries.keys().cloned().collect();
+    let mut found = BTreeSet::new();
+    let mut stack = vec![run.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for item in fs::read_dir(dir)? {
+            let p = item?.path();
+            let rel = p.strip_prefix(run).map_err(io::Error::other)?.to_path_buf();
+            let m = fs::symlink_metadata(&p)?;
+            if m.file_type().is_symlink() || (!m.is_dir() && !m.is_file()) {
+                return Err(bad("unsupported producer inventory entry"));
+            }
+            if m.is_dir() {
+                stack.push(p);
+            } else {
+                found.insert(rel);
+            }
+        }
+    }
+    if found != listed {
+        return Err(bad("producer inventory does not cover every run file"));
+    }
+    let doc = GeneratedDocument {
+        run,
+        run_key,
+        owner_clearance: "producer:archive-and-release-sanitized",
+        files: entries,
+    };
+    let bytes = serde_json::to_vec(&doc).map_err(bad_json)?;
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    crate::job_receipt::create_once(manifest, &bytes)?;
+    let approvals = state.join("owner-clearances");
+    fs::create_dir_all(&approvals)?;
+    let ack = approvals.join(format!("{run_key}.sha256"));
+    crate::job_receipt::create_once(&ack, format!("APPROVED {digest}\n").as_bytes())?;
+    Ok(digest)
 }
 
 impl Handoff {
@@ -120,7 +318,7 @@ impl Handoff {
             validate_rel_path(p, true, true, false, false)?;
         }
         for (p, e) in &doc.files {
-            let allow_repo_or_jsonl = !e.recovery.starts_with("gs://");
+            let allow_repo_or_jsonl = e.recovery != "private" && !e.recovery.starts_with("gs://");
             let allow_discard_tokens = e.recovery == "discard";
             validate_rel_path(
                 p,
@@ -223,7 +421,8 @@ impl Handoff {
                         .files
                         .get(rel)
                         .ok_or_else(|| bad("extra file in handoff run"))?;
-                    let allow_repo_or_jsonl = !expected.recovery.starts_with("gs://");
+                    let allow_repo_or_jsonl =
+                        expected.recovery != "private" && !expected.recovery.starts_with("gs://");
                     let allow_discard_tokens = expected.recovery == "discard";
                     validate_rel_path(
                         rel,
@@ -252,7 +451,8 @@ impl Handoff {
                                 return Err(bad("conflicting archive member requirement"));
                             }
                         }
-                    } else if remote && expected.recovery != "discard" {
+                    } else if remote && !matches!(expected.recovery.as_str(), "discard" | "private")
+                    {
                         crate::run_handoff::verify_recovery(&expected.recovery, &sha, size, end)?;
                     }
                     seen += 1;
@@ -276,6 +476,20 @@ impl Handoff {
             return Err(bad("handoff manifest does not cover the complete run"));
         }
         if remote {
+            if self.files.values().any(|e| e.recovery == "private") {
+                let state = self
+                    .manifest
+                    .parent()
+                    .and_then(Path::parent)
+                    .ok_or_else(|| bad("manifest parent missing"))?;
+                verify_archive_record(
+                    &archive_record_path(self, state),
+                    &self.digest,
+                    self,
+                    actual,
+                    end,
+                )?;
+            }
             for (aname, reqs) in &archive_reqs {
                 let arch = self
                     .archives
@@ -452,8 +666,11 @@ fn validate_recovery(
         }
         return Ok(());
     }
+    if recovery == "private" {
+        return Ok(());
+    }
     Err(bad(
-        "recovery must be discard, gs://, archive:<name>:<member>, or local:<path>",
+        "recovery must be discard, private, gs://, archive:<name>:<member>, or local:<path>",
     ))
 }
 fn verify_local_recovery(

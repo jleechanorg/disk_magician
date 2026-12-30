@@ -5118,6 +5118,21 @@ fn interrupted_owner_removal_never_restores_a_partial_tree_as_complete() {
 
 #[test]
 fn verified_handoff_reclaims_exited_run_with_repo_jsonl_and_symlink() {
+    handoff_fixture(
+        false,
+        "verified_handoff_reclaims_exited_run_with_repo_jsonl_and_symlink",
+    )
+}
+
+#[test]
+fn automatic_handoff_reclaims_completed_approved_inventory() {
+    handoff_fixture(
+        true,
+        "automatic_handoff_reclaims_completed_approved_inventory",
+    )
+}
+
+fn handoff_fixture(automatic: bool, test: &str) {
     use sha2::{Digest, Sha256};
     if let Some(child_run) = std::env::var_os("DISKM_TEST_HANDOFF_RUN") {
         let manifest_env = PathBuf::from(std::env::var_os("DISKM_TEST_HANDOFF_MANIFEST").unwrap());
@@ -5131,7 +5146,12 @@ fn verified_handoff_reclaims_exited_run_with_repo_jsonl_and_symlink() {
         run.holds = state_env.join("evidence-holds.json");
         run.paths = vec![PathBuf::from(&child_run)];
         run.hooks.open = Box::new(|_, _| Ok(false));
-        run.load_handoff(&manifest_env).unwrap();
+        if automatic {
+            run.paths.clear();
+            run.discover_handoffs().unwrap();
+        } else {
+            run.load_handoff(&manifest_env).unwrap();
+        }
         let report = sweep(&run).unwrap();
         let removed_paths: Vec<PathBuf> = report.removed.iter().map(|(p, _)| p.clone()).collect();
         assert_eq!(
@@ -5144,8 +5164,8 @@ fn verified_handoff_reclaims_exited_run_with_repo_jsonl_and_symlink() {
         return;
     }
 
-    let fx = Fx::new("handoff-repo-jsonl-symlink");
-    let outside = Fx::new("handoff-outside");
+    let fx = Fx::new(test);
+    let outside = Fx::new(&format!("{test}-out"));
     let run_dir = fx.root.join("runs/20261229/demo/run-exited-1");
     fs::create_dir_all(run_dir.join("assets/repository.git")).unwrap();
     let head = b"ref: refs/heads/main\n";
@@ -5250,14 +5270,17 @@ fn verified_handoff_reclaims_exited_run_with_repo_jsonl_and_symlink() {
     fs::write(&ack, format!("APPROVED {manifest_sha}\n")).unwrap();
     fs::set_permissions(&ack, fs::Permissions::from_mode(0o600)).unwrap();
 
+    if automatic {
+        fs::write(lease_dir.join(format!("{lease_digest}.finished.json")),serde_json::to_vec(&serde_json::json!({
+            "bundle_id":bundle_id,"filepath":run_dir,"owner":lease_json["owner"],"outcome":"completed","finished_epoch_nanos":old_ns
+        })).unwrap()).unwrap();
+        fs::copy(&manifest_path, clear_dir.join(format!("{bundle_id}.json"))).unwrap();
+    }
     let canon_run = run_dir.canonicalize().unwrap();
     let canon_root = fx.root.canonicalize().unwrap();
     let log_path = outside.root.join("deletions.jsonl");
     let output = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "verified_handoff_reclaims_exited_run_with_repo_jsonl_and_symlink",
-        ])
+        .args(["--exact", test])
         .env("HOME", &outside.root)
         .env("DISK_MAGICIAN_STATE_DIR", &state)
         .env("DISKM_TEST_HANDOFF_RUN", &canon_run)
@@ -5432,4 +5455,25 @@ fn verified_handoff_reclaims_xcode_build_db_and_node_modules_fixture_env() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(!run_dir.exists(), "handoff run must be removed");
+}
+
+#[test]
+fn disposable_marker_distinguishes_empty_cache_from_gitfile() {
+    let fx = Fx::new("disposable-marker");
+    let sentinel = fx.file("wheel/sdists-v9/.git");
+    fs::write(&sentinel, b"").unwrap();
+    fx.file("wheel/sdists-v9/cache");
+    fs::write(fx.file("checkout/.git"), b"gitdir: ../other").unwrap();
+    fs::create_dir_all(fx.root.join("real/.git")).unwrap();
+    let linked = fx.file("linked/.git");
+    fs::write(&linked, b"").unwrap();
+    fs::hard_link(&linked, fx.root.join("linked/second")).unwrap();
+    let r = sweep(&clean_run(&fx, age())).unwrap();
+    assert_eq!(
+        r.removed.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
+        vec![fx.root.join("wheel")]
+    );
+    for name in ["checkout", "real", "linked"] {
+        assert!(fx.root.join(name).exists());
+    }
 }

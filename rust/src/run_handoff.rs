@@ -285,6 +285,205 @@ impl PrivateMedia {
     }
 }
 
+/// Archive one exact file from an owner-reviewed inventory. The object name is
+/// stable across retries and binds the approved manifest and relative path.
+pub(crate) fn archive_reviewed(
+    root: &Path,
+    run_key: &str,
+    relative: &Path,
+    digest: &str,
+    manifest_digest: &str,
+    end: std::time::Instant,
+) -> io::Result<String> {
+    let home = std::env::var_os("HOME").ok_or_else(|| invalid("missing HOME"))?;
+    let config = crate::volume_config::configuration(Path::new(&home))?;
+    let policy: PrivateMedia =
+        serde_json::from_value(config["scratch_private_media_offload"].clone())?;
+    archive_reviewed_with_policy(
+        root,
+        run_key,
+        relative,
+        digest,
+        manifest_digest,
+        end,
+        (&policy, Path::new("gcloud")),
+    )
+}
+
+fn archive_reviewed_with_policy(
+    root: &Path,
+    run_key: &str,
+    relative: &Path,
+    digest: &str,
+    manifest_digest: &str,
+    end: std::time::Instant,
+    (policy, gcloud): (&PrivateMedia, &Path),
+) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    if !valid_slug(run_key)
+        || relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+        || digest.len() != 64
+        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        || manifest_digest.len() != 64
+        || !manifest_digest.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(invalid("invalid reviewed archive identity"));
+    }
+    if !valid_slug(&policy.bucket)
+        || !policy
+            .prefix
+            .split('/')
+            .all(|v| valid_slug(v) && v != "." && v != "..")
+        || policy.durable
+        || policy.retention_days != 7
+    {
+        return Err(invalid("archive requires private seven-day policy"));
+    }
+    let path = root.join(relative);
+    if path.canonicalize()? != path {
+        return Err(invalid("reviewed path changed"));
+    }
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)?;
+    let meta = file.metadata()?;
+    let expected = FileIdentity::read(&meta);
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(invalid("invalid reviewed file"));
+    }
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        if std::time::Instant::now() >= end {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+        size += n as u64;
+    }
+    let actual = format!("{:x}", hash.finalize());
+    if size != meta.len() || actual != digest || FileIdentity::read(&file.metadata()?) != expected {
+        return Err(invalid("reviewed bytes changed"));
+    }
+    let key = format!(
+        "{}:{}:{}:{}",
+        run_key,
+        manifest_digest,
+        relative.display(),
+        digest
+    );
+    let object_id = format!("{:x}", Sha256::digest(key.as_bytes()));
+    let name = format!("{}/{}/{}", policy.prefix, run_key, object_id);
+    policy.check_bucket(gcloud, &name, false, end)?;
+    policy.check_audience(gcloud, end)?;
+    let bucket = format!("gs://{}", policy.bucket);
+    let object = format!("{bucket}/{name}");
+    let remaining = || end.saturating_duration_since(std::time::Instant::now());
+    let describe = || {
+        crate::scratch_file_transaction::capture_bytes(
+            Command::new(gcloud).args([
+                "storage",
+                "objects",
+                "describe",
+                &object,
+                "--format=json(generation,size)",
+            ]),
+            None,
+            remaining(),
+        )
+    };
+    let (mut status, mut data, _) = describe()?;
+    if !status.success() {
+        use std::io::Seek;
+        file.rewind()?;
+        let (uploaded, _, _) = crate::scratch_file_transaction::capture_file(
+            Command::new(gcloud).args(["storage", "cp", "--if-generation-match=0", "-", &object]),
+            file.try_clone()?,
+            remaining(),
+        )?;
+        if !uploaded.success() || FileIdentity::read(&file.metadata()?) != expected {
+            return Err(invalid("archive upload failed or file changed"));
+        }
+        (status, data, _) = describe()?;
+    }
+    let info: Value = serde_json::from_slice(&data)?;
+    let number = |k: &str| info[k].as_u64().or_else(|| info[k].as_str()?.parse().ok());
+    if !status.success() || number("size") != Some(size) {
+        return Err(invalid("archive size mismatch"));
+    }
+    let generation = number("generation")
+        .filter(|n| *n > 0)
+        .ok_or_else(|| invalid("missing archive generation"))?;
+    let pinned = format!("{object}#{generation}");
+    let (status, out, _) = crate::scratch_file_transaction::capture_stream(
+        Command::new(gcloud).args(["storage", "cat", &pinned]),
+        None,
+        end.saturating_duration_since(std::time::Instant::now()),
+        Some(size),
+    )?;
+    if !status.success()
+        || String::from_utf8_lossy(&out) != digest
+        || FileIdentity::read(&file.metadata()?) != expected
+    {
+        return Err(invalid("pinned archive verification failed"));
+    }
+    policy.check_bucket(gcloud, &name, false, end)?;
+    policy.check_audience(gcloud, end)?;
+    Ok(pinned)
+}
+
+/// Recheck a private short-retention generation without accepting durable or
+/// otherwise configured recovery prefixes.
+pub(crate) fn verify_private_recovery(
+    uri: &str,
+    sha256: &str,
+    size: u64,
+    end: std::time::Instant,
+) -> io::Result<()> {
+    let home = std::env::var_os("HOME").ok_or_else(|| invalid("missing home"))?;
+    let config = crate::volume_config::configuration(Path::new(&home))?;
+    let media: PrivateMedia =
+        serde_json::from_value(config["scratch_private_media_offload"].clone())?;
+    if media.durable || media.retention_days != 7 {
+        return Err(invalid("private recovery requires seven-day policy"));
+    }
+    let (bucket, object, generation) = pinned_uri(uri)?;
+    let expected_prefix = format!("{}/", media.prefix);
+    if bucket != media.bucket
+        || !object.starts_with(&expected_prefix)
+        || sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(invalid("private recovery identity mismatch"));
+    }
+    let gcloud = Path::new("gcloud");
+    media.check_bucket(gcloud, object, false, end)?;
+    media.check_audience(gcloud, end)?;
+    let pinned = format!("gs://{bucket}/{object}#{generation}");
+    let (status, digest, _) = crate::scratch_file_transaction::capture_stream(
+        Command::new(gcloud).args(["storage", "cat", &pinned]),
+        None,
+        end.saturating_duration_since(std::time::Instant::now()),
+        Some(size),
+    )?;
+    if !status.success() || digest != sha256.as_bytes() {
+        return Err(invalid("private recovery readback mismatch"));
+    }
+    media.check_audience(gcloud, end)
+}
+
 pub(crate) fn audience_hash(
     bucket: &str,
     parents: &Value,
@@ -885,6 +1084,14 @@ pub(crate) fn normalize_tar_member(raw: &str) -> io::Result<String> {
 }
 
 fn recovery_uri(uri: &str) -> io::Result<(&str, &str, u64)> {
+    let parsed = pinned_uri(uri)?;
+    if !parsed.1.starts_with("unsure-archive-20261228/") || parsed.1.split('/').count() < 4 {
+        return Err(invalid("recovery URI outside owner archive"));
+    }
+    Ok(parsed)
+}
+
+fn pinned_uri(uri: &str) -> io::Result<(&str, &str, u64)> {
     let rest = uri
         .strip_prefix("gs://")
         .ok_or_else(|| invalid("invalid recovery URI"))?;
@@ -900,8 +1107,7 @@ fn recovery_uri(uri: &str) -> io::Result<(&str, &str, u64)> {
         .ok()
         .filter(|n| *n > 0)
         .ok_or_else(|| invalid("invalid generation"))?;
-    if parts.len() < 4
-        || parts[0] != "unsure-archive-20261228"
+    if !valid_slug(bucket)
         || parts
             .iter()
             .any(|p| !valid_slug(p) || *p == "." || *p == "..")

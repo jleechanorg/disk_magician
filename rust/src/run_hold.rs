@@ -141,6 +141,7 @@ pub(crate) fn terminal(
         return None;
     }
     match (end["reason"].as_str()?, end["child_status"].as_u64()?) {
+        ("archive_pending", 0) if handoff => (),
         ("producer_failed", 1..=255) | ("handoff_required", 0) => (),
         _ => return None,
     }

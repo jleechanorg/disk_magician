@@ -202,3 +202,51 @@ fn reviewed_bytes_in_swapped_directory_do_not_authorize_original() {
     assert!(error.to_string().contains("identity"));
     assert_eq!(fs::read(base.join("saved/shot.png")).unwrap(), b"original");
 }
+
+#[test]
+fn reviewed_archive_retry_uses_stable_generation_and_streams_bytes() {
+    let root = std::env::var_os("OUTPUT_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .canonicalize()
+        .unwrap()
+        .join(format!("private-archive-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let rel = Path::new("shot.png");
+    fs::write(root.join(rel), b"test").unwrap();
+    let g = root.join("gcloud");
+    symlink(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/unit/private_gcloud.sh"),
+        &g,
+    )
+    .unwrap();
+    fs::write(root.join("mode"), "retry").unwrap();
+    let digest = format!("{:x}", Sha256::digest(b"test"));
+    let manifest = format!("{:x}", Sha256::digest(b"approved manifest"));
+    let policy = PrivateMedia {
+        bucket: "private".into(),
+        prefix: "proof".into(),
+        durable: false,
+        retention_days: 7,
+        audience_sha256: audience_hash(
+            "gs://private",
+            &serde_json::json!([{"type":"project","id":"test"}]),
+            &[
+                serde_json::json!({"bindings":[]}),
+                serde_json::json!({"bindings":[]}),
+            ],
+        )
+        .unwrap(),
+        reviewed: [(rel.to_path_buf(), digest.clone())].into(),
+    };
+    let end = Instant::now() + Duration::from_secs(5);
+    let first =
+        archive_reviewed_with_policy(&root, "run-1", rel, &digest, &manifest, end, (&policy, &g))
+            .unwrap();
+    let again =
+        archive_reviewed_with_policy(&root, "run-1", rel, &digest, &manifest, end, (&policy, &g))
+            .unwrap();
+    assert!(root.join("uploaded").is_dir());
+    assert_eq!(first, again);
+    assert!(first.ends_with("#42"));
+}

@@ -235,11 +235,14 @@ fn pressure_tick(
     options: &Options,
     precondition: &mut Value,
 ) -> io::Result<(Value, bool)> {
-    let Some(lock) = crate::evidence_holds::UpdateLock::try_named(state, "pressure.lock")? else {
-        return Ok((
-            json!({"status":"pressure_already_running","removed":0}),
-            false,
-        ));
+    let end = Instant::now() + options.deadline;
+    let lock = crate::evidence_holds::UpdateLock::acquire_named_before(state, "pressure.lock", end);
+    let lock = match lock {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+            return Ok((json!({"status":"pressure_lock_timeout","removed":0}), false));
+        }
+        Err(error) => return Err(error),
     };
     let mut before = crate::pressure::sample()?;
     let host = std::process::Command::new("hostname").output()?;
@@ -264,10 +267,12 @@ fn pressure_tick(
         })
     });
     let result = if due {
+        let remaining = end.saturating_duration_since(Instant::now());
         sweep(
             state,
             &Options {
                 expired: true,
+                deadline: remaining,
                 ..options.clone()
             },
             precondition,
@@ -335,16 +340,29 @@ fn sweep(
     options: &Options,
     precondition: &mut Value,
 ) -> io::Result<(Value, bool, Vec<Value>)> {
+    let end = Instant::now() + options.deadline;
     let _exclusive = if options.clean && !options.system_tmp {
-        let Some(lock) = crate::evidence_holds::UpdateLock::try_named(state, "scratch-clean.lock")?
-        else {
-            return Ok((
-                json!({"status":"scratch_cleanup_already_running","removed":0}),
-                false,
-                Vec::new(),
-            ));
+        let lock = if scheduled_full(options) {
+            crate::evidence_holds::UpdateLock::acquire_named_before(
+                state,
+                "scratch-clean.lock",
+                end,
+            )
+        } else {
+            crate::evidence_holds::UpdateLock::try_named(state, "scratch-clean.lock")?
+                .ok_or_else(|| io::ErrorKind::TimedOut.into())
         };
-        Some(lock)
+        match lock {
+            Ok(lock) => Some(lock),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                return Ok((
+                    json!({"status":if scheduled_full(options) {"scratch_cleanup_lock_timeout"}else{"scratch_cleanup_already_running"},"removed":0}),
+                    false,
+                    Vec::new(),
+                ));
+            }
+            Err(error) => return Err(error),
+        }
     } else {
         None
     };
@@ -370,9 +388,8 @@ fn sweep(
             "incompatible output mode",
         ));
     }
-    let end = Instant::now() + options.deadline;
     let mut units = options.clone();
-    units.deadline = directory_budget(options);
+    units.deadline = directory_budget(options).min(end.saturating_duration_since(Instant::now()));
     let (mut report, complete, inventory) =
         crate::scratch_expired::run(state, &units, &root, device, precondition)?;
     if !output_followup(options) {
@@ -395,6 +412,15 @@ fn sweep(
             },
         );
     report["outputs"] = outputs;
+    if scheduled_full(options)
+        && std::env::var("DISK_MAGICIAN_TRIGGER").as_deref() != Ok("scratch-pressure-timer")
+    {
+        match job_receipt::compress_history(state, end) {
+            Ok(saved) => report["history_saved_bytes"] = json!(saved),
+            Err(e) => report["history_error"] = json!(e.to_string()),
+        }
+    }
+
     if !done && complete {
         report["status"] = json!("partial");
     }

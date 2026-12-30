@@ -47,6 +47,23 @@ fn accepts_complete_exact_owner_manifest() {
 }
 
 #[test]
+fn accepts_private_recovery_for_reviewed_evidence() {
+    let (base, root, run) = setup();
+    let manifest = base.join("handoff.json");
+    let payload = b"approved sanitized bytes";
+    let sha = format!("{:x}", Sha256::digest(payload));
+    fs::write(run.join("frame.png"), payload).unwrap();
+    fs::write(&manifest, serde_json::to_vec(&serde_json::json!({
+        "run": run, "run_key": "run-123-456", "owner_clearance": "producer:archive-and-release-sanitized",
+        "files": {"frame.png": {"sha256": sha, "recovery": "private"}}
+    })).unwrap()).unwrap();
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
+    let h = Handoff::load(&manifest, &run, &root).unwrap();
+    h.verify(&run, Instant::now() + Duration::from_secs(2), false)
+        .unwrap();
+}
+
+#[test]
 fn rejects_extra_changed_sensitive_and_out_of_tree_files() {
     let (base, root, run) = setup();
     let manifest = base.join("handoff.json");
@@ -64,6 +81,52 @@ fn rejects_extra_changed_sensitive_and_out_of_tree_files() {
     fs::remove_file(run.join("render.png")).unwrap();
     write_manifest(&manifest, &run, "records.jsonl", b"private");
     assert!(Handoff::load(&manifest, &run, &root).is_err());
+}
+
+#[test]
+fn producer_inventory_is_digest_bound_and_records_only_declared_files() {
+    let (base, root, run) = setup();
+    fs::write(run.join("one.png"), b"one").unwrap();
+    fs::write(run.join("two.png"), b"two").unwrap();
+    let state = base.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let manifest = state.join("handoff.json");
+    let digest = create_sanitized_inventory(
+        &run,
+        &root,
+        "run-123-456",
+        &[PathBuf::from("one.png"), PathBuf::from("two.png")],
+        &manifest,
+        &state,
+    )
+    .unwrap();
+    let loaded = Handoff::load(&manifest, &run, &root).unwrap();
+    assert_eq!(loaded.digest, digest);
+    assert_eq!(loaded.files.len(), 2);
+    assert!(loaded.approved(&state));
+    assert_eq!(loaded.files[&PathBuf::from("one.png")].recovery, "private");
+}
+
+#[test]
+fn producer_inventory_rejects_unlisted_extra_files_without_changing_modes() {
+    let (base, root, run) = setup();
+    fs::write(run.join("one.png"), b"one").unwrap();
+    fs::write(run.join("extra.png"), b"extra").unwrap();
+    let mode = fs::metadata(run.join("one.png")).unwrap().mode();
+    let state = base.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let manifest = state.join("handoff.json");
+    assert!(create_sanitized_inventory(
+        &run,
+        &root,
+        "run-123-456",
+        &[PathBuf::from("one.png")],
+        &manifest,
+        &state
+    )
+    .is_err());
+    assert!(!manifest.exists());
+    assert_eq!(fs::metadata(run.join("one.png")).unwrap().mode(), mode);
 }
 
 #[test]
