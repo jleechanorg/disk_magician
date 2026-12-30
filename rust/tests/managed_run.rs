@@ -360,6 +360,24 @@ fn managed_evidence_hold_uses_the_unique_run_key() {
 }
 
 #[test]
+fn managed_run_stops_a_live_writer_before_it_can_finish_over_budget() {
+    let fixture = Fixture::new("live-growth");
+    if fixture.registered_root().is_none() {
+        return;
+    }
+    let output = fixture.invoke(
+        "live-growth",
+        Some(1024 * 1024),
+        r#"sleep 1
+           dd if=/dev/zero of="$OUTPUT_ROOT/burst" bs=1048576 count=3 2>/dev/null || exit 1
+           sleep 4
+           touch "$DISKM_TEST_ROOT/survived""#,
+    );
+    assert_eq!(output.status.code(), Some(74), "{output:?}");
+    assert!(!fixture.marker("survived").exists());
+}
+
+#[test]
 fn managed_run_denies_final_output_over_budget() {
     let fixture = Fixture::new("oversize");
     if fixture.registered_root().is_none() {

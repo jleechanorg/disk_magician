@@ -347,7 +347,7 @@ fn lock(fd: i32, operation: i32) -> io::Result<()> {
     }
 }
 
-fn available_bytes(path: &Path) -> io::Result<u64> {
+pub(crate) fn available_bytes(path: &Path) -> io::Result<u64> {
     let stats = stats(path)?;
     (stats.f_bavail as u128)
         .checked_mul(stats.f_frsize as u128)

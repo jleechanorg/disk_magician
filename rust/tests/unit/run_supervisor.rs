@@ -1,6 +1,16 @@
 use super::*;
 
 #[test]
+fn growth_or_missing_capacity_preempts_backoff() {
+    assert!(!rescan_early(Some(100), Some(96), 9));
+    assert!(rescan_early(Some(100), Some(95), 9));
+    assert!(rescan_early(Some(100), Some(99), 1));
+    assert!(!rescan_early(Some(100), Some(110), u64::MAX));
+    assert!(rescan_early(Some(100), None, 100));
+    assert!(rescan_early(None, Some(100), 100));
+}
+
+#[test]
 fn scan_delay_backs_off_with_scan_cost_and_caps_near_budget() {
     use std::time::Duration;
 

@@ -72,6 +72,15 @@ fn scan_delay(cost: Duration, used: u64, budget: u64) -> Duration {
     cost.saturating_mul(12).clamp(RUN_CHILD_POLL, limit)
 }
 
+// Free space is a wake-up hint only. Charge and stop only on a tree measurement.
+// Sample before walking so writes during the walk count toward the next check.
+fn rescan_early(before: Option<u64>, now: Option<u64>, remaining: u64) -> bool {
+    match (before, now) {
+        (Some(a), Some(b)) => a.saturating_sub(b) >= remaining.div_ceil(2),
+        _ => true,
+    }
+}
+
 /// Runs a command in a fresh process group and stops that group if its output
 /// tree exceeds the caller's byte budget. `root` must be the leased output
 /// directory selected by the caller.
@@ -122,6 +131,7 @@ pub(crate) fn supervise(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()?;
+    let mut last_free = None;
     let mut next_scan = Instant::now();
     let mut usage = TreeUsage::default();
     let mut peak = 0;
@@ -147,7 +157,11 @@ pub(crate) fn supervise(
             }
         }
         let started = Instant::now();
-        if started >= next_scan {
+        let free = crate::run_admission::available_bytes(root).ok();
+        if started >= next_scan
+            || rescan_early(last_free, free, budget.saturating_sub(usage.budget_bytes))
+        {
+            last_free = free;
             usage = match measure() {
                 Ok(value) => value,
                 Err(error) => {
