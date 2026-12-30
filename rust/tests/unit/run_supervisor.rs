@@ -209,3 +209,36 @@ fn mixed_output_is_identified_without_moving_files() {
     assert!(db.exists() && log.exists());
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn split_counts_shared_blocks_once_and_excludes_intermediates_from_handoff() {
+    let dir = std::env::var_os("OUTPUT_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("split-{}", std::process::id()));
+    let root = dir.join("proof");
+    let build = dir.join("objects");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir(&build).unwrap();
+    let proof = root.join("result");
+    fs::write(&proof, b"proof").unwrap();
+    fs::hard_link(&proof, build.join("link")).unwrap();
+    let artifact = build.join("large");
+    fs::File::create(&artifact)
+        .unwrap()
+        .set_len(11_000_000)
+        .unwrap();
+    let inode = build.metadata().unwrap().ino();
+    let measure = || measure_tree_usage_with(&root, None, Some((&build, inode)), &mut |_| {});
+    let usage = measure().unwrap();
+    assert_eq!(usage.apparent_bytes, 5);
+    assert_eq!(
+        usage.budget_bytes,
+        (proof.metadata().unwrap().blocks() + artifact.metadata().unwrap().blocks()) * 512
+    );
+    fs::rename(&build, dir.join("original")).unwrap();
+    assert!(measure().is_err());
+    fs::create_dir(&build).unwrap();
+    assert!(measure().is_err());
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -142,35 +142,44 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
         log.sync_data()?;
         writeln!(out, "{row}")
     };
-    let root = PathBuf::from(scratch_lease::allocate(
-        &[
-            repo.clone().into_os_string(),
-            purpose.into(),
-            "--kind".into(),
-            kind.into(),
-            "--owner-pid".into(),
-            pid.to_string().into(),
-        ],
-        false,
-        Some(&mount),
-    )?);
-    let bundle = scratch_lease::lookup_bundle(&root)?;
-    if bundle.owner_process_state != scratch_lease::OwnerProcessState::Live
-        || bundle.lease.owner.pid != pid
-        || bundle.finish.is_some()
-        || root.canonicalize()? != root
-        || !root.starts_with(mount.join("runs"))
-    {
-        return Err(io::Error::other("invalid producer lease"));
-    }
-    let record_file = root.with_file_name(format!("{}.records.jsonl", bundle.lease.bundle_id));
+    let allocate = |purpose: &str, kind: &str| -> io::Result<_> {
+        let root = PathBuf::from(scratch_lease::allocate(
+            &[
+                repo.clone().into_os_string(),
+                purpose.into(),
+                "--kind".into(),
+                kind.into(),
+                "--owner-pid".into(),
+                pid.to_string().into(),
+            ],
+            false,
+            Some(&mount),
+        )?);
+        let bundle = scratch_lease::lookup_bundle(&root)?;
+        if bundle.owner_process_state != scratch_lease::OwnerProcessState::Live
+            || bundle.lease.owner.pid != pid
+            || bundle.finish.is_some()
+            || root.canonicalize()? != root
+            || !root.starts_with(mount.join("runs"))
+        {
+            return Err(io::Error::other("invalid producer lease"));
+        }
+        Ok(bundle.lease)
+    };
+    let lease = allocate(purpose, kind)?;
+    let root = lease.filepath.clone();
+    let record_file = root.with_file_name(format!("{}.records.jsonl", lease.bundle_id));
     let profile = run_supervisor::browser_profile(&root);
     let evidence = kind == "evidence";
-    if evidence {
+    let build = if evidence {
         run_hold::hold(&root, &run_key)?;
-    }
+        Some(allocate("intermediates", "build")?)
+    } else {
+        None
+    };
+    let build_root = build.as_ref().map_or(&root, |b| &b.filepath);
     emit(
-        json!({"event":"admitted","root":root,"browser_profile":profile,"record_file":record_file,"id":id,"run_key":run_key,"budget":budget,"kind":kind,"purpose":purpose}),
+        json!({"event":"admitted","build_root":build_root,"root":root,"browser_profile":profile,"record_file":record_file,"id":id,"run_key":run_key,"budget":budget,"kind":kind,"purpose":purpose}),
     )?;
     let mut cmd = Command::new(&argv[0]);
     let browser = Path::new(&argv[0])
@@ -206,7 +215,8 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
         .env("DISKM_JOB_ID", &id)
         .env("DISKM_MANAGED_RUN", "1")
         .env("DISKM_BUDGET_BYTES", budget.to_string())
-        .env("CARGO_TARGET_DIR", root.join("target"));
+        .env("DISKM_BUILD_ROOT", build_root)
+        .env("CARGO_TARGET_DIR", build_root.join("target"));
     let outcome = match run_supervisor::supervise(
         &mut cmd,
         &root,
@@ -214,7 +224,7 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
         budget,
         &run_key,
         &mut reservation,
-        kind == "build",
+        build.as_ref(),
     ) {
         Ok(o) => o,
         Err(e) => {
@@ -235,10 +245,18 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
     } else {
         "abandoned"
     };
-    let verified = scratch_lease::lookup_bundle(&root)?;
-    if verified.lease != bundle.lease || verified.finish.is_some() {
-        return Err(io::Error::other("lease changed during run"));
+    let verify = |expected: &scratch_lease::BundleLease| -> io::Result<()> {
+        let verified = scratch_lease::lookup_bundle(&expected.filepath)?;
+        if &verified.lease != expected || verified.finish.is_some() {
+            return Err(io::Error::other("lease changed during run"));
+        }
+        Ok(())
+    };
+    if let Some(b) = build {
+        verify(&b)?;
+        scratch_lease::finish_bundle(&[b.filepath.into_os_string(), result.into()])?;
     }
+    verify(&lease)?;
     if evidence {
         let held = |reason: &str| json!({"event":"held","id":id,"run_key":run_key,"root":root,"record_file":record_file,"reason":reason,"peak":peak,"child_status":status});
         if status != 0 {
@@ -256,7 +274,7 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
             }
         } else if !archive.is_empty() {
             let state = crate::job_receipt::state_dir(None)?;
-            let key = &bundle.lease.bundle_id;
+            let key = &lease.bundle_id;
             let mut inventory_ready = false;
             let mut publish = || -> io::Result<PathBuf> {
                 let dir = state.join("owner-clearances");

@@ -24,13 +24,15 @@ diskm run --repo "$PWD" --purpose "${purpose:?}" --kind build --budget-bytes "${
 
 Use `DISKM_RECORD_FILE` for protected JSONL and `DISKM_BROWSER_PROFILE_DIR`
 for a fresh, isolated headless profile. Both are siblings of `OUTPUT_ROOT`
-under the same budget. Write disposable files inside `OUTPUT_ROOT`. Use
+under the same budget. Write disposable files under `DISKM_BUILD_ROOT`
+(Cargo defaults to its `target/`). Build jobs use the same root for both.
+Evidence jobs have a separate build lease with the same shared budget. Use
 `umask 077` and pass the profile explicitly to Chromium or Playwright.
 See `scripts/tests/managed_browser.py` for a working producer. Never split
 an existing build to reclaim space or reuse personal profiles.
 
-Use `--kind evidence` for retained proof. Pass `OUTPUT_ROOT` explicitly to each
-writer. Stop on refusal. Never double-allocate or fall back to checkout, home
+Use `--kind evidence` for retained proof. Pass `OUTPUT_ROOT` to final evidence
+writers only. Stop on refusal. Never double-allocate or fall back to checkout, home
 caches, unmounted roots or system temp. Stop helpers, wait for children and
 complete handoff before exit. The supervisor finishes its own lease. On a host
 without run support only, follow the leased procedure in

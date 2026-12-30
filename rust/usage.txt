@@ -4,6 +4,7 @@ diskm — Disk Magician automatic cleanup and storage management
   diskm alert-drill  (one live self-text per host, requires operator approval)
   diskm reclaim-ledger --read-existing [--state-dir DIR]
   diskm run --repo REPO --purpose NAME --kind build|evidence --budget-bytes N [--receipt-fd FD] [--publish-sanitized FILE | --archive-and-release-sanitized FILE ...] -- COMMAND [ARG...]
+    Put intermediates in DISKM_BUILD_ROOT (Cargo uses its target/). Evidence runs keep OUTPUT_ROOT separate under one combined budget.
   diskm scratch-dir [SUBPATH]
   diskm scratch-new REPO PURPOSE [--kind build|evidence|scratch]
   diskm scratch-temp-file REPO PURPOSE

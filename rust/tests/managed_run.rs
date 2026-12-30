@@ -398,3 +398,36 @@ fn managed_run_counts_lazy_sibling_record_toward_output_budget() {
     assert!(record.is_file());
     fs::remove_file(record).unwrap();
 }
+
+#[test]
+fn evidence_build_shares_budget_but_finishes_before_handoff() {
+    let fixture = Fixture::new("split-build");
+    if fixture.registered_root().is_none() {
+        return;
+    }
+    let child = r#"test "$OUTPUT_ROOT" != "$DISKM_BUILD_ROOT" &&
+        test "$CARGO_TARGET_DIR" = "$DISKM_BUILD_ROOT/target" &&
+        mkdir "$CARGO_TARGET_DIR" &&
+        printf artifact > "$CARGO_TARGET_DIR/object" &&
+        printf proof > "$OUTPUT_ROOT/proof""#;
+    for (budget, status, outcome) in [(1_000_000, 0, "completed"), (1, 74, "abandoned")] {
+        let output = fixture.invoke_kind("split-build", Some(budget), "evidence", child);
+        assert_eq!(output.status.code(), Some(status), "{output:?}");
+        let rows = receipt_records(&output);
+        let admitted = rows.iter().find(|row| row["event"] == "admitted").unwrap();
+        let build = admitted["build_root"].as_str().unwrap();
+        assert_ne!(admitted["root"], build);
+        let inspected = Command::new(DISKM)
+            .args(["scratch-lease", build])
+            .env("DISK_MAGICIAN_STATE_DIR", &fixture.state)
+            .env("DISK_MAGICIAN_STATE_REPO", fixture.state.join("repo"))
+            .output()
+            .unwrap();
+        assert!(
+            json_values(&inspected)
+                .iter()
+                .any(|row| row["finish"]["outcome"] == outcome),
+            "{inspected:?}"
+        );
+    }
+}

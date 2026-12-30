@@ -70,7 +70,7 @@ pub(crate) fn supervise(
     budget: u64,
     id: &str,
     reservation: &mut crate::run_admission::Reservation,
-    report_pressure: bool,
+    build: Option<&crate::scratch_lease::BundleLease>,
 ) -> io::Result<Outcome> {
     if budget == 0 {
         return Err(io::Error::new(
@@ -93,6 +93,11 @@ pub(crate) fn supervise(
     }
 
     reservation.bind_output_root(root)?;
+    let second = build.map(|b| (b.filepath.as_path(), b.inode));
+    if let Some((path, _)) = second {
+        reservation.bind_output_root(path)?;
+    }
+    let measure = || measure_tree_usage_with(root, record_file, second, &mut |_| {});
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -127,7 +132,7 @@ pub(crate) fn supervise(
                 });
             }
         }
-        let usage = match allocated_tree_usage(root, record_file) {
+        let usage = match measure() {
             Ok(value) => value,
             Err(error) => {
                 stop_owned_group(child.id());
@@ -155,7 +160,7 @@ pub(crate) fn supervise(
                     }
                 }));
             }
-            if report_pressure {
+            if build.is_none() {
                 if let Err(error) =
                     crate::intervention::poll(id, child.id(), usage.physical_bytes, &mut owned_stop)
                 {
@@ -178,7 +183,7 @@ pub(crate) fn supervise(
             // Reap any helpers left in this invocation's process group.
             stop_owned_group(child.id());
             // Catch files written immediately before child exit.
-            let final_usage = allocated_tree_usage(root, record_file)?;
+            let final_usage = measure()?;
             let final_size = final_usage.budget_bytes;
             peak = peak.max(final_size);
             evidence_peak = evidence_peak.max(final_usage.apparent_bytes);
@@ -213,7 +218,7 @@ fn allocated_tree(root: &Path) -> io::Result<u64> {
 
 #[cfg(test)]
 fn measure_tree(root: &Path, mut before_listing: impl FnMut(&Path)) -> io::Result<u64> {
-    Ok(measure_tree_usage_with(root, None, &mut before_listing)?.budget_bytes)
+    Ok(measure_tree_usage_with(root, None, None, &mut before_listing)?.budget_bytes)
 }
 
 #[derive(Default)]
@@ -233,8 +238,8 @@ pub(crate) fn browser_profile(root: &Path) -> std::path::PathBuf {
     path.into()
 }
 
-pub(crate) fn measured_physical(root: &Path) -> io::Result<u64> {
-    Ok(allocated_tree_usage(root, None)?.physical_bytes)
+pub(crate) fn measured_physical(root: &Path, build: Option<(&Path, u64)>) -> io::Result<u64> {
+    Ok(measure_tree_usage_with(root, None, build, &mut |_| {})?.physical_bytes)
 }
 
 impl TreeUsage {
@@ -244,13 +249,15 @@ impl TreeUsage {
     }
 }
 
+#[cfg(test)]
 fn allocated_tree_usage(root: &Path, record_file: Option<&Path>) -> io::Result<TreeUsage> {
-    measure_tree_usage_with(root, record_file, &mut |_| {})
+    measure_tree_usage_with(root, record_file, None, &mut |_| {})
 }
 
 fn measure_tree_usage_with(
     root: &Path,
     record_file: Option<&Path>,
+    build: Option<(&Path, u64)>,
     before_listing: &mut impl FnMut(&Path),
 ) -> io::Result<TreeUsage> {
     let mut usage = TreeUsage::default();
@@ -262,12 +269,26 @@ fn measure_tree_usage_with(
     if let Some(path) = record_file {
         pending.push(path.to_path_buf());
     }
+    if let Some((path, _)) = build {
+        pending.insert(0, path.to_owned());
+    }
     while let Some(path) = pending.pop() {
+        let required = path == root || build.is_some_and(|(b, _)| path == b);
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) => meta,
-            Err(error) if path != root && error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if !required && error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
+        if let Some((b, ino)) = build {
+            if path == b
+                && (!meta.is_dir()
+                    || meta.dev() != root_meta.dev()
+                    || meta.uid() != root_meta.uid()
+                    || meta.ino() != ino)
+            {
+                return Err(io::Error::other("build lease changed during run"));
+            }
+        }
         let record = record_file == Some(path.as_path());
         if (record || path == profile)
             && (meta.dev() != root_meta.dev()
@@ -288,7 +309,7 @@ fn measure_tree_usage_with(
                 usage.record = meta.len() > 0;
             } else if path.starts_with(&profile) {
                 usage.profile = true;
-            } else {
+            } else if path.starts_with(root) {
                 usage.misplaced_record |= path
                     .extension()
                     .is_some_and(|x| x.eq_ignore_ascii_case("jsonl"));
@@ -305,7 +326,7 @@ fn measure_tree_usage_with(
             // Losing the lease root itself must still stop the producer.
             let entries = match fs::read_dir(&path) {
                 Ok(entries) => entries,
-                Err(e) if path != root && e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) if !required && e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             };
             for entry in entries {
@@ -323,7 +344,9 @@ fn measure_tree_usage_with(
                     usage.budget_bytes = usage
                         .budget_bytes
                         .saturating_add(meta.blocks().saturating_mul(512));
-                    usage.apparent_bytes = usage.apparent_bytes.saturating_add(meta.len());
+                    if !build.is_some_and(|(b, _)| path.starts_with(b)) {
+                        usage.apparent_bytes = usage.apparent_bytes.saturating_add(meta.len());
+                    }
                 }
                 if meta.dev() == root_meta.dev() && meta.nlink() == 1 && unique {
                     usage.physical_bytes = usage
@@ -334,7 +357,9 @@ fn measure_tree_usage_with(
             #[cfg(not(unix))]
             {
                 usage.budget_bytes = usage.budget_bytes.saturating_add(meta.len());
-                usage.apparent_bytes = usage.apparent_bytes.saturating_add(meta.len());
+                if !build.is_some_and(|(b, _)| path.starts_with(b)) {
+                    usage.apparent_bytes = usage.apparent_bytes.saturating_add(meta.len());
+                }
             }
         }
     }

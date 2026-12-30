@@ -102,7 +102,7 @@ fn bound_lease_remeasures_current_bytes_and_ignores_stale_usage_sidecar() {
         .unwrap();
     let (budget, consumed, _) =
         read_record(lease, &scratch.join("run.lease"), Some(&scratch)).unwrap();
-    let measured = crate::run_supervisor::measured_physical(&output).unwrap();
+    let measured = crate::run_supervisor::measured_physical(&output, None).unwrap();
     assert_eq!(consumed, Some(measured));
     assert_eq!(
         read_usage(&scratch.join("run.lease"), budget),
@@ -120,7 +120,7 @@ fn bound_lease_remeasures_current_bytes_and_ignores_stale_usage_sidecar() {
     let after_shrink = after_shrink.unwrap();
     assert_eq!(
         after_shrink,
-        crate::run_supervisor::measured_physical(&output).unwrap()
+        crate::run_supervisor::measured_physical(&output, None).unwrap()
     );
     assert!(after_shrink < measured);
     fs::remove_dir_all(scratch).unwrap();
@@ -169,4 +169,27 @@ fn battler_review_fits_below_host_goal_without_waiving_reservations() {
     assert_eq!(available, GIB);
     assert!(4_600_000 <= available);
     assert!(GIB + 1 > available);
+}
+
+#[test]
+fn split_budget_remeasures_both_roots_and_rejects_replacements() {
+    let (scratch, output, mut reservation) = bound_reservation("split");
+    let build = output.with_file_name("compiler");
+    fs::create_dir(&build).unwrap();
+    let artifact = build.join("binary");
+    fs::write(&artifact, [7; 65536]).unwrap();
+    reservation.bind_output_root(&build).unwrap();
+    let consumed = || {
+        let path = scratch.join("run.lease");
+        read_record(File::open(&path).unwrap(), &path, Some(&scratch))
+            .unwrap()
+            .1
+    };
+    let expected = crate::run_supervisor::measured_physical(&output, None).unwrap()
+        + fs::metadata(&artifact).unwrap().blocks() * 512;
+    assert_eq!(consumed(), Some(expected));
+    fs::rename(&build, scratch.join("old")).unwrap();
+    fs::create_dir(&build).unwrap();
+    assert_eq!(consumed(), None);
+    fs::remove_dir_all(scratch).unwrap();
 }

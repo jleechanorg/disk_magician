@@ -383,7 +383,13 @@ The refresh deletes no payload. The next sweep rechecks the whole unit.
 
 Use `DISKM_RECORD_FILE` for a producer's protected JSONL records from the
 start. It sits beside the run on Scratch and counts toward the same budget.
-Keep disposable outputs under `OUTPUT_ROOT`. A protected file inside an
+Use `DISKM_BUILD_ROOT` for disposable outputs. Cargo defaults to its `target/`.
+For build jobs this is `OUTPUT_ROOT`. Evidence jobs get two leases under one
+reservation. Keep only final evidence in `OUTPUT_ROOT` and source in GitHub.
+The build finishes when the producer exits, even if evidence publication fails.
+It remains subject to whole-build cleanup, the age floor and all usual holds.
+Only the evidence side goes through the reviewed archive inventory.
+ A protected file inside an
 existing run continues to protect that entire run. Use the separate
 `DISKM_BROWSER_PROFILE_DIR` for isolated browser state. The cleaner preserves
 the entire private profile, including before database creation. Producers

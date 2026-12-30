@@ -238,20 +238,45 @@ fn read_record(
         .map(str::to_owned);
     let measured = match scratch {
         None => read_usage(path, budget),
-        Some(mount) => lines.next().and_then(|line| {
-            let (root, dev, ino): (PathBuf, u64, u64) = serde_json::from_str(line).ok()?;
-            let valid = || {
-                root.symlink_metadata()
-                    .is_ok_and(|m| m.is_dir() && (m.dev(), m.ino()) == (dev, ino))
+        Some(mount) => lines.next().and_then(|first| {
+            let parse =
+                |line: &str| -> Option<(PathBuf, u64, u64)> { serde_json::from_str(line).ok() };
+            let primary = parse(first)?;
+            let secondary = match lines.next() {
+                Some(line) => Some(parse(line)?),
+                None => None,
             };
-            if !root.starts_with(mount.join("runs"))
-                || root.canonicalize().ok()? != root
-                || mount.metadata().ok()?.dev() != dev
-                || !valid()
+            let root = &primary.0;
+            if lines.next().is_some()
+                || secondary
+                    .as_ref()
+                    .is_some_and(|(b, _, _)| b.starts_with(root) || root.starts_with(b))
             {
                 return None;
             }
-            let bytes = crate::run_supervisor::measured_physical(&root).ok()?;
+            let dev = mount.metadata().ok()?.dev();
+            let valid = || {
+                std::iter::once(&primary)
+                    .chain(&secondary)
+                    .all(|(path, d, i)| {
+                        *d == dev
+                            && path.starts_with(mount.join("runs"))
+                            && path.canonicalize().is_ok_and(|p| p == *path)
+                            && path
+                                .symlink_metadata()
+                                .is_ok_and(|m| m.is_dir() && m.dev() == dev && m.ino() == *i)
+                    })
+            };
+            if !valid() {
+                return None;
+            }
+            let bytes = crate::run_supervisor::measured_physical(
+                root,
+                secondary
+                    .as_ref()
+                    .map(|(path, _, ino)| (path.as_path(), *ino)),
+            )
+            .ok()?;
             valid().then_some(bytes)
         }),
     };
