@@ -691,7 +691,7 @@ pub(crate) fn verify_recovery(
     let config = crate::volume_config::configuration(Path::new(&home))?;
     let media: PrivateMedia =
         serde_json::from_value(config["scratch_private_media_offload"].clone())?;
-    let (bucket, object, generation, durable) = recovery_uri(uri, &media.prefix)?;
+    let (bucket, object, generation, durable) = recovery_uri(uri, &media)?;
     if bucket != media.bucket
         || sha256.len() != 64
         || !sha256
@@ -733,7 +733,7 @@ pub(crate) fn verify_archive_members(
     let config = crate::volume_config::configuration(Path::new(&home))?;
     let media: PrivateMedia =
         serde_json::from_value(config["scratch_private_media_offload"].clone())?;
-    let (bucket, object, generation, durable) = recovery_uri(uri, &media.prefix)?;
+    let (bucket, object, generation, durable) = recovery_uri(uri, &media)?;
     if bucket != media.bucket
         || expected_sha256.len() != 64
         || !expected_sha256
@@ -1067,12 +1067,20 @@ pub(crate) fn normalize_tar_member(raw: &str) -> io::Result<String> {
     Ok(parts.join("/"))
 }
 
-fn recovery_uri<'a>(uri: &'a str, _prefix: &str) -> io::Result<(&'a str, &'a str, u64, bool)> {
-    let parsed = pinned_uri(uri)?;
-    if !parsed.1.starts_with("unsure-archive-20261228/") || parsed.1.split('/').count() < 4 {
+fn recovery_uri<'a>(
+    uri: &'a str,
+    media: &PrivateMedia,
+) -> io::Result<(&'a str, &'a str, u64, bool)> {
+    let (bucket, object, generation) = pinned_uri(uri)?;
+    let durable = object.starts_with("unsure-archive-20261228/");
+    let temporary = !media.durable
+        && media.retention_days == 7
+        && !media.prefix.is_empty()
+        && object.starts_with(&format!("{}/", media.prefix));
+    if (durable && object.split('/').count() < 4) || (!durable && !temporary) {
         return Err(invalid("recovery URI outside owner archive"));
     }
-    Ok((parsed.0, parsed.1, parsed.2, true))
+    Ok((bucket, object, generation, durable))
 }
 
 fn pinned_uri(uri: &str) -> io::Result<(&str, &str, u64)> {
