@@ -172,8 +172,9 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
     let profile = run_supervisor::browser_profile(&root);
     let evidence = kind == "evidence";
     let build = if evidence {
+        let intermediates = allocate("intermediates", "build")?;
         run_hold::hold(&root, &run_key)?;
-        Some(allocate("intermediates", "build")?)
+        Some(intermediates)
     } else {
         None
     };
@@ -252,13 +253,23 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
         }
         Ok(())
     };
-    if let Some(b) = build {
-        verify(&b)?;
-        scratch_lease::finish_bundle(&[b.filepath.into_os_string(), result.into()])?;
-    }
+    let build_finish = build
+        .map(|b| {
+            verify(&b)?;
+            scratch_lease::finish_bundle(&[b.filepath.into_os_string(), result.into()])
+        })
+        .transpose();
     verify(&lease)?;
     if evidence {
         let held = |reason: &str| json!({"event":"held","id":id,"run_key":run_key,"root":root,"record_file":record_file,"reason":reason,"peak":peak,"child_status":status});
+        if let Err(error) = build_finish {
+            emit(held(if status == 0 {
+                "build_finish_failed"
+            } else {
+                "producer_failed"
+            }))?;
+            return Err(error);
+        }
         if status != 0 {
             emit(held("producer_failed"))?;
             return Ok(status);
