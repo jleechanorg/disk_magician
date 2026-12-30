@@ -958,10 +958,11 @@ fn completed_build_ready(
     match bundle.owner_process_state {
         #[cfg(target_os = "macos")]
         OwnerProcessState::Live if !run.release_build => {
-            // A live writer group must keep its protection even when the
-            // lease owner pid was reused by an unrelated process.
-            if !scratch_lease::owner_identity_matches(&bundle.lease.owner)
-                && scratch_lease::bundle_group_live(&bundle.lease.filepath, bundle.lease.owner.pgid)
+            // A live writer group must keep its protection regardless of
+            // whether the lease owner pid still matches: owner_clear only
+            // inspects the owner pid, not child writers.
+            if scratch_lease::recorded_writer_group_live(&bundle.lease.filepath)
+                || !scratch_lease::owner_identity_matches(&bundle.lease.owner)
             {
                 None
             } else {

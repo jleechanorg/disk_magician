@@ -574,12 +574,11 @@ fn owner_process_state(expected: &ProcessOwner, recorded: RecordedGroup) -> Owne
     }
 }
 
-/// True when the bundle's recorded writer group (or the owner's own process
-/// group) still has a live member, or its group record is unreadable.
-pub(crate) fn bundle_group_live(bundle: &Path, owner_pgid: Option<u32>) -> bool {
-    if owner_pgid.is_some_and(group_has_members) {
-        return true;
-    }
+/// True when the bundle's recorded writer process group (the `.group`
+/// sidecar written by a managed run) still has a live member, or its record
+/// is unreadable. Missing sidecar means not a managed writer group.
+#[cfg(target_os = "macos")]
+pub(crate) fn recorded_writer_group_live(bundle: &Path) -> bool {
     match recorded_owner_group(bundle) {
         RecordedGroup::Unknown => true,
         RecordedGroup::Group(pgid) => group_has_members(pgid),
@@ -589,6 +588,7 @@ pub(crate) fn bundle_group_live(bundle: &Path, owner_pgid: Option<u32>) -> bool 
 
 /// True when the recorded lease owner pid is still the exact original process
 /// (matching uid, boot id and start string). A reused pid returns false.
+#[cfg(target_os = "macos")]
 pub(crate) fn owner_identity_matches(expected: &ProcessOwner) -> bool {
     matches!(
         owner_details(expected.pid),
