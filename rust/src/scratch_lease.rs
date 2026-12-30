@@ -422,10 +422,7 @@ pub(crate) fn process_owner(pid: u32) -> io::Result<ProcessOwner> {
     }
     let (uid, host_boot_id, started, command) = owner_details(pid)?;
     let raw = unsafe { libc::getpgid(pid as libc::pid_t) };
-    // Only a process that leads its own group owns the group's descendants.
-    // A child spawned inside a shared group (a test harness, an editor shell)
-    // would otherwise keep the run "live" for unrelated siblings.
-    let pgid = (raw > 0 && raw as u32 == pid).then_some(raw as u32);
+    let pgid = (raw > 0).then_some(raw as u32);
     Ok(ProcessOwner {
         pid,
         uid,
@@ -578,7 +575,10 @@ fn owner_process_state(expected: &ProcessOwner, recorded: RecordedGroup) -> Owne
 /// sidecar written by a managed run) still has a live member, or its record
 /// is unreadable. Missing sidecar means not a managed writer group.
 #[cfg(target_os = "macos")]
-pub(crate) fn recorded_writer_group_live(bundle: &Path) -> bool {
+pub(crate) fn recorded_writer_group_live(bundle: &Path, owner_pgid: Option<u32>) -> bool {
+    if owner_pgid.is_some_and(group_has_members) {
+        return true;
+    }
     match recorded_owner_group(bundle) {
         RecordedGroup::Unknown => true,
         RecordedGroup::Group(pgid) => group_has_members(pgid),
@@ -600,7 +600,12 @@ pub(crate) fn owner_identity_matches(expected: &ProcessOwner) -> bool {
 }
 
 /// True when any live (non-zombie) process is still in process group `pgid`.
+/// The checker's own group is not evidence: sibling test/harness processes
+/// sharing the caller's group would otherwise make every lease look live.
 fn group_has_members(pgid: u32) -> bool {
+    if pgid == unsafe { libc::getpgrp() } as u32 {
+        return false;
+    }
     #[cfg(target_os = "linux")]
     {
         let Ok(entries) = fs::read_dir("/proc") else {

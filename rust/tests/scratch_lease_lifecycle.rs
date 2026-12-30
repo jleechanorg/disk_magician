@@ -356,6 +356,67 @@ fn exited_group_leader_with_live_child_is_still_live() {
 }
 
 #[test]
+fn exited_inherited_group_wrapper_keeps_children_live() {
+    // A wrapper that inherits an existing process group (not a group leader)
+    // exits while its child keeps writing. Recorded pgid must still find the
+    // surviving child.
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+    let mut leader_cmd = Command::new("/bin/sh");
+    leader_cmd
+        .arg("-c")
+        .arg("sleep 180")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    unsafe {
+        leader_cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+    let mut leader = leader_cmd.spawn().unwrap();
+    let leader_pid = leader.id() as i32;
+    let group = unsafe { libc::getpgid(leader_pid) };
+    if group != leader_pid {
+        let _ = leader.kill();
+        let _ = leader.wait();
+        return;
+    }
+    // Wrapper joins the leader's group (inherits group, is not a leader).
+    let mut wrapper_cmd = Command::new("/bin/sh");
+    wrapper_cmd
+        .arg("-c")
+        .arg("sleep 120")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let group_copy = group;
+    unsafe {
+        wrapper_cmd.pre_exec(move || {
+            libc::setpgid(0, group_copy);
+            Ok(())
+        });
+    }
+    let mut wrapper = wrapper_cmd.spawn().unwrap();
+    let wrapper_pid = wrapper.id() as i32;
+    let mut f = fixture("exited-inherited-group");
+    let run = allocate(&mut f, "build", &["--owner-pid", &wrapper_pid.to_string()]);
+    let _ = unsafe { libc::kill(wrapper_pid, libc::SIGKILL) };
+    let _ = wrapper.wait();
+    let state = lease(&f, &run)["owner_process_state"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _ = unsafe { libc::kill(-group, libc::SIGKILL) };
+    let _ = leader.wait();
+    assert_eq!(
+        state, "live",
+        "inherited-group child must keep the lease live"
+    );
+}
+
+#[test]
 fn unfinished_build_with_live_owner_is_kept() {
     let mut f = fixture("live");
     let pid = std::process::id().to_string();

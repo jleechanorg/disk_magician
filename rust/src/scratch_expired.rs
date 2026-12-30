@@ -961,8 +961,10 @@ fn completed_build_ready(
             // A live writer group must keep its protection regardless of
             // whether the lease owner pid still matches: owner_clear only
             // inspects the owner pid, not child writers.
-            if scratch_lease::recorded_writer_group_live(&bundle.lease.filepath)
-                || !scratch_lease::owner_identity_matches(&bundle.lease.owner)
+            if scratch_lease::recorded_writer_group_live(
+                &bundle.lease.filepath,
+                bundle.lease.owner.pgid,
+            ) || !scratch_lease::owner_identity_matches(&bundle.lease.owner)
             {
                 None
             } else {
