@@ -422,7 +422,10 @@ pub(crate) fn process_owner(pid: u32) -> io::Result<ProcessOwner> {
     }
     let (uid, host_boot_id, started, command) = owner_details(pid)?;
     let raw = unsafe { libc::getpgid(pid as libc::pid_t) };
-    let pgid = (raw > 0).then_some(raw as u32);
+    // Only a process that leads its own group owns that group's descendants.
+    // A process that inherited a shared harness group cannot be attributed
+    // ownership of it (unrelated siblings would make every lease look live).
+    let pgid = (raw > 0 && raw as u32 == pid).then_some(raw as u32);
     Ok(ProcessOwner {
         pid,
         uid,
@@ -600,12 +603,7 @@ pub(crate) fn owner_identity_matches(expected: &ProcessOwner) -> bool {
 }
 
 /// True when any live (non-zombie) process is still in process group `pgid`.
-/// The checker's own group is not evidence: sibling test/harness processes
-/// sharing the caller's group would otherwise make every lease look live.
 fn group_has_members(pgid: u32) -> bool {
-    if pgid == unsafe { libc::getpgrp() } as u32 {
-        return false;
-    }
     #[cfg(target_os = "linux")]
     {
         let Ok(entries) = fs::read_dir("/proc") else {
