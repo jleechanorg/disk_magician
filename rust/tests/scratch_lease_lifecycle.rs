@@ -1083,7 +1083,7 @@ fn explicit_completed_build_release_distinguishes_rust_objects_from_databases() 
 }
 
 #[test]
-fn finished_builds_expire_after_four_hours_while_evidence_waits_48_hours() {
+fn finished_builds_expire_after_four_hours_while_evidence_requires_recovery() {
     use diskm_shadow::time_windows::{COMPLETED_BUILD_HOURS, CONTENT_FLOOR_HOURS};
     let mut f = fixture("finished-build-4h");
     let pid = std::process::id().to_string();
@@ -1227,8 +1227,7 @@ fn finished_builds_expire_after_four_hours_while_evidence_waits_48_hours() {
         .unwrap();
     let mut expired_evidence = make_run(300);
     expired_evidence.paths = vec![evidence.clone()];
-    // A long scan may finish after the recovery window. Use the observation
-    // that began the pass even if the wall clock is now an hour later.
+    // Passing 48 hours must not substitute for verified recovery.
     let modified = evidence_payload
         .metadata()
         .unwrap()
@@ -1246,7 +1245,12 @@ fn finished_builds_expire_after_four_hours_while_evidence_waits_48_hours() {
         .any(|reason| reason.contains("private-backup-required")));
     expired_evidence.observed_now += 1;
     let expired = in_fixture_env(&f, || sweep(&expired_evidence).unwrap());
-    assert_eq!(expired.would_remove, vec![evidence]);
+    assert!(expired.would_remove.is_empty());
+    assert!(expired
+        .kept
+        .keys()
+        .any(|k| k.contains("private-backup-required")));
+    assert!(evidence.exists());
 }
 
 #[test]

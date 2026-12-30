@@ -7,7 +7,10 @@ description: Preserve evidence and recover space safely during a disk emergency.
 
 Measure current state first with read-only `df -kP`, bounded `du`/`find`, and
 `lsof`. Include exact mount, allocated and apparent bytes, open users, owner,
-lease and coverage gaps. Read the existing ledger with
+lease and coverage gaps. A 500-entry display cap truncates detail only: use
+full walk totals and report timeouts, unreadable frontiers and omitted classes.
+If a path is missing, check device and inode for a move to Trash before
+crediting reclaimed space. Read the existing ledger with
 `diskm reclaim-ledger --read-existing` and preserve its historical files.
 
 Identify the entity before considering age. Keep builds and worktrees whole.
@@ -18,7 +21,9 @@ A missing process alone is not permission to delete. Never hand-delete.
 Use only supported previews: `diskm scratch-sweep --expired --path ABSOLUTE_UNIT`
 for a whole eligible disposable unit; `diskm scratch-sweep --outputs --path
 ABSOLUTE_FILE` for a declared independent file. Follow current policy and
-cleaner holds. A refusal does not authorize broader scope. For worktrees, use
+cleaner holds. A refusal is not a final eligibility verdict: diagnose and
+resolve it with a supported exact-scope operation; never widen scope or bypass
+the cleaner. For worktrees, use
 `diskm worktree-archive --root ABSOLUTE_PATH` and verify remote recoverability
 and all required local content before removal. Keep unsupported or held items.
 

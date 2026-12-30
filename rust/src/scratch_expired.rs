@@ -30,6 +30,9 @@ pub struct Observation {
     handoff_only_artifact: bool,
     pub newest: i64,
     pub newest_file: i64,
+    // Build age is independent of inode status changes (e.g. sibling hardlink removal).
+    // Keep ctime in the scan digest and transaction checks for concurrent mutations.
+    build_content: i64,
     pub start: i64,  // wall clock when the walk began
     pub digest: u64, // every entry's path, inode, times and size; any change differs
     pub tally: crate::expired_report::Tally,
@@ -76,6 +79,7 @@ fn inspect(
     match fs::symlink_metadata(unit) {
         Ok(info) => {
             (found.newest, found.digest) = (mtime(&info), sig(unit, &info));
+            found.build_content = mtime(&info);
             if info.is_dir() {
                 if owner.is_some() {
                     found.trash_dirs.insert(info.ino());
@@ -189,6 +193,10 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
         bare[1] |= name.eq_ignore_ascii_case("objects") && directory;
         bare[2] |= name.eq_ignore_ascii_case("refs") && directory;
         let changed = mtime(&info).max(nanos(info.ctime(), info.ctime_nsec()));
+        found.build_content = found
+            .build_content
+            .max(mtime(&info))
+            .max(born(&info).unwrap_or(0));
         found.newest = found.newest.max(changed);
         found.digest = found.digest.wrapping_add(sig(&path, &info));
         if info.is_dir() {
@@ -924,8 +932,8 @@ fn completed_build_ready(
         );
         if bundle.owner_process_state != OwnerProcessState::Exited
             || finish.outcome != scratch_lease::FinishOutcome::Completed
-            || finish.finished_epoch_nanos >= floor
-            || seen.newest.max(seen.newest_file) >= floor
+            || finish.finished_epoch_nanos > floor
+            || seen.build_content > floor
         {
             return None;
         }
@@ -944,7 +952,7 @@ fn completed_build_ready(
     }
     // Child ctime catches restored mtimes. The staged root contributes
     // only its mtime because the cleaner itself changed its ctime.
-    if finish.finished_epoch_nanos > cutoff || seen.newest.max(seen.newest_file) > cutoff {
+    if finish.finished_epoch_nanos > cutoff || seen.build_content > cutoff {
         return Some(false);
     }
     match bundle.owner_process_state {
@@ -957,17 +965,11 @@ fn completed_build_ready(
     }
 }
 
-fn backup_needed(run: &Run, modified: i64) -> bool {
-    modified
-        >= run.observed_now.saturating_sub(
-            i64::from(crate::time_windows::EVIDENCE_BACKUP_HOURS) * 3600 * 1_000_000_000,
-        )
-}
-
+// AGENTS.md, recovery decisions (2026-12-30): verify evidence at every age.
 // Verify the reviewed source before staging. Persist its pinned URI and digest
 // before removal so an interrupted upload cannot count as a successful backup.
 fn backup_media(run: &Run, path: &Path, meta: &fs::Metadata) -> io::Result<Option<String>> {
-    if !run.outputs || !backup_needed(run, mtime(meta)) {
+    if !run.outputs {
         return Ok(None);
     }
     let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("missing HOME"))?;
@@ -995,16 +997,6 @@ fn backup_media(run: &Run, path: &Path, meta: &fs::Metadata) -> io::Result<Optio
         &json!({"path":rel,"sha256":digest,"object":object}),
     )?;
     Ok(Some(digest.clone()))
-}
-
-fn default_evidence_backup_required(run: &Run, path: &Path, seen: &Observation) -> bool {
-    let Ok(relative) = path.strip_prefix(&run.root) else {
-        return false;
-    };
-    if !relative.starts_with("evidence") {
-        return false;
-    }
-    backup_needed(run, content_time(seen))
 }
 
 fn unit_protection(run: &Run, original: &Path) -> Option<&'static str> {
@@ -1043,15 +1035,15 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
         {
             return Some(reason);
         }
-        if !run.clean && backup_needed(run, content_time(seen)) {
+        if !run.clean {
             return Some("private-backup-required");
         }
         return None;
     }
-    if default_evidence_backup_required(run, original, seen) {
+    if original.starts_with(run.root.join("evidence")) && handoff.is_none() {
         return Some("private-backup-required");
     }
-    if run.handoff_for(original).is_none()
+    if handoff.is_none()
         && original.starts_with(run.root.join("runs"))
         && scratch_lease::lookup_bundle_at(
             original,
@@ -1059,7 +1051,6 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
             (original != actual).then_some(actual),
         )
         .is_ok_and(|bundle| matches!(bundle.lease.kind, BundleKind::Evidence))
-        && backup_needed(run, content_time(seen))
     {
         return Some("private-backup-required");
     }
@@ -1632,7 +1623,7 @@ fn finish(run: &Run, s: &Path, ip: &Path, i: &mut Intent, r: &mut Report) -> io:
                 && match &i.backup_digest {
                     Some(expected) => fs::read(&item)
                         .is_ok_and(|b| format!("{:x}", Sha256::digest(b)) == *expected),
-                    None => !backup_needed(run, mtime(&info)),
+                    None => false,
                 }
                 && fs::symlink_metadata(&item).is_ok_and(|m| {
                     (m.dev(), m.ino()) == (i.device, i.inode)

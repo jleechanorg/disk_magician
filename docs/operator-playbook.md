@@ -248,7 +248,7 @@ and checksum before any separately authorized removal.
 List closed handoff directories in `scratch_independent_media_roots`.
 Only enroll producers that take the shared `evidence-holds.lock` when
 publishing leases. Files younger than the content floor stay local.
-From four through 48 hours, removal requires a reviewed private backup.
+From four hours onward, removal requires a verified private seven-day backup.
 The hourly unscoped expiry job runs this pass automatically.
 
 ```json
@@ -278,9 +278,8 @@ with no conflicting or unverified restrictions. The temporary handoff rejects du
 The job uses fresh create-only objects and checks generation-pinned downloads.
 The cleaner records the pinned URI and digest under
 `media-<inode>-<sha256>.json` in the state directory before staging.
-A changed digest restores the file. Without configuration, younger
-captures stay local. Eligible independent captures over 48 hours old
-can expire without a backup.
+A changed digest restores the file. Without configuration or a verified
+copy, captures stay local at every age.
 
 Worktree removal requires verified GitHub recovery for required work, refs,
 dependencies and ignored source. Rebuildable ignored directories may be
@@ -295,8 +294,10 @@ Only on live operator approval for the exact paths, use
 and inspect the preview before adding `--clean`. This waives age for an
 exited producer's finished native build only. The receipt records the approval.
 It does not release evidence, active builds, archives or protected files.
-For an abandoned build, supply `--verified-backup "$private_dir"` with one
-exact target. The directory must be private, outside Scratch and contain
+Ordinary expiry also accepts abandoned builds whose owners exited and
+whose finish and content meet the four-hour floor. For early release of an abandoned
+build, supply `--verified-backup "$private_dir"` with one exact target.
+The directory must be private, outside Scratch and contain
 `contents.json` mapping each owner-selected relative path to
 `[byte_count, lowercase_sha256]`. Confirm the selected set is sufficient
 for recovery. The cleaner verifies the listed files against both the run
@@ -379,7 +380,7 @@ for an exited producer with a matching evidence lease and a terminal
 newest content must all be old. Open files, active reviews, missing receipts
 and uncertain identities keep the hold. An explicit manual hold remains
 independent. Inspect `released_run_holds` in the refresh receipt.
-The refresh deletes no payload. The next sweep rechecks the whole unit.
+The refresh deletes no payload. The next sweep still requires verified recovery.
 
 Use `DISKM_RECORD_FILE` for a producer's protected JSONL records from the
 start. It sits beside the run on Scratch and counts toward the same budget.
@@ -723,10 +724,9 @@ Keep the disk ledger, exact removal receipts and prior usage history.
   uncertain ownership, protected data and explicit holds. A low-space alert
   or an owner saying a build is reproducible does not waive the age floor.
 
-The native independent-media pass currently requires a backup through
-48 hours and can expire older disposable captures directly. Do not infer
-that an old file has a GCS copy from its age or an expiry receipt. Verify
-the actual archive before counting evidence as recoverable.
+Verify the installed revision and the recovery receipt. File age alone never
+proves recovery. Resolve cleaner refusals on the exact
+item through a supported path; do not widen scope or bypass holds.
 
 ### Expired Scratch content: directory and file rules
 
@@ -738,10 +738,9 @@ under `runs/<date>/<repo>/<run>` (operator decision 2026-11-22), and direct
 children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
 (operator decision 2026-11-26; the umbrella directories themselves stay):
 
-- **Folder rule.** A candidate whose newest content (the newest regular-file
-  mtime strictly under it, excluding `.git` contents; a candidate with no
-  regular file falls back to the max of mtime and ctime over every entry plus
-  the root's own mtime) is past the content floor is removed **whole**, even
+- **Folder rule.** A candidate whose newest meaningful content (the newest
+  regular-file mtime strictly under it, excluding `.git` contents) is past the
+  content floor is removed **whole**, even
   when it holds old files beside newer ones. After the directory pass, the
   scheduled sweep runs the individual-output pass only on recognized
   files in registered independent media directories. Those files are judged by their own content
@@ -771,9 +770,9 @@ children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
   open reviews regardless of update time, plus manual holds), protected data,
   repositories, unfinished builds and live or unknown owners. Unreadable
   paths defer their own candidate without blocking unrelated candidates.
-  Loose eligible evidence needs verified private backup from four through
-  48 hours. The directory sweep retains whole evidence units during this
-  window. The output pass evaluates independent files individually.
+  Evidence stays local until a verified handoff or the private seven-day
+  independent output pass succeeds. The 48-hour hold refresh does not
+  waive this requirement.
 - Removal is staged (`<root>/.diskm-expired/`), rechecked for open files,
   holds, leases and recent changes, then restored on doubt. Interrupted
   stages recover on the next run. Ordinary expiry leaves Git directories,

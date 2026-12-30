@@ -52,6 +52,13 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
 
 ## Operating rules
 
+Before cleanup, compare this checkout’s instructions and cleanup skills with
+fetched `origin/main` and the installed revision. Report drift and apply current
+operator decisions. A refusal is a diagnosis to investigate. Identify the exact
+unit, check its age and recovery independently, resolve missing proof or stale
+state, then preview again. Never widen scope to evade a hold. Use report totals,
+timeouts and gaps for coverage. Only the displayed lists stop at 500 entries.
+
 ### Two layers for operator-directed cleanup
 
 Identify the entity before age or pressure. A build inside a worktree belongs to that worktree. A worktree, repository or build

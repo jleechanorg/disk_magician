@@ -114,6 +114,48 @@ fn check(f: &Fixture, original: &Path, actual: &Path) -> Result<(), &'static str
     )
 }
 
+fn configure_verified_offload(f: &Fixture, path: &Path) -> EnvGuard {
+    use sha2::{Digest, Sha256};
+    std::os::unix::fs::symlink(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/unit/private_gcloud.sh"),
+        f.base.join("gcloud"),
+    )
+    .unwrap();
+    fs::write(f.base.join("mode"), "ok").unwrap();
+    let bucket = "gs://private";
+    let audience = crate::run_handoff::audience_hash(
+        bucket,
+        &json!([{"type":"project","id":"test"}]),
+        &[json!({"bindings": []}), json!({"bindings": []})],
+    )
+    .unwrap();
+    fs::write(path, b"test").unwrap();
+    age(path, 49);
+    let relative = path.strip_prefix(&f.root).unwrap().to_str().unwrap();
+    let digest = format!("{:x}", Sha256::digest(b"test"));
+    fs::write(
+        f.base.join("config.json"),
+        json!({
+            "scratch_independent_media_roots": ["media"],
+            "scratch_private_media_offload": {
+                "bucket": "private",
+                "prefix": "proof",
+                "durable": false,
+                "retention_days": 7,
+                "audience_sha256": audience,
+                "reviewed": {(relative): digest}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![f.base.clone()];
+    paths.extend(std::env::split_paths(&path));
+    let path = std::env::join_paths(paths).unwrap();
+    EnvGuard::set("PATH", Path::new(&path))
+}
+
 #[test]
 fn registered_media_passes_only_for_independent_supported_files() {
     let _env = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -181,7 +223,7 @@ fn media_lease_and_staged_identity_checks_remain_active() {
 }
 
 #[test]
-fn expired_sweep_removes_49h_media_and_keeps_unproven_fresh_held_and_build_files() {
+fn expired_sweep_requires_verified_archive_for_49h_media_and_keeps_other_holds() {
     let _env = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let f = Fixture::new("expiry-policy");
     let old = f.capture("old-49h.png");
@@ -218,8 +260,8 @@ fn expired_sweep_removes_49h_media_and_keeps_unproven_fresh_held_and_build_files
 
     let mut run = f.run(false);
     let plan = crate::scratch_expired::plan(&run).unwrap();
-    assert!(plan.removals.contains(&old), "{:?}", plan.kept);
     for (path, reason) in [
+        (&old, "private-backup-required"),
         (&unproven, "private-backup-required"),
         (&fresh, "fresh"),
         (&held, "pr-evidence"),
@@ -237,22 +279,51 @@ fn expired_sweep_removes_49h_media_and_keeps_unproven_fresh_held_and_build_files
 
     run = f.run(true);
     let plan = crate::scratch_expired::plan(&run).unwrap();
+    assert!(plan.removals.contains(&old), "{:?}", plan.kept);
     let report = crate::scratch_expired::apply(&run, &plan).unwrap();
+    assert!(report.removed.is_empty(), "{}", report.summary());
+    assert!(report
+        .deferred
+        .iter()
+        .any(|(path, reason)| { path == &old && reason.contains("private-backup") }));
     assert!(
-        report.removed.iter().any(|(path, _)| path == &old),
-        "{}",
-        report.summary()
+        old.exists()
+            && unproven.exists()
+            && fresh.exists()
+            && held.exists()
+            && build_media.exists()
     );
-    assert!(!old.exists());
-    assert!(unproven.exists() && fresh.exists() && held.exists() && build_media.exists());
 }
 
 #[test]
-fn media_changed_after_staging_is_restored() {
+fn verified_old_media_is_archived_before_removal() {
     let _env = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let f = Fixture::new("stage-restore");
+    let f = Fixture::new("verified-old-media");
+    let old = f.capture("old-49h.png");
+    let _path = configure_verified_offload(&f, &old);
+    let run = f.run(true);
+    let plan = crate::scratch_expired::plan(&run).unwrap();
+    assert!(plan.removals.contains(&old), "{:?}", plan.kept);
+    let report = crate::scratch_expired::apply(&run, &plan).unwrap();
+    assert!(report.deferred.is_empty(), "{}", report.summary());
+    assert!(report.removed.iter().any(|(path, _)| path == &old));
+    assert!(!old.exists());
+    let proof = fs::read_dir(&f.state)
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.file_name().to_string_lossy().starts_with("media-"))
+        .unwrap();
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(proof.path()).unwrap()).unwrap();
+    assert!(receipt["object"].as_str().unwrap().ends_with("#42"));
+}
+
+#[test]
+fn verified_old_media_changed_after_staging_is_restored() {
+    let _env = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let f = Fixture::new("verified-stage-restore");
     let path = f.capture("restore-49h.png");
-    age(&path, 49);
+    let _path = configure_verified_offload(&f, &path);
     let mut run = f.run(true);
     run.hooks.after_stage =
         Box::new(|_, staged| fs::write(staged, b"changed after staging").unwrap());
@@ -260,17 +331,9 @@ fn media_changed_after_staging_is_restored() {
     assert!(plan.removals.contains(&path));
     let report = crate::scratch_expired::apply(&run, &plan).unwrap();
     assert!(path.is_file());
-    assert_eq!(
-        fs::read(&path).unwrap(),
-        b"changed after staging",
-        "{}",
-        report.summary()
-    );
+    assert_eq!(fs::read(&path).unwrap(), b"changed after staging");
     assert!(report.removed.is_empty());
     assert!(report.deferred.iter().any(|(candidate, reason)| {
-        candidate == &path
-            && (reason.contains("changed")
-                || reason.contains("media")
-                || reason.contains("fresh-content"))
+        candidate == &path && (reason.contains("changed") || reason.contains("media"))
     }));
 }

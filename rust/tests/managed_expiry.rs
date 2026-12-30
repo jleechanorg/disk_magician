@@ -453,7 +453,7 @@ fn kill_child(mut child: Child) {
 }
 
 #[test]
-fn old_failed_and_handoff_held_evidence_expires_after_complete_refresh() {
+fn complete_refresh_releases_old_run_hold_but_not_unbacked_evidence() {
     let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
     for (label, reason) in [
         ("failed", "producer_failed"),
@@ -464,8 +464,12 @@ fn old_failed_and_handoff_held_evidence_expires_after_complete_refresh() {
         let (path, id) = f.bundle(label, exited_owner(), OLD_NS);
         f.hold_journal(&path, &id, reason, OLD_NS);
         let report = f.refresh_and_sweep(&path);
-        assert_eq!(report.removed.len(), 1, "{reason}: {:?}", report.kept);
-        assert!(!path.exists());
+        assert!(report.removed.is_empty(), "{reason}: {:?}", report.removed);
+        assert!(report
+            .kept
+            .keys()
+            .any(|k| k.contains("private-backup-required")));
+        assert!(path.exists());
     }
     std::env::remove_var("DISK_MAGICIAN_STATE_DIR");
 }

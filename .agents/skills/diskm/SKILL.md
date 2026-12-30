@@ -9,6 +9,8 @@ Use the [two-layer policy](../../../AGENTS.md#two-layers-for-operator-directed-c
 for every decision. Use the [emergency procedure](../../../.claude/skills/diskm-emergency/SKILL.md)
 when capacity is low. The [playbook](../../../docs/operator-playbook.md#native-cleaner-boundaries)
 distinguishes policy from current native behavior.
+Pin policy to fetched `origin/main`; flag a stale checkout and verify the
+installed binary and scheduled receipts before claiming implementation behavior.
 
 ## Measure both hosts in parallel
 
@@ -23,8 +25,10 @@ diskm worktree-archive --root "${worktree:?}"
 ```
 
 Each line illustrates a separate preview. Use only the matching one. The
-individual output mode does not recognize every loose media file. A refusal
-does not authorize a broader directory operation. Record the unsupported case.
+individual output mode does not recognize every loose media file. A refusal is
+not an eligibility verdict: identify the exact hold or unsupported case, check
+the full inventory and resolve it through a supported exact-scope path. Never
+widen scope or bypass the cleaner. Keep unresolved cases local and report them.
 
 For a linked checkout check Git status including untracked and ignored files,
 remote ancestry, submodules, LFS objects and local-only refs. Inspect dependencies,

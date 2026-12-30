@@ -5115,6 +5115,8 @@ fn pressure_inventory_outlives_receipt_truncation() {
     let (receipt, inventory) = report.into_summary_and_units();
     assert_eq!(receipt["units"].as_array().unwrap().len(), 500);
     assert_eq!(receipt["truncated"]["units"], 1);
+    assert_eq!(receipt["totals"]["units"], 501);
+    assert_eq!(receipt["totals"]["bytes"], 125250);
     assert_eq!(inventory[500]["bytes"], 500);
 }
 
