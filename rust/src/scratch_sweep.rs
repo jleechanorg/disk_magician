@@ -159,10 +159,8 @@ fn timer_scope(options: &Options, trigger: &str) -> bool {
         && !options.system_tmp
         && !options.outputs
         && options.paths.is_empty()
-        && matches!(
-            trigger,
-            "timer" | "scratch-pressure-timer" | "scratch-expired-timer"
-        )
+        && (matches!(trigger, "timer" | "scratch-pressure-timer")
+            || (trigger == "scratch-expired-timer" && options.expired))
 }
 
 pub(crate) fn scheduled_full(options: &Options) -> bool {
@@ -183,14 +181,9 @@ fn run_root(options: &Options) -> io::Result<(Value, bool)> {
     let state = job_receipt::state_dir(None)?;
     let mut precondition = Value::Null;
     let scheduled = scheduled_full(options);
-    let result = if scheduled && !options.expired {
+    let before = scheduled.then(host_df).flatten();
+    let mut result = if scheduled && !options.expired {
         pressure_tick(&state, options, &mut precondition)
-    } else if scheduled {
-        let before = host_df();
-        sweep(&state, options, &mut precondition).map(|(mut body, done, _)| {
-            body["host_goal"] = goal_report(before, host_df());
-            (body, done)
-        })
     } else if options.clean
         && !options.expired
         && !options.outputs
@@ -202,6 +195,15 @@ fn run_root(options: &Options) -> io::Result<(Value, bool)> {
     } else {
         sweep(&state, options, &mut precondition).map(|(body, done, _)| (body, done))
     };
+    let mut failure = Value::Null;
+    if scheduled {
+        // Measure independently of pressure sampling, even on a busy lock or skipped pass.
+        let body = match &mut result {
+            Ok((report, _)) => report,
+            Err(_) => &mut failure,
+        };
+        body["host_goal"] = goal_report(before, host_df());
+    }
     let reason;
     let (postcondition, completion) = match &result {
         Ok((report, true)) => (report.clone(), job_receipt::Completion::Success),
@@ -211,7 +213,7 @@ fn run_root(options: &Options) -> io::Result<(Value, bool)> {
         ),
         Err(error) => {
             reason = error.to_string();
-            (Value::Null, job_receipt::Completion::Error(&reason))
+            (failure, job_receipt::Completion::Error(&reason))
         }
     };
     job_receipt::publish_terminal(
@@ -235,7 +237,7 @@ fn pressure_tick(
 ) -> io::Result<(Value, bool)> {
     let Some(lock) = crate::evidence_holds::UpdateLock::try_named(state, "pressure.lock")? else {
         return Ok((
-            json!({"status":"pressure_already_running","removed":0,"host_goal":goal_report(None,host_df())}),
+            json!({"status":"pressure_already_running","removed":0}),
             false,
         ));
     };
@@ -324,7 +326,6 @@ fn pressure_tick(
         done = false;
     }
     report["incident"] = incident;
-    report["host_goal"] = goal_report(initial, host_available(&sample, crate::pressure::HOST));
     report["capacity"] = sample;
     Ok((report, done))
 }

@@ -1228,7 +1228,9 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
         .sort_by(|a, b| removal_bytes[b].cmp(&removal_bytes[a]));
     plan.timed_out = observe_timed_out || Instant::now() >= run.deadline;
     if let Some(hint_path) = &run.resume_hint {
-        let _ = crate::preview::write_checkpoint(hint_path, &resume_candidate);
+        if let Err(error) = crate::preview::write_checkpoint(hint_path, &resume_candidate) {
+            eprintln!("diskm: could not save scan position: {error}");
+        }
     }
     Ok(plan)
 }

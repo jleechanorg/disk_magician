@@ -240,6 +240,27 @@ fn hourly_contention_preserves_hint_and_reports_unknown_host_without_df() {
         serde_json::json!({"target_bytes":214748364800_u64,
          "before_bytes":null,"after_bytes":null,"deficit_bytes":null,"net_bytes":null})
     );
+    let pressure_lock = fs::File::create(state.join("pressure.lock")).unwrap();
+    assert_eq!(
+        unsafe { libc::flock(pressure_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let result = Command::new(env!("CARGO_BIN_EXE_diskm"))
+        .env_clear()
+        .env("HOME", &state)
+        .env("DISK_MAGICIAN_STATE_DIR", &state)
+        .env("DISK_MAGICIAN_TRIGGER", "scratch-pressure-timer")
+        .env("PATH", "/usr/bin:/bin")
+        .args(["scratch-sweep", "--clean"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(75), "{result:?}");
+    let body: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(body["status"], "pressure_already_running");
+    let goal = &body["host_goal"];
+    let before = goal["before_bytes"].as_i64().unwrap();
+    let after = goal["after_bytes"].as_i64().unwrap();
+    assert_eq!(goal["net_bytes"], after - before);
     assert_eq!(fs::read(&hint).unwrap(), br#""B""#);
     fs::remove_dir_all(state).unwrap();
 }

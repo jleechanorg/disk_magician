@@ -42,6 +42,9 @@ fn timer_scope_excludes_manual_and_targeted_work() {
         assert!(timer_scope(&o, trigger));
     }
     assert!(!timer_scope(&o, "native"));
+    o.expired = false;
+    assert!(!timer_scope(&o, "scratch-expired-timer"));
+    assert!(timer_scope(&o, "scratch-pressure-timer"));
     o.clean = false;
     assert!(!timer_scope(&o, "timer"));
     o.clean = true;
