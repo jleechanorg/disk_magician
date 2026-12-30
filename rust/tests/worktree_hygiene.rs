@@ -1665,6 +1665,30 @@ fn archive_rejects_unsafe_userinfo_github_origins() {
             "https://someuser@github.com.evil/disk-magician-tests/userinfo-spoof.git",
             "https://someuser@github.com.evil/disk-magician-tests/userinfo-spoof.git",
         ),
+        // `?` and `#` end the URL authority in git/curl; without rejecting them
+        // this host would be evil.example while the parsed host says github.com.
+        (
+            "userinfo-query-spoof",
+            "https://evil.example?@github.com/disk-magician-tests/userinfo-query-spoof.git",
+            "https://evil.example?@github.com/disk-magician-tests/userinfo-query-spoof.git",
+        ),
+        (
+            "userinfo-fragment-spoof",
+            "https://evil.example#@github.com/disk-magician-tests/userinfo-fragment-spoof.git",
+            "https://evil.example#@github.com/disk-magician-tests/userinfo-fragment-spoof.git",
+        ),
+        // Percent-encoded separators must not smuggle credentials.
+        (
+            "userinfo-percent-credential",
+            "https://user%3Atoken@github.com/disk-magician-tests/userinfo-percent-credential.git",
+            "https://user%3Atoken@github.com/disk-magician-tests/userinfo-percent-credential.git",
+        ),
+        // Non-username characters in the userinfo are not accepted.
+        (
+            "userinfo-other-chars",
+            "https://us/er@github.com/disk-magician-tests/userinfo-other-chars.git",
+            "https://us/er@github.com/disk-magician-tests/userinfo-other-chars.git",
+        ),
     ];
     for (name, fetch, push) in cases {
         let root = temp_root(name);
