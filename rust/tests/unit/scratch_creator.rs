@@ -52,3 +52,27 @@ fn shared_identity_on_an_isolated_filesystem() {
     assert!(inspect().is_err());
     fs::write(root.join("checked"), b"ok").unwrap();
 }
+
+#[test]
+fn recorded_owner_group_distinguishes_none_from_unreadable() {
+    // Missing sidecar is None (older lease); a corrupt or unreadable one must
+    // be Unknown so liveness treats it as live instead of absent.
+    let root = std::env::temp_dir().join(format!("diskm-group-record-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let bundle = root.join("bundle");
+    fs::create_dir_all(&bundle).unwrap();
+    let record = owner_group_record(&bundle).unwrap();
+    assert!(matches!(recorded_owner_group(&bundle), RecordedGroup::None));
+    fs::write(&record, b"not-a-number\n").unwrap();
+    assert!(matches!(
+        recorded_owner_group(&bundle),
+        RecordedGroup::Unknown
+    ));
+    fs::write(&record, b"12345\n").unwrap();
+    assert!(matches!(
+        recorded_owner_group(&bundle),
+        RecordedGroup::Group(12345)
+    ));
+    let _ = fs::remove_dir_all(&root);
+}
