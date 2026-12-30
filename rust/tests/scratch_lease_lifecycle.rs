@@ -317,6 +317,45 @@ fn abandoned_build_early_release_needs_matching_private_backup() {
 }
 
 #[test]
+fn exited_group_leader_with_live_child_is_still_live() {
+    // Reproduces Battler 429: a wrapper shell leads its own process group
+    // and exits while a child writer keeps running in that group. The lease
+    // must report "live" because the group still has a live member.
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg("sleep 120 & sleep 120")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    unsafe {
+        command.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    let leader = child.id() as i32;
+    let pgid = unsafe { libc::getpgid(leader) };
+    assert_eq!(pgid, leader, "test group leader setup failed");
+    let mut f = fixture("exited-leader-live-child");
+    let run = allocate(&mut f, "build", &["--owner-pid", &leader.to_string()]);
+    // Let the shell spawn its children, then kill only the leader; the
+    // sleeping children keep the process group populated.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let _ = unsafe { libc::kill(leader, libc::SIGKILL) };
+    let _ = child.wait();
+    let state = lease(&f, &run)["owner_process_state"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _ = unsafe { libc::kill(-leader, libc::SIGKILL) };
+    assert_eq!(state, "live", "group child must keep the lease live");
+}
+
+#[test]
 fn unfinished_build_with_live_owner_is_kept() {
     let mut f = fixture("live");
     let pid = std::process::id().to_string();
