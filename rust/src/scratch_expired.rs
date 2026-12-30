@@ -916,8 +916,9 @@ fn completed_build_ready(
     let staged = (original != actual).then_some(actual);
     let bundle = scratch_lease::lookup_bundle_at(original, &run.root, staged).ok()?;
     let finish = bundle.finish.as_ref()?;
-    // Jeffrey, 2026-12-30: the object-name exception never lowers this floor.
-    if seen.rust_object_collision {
+    // Jeffrey, 2026-12-30: automatic object release has a four-hour floor.
+    // The separate exact-path operator override still requires a verified build.
+    if seen.rust_object_collision && !run.release_build {
         let floor = run.observed_now.saturating_sub(
             i64::from(crate::time_windows::COMPLETED_BUILD_HOURS) * 3600 * 1_000_000_000,
         );

@@ -1000,9 +1000,19 @@ fn explicit_completed_build_release_distinguishes_rust_objects_from_databases() 
     let mut f = fixture("approved-compiler-objects");
     let build = allocate(&mut f, "build", &[]);
     let artifact = build.join("compiler.db.rcgu.o");
-    let mut header = [0u8; 32];
-    header[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
-    header[12..16].copy_from_slice(&1u32.to_le_bytes());
+    // A complete ARM64 object header and one LC_SEGMENT_64 command.
+    let mut header = [0u8; 104];
+    for (offset, value) in [
+        (0, 0xfeedfacfu32),
+        (4, 0x0100000c),
+        (12, 1),
+        (16, 1),
+        (20, 72),
+        (32, 0x19),
+        (36, 72),
+    ] {
+        header[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
     fs::write(&artifact, header).unwrap();
     assert!(finish(&f, &build, "completed").status.success());
     let root = PathBuf::from(lease(&f, &build)["lease"]["root"].as_str().unwrap());
