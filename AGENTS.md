@@ -67,8 +67,11 @@ minimum is a policy target, not proof that the current binary implements it.
 | Unit | From four hours old |
 | --- | --- |
 | Finished disposable build | Reclaim whole only after verified completion and all ownership, open-file, lease, and hold checks pass. |
-| Released worktree | Verify recoverability of required work, refs, dependencies, and ignored source on GitHub before whole removal. If recovery cannot be proved, keep it through 48 hours after its last meaningful edit; after that the proposed fallback requires a verified private seven-day backup. The binding GitHub push rule below still applies until amended. |
-| Independent disposable media or evidence | Judge each file by its own mtime. From four through 48 hours inclusive, require a verified private seven-day GCS copy; older eligible files may expire directly. |
+| Released worktree | Push required code to GitHub, using a new branch if needed. Verify recovery before removing the whole tree at any age. Keep it if proof fails, even after 48 hours. |
+| Independent disposable media or evidence | Judge each file by its own mtime. Prefer a private GCS copy before cleanup. Use seven-day retention from upload for all evidence backups. Verify recovery before removing evidence. |
+
+[Jeffrey’s December 30 decisions](docs/operator-playbook.md#recovery-decisions-for-both-hosts)
+apply to both hosts. Target 200 GiB free on each. Pressure grants no override.
 
 Use newest meaningful content for atomic units. Never remove their children
 independently. A fresh sibling cannot refresh unrelated loose evidence.

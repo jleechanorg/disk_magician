@@ -696,14 +696,37 @@ independent loose outputs expire individually. Qualify entire builds and
 worktrees using their newest meaningful content. A held child keeps the unit.
 See the [attribution procedure](../skills/disk-root-cause/SKILL.md) for coverage.
 
-The accepted redesign minimum is four hours, including at the exact boundary;
-younger atomic units remain whole even under pressure. From four through 48
-hours, independent disposable evidence requires a verified private seven-day
-copy. Worktree removal requires GitHub recovery proof for all needed work,
-refs, dependencies, and ignored source. If that proof fails, retain the tree
-through 48 hours after its last meaningful edit, then require the same private
-backup proof. These are accepted policy requirements; confirm current binary
-support from code and deployed receipts before claiming they are implemented.
+### Recovery decisions for both hosts
+
+Jeffrey reaffirmed these choices on December 30, 2026. Aim for 200 GiB free
+on Mac Data and another 200 GiB on Linux root. Measure each with `df -kP`.
+Scratch shares backing storage with the host. Never add the two readings.
+Keep the disk ledger, exact removal receipts and prior usage history.
+
+- **Code goes to GitHub.** Before removing a repository, worktree or unique
+  source in a mixed run, preserve the required code on the intended GitHub
+  remote. Use a new branch when necessary. Verify the remote commit and
+  recoverability of dirty or untracked work, ignored source, local refs,
+  submodules and LFS objects. Keep the local unit if anything is missing.
+  Neither age beyond 48 hours nor a GCS archive replaces GitHub proof.
+- **Evidence goes to private GCS for seven days from upload.** Prefer offload
+  before local cleanup, including for older media. Review and sanitize the
+  payload, check privacy and the seven-day lifecycle rule, then verify a
+  generation-pinned readback against size and SHA-256. Save the receipt.
+  Reuse an existing verified copy if it covers the exact material. Keep
+  evidence locally if recovery cannot be verified. This decision does not
+  change existing objects or the separate 30-day local and 60-day GCS
+  conversation policy.
+- **Clean whole units.** Use the four-hour minimum and newest meaningful
+  content for a finished build, released worktree or owner-cleared run.
+  Remove independent loose files individually. Keep active work, open files,
+  uncertain ownership, protected data and explicit holds. A low-space alert
+  or an owner saying a build is reproducible does not waive the age floor.
+
+The native independent-media pass currently requires a backup through
+48 hours and can expire older disposable captures directly. Do not infer
+that an old file has a GCS copy from its age or an expiry receipt. Verify
+the actual archive before counting evidence as recoverable.
 
 ### Expired Scratch content: directory and file rules
 
