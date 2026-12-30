@@ -15,13 +15,16 @@ pub(crate) struct ApfsPools {
     pub quota: (u64, u64),
 }
 
+pub(crate) const HOST: &str = if cfg!(target_os = "macos") {
+    "/System/Volumes/Data"
+} else {
+    "/"
+};
+
 /// Return measured capacity for the host data filesystem and registered Scratch.
 /// `percent` is the maximum unrounded occupied percentage among those constraints.
 pub fn sample() -> io::Result<Value> {
-    #[cfg(target_os = "macos")]
-    let mut paths = vec![std::path::PathBuf::from("/System/Volumes/Data")];
-    #[cfg(not(target_os = "macos"))]
-    let mut paths = vec![std::path::PathBuf::from("/")];
+    let mut paths = vec![std::path::PathBuf::from(HOST)];
     let mut incomplete = false;
     #[cfg(target_os = "linux")]
     let verified = crate::volume_linux::pressure_paths();

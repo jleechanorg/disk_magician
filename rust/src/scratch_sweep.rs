@@ -132,21 +132,65 @@ pub fn run(options: &Options) -> io::Result<(Value, bool)> {
     })
 }
 
-fn run_root(options: &Options) -> io::Result<(Value, bool)> {
-    let started = SystemTime::now();
-    let state = job_receipt::state_dir(None)?;
-    let mut precondition = Value::Null;
-    let scheduled = options.clean
-        && !options.expired
+// A cleanup objective only. Job admission and intervention use their own reserve.
+const HOST_TARGET: u64 = 200 << 30;
+
+fn host_available(sample: &Value, host: &str) -> Option<u64> {
+    sample["constraints"]
+        .as_array()?
+        .iter()
+        .find(|pool| pool["path"] == host)?["df_available_bytes"]
+        .as_u64()
+}
+
+fn pressure_due(sample: &Value, available: Option<u64>) -> bool {
+    sample["percent"].as_f64().is_some_and(|p| p >= 70.0)
+        || available.is_some_and(|free| free < HOST_TARGET)
+}
+
+fn goal_report(before: Option<u64>, after: Option<u64>) -> Value {
+    json!({"target_bytes":HOST_TARGET,"before_bytes":before,"after_bytes":after,
+        "deficit_bytes":after.map(|n| HOST_TARGET.saturating_sub(n)),
+        "net_bytes":before.zip(after).map(|(a,b)| i128::from(b) - i128::from(a))})
+}
+
+fn timer_scope(options: &Options, trigger: &str) -> bool {
+    options.clean
         && !options.system_tmp
         && !options.outputs
         && options.paths.is_empty()
         && matches!(
-            std::env::var("DISK_MAGICIAN_TRIGGER").as_deref(),
-            Ok("timer" | "scratch-pressure-timer")
-        );
-    let result = if scheduled {
+            trigger,
+            "timer" | "scratch-pressure-timer" | "scratch-expired-timer"
+        )
+}
+
+pub(crate) fn scheduled_full(options: &Options) -> bool {
+    timer_scope(
+        options,
+        &std::env::var("DISK_MAGICIAN_TRIGGER").unwrap_or_default(),
+    )
+}
+
+fn host_df() -> Option<u64> {
+    crate::status::read_capacity(Path::new(crate::pressure::HOST))
+        .ok()
+        .map(|s| s.available_bytes)
+}
+
+fn run_root(options: &Options) -> io::Result<(Value, bool)> {
+    let started = SystemTime::now();
+    let state = job_receipt::state_dir(None)?;
+    let mut precondition = Value::Null;
+    let scheduled = scheduled_full(options);
+    let result = if scheduled && !options.expired {
         pressure_tick(&state, options, &mut precondition)
+    } else if scheduled {
+        let before = host_df();
+        sweep(&state, options, &mut precondition).map(|(mut body, done, _)| {
+            body["host_goal"] = goal_report(before, host_df());
+            (body, done)
+        })
     } else if options.clean
         && !options.expired
         && !options.outputs
@@ -191,7 +235,7 @@ fn pressure_tick(
 ) -> io::Result<(Value, bool)> {
     let Some(lock) = crate::evidence_holds::UpdateLock::try_named(state, "pressure.lock")? else {
         return Ok((
-            json!({"status":"pressure_already_running","removed":0}),
+            json!({"status":"pressure_already_running","removed":0,"host_goal":goal_report(None,host_df())}),
             false,
         ));
     };
@@ -201,7 +245,8 @@ fn pressure_tick(
         return Err(io::Error::other("hostname unavailable"));
     }
     before["host"] = json!(String::from_utf8_lossy(&host.stdout).trim());
-    let due = before["percent"].as_f64().is_some_and(|p| p >= 70.0);
+    let initial = host_available(&before, crate::pressure::HOST);
+    let due = pressure_due(&before, initial);
     if due {
         before["unmanaged"] = crate::writers::sample(state, &before["constraints"], false)
             .unwrap_or_else(|_| json!({"incomplete":true,"writers":[],"reason":"probe_failed"}));
@@ -279,6 +324,7 @@ fn pressure_tick(
         done = false;
     }
     report["incident"] = incident;
+    report["host_goal"] = goal_report(initial, host_available(&sample, crate::pressure::HOST));
     report["capacity"] = sample;
     Ok((report, done))
 }
@@ -353,3 +399,7 @@ fn sweep(
     }
     Ok((report, complete && done, inventory))
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/host_goal.rs"]
+mod host_goal;

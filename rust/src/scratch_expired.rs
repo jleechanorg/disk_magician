@@ -275,6 +275,7 @@ pub struct Run {
     pub system_tmp: bool,
     pub outputs: bool,
     pub owner_uid: Option<u32>,
+    resume_hint: Option<PathBuf>,
 }
 
 impl Run {
@@ -394,8 +395,22 @@ impl Run {
             system_tmp: false,
             outputs: false,
             owner_uid: None,
+            resume_hint: None,
         }
     }
+}
+
+fn resume_order(paths: &mut [PathBuf], hint: Option<&Path>) {
+    let Some(index) = hint.and_then(|hint| paths.iter().position(|path| path == hint)) else {
+        return;
+    };
+    paths.rotate_left(index);
+}
+
+fn read_resume_hint(path: &Path) -> Option<PathBuf> {
+    crate::job_receipt::read_json_if_exists::<PathBuf>(path, 16_384)
+        .ok()
+        .flatten()
 }
 
 fn restore_parent_matches(run: &Run, original: &Path, identity: Option<(u64, u64)>) -> bool {
@@ -1138,6 +1153,9 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
         }
         found.retain(|path| run.paths.contains(path));
     }
+    if let Some(path) = &run.resume_hint {
+        resume_order(&mut found, read_resume_hint(path).as_deref());
+    }
     let (device, cutoff, before_observe) = (run.device, run.cutoff, run.hooks.before_observe);
     let now = Instant::now();
     let remaining = run.deadline.saturating_duration_since(now);
@@ -1166,7 +1184,21 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
             "gaps": ["registered container could not be enumerated"]
         }));
     }
-    for (path, seen) in found.into_iter().zip(observed) {
+    let mut resume_candidate = None;
+    let mut second = run.resume_hint.as_ref().and_then(|_| found.get(1).cloned());
+    for (index, (path, seen)) in found.into_iter().zip(observed).enumerate() {
+        let expired = Instant::now() >= run.deadline;
+        if run.resume_hint.is_some()
+            && resume_candidate.is_none()
+            && (expired || seen.gaps.iter().any(|gap| gap.ends_with(": deadline")))
+        {
+            // A slow first tree should not monopolize every pass. Retry it after wrapping.
+            resume_candidate = Some(if index == 0 {
+                second.take().unwrap_or_else(|| path.clone())
+            } else {
+                path.clone()
+            });
+        }
         let gaps = &mut plan.unreadable_sources;
         gaps.extend(seen.gaps.iter().take(3.min(10 - gaps.len())).cloned());
         let (t, removals) = (&seen.tally, plan.removals.len());
@@ -1175,7 +1207,7 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
             "newest_metadata_ns": seen.newest.max(seen.newest_file), "files": t.files[0],
             "old_files": t.files[1], "bytes": bytes, "old_bytes": t.bytes[1],
             "gaps": seen.gaps.iter().take(3).collect::<Vec<_>>()});
-        if Instant::now() >= run.deadline {
+        if expired {
             plan.kept.push((path, "deferred:incomplete".into()));
         } else {
             judge(run, &holds, &media_roots, &mut plan, path, seen)?;
@@ -1195,6 +1227,9 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
     plan.removals
         .sort_by(|a, b| removal_bytes[b].cmp(&removal_bytes[a]));
     plan.timed_out = observe_timed_out || Instant::now() >= run.deadline;
+    if let Some(hint_path) = &run.resume_hint {
+        let _ = crate::preview::write_checkpoint(hint_path, &resume_candidate);
+    }
     Ok(plan)
 }
 
@@ -1928,6 +1963,8 @@ pub fn run(
         deadline,
         log: crate::scratch_target::deletion_log_path()?,
         holds: state.join("evidence-holds.json"),
+        resume_hint: crate::scratch_sweep::scheduled_full(options)
+            .then(|| state.join("scratch-resume.json")),
         ..Run::new(root, device, cutoff)
     };
     if let Some(manifest) = &options.verified_handoff {
@@ -1954,3 +1991,7 @@ pub fn run(
         "used_after_bytes": after, "freed_bytes": freed, "report": summary});
     Ok((body, ok, units))
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/scratch_resume.rs"]
+mod scratch_resume;

@@ -200,3 +200,46 @@ fn owner_handoff_requires_exact_expired_run_without_early_release() {
         assert!(String::from_utf8_lossy(&result.stderr).contains("--verified-handoff requires"));
     }
 }
+
+#[test]
+fn hourly_contention_preserves_hint_and_reports_unknown_host_without_df() {
+    use std::{fs, os::fd::AsRawFd};
+    let state = std::env::var_os("OUTPUT_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!(
+            "hourly-locked-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+    fs::create_dir(&state).unwrap();
+    let lock = fs::File::create(state.join("scratch-clean.lock")).unwrap();
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let hint = state.join("scratch-resume.json");
+    fs::write(&hint, br#""B""#).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_diskm"))
+        .env_clear()
+        .env("HOME", &state)
+        .env("DISK_MAGICIAN_STATE_DIR", &state)
+        .env("DISK_MAGICIAN_TRIGGER", "scratch-expired-timer")
+        .env("PATH", &state)
+        .args(["scratch-sweep", "--expired", "--clean"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(75), "{result:?}");
+    let body: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(body["status"], "scratch_cleanup_already_running");
+    assert_eq!(
+        body["host_goal"],
+        serde_json::json!({"target_bytes":214748364800_u64,
+         "before_bytes":null,"after_bytes":null,"deficit_bytes":null,"net_bytes":null})
+    );
+    assert_eq!(fs::read(&hint).unwrap(), br#""B""#);
+    fs::remove_dir_all(state).unwrap();
+}
