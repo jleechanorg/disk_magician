@@ -5161,6 +5161,14 @@ fn automatic_handoff_reclaims_completed_approved_inventory() {
     )
 }
 
+#[test]
+fn automatic_handoff_accepts_cleared_exited_evidence_without_finish() {
+    handoff_fixture(
+        true,
+        "automatic_handoff_accepts_cleared_exited_evidence_without_finish",
+    )
+}
+
 fn handoff_fixture(automatic: bool, test: &str) {
     use sha2::{Digest, Sha256};
     if let Some(child_run) = std::env::var_os("DISKM_TEST_HANDOFF_RUN") {
@@ -5300,9 +5308,11 @@ fn handoff_fixture(automatic: bool, test: &str) {
     fs::set_permissions(&ack, fs::Permissions::from_mode(0o600)).unwrap();
 
     if automatic {
-        fs::write(lease_dir.join(format!("{lease_digest}.finished.json")),serde_json::to_vec(&serde_json::json!({
-            "bundle_id":bundle_id,"filepath":run_dir,"owner":lease_json["owner"],"outcome":"completed","finished_epoch_nanos":old_ns
-        })).unwrap()).unwrap();
+        if test == "automatic_handoff_reclaims_completed_approved_inventory" {
+            fs::write(lease_dir.join(format!("{lease_digest}.finished.json")),serde_json::to_vec(&serde_json::json!({
+                "bundle_id":bundle_id,"filepath":run_dir,"owner":lease_json["owner"],"outcome":"completed","finished_epoch_nanos":old_ns
+            })).unwrap()).unwrap();
+        }
         fs::copy(&manifest_path, clear_dir.join(format!("{bundle_id}.json"))).unwrap();
     }
     let canon_run = run_dir.canonicalize().unwrap();

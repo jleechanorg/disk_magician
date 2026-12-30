@@ -252,6 +252,15 @@ fn archive_supports_the_twelve_hour_content_floor() {
     let (origin, repo) = init_origin_and_repo(&root.0, "archive-hours");
     let wt_old = wt_root.join("archive-hours/wt-old");
     add_worktree(&repo, &wt_old, "b-old");
+    // Finder metadata and an ignored link to shared assets add no unique work.
+    let pins = wt_old.join(".assets");
+    fs::create_dir(&pins).unwrap();
+    let shared = repo.join(".git/worldai-assets/revision");
+    fs::create_dir_all(&shared).unwrap();
+    fs::write(shared.join("keep"), "asset").unwrap();
+    std::os::unix::fs::symlink(&shared, pins.join("revision")).unwrap();
+    fs::write(repo.join(".git/info/exclude"), ".assets/\n").unwrap();
+    fs::write(wt_old.join(".DS_Store"), "Finder").unwrap();
     age_files_ago(&wt_old, Duration::from_secs(13 * 3600));
     let old_sha = git(&wt_old, &["rev-parse", "HEAD"]).trim().to_owned();
     let wt_recent = wt_root.join("archive-hours/wt-recent");
@@ -380,6 +389,7 @@ fn archive_supports_the_twelve_hour_content_floor() {
     assert_eq!(find_wt(&clean, &wt_old)["status"], "archived");
     assert_eq!(find_wt(&clean, &wt_recent)["reason"], "too_recent");
     assert!(!wt_old.exists());
+    assert_eq!(fs::read_to_string(shared.join("keep")).unwrap(), "asset");
     assert!(wt_recent.exists());
     assert!(git(&origin, &["ls-remote", ".", "refs/heads/archive/wt-old"]).contains(&old_sha));
     let deletion = fs::read_to_string(deletion_log).unwrap();
