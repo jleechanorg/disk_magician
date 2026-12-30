@@ -131,6 +131,29 @@ pub(crate) fn supervise(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()?;
+    // The writer runs in its own process group (`process_group(0)` above).
+    // Record that group so lease liveness can follow the writer after this
+    // supervising pid exits instead of judging the run idle. A failed record
+    // must stop the run: an unrecorded group could look idle later.
+    let child_pid = child.id();
+    let pgid = unsafe { libc::getpgid(child_pid as libc::pid_t) };
+    if pgid <= 0 {
+        stop_owned_group(child_pid);
+        let _ = child.wait();
+        return Err(io::Error::other("writer process group is unavailable"));
+    }
+    if let Err(error) = crate::scratch_lease::record_owner_group(root, pgid as u32) {
+        stop_owned_group(child_pid);
+        let _ = child.wait();
+        return Err(error);
+    }
+    if let Some(build) = build {
+        if let Err(error) = crate::scratch_lease::record_owner_group(&build.filepath, pgid as u32) {
+            stop_owned_group(child_pid);
+            let _ = child.wait();
+            return Err(error);
+        }
+    }
     let mut last_free = None;
     let mut next_scan = Instant::now();
     let mut usage = TreeUsage::default();

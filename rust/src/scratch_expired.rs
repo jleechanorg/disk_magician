@@ -958,7 +958,16 @@ fn completed_build_ready(
     match bundle.owner_process_state {
         #[cfg(target_os = "macos")]
         OwnerProcessState::Live if !run.release_build => {
-            Some(owner_clear(bundle.lease.owner.pid, actual, run.deadline))
+            // A live writer group must keep its protection regardless of
+            // whether the lease owner pid still matches: owner_clear only
+            // inspects the owner pid, not child writers.
+            if scratch_lease::recorded_writer_group_live(&bundle.lease.filepath)
+                || !scratch_lease::owner_identity_matches(&bundle.lease.owner)
+            {
+                None
+            } else {
+                Some(owner_clear(bundle.lease.owner.pid, actual, run.deadline))
+            }
         }
         OwnerProcessState::Exited => Some(true),
         _ => None,

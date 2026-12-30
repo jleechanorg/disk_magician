@@ -38,6 +38,11 @@ pub struct ProcessOwner {
     pub host_boot_id: Option<String>,
     pub started: String,
     pub command: String,
+    /// Process group id observed at lease creation. Children keep the group
+    /// alive after the wrapper shell exits, so a missing owner pid alone does
+    /// not prove the run is idle.
+    #[serde(default)]
+    pub pgid: Option<u32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -222,6 +227,45 @@ fn records(name: &str) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// Sidecar recorded by a supervisor that launches the writer in its own
+/// process group (diskm run). It lets liveness follow the writer group after
+/// the supervisor pid exits.
+fn owner_group_record(bundle: &Path) -> io::Result<PathBuf> {
+    let digest = Sha256::digest(bundle.as_os_str().as_bytes());
+    Ok(records(RECORDS_DIR)?.join(format!("{digest:x}.group")))
+}
+
+pub(crate) fn record_owner_group(bundle: &Path, pgid: u32) -> io::Result<()> {
+    if pgid <= 1 {
+        return Err(io::Error::other("missing writer process group"));
+    }
+    let path = owner_group_record(bundle)?;
+    create_once(&path, format!("{pgid}\n").as_bytes())
+}
+
+/// Recorded writer process group for a bundle. A missing sidecar (older lease
+/// or run that never recorded one) is `None`; an unreadable or corrupt record
+/// is `Unknown`, which liveness treats as still live.
+enum RecordedGroup {
+    None,
+    Group(u32),
+    Unknown,
+}
+
+fn recorded_owner_group(bundle: &Path) -> RecordedGroup {
+    let Ok(path) = owner_group_record(bundle) else {
+        return RecordedGroup::Unknown;
+    };
+    match fs::read_to_string(&path) {
+        Ok(text) => match text.trim().parse::<u32>() {
+            Ok(value) if value > 1 => RecordedGroup::Group(value),
+            _ => RecordedGroup::Unknown,
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => RecordedGroup::None,
+        Err(_) => RecordedGroup::Unknown,
+    }
+}
+
 fn creator_record_path(path: &Path, m: &fs::Metadata) -> io::Result<PathBuf> {
     let birth = m
         .created()?
@@ -377,12 +421,18 @@ pub(crate) fn process_owner(pid: u32) -> io::Result<ProcessOwner> {
         return Err(io::Error::other("producer process is unavailable"));
     }
     let (uid, host_boot_id, started, command) = owner_details(pid)?;
+    let raw = unsafe { libc::getpgid(pid as libc::pid_t) };
+    // Only a process that leads its own group owns the group's descendants.
+    // A child spawned inside a shared group (a test harness, an editor shell)
+    // would otherwise keep the run "live" for unrelated siblings.
+    let pgid = (raw > 0 && raw as u32 == pid).then_some(raw as u32);
     Ok(ProcessOwner {
         pid,
         uid,
         host_boot_id,
         started,
         command,
+        pgid,
     })
 }
 
@@ -469,13 +519,29 @@ pub(crate) fn lookup_bundle_at(
 ) -> io::Result<VerifiedBundle> {
     let (lease, finish) = bundle_data(bundle, root, staged)?;
     Ok(VerifiedBundle {
-        owner_process_state: owner_process_state(&lease.owner),
+        owner_process_state: owner_process_state_for(&lease.owner, &lease.filepath),
         lease,
         finish,
     })
 }
 
-fn owner_process_state(expected: &ProcessOwner) -> OwnerProcessState {
+fn owner_process_state_for(expected: &ProcessOwner, bundle: &Path) -> OwnerProcessState {
+    owner_process_state(expected, recorded_owner_group(bundle))
+}
+
+fn owner_process_state(expected: &ProcessOwner, recorded: RecordedGroup) -> OwnerProcessState {
+    let recorded_group = match &recorded {
+        RecordedGroup::Group(value) => Some(*value),
+        _ => None,
+    };
+    let group_live = || {
+        matches!(recorded, RecordedGroup::Unknown)
+            || expected
+                .pgid
+                .into_iter()
+                .chain(recorded_group)
+                .any(group_has_members)
+    };
     match owner_details(expected.pid) {
         Ok((uid, boot_id, started, _))
             if uid == expected.uid
@@ -484,16 +550,120 @@ fn owner_process_state(expected: &ProcessOwner) -> OwnerProcessState {
         {
             OwnerProcessState::Live
         }
-        Ok(_) => OwnerProcessState::IdentityChanged,
+        // The pid was reused, but a recorded writer group can still be live.
+        Ok(_) => {
+            if group_live() {
+                OwnerProcessState::Live
+            } else {
+                OwnerProcessState::IdentityChanged
+            }
+        }
         // Missing identity metadata (including Linux boot_id) is not proof
         // of exit. Signal zero sends no signal and ESRCH confirms absence.
         Err(_)
             if unsafe { libc::kill(expected.pid as libc::pid_t, 0) } == -1
                 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) =>
         {
-            OwnerProcessState::Exited
+            if group_live() {
+                OwnerProcessState::Live
+            } else {
+                OwnerProcessState::Exited
+            }
         }
         Err(_) => OwnerProcessState::Unavailable,
+    }
+}
+
+/// True when the bundle's recorded writer process group (the `.group`
+/// sidecar written by a managed run) still has a live member, or its record
+/// is unreadable. Missing sidecar means not a managed writer group.
+#[cfg(target_os = "macos")]
+pub(crate) fn recorded_writer_group_live(bundle: &Path) -> bool {
+    match recorded_owner_group(bundle) {
+        RecordedGroup::Unknown => true,
+        RecordedGroup::Group(pgid) => group_has_members(pgid),
+        RecordedGroup::None => false,
+    }
+}
+
+/// True when the recorded lease owner pid is still the exact original process
+/// (matching uid, boot id and start string). A reused pid returns false.
+#[cfg(target_os = "macos")]
+pub(crate) fn owner_identity_matches(expected: &ProcessOwner) -> bool {
+    matches!(
+        owner_details(expected.pid),
+        Ok((uid, boot_id, started, _))
+            if uid == expected.uid
+                && boot_id == expected.host_boot_id
+                && started == expected.started
+    )
+}
+
+/// True when any live (non-zombie) process is still in process group `pgid`.
+fn group_has_members(pgid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return true;
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                // An incomplete /proc scan must not read as "no members".
+                Err(_) => return true,
+            };
+            let name = entry.file_name();
+            let Some(text) = name.to_str() else { continue };
+            if text.parse::<u32>().is_err() {
+                continue;
+            }
+            let stat = match fs::read_to_string(entry.path().join("stat")) {
+                Ok(stat) => stat,
+                // A process that exited between readdir and open is genuinely
+                // gone; any other read failure (permissions, I/O) must not be
+                // mistaken for absence.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return true,
+            };
+            let Some(end) = stat.rfind(')') else {
+                return true;
+            };
+            let fields: Vec<&str> = stat[end + 1..].split_whitespace().collect();
+            // After comm: 0=state, 1=ppid, 2=pgrp.
+            if fields.first() == Some(&"Z") {
+                continue;
+            }
+            match fields.get(2).and_then(|v| v.parse::<u32>().ok()) {
+                Some(group) if group == pgid => return true,
+                None => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(output) = Command::new("/bin/ps")
+            .args(["-axo", "pgid=,stat="])
+            .env("LC_ALL", "C")
+            .output()
+        else {
+            return true;
+        };
+        if !output.status.success() {
+            return true;
+        }
+        String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            let group = fields.next().and_then(|v| v.parse::<u32>().ok());
+            let state = fields.next().unwrap_or("");
+            group == Some(pgid) && !state.starts_with('Z')
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pgid;
+        false
     }
 }
 
@@ -800,7 +970,7 @@ pub(crate) fn lease_at(
             if !dirs.contains(&lease.inode) {
                 return Ok(false);
             }
-            let state = owner_process_state(&lease.owner);
+            let state = owner_process_state_for(&lease.owner, &lease.filepath);
             Ok(crate::scratch_expired::lease_protects(&lease.kind, &state).is_some())
         })? {
             return Ok(Some(LegacyLease::Build { owner_live: true }));
