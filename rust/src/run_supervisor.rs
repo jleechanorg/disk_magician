@@ -1,3 +1,4 @@
+use crate::time_windows::RUN_CHILD_POLL;
 #[cfg(unix)]
 use std::collections::HashSet;
 use std::fs;
@@ -7,7 +8,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 static RECEIVED_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
@@ -60,6 +61,17 @@ pub(crate) struct Outcome {
     pub channels: serde_json::Value,
 }
 
+fn scan_delay(cost: Duration, used: u64, budget: u64) -> Duration {
+    use crate::time_windows::{RUN_SCAN_MAX_DELAY, RUN_SCAN_NEAR_LIMIT};
+    let limit = if used >= budget - budget / 10 {
+        RUN_SCAN_NEAR_LIMIT
+    } else {
+        RUN_SCAN_MAX_DELAY
+    };
+    // Leave roughly twelve walk durations idle between expensive scans.
+    cost.saturating_mul(12).clamp(RUN_CHILD_POLL, limit)
+}
+
 /// Runs a command in a fresh process group and stops that group if its output
 /// tree exceeds the caller's byte budget. `root` must be the leased output
 /// directory selected by the caller.
@@ -110,12 +122,14 @@ pub(crate) fn supervise(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()?;
+    let mut next_scan = Instant::now();
+    let mut usage = TreeUsage::default();
     let mut peak = 0;
     let mut evidence_peak = 0;
     let mut owned_stop = false;
     let mut watcher: Option<thread::JoinHandle<()>> = None;
-    let mut next_watch = std::time::Instant::now() + Duration::from_secs(2);
-    let mut last_pressure_poll = std::time::Instant::now() - Duration::from_secs(2);
+    let mut next_watch = Instant::now() + Duration::from_secs(2);
+    let mut last_pressure_poll = Instant::now() - Duration::from_secs(2);
     loop {
         #[cfg(unix)]
         {
@@ -132,14 +146,18 @@ pub(crate) fn supervise(
                 });
             }
         }
-        let usage = match measure() {
-            Ok(value) => value,
-            Err(error) => {
-                stop_owned_group(child.id());
-                let _ = child.wait();
-                return Err(error);
-            }
-        };
+        let started = Instant::now();
+        if started >= next_scan {
+            usage = match measure() {
+                Ok(value) => value,
+                Err(error) => {
+                    stop_owned_group(child.id());
+                    let _ = child.wait();
+                    return Err(error);
+                }
+            };
+            next_scan = Instant::now() + scan_delay(started.elapsed(), usage.budget_bytes, budget);
+        }
         let current = usage.budget_bytes;
         peak = peak.max(current);
         evidence_peak = evidence_peak.max(usage.apparent_bytes);
@@ -147,13 +165,12 @@ pub(crate) fn supervise(
             eprintln!("diskm run: allocation accounting failed for {id}: {error}");
         }
         if last_pressure_poll.elapsed() >= Duration::from_secs(2) {
-            last_pressure_poll = std::time::Instant::now();
+            last_pressure_poll = Instant::now();
             // Volume probes must never delay byte-budget enforcement.
-            if std::time::Instant::now() >= next_watch
+            if Instant::now() >= next_watch
                 && watcher.as_ref().is_none_or(thread::JoinHandle::is_finished)
             {
-                next_watch =
-                    std::time::Instant::now() + crate::time_windows::WRITER_SAMPLE_INTERVAL;
+                next_watch = Instant::now() + crate::time_windows::WRITER_SAMPLE_INTERVAL;
                 watcher = Some(thread::spawn(|| {
                     if let Err(error) = crate::intervention::watch() {
                         eprintln!("diskm run: pressure watch: {error}");
@@ -207,7 +224,7 @@ pub(crate) fn supervise(
                 channels: final_usage.channels(),
             });
         }
-        thread::sleep(Duration::from_millis(200));
+        thread::sleep(RUN_CHILD_POLL);
     }
 }
 

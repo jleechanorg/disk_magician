@@ -52,6 +52,11 @@ pub const PROBE_POLL: Duration = Duration::from_millis(20);
 /// `DISK_MAGICIAN_LEDGER_STALE_HOURS` overrides it.
 pub const LEDGER_STALE_HOURS: f64 = 48.0;
 
+// Keep process checks responsive even when output accounting backs off.
+pub const RUN_CHILD_POLL: Duration = Duration::from_millis(200);
+pub const RUN_SCAN_MAX_DELAY: Duration = Duration::from_secs(6);
+pub const RUN_SCAN_NEAR_LIMIT: Duration = Duration::from_secs(1);
+
 /// Scheduler cadences and run budgets. Templates in `launchd/` and `systemd/`
 /// carry `@<NAME>_SECONDS@` placeholders that `scripts/render_template.py`
 /// fills from `diskm time-windows`.

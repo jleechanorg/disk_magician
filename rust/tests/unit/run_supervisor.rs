@@ -1,6 +1,43 @@
 use super::*;
 
 #[test]
+fn scan_delay_backs_off_with_scan_cost_and_caps_near_budget() {
+    use std::time::Duration;
+
+    assert_eq!(
+        scan_delay(Duration::ZERO, 0, 100),
+        Duration::from_millis(200)
+    );
+    assert_eq!(
+        scan_delay(Duration::from_millis(100), 0, 100),
+        Duration::from_millis(1200)
+    );
+    assert_eq!(
+        scan_delay(Duration::from_secs(1), 0, 100),
+        Duration::from_secs(6)
+    );
+    assert_eq!(
+        scan_delay(Duration::from_millis(100), 899, 1000),
+        Duration::from_millis(1200)
+    );
+    assert_eq!(
+        scan_delay(Duration::from_secs(1), 900, 1000),
+        Duration::from_secs(1)
+    );
+
+    let budget = u64::MAX;
+    let cap_at = budget - budget / 10;
+    assert_eq!(
+        scan_delay(Duration::from_millis(100), cap_at - 1, budget),
+        Duration::from_millis(1200)
+    );
+    assert_eq!(
+        scan_delay(Duration::from_millis(100), cap_at, budget),
+        Duration::from_secs(1)
+    );
+}
+
+#[test]
 fn disappearing_fixture_still_counts_siblings_and_requires_root() {
     let root = std::env::var_os("OUTPUT_ROOT")
         .map(std::path::PathBuf::from)
