@@ -76,7 +76,7 @@ fn scan_delay(cost: Duration, used: u64, budget: u64) -> Duration {
 // Sample before walking so writes during the walk count toward the next check.
 fn rescan_early(before: Option<u64>, now: Option<u64>, remaining: u64) -> bool {
     match (before, now) {
-        (Some(a), Some(b)) => a.saturating_sub(b) >= remaining.div_ceil(2),
+        (Some(a), Some(b)) => a.saturating_sub(b) >= remaining.div_ceil(2).max(1),
         _ => true,
     }
 }
