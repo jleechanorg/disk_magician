@@ -638,14 +638,24 @@ fn shared_asset_links(wt: &Path, deadline: Instant) -> bool {
     ) else {
         return false;
     };
-    let store = Path::new(common.trim_end()).join("worldai-assets");
+    let Ok(store) = Path::new(common.trim_end())
+        .join("worldai-assets")
+        .canonicalize()
+    else {
+        return false;
+    };
+    if store.starts_with(wt) {
+        return false;
+    }
     let pins = wt.join(".assets");
     fs::symlink_metadata(&pins).is_ok_and(|m| m.is_dir())
         && fs::read_dir(pins).is_ok_and(|mut entries| {
             entries.all(|e| {
                 e.is_ok_and(|e| {
                     let target = store.join(e.file_name());
-                    target.is_dir() && fs::read_link(e.path()).is_ok_and(|link| link == target)
+                    e.file_type().is_ok_and(|t| t.is_symlink())
+                        && target.is_dir()
+                        && e.path().canonicalize().is_ok_and(|link| link == target)
                 })
             })
         })

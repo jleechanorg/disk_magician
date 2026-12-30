@@ -261,6 +261,11 @@ fn archive_supports_the_twelve_hour_content_floor() {
     std::os::unix::fs::symlink(&shared, pins.join("revision")).unwrap();
     fs::write(repo.join(".git/info/exclude"), ".assets/\n").unwrap();
     fs::write(wt_old.join(".DS_Store"), b"\0\0\0\x01Bud1").unwrap();
+    let wt_local = wt_root.join("archive-hours/wt-local");
+    add_worktree(&repo, &wt_local, "b-local");
+    fs::create_dir(wt_local.join(".assets")).unwrap();
+    fs::write(wt_local.join(".assets/revision"), "unique").unwrap();
+    age_files(&wt_local, 10);
     assert!(Command::new("touch")
         .args(["-h", "-t", "202001010000"])
         .arg(pins.join("revision"))
@@ -291,7 +296,8 @@ fn archive_supports_the_twelve_hour_content_floor() {
     );
     assert_eq!(dry["min_hours"], 12);
     assert!(dry.get("min_days").is_none());
-    assert_eq!(find_wt(&dry, &wt_old)["status"], "candidate");
+    assert_eq!(find_wt(&dry, &wt_local)["reason"], "dirty", "{dry}");
+    assert_eq!(find_wt(&dry, &wt_old)["status"], "candidate", "{dry}");
     assert_eq!(find_wt(&dry, &wt_recent)["reason"], "too_recent");
 
     let central_default = run_diskm(
@@ -392,10 +398,14 @@ fn archive_supports_the_twelve_hour_content_floor() {
         ],
         None,
     );
-    assert_eq!(find_wt(&clean, &wt_old)["status"], "archived");
+    assert_eq!(find_wt(&clean, &wt_old)["status"], "archived", "{clean}");
     assert_eq!(find_wt(&clean, &wt_recent)["reason"], "too_recent");
     assert!(!wt_old.exists());
     assert_eq!(fs::read_to_string(shared.join("keep")).unwrap(), "asset");
+    assert_eq!(
+        fs::read_to_string(wt_local.join(".assets/revision")).unwrap(),
+        "unique"
+    );
     assert!(wt_recent.exists());
     assert!(git(&origin, &["ls-remote", ".", "refs/heads/archive/wt-old"]).contains(&old_sha));
     let deletion = fs::read_to_string(deletion_log).unwrap();

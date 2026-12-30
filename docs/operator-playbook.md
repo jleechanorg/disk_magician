@@ -287,6 +287,23 @@ excluded only when their contents are wholly reproducible; credentials,
 unknown ignored files and LFS/source dependencies stay local. Inspect status,
 open use, holds and consumers before using `diskm worktree-archive`.
 
+### Recording owner releases
+
+Keep the owner-approved evidence manifest in
+`~/.disk_magician_state/owner-clearances/<run-directory-name>.json`.
+The matching `<run_key>.sha256` contains `APPROVED <SHA-256 of manifest bytes>`
+and a newline. Keep both files private (0600). Scheduled and exact checks
+use the same approval. For an exited, unheld evidence run a missing finish
+record alone does not invalidate the handoff. An active producer, conflicting
+hold or failed recovery check still blocks removal.
+
+For a released native worktree, record the owner's explicit release under
+`owner-clearances/<lease filename stem>.sha256` in the same format, hashing
+the exact `worktree_leases/<stem>.json` bytes. This retires only that lease
+for archive checks. Preserve all other leases, open use and GitHub checks.
+Finder metadata and verified links to shared Git assets stay with the unit.
+Untracked source and tracked edits still block removal.
+
 ### Operator-approved early build release
 
 Only on live operator approval for the exact paths, use
