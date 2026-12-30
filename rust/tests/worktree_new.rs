@@ -1,4 +1,5 @@
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -428,4 +429,28 @@ fn shares_unchanged_files_but_never_a_siblings_local_changes() {
     assert!(fs::metadata(&same).unwrap().modified().unwrap() >= started);
     fs::write(&same, "mine").unwrap();
     assert!(fs::read_to_string(repo.join("art/same")).unwrap() == "same".repeat(20_000));
+}
+
+#[test]
+fn worktree_new_lease_uses_the_canonical_hash_name() {
+    let fx = Fixture::new();
+    let repo = fx.repo();
+    let wt = success(fx.run(&["worktree-new", repo.to_str().unwrap(), "lease-name"]));
+    let real = fs::canonicalize(&wt).unwrap();
+    let mut hasher = Sha256::new();
+    hasher.update(real.as_os_str().as_encoded_bytes());
+    let expected = format!("{}.json", &format!("{:x}", hasher.finalize())[..16]);
+    let leases = fx.0.join("state/worktree_leases");
+    let names: Vec<String> = fs::read_dir(&leases)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names.contains(&expected),
+        "expected canonical lease {expected}, got {names:?}"
+    );
+    assert!(
+        names.iter().all(|n| !n.starts_with("native-")),
+        "legacy native- lease name recurred: {names:?}"
+    );
 }
