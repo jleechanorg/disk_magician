@@ -574,6 +574,31 @@ fn owner_process_state(expected: &ProcessOwner, recorded: RecordedGroup) -> Owne
     }
 }
 
+/// True when the bundle's recorded writer group (or the owner's own process
+/// group) still has a live member, or its group record is unreadable.
+pub(crate) fn bundle_group_live(bundle: &Path, owner_pgid: Option<u32>) -> bool {
+    if owner_pgid.is_some_and(group_has_members) {
+        return true;
+    }
+    match recorded_owner_group(bundle) {
+        RecordedGroup::Unknown => true,
+        RecordedGroup::Group(pgid) => group_has_members(pgid),
+        RecordedGroup::None => false,
+    }
+}
+
+/// True when the recorded lease owner pid is still the exact original process
+/// (matching uid, boot id and start string). A reused pid returns false.
+pub(crate) fn owner_identity_matches(expected: &ProcessOwner) -> bool {
+    matches!(
+        owner_details(expected.pid),
+        Ok((uid, boot_id, started, _))
+            if uid == expected.uid
+                && boot_id == expected.host_boot_id
+                && started == expected.started
+    )
+}
+
 /// True when any live (non-zombie) process is still in process group `pgid`.
 fn group_has_members(pgid: u32) -> bool {
     #[cfg(target_os = "linux")]

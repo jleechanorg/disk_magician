@@ -56,9 +56,25 @@ fn shared_identity_on_an_isolated_filesystem() {
 #[test]
 fn recorded_owner_group_distinguishes_none_from_unreadable() {
     // Missing sidecar is None (older lease); a corrupt or unreadable one must
-    // be Unknown so liveness treats it as live instead of absent.
+    // be Unknown so liveness treats it as live instead of absent. Run in a
+    // child with its own state dir so the real state stays untouched.
+    const CASE: &str =
+        "scratch_lease::creator_tests::recorded_owner_group_distinguishes_none_from_unreadable";
     let root = std::env::temp_dir().join(format!("diskm-group-record-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    if std::env::var_os("DISKM_GROUP_UNIT_CHILD").is_none() {
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CASE])
+            .env("DISKM_GROUP_UNIT_CHILD", &root)
+            .env("DISK_MAGICIAN_STATE_DIR", root.join("state"))
+            .status()
+            .unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert!(status.success());
+        return;
+    }
+    let root = std::path::PathBuf::from(std::env::var_os("DISKM_GROUP_UNIT_CHILD").unwrap());
     fs::create_dir_all(&root).unwrap();
     let bundle = root.join("bundle");
     fs::create_dir_all(&bundle).unwrap();
@@ -74,5 +90,4 @@ fn recorded_owner_group_distinguishes_none_from_unreadable() {
         recorded_owner_group(&bundle),
         RecordedGroup::Group(12345)
     ));
-    let _ = fs::remove_dir_all(&root);
 }
