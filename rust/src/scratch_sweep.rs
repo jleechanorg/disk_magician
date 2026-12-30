@@ -132,20 +132,57 @@ pub fn run(options: &Options) -> io::Result<(Value, bool)> {
     })
 }
 
+// A cleanup objective only. Job admission and intervention use their own reserve.
+const HOST_TARGET: u64 = 200 << 30;
+
+fn host_available(sample: &Value, host: &str) -> Option<u64> {
+    sample["constraints"]
+        .as_array()?
+        .iter()
+        .find(|pool| pool["path"] == host)?["df_available_bytes"]
+        .as_u64()
+}
+
+fn pressure_due(sample: &Value, available: Option<u64>) -> bool {
+    sample["percent"].as_f64().is_some_and(|p| p >= 70.0)
+        || available.is_some_and(|free| free < HOST_TARGET)
+}
+
+fn goal_report(before: Option<u64>, after: Option<u64>) -> Value {
+    json!({"target_bytes":HOST_TARGET,"before_bytes":before,"after_bytes":after,
+        "deficit_bytes":after.map(|n| HOST_TARGET.saturating_sub(n)),
+        "net_bytes":before.zip(after).map(|(a,b)| i128::from(b) - i128::from(a))})
+}
+
+fn timer_scope(options: &Options, trigger: &str) -> bool {
+    options.clean
+        && !options.system_tmp
+        && !options.outputs
+        && options.paths.is_empty()
+        && (matches!(trigger, "timer" | "scratch-pressure-timer")
+            || (trigger == "scratch-expired-timer" && options.expired))
+}
+
+pub(crate) fn scheduled_full(options: &Options) -> bool {
+    timer_scope(
+        options,
+        &std::env::var("DISK_MAGICIAN_TRIGGER").unwrap_or_default(),
+    )
+}
+
+fn host_df() -> Option<u64> {
+    crate::status::read_capacity(Path::new(crate::pressure::HOST))
+        .ok()
+        .map(|s| s.available_bytes)
+}
+
 fn run_root(options: &Options) -> io::Result<(Value, bool)> {
     let started = SystemTime::now();
     let state = job_receipt::state_dir(None)?;
     let mut precondition = Value::Null;
-    let scheduled = options.clean
-        && !options.expired
-        && !options.system_tmp
-        && !options.outputs
-        && options.paths.is_empty()
-        && matches!(
-            std::env::var("DISK_MAGICIAN_TRIGGER").as_deref(),
-            Ok("timer" | "scratch-pressure-timer")
-        );
-    let result = if scheduled {
+    let scheduled = scheduled_full(options);
+    let before = scheduled.then(host_df).flatten();
+    let mut result = if scheduled && !options.expired {
         pressure_tick(&state, options, &mut precondition)
     } else if options.clean
         && !options.expired
@@ -158,6 +195,15 @@ fn run_root(options: &Options) -> io::Result<(Value, bool)> {
     } else {
         sweep(&state, options, &mut precondition).map(|(body, done, _)| (body, done))
     };
+    let mut failure = Value::Null;
+    if scheduled {
+        // Measure independently of pressure sampling, even on a busy lock or skipped pass.
+        let body = match &mut result {
+            Ok((report, _)) => report,
+            Err(_) => &mut failure,
+        };
+        body["host_goal"] = goal_report(before, host_df());
+    }
     let reason;
     let (postcondition, completion) = match &result {
         Ok((report, true)) => (report.clone(), job_receipt::Completion::Success),
@@ -167,7 +213,7 @@ fn run_root(options: &Options) -> io::Result<(Value, bool)> {
         ),
         Err(error) => {
             reason = error.to_string();
-            (Value::Null, job_receipt::Completion::Error(&reason))
+            (failure, job_receipt::Completion::Error(&reason))
         }
     };
     job_receipt::publish_terminal(
@@ -201,7 +247,8 @@ fn pressure_tick(
         return Err(io::Error::other("hostname unavailable"));
     }
     before["host"] = json!(String::from_utf8_lossy(&host.stdout).trim());
-    let due = before["percent"].as_f64().is_some_and(|p| p >= 70.0);
+    let initial = host_available(&before, crate::pressure::HOST);
+    let due = pressure_due(&before, initial);
     if due {
         before["unmanaged"] = crate::writers::sample(state, &before["constraints"], false)
             .unwrap_or_else(|_| json!({"incomplete":true,"writers":[],"reason":"probe_failed"}));
@@ -353,3 +400,7 @@ fn sweep(
     }
     Ok((report, complete && done, inventory))
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/host_goal.rs"]
+mod host_goal;

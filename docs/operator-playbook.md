@@ -450,6 +450,28 @@ status, history, frontier, preview, growth, cleanup-health, scratch-index,
 search, manifest, qualify, target-apply, or large-files commands. Report
 incomplete coverage and distinguish current observations from history.
 
+## Scheduled host free space
+
+The 20-minute pressure job requests the existing expiry sweep at 70% occupancy
+or below 200 GiB available on Mac Data or Linux root. Hourly expiry still runs
+regardless of capacity. The free-space goal cannot veto a build, pause a writer,
+send an alert or release a hold. Admission keeps the 10 GiB reserve after
+outstanding reservations and the full requested budget on every affected pool.
+
+Read `postcondition.host_goal` in scheduled Scratch sweep receipts. Compare
+`before_bytes` and `after_bytes` with host `df -kP` availability multiplied by
+1024. `net_bytes` includes concurrent writes and can be negative. `deficit_bytes`
+is the remaining gap to `target_bytes`. Missing readings yield null. Never add
+Scratch free space to the host figure. Freeing loop-mounted files may leave
+the backing image allocated.
+
+Competing sweeps leave the lock holder running and wait for the next tick.
+After a scan deadline, `scratch-resume.json` in the private state directory
+can nominate a new starting point for the next full scheduled directory scan.
+It contains a JSON path string or null after a complete pass. Discovery and
+all safety checks repeat. A stale hint is harmless, including after rollback.
+A single slow tree may remain incomplete. Check deferred entries in the receipt.
+
 ## Native cleaner boundaries
 
 The [two-layer policy](../AGENTS.md#two-layers-for-operator-directed-cleanup)

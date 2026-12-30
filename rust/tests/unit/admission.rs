@@ -161,3 +161,12 @@ fn separate_backing_free_space_limits_admission_even_below_eighty_percent() {
     assert_eq!(remaining_capacity(&sample, 30 * GIB, GIB), 2 * GIB);
     assert_eq!(remaining_capacity(&sample, 11 * GIB, GIB), 0);
 }
+
+#[test]
+fn battler_review_fits_below_host_goal_without_waiving_reservations() {
+    let sample = json!({"percent":95,"free_bytes":12*GIB});
+    let available = remaining_capacity(&sample, 12 * GIB, GIB);
+    assert_eq!(available, GIB);
+    assert!(4_600_000 <= available);
+    assert!(GIB + 1 > available);
+}
