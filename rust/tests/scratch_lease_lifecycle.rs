@@ -339,12 +339,7 @@ fn exited_group_leader_with_live_child_is_still_live() {
     let mut child = command.spawn().unwrap();
     let leader = child.id() as i32;
     let pgid = unsafe { libc::getpgid(leader) };
-    if pgid != leader {
-        let _ = unsafe { libc::kill(-leader, libc::SIGKILL) };
-        let _ = child.kill();
-        let _ = child.wait();
-        return;
-    }
+    assert_eq!(pgid, leader, "test group leader setup failed");
     let mut f = fixture("exited-leader-live-child");
     let run = allocate(&mut f, "build", &["--owner-pid", &leader.to_string()]);
     // Let the shell spawn its children, then kill only the leader; the

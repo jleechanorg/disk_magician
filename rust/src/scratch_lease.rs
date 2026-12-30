@@ -227,6 +227,28 @@ fn records(name: &str) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// Sidecar recorded by a supervisor that launches the writer in its own
+/// process group (diskm run). It lets liveness follow the writer group after
+/// the supervisor pid exits.
+fn owner_group_record(bundle: &Path) -> io::Result<PathBuf> {
+    let digest = Sha256::digest(bundle.as_os_str().as_bytes());
+    Ok(records(RECORDS_DIR)?.join(format!("{digest:x}.group")))
+}
+
+pub(crate) fn record_owner_group(bundle: &Path, child_pid: u32) -> io::Result<()> {
+    let raw = unsafe { libc::getpgid(child_pid as libc::pid_t) };
+    if raw <= 0 {
+        return Ok(());
+    }
+    let path = owner_group_record(bundle)?;
+    create_once(&path, format!("{}\n", raw as u32).as_bytes())
+}
+
+fn recorded_owner_group(bundle: &Path) -> Option<u32> {
+    let path = owner_group_record(bundle).ok()?;
+    fs::read_to_string(path).ok()?.trim().parse::<u32>().ok()
+}
+
 fn creator_record_path(path: &Path, m: &fs::Metadata) -> io::Result<PathBuf> {
     let birth = m
         .created()?
@@ -480,13 +502,18 @@ pub(crate) fn lookup_bundle_at(
 ) -> io::Result<VerifiedBundle> {
     let (lease, finish) = bundle_data(bundle, root, staged)?;
     Ok(VerifiedBundle {
-        owner_process_state: owner_process_state(&lease.owner),
+        owner_process_state: owner_process_state_for(&lease.owner, &lease.filepath),
         lease,
         finish,
     })
 }
 
-fn owner_process_state(expected: &ProcessOwner) -> OwnerProcessState {
+fn owner_process_state_for(expected: &ProcessOwner, bundle: &Path) -> OwnerProcessState {
+    let extra = recorded_owner_group(bundle);
+    owner_process_state(expected, extra)
+}
+
+fn owner_process_state(expected: &ProcessOwner, recorded_group: Option<u32>) -> OwnerProcessState {
     match owner_details(expected.pid) {
         Ok((uid, boot_id, started, _))
             if uid == expected.uid
@@ -502,7 +529,8 @@ fn owner_process_state(expected: &ProcessOwner) -> OwnerProcessState {
             if unsafe { libc::kill(expected.pid as libc::pid_t, 0) } == -1
                 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) =>
         {
-            if expected.pgid.is_some_and(group_has_members) {
+            let groups = expected.pgid.into_iter().chain(recorded_group);
+            if groups.into_iter().any(group_has_members) {
                 OwnerProcessState::Live
             } else {
                 OwnerProcessState::Exited
@@ -525,17 +553,26 @@ fn group_has_members(pgid: u32) -> bool {
             if text.parse::<u32>().is_err() {
                 continue;
             }
-            let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
-                continue;
+            let stat = match fs::read_to_string(entry.path().join("stat")) {
+                Ok(stat) => stat,
+                // A process that exited between readdir and open is genuinely
+                // gone; any other read failure (permissions, I/O) must not be
+                // mistaken for absence.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return true,
             };
-            let Some(end) = stat.rfind(')') else { continue };
+            let Some(end) = stat.rfind(')') else {
+                return true;
+            };
             let fields: Vec<&str> = stat[end + 1..].split_whitespace().collect();
             // After comm: 0=state, 1=ppid, 2=pgrp.
             if fields.first() == Some(&"Z") {
                 continue;
             }
-            if fields.get(2).and_then(|v| v.parse::<u32>().ok()) == Some(pgid) {
-                return true;
+            match fields.get(2).and_then(|v| v.parse::<u32>().ok()) {
+                Some(group) if group == pgid => return true,
+                None => return true,
+                _ => {}
             }
         }
         false
@@ -869,7 +906,7 @@ pub(crate) fn lease_at(
             if !dirs.contains(&lease.inode) {
                 return Ok(false);
             }
-            let state = owner_process_state(&lease.owner);
+            let state = owner_process_state_for(&lease.owner, &lease.filepath);
             Ok(crate::scratch_expired::lease_protects(&lease.kind, &state).is_some())
         })? {
             return Ok(Some(LegacyLease::Build { owner_live: true }));

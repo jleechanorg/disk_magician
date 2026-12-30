@@ -110,6 +110,13 @@ pub(crate) fn supervise(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()?;
+    // The writer runs in its own process group (`process_group(0)` above).
+    // Record that group so lease liveness can follow the writer after this
+    // supervising pid exits instead of judging the run idle.
+    let _ = crate::scratch_lease::record_owner_group(root, child.id());
+    if let Some(build) = build {
+        let _ = crate::scratch_lease::record_owner_group(&build.filepath, child.id());
+    }
     let mut peak = 0;
     let mut evidence_peak = 0;
     let mut owned_stop = false;
