@@ -122,6 +122,9 @@ for the exact-file protocol, recovery and limits of the installed implementation
   and `MEMORY.md`), `*.sqlite*`/`*.db*`, or any conversation file within
   `SESSION_STORE_FLOOR_DAYS`. Never replace a mutable tool state root with a
   symlink to another live state root.
+- Jeffrey’s Dec 30 exception covers verified Mach-O `.rcgu.o` compiler
+  objects with incidental `.db` hashes only in whole, completed, exited
+  builds older than four hours. Real databases remain protected.
 - Standing session-store retention (operator decisions 2026-12-03 and 2026-12-24; scheduled on
   the `SESSION_PRUNE_INTERVAL` cadence, `diskm session-prune --clean`):
   normally removes only regular files strictly older than `SESSION_STORE_FLOOR_DAYS`

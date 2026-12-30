@@ -5477,3 +5477,113 @@ fn disposable_marker_distinguishes_empty_cache_from_gitfile() {
         assert!(fx.root.join(name).exists());
     }
 }
+
+#[test]
+fn mach_object_requires_old_completed_exited_build() {
+    use sha2::{Digest, Sha256};
+    if let Some(base) = std::env::var_os("DISKM_OBJECT_FIXTURE") {
+        let base = PathBuf::from(base);
+        let scratch = base.join("scratch");
+        let cutoff = age();
+        let mut run = Run::new(&scratch, fs::metadata(&scratch).unwrap().dev(), cutoff);
+        run.observed_now = cutoff + 5 * 3600 * 1_000_000_000;
+        run.build_cutoff = Some(cutoff);
+        run.holds = base.join("state/evidence-holds.json");
+        run.hooks.open = Box::new(|_, _| Ok(false));
+        run.log = base.join("deletions.log");
+        run.clean = true;
+        let report = sweep(&run).unwrap();
+        assert_eq!(
+            report
+                .removed
+                .iter()
+                .map(|x| x.0.clone())
+                .collect::<Vec<_>>(),
+            [scratch.join("runs/20261230/app/completed")],
+            "{:?} {:?}",
+            report.kept,
+            report.deferred
+        );
+        for name in [
+            "abandoned",
+            "database",
+            "truncated",
+            "live",
+            "fresh",
+            "sqlite",
+        ] {
+            assert!(scratch.join("runs/20261230/app").join(name).exists());
+        }
+        return;
+    }
+    let fx = Fx::new("mach-object");
+    let scratch = fx.root.join("scratch");
+    let state = fx.root.join("state");
+    let leases = state.join("scratch-runs");
+    fs::create_dir_all(&leases).unwrap();
+    for p in [&leases, &state] {
+        fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    for name in [
+        "completed",
+        "abandoned",
+        "database",
+        "truncated",
+        "live",
+        "fresh",
+        "sqlite",
+    ] {
+        let run = scratch.join("runs/20261230/app").join(name);
+        fs::create_dir_all(&run).unwrap();
+        let mut bytes = vec![0; 104];
+        for (at, word) in [
+            (0, 0xfeedfacfu32),
+            (4, 0x0100000c),
+            (12, 1),
+            (16, 1),
+            (20, 72),
+            (32, 0x19),
+            (36, 72),
+        ] {
+            bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        if name == "database" {
+            bytes = b"SQLite format 3\0".to_vec();
+        }
+        if name == "truncated" {
+            bytes.truncate(16);
+        }
+        fs::write(
+            run.join(if name == "sqlite" {
+                "state.sqlite.db.rcgu.o"
+            } else {
+                "crate.db.rcgu.o"
+            }),
+            bytes,
+        )
+        .unwrap();
+        let meta = fs::metadata(&run).unwrap();
+        let old = now_ns() - 3600 * 1_000_000_000;
+        let owner = serde_json::json!({"pid":if name=="live"{std::process::id()}else{dead_pid()},"uid":unsafe{libc::geteuid()},"command":"bash","started":"test","host_boot_id":null});
+        let key = format!("{:x}", Sha256::digest(run.as_os_str().as_encoded_bytes()));
+        let lease = serde_json::json!({"schema_version":1,"bundle_id":name,"kind":"build","root":scratch,"filepath":run,"repository":fx.root,"device":meta.dev(),"inode":meta.ino(),"created_epoch_nanos":old,"filesystem_created_epoch_nanos":null,"filesystem_modified_epoch_nanos":null,"filesystem_times_observed_epoch_nanos":now_ns(),"owner":owner,"creator":{"label":"bash","cwd":fx.root,"hints":{}}});
+        let finish = serde_json::json!({"bundle_id":name,"filepath":run,"owner":owner,"outcome":if name=="abandoned"{"abandoned"}else{"completed"},"finished_epoch_nanos":if name=="fresh"{now_ns()+3*3600*1_000_000_000}else{old}});
+        fs::write(leases.join(format!("{key}.json")), lease.to_string()).unwrap();
+        fs::write(
+            leases.join(format!("{key}.finished.json")),
+            finish.to_string(),
+        )
+        .unwrap();
+    }
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "mach_object_requires_old_completed_exited_build"])
+        .env("DISK_MAGICIAN_STATE_DIR", state)
+        .env("DISKM_OBJECT_FIXTURE", &fx.root)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}

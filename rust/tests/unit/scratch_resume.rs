@@ -65,3 +65,24 @@ fn resume_hint_checkpoint_round_trips_under_output_root() {
     assert_eq!(read_resume_hint(&path), Some(single.join("A")));
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn scheduled_handoffs_follow_local_work_and_rotate_after_timeout() {
+    let mut run = Run::new(Path::new("/scratch"), 0, 0);
+    let paths = candidates(&["slow", "local", "next"]);
+    let bytes = BTreeMap::from([
+        (paths[0].clone(), 100),
+        (paths[1].clone(), 1),
+        (paths[2].clone(), 50),
+    ]);
+    for p in [&paths[0], &paths[2]] {
+        run.scheduled.insert(p.clone(), None);
+    }
+    let mut first = paths.clone();
+    order_removals(&run, &mut first, &bytes);
+    assert_eq!(first, candidates(&["local", "slow", "next"]));
+    let mut second = paths;
+    resume_order(&mut second, Some(&first[2]));
+    order_removals(&run, &mut second, &bytes);
+    assert_eq!(second, candidates(&["local", "next", "slow"]));
+}

@@ -241,11 +241,9 @@ fn reviewed_archive_retry_uses_stable_generation_and_streams_bytes() {
     };
     let end = Instant::now() + Duration::from_secs(5);
     let first =
-        archive_reviewed_with_policy(&root, "run-1", rel, &digest, &manifest, end, (&policy, &g))
-            .unwrap();
+        archive_reviewed(&root, "run-1", rel, &digest, &manifest, end, (&policy, &g)).unwrap();
     let again =
-        archive_reviewed_with_policy(&root, "run-1", rel, &digest, &manifest, end, (&policy, &g))
-            .unwrap();
+        archive_reviewed(&root, "run-1", rel, &digest, &manifest, end, (&policy, &g)).unwrap();
     assert!(root.join("uploaded").is_dir());
     assert_eq!(first, again);
     assert!(first.ends_with("#42"));

@@ -2,7 +2,10 @@ use super::*;
 #[test]
 fn compress_history_roundtrip_and_hold() {
     let base = std::env::var_os("OUTPUT_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
-    let root = base.join(format!("history-{}", std::process::id()));
+    let root = base
+        .canonicalize()
+        .unwrap()
+        .join(format!("history-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
     let path = root.join("old.json");
     let gz = path.with_extension("json.gz");

@@ -285,32 +285,35 @@ impl PrivateMedia {
     }
 }
 
-/// Archive one exact file from an owner-reviewed inventory. The object name is
-/// stable across retries and binds the approved manifest and relative path.
-pub(crate) fn archive_reviewed(
-    root: &Path,
-    run_key: &str,
-    relative: &Path,
-    digest: &str,
-    manifest_digest: &str,
+// Bind audience checks to the complete inventory. Object-specific lifecycle
+// checks still run per key because overlapping prefix rules can differ.
+pub(crate) fn with_private_archive<T>(
     end: std::time::Instant,
-) -> io::Result<String> {
+    operation: impl FnOnce(&PrivateMedia) -> io::Result<T>,
+) -> io::Result<T> {
     let home = std::env::var_os("HOME").ok_or_else(|| invalid("missing HOME"))?;
-    let config = crate::volume_config::configuration(Path::new(&home))?;
+    let mut config = crate::volume_config::configuration(Path::new(&home))?;
     let policy: PrivateMedia =
-        serde_json::from_value(config["scratch_private_media_offload"].clone())?;
-    archive_reviewed_with_policy(
-        root,
-        run_key,
-        relative,
-        digest,
-        manifest_digest,
-        end,
-        (&policy, Path::new("gcloud")),
-    )
+        serde_json::from_value(config["scratch_private_media_offload"].take())?;
+    if !valid_slug(&policy.bucket)
+        || !policy
+            .prefix
+            .split('/')
+            .all(|p| valid_slug(p) && p != "." && p != "..")
+        || policy.durable
+        || policy.retention_days != 7
+    {
+        return Err(invalid("archive requires private seven-day policy"));
+    }
+    let cloud = Path::new("gcloud");
+    policy.check_audience(cloud, end)?;
+    let result = operation(&policy)?;
+    policy.check_audience(cloud, end)?;
+    Ok(result)
 }
 
-fn archive_reviewed_with_policy(
+/// Archive an explicitly reviewed file under a stable retry key.
+pub(crate) fn archive_reviewed(
     root: &Path,
     run_key: &str,
     relative: &Path,
@@ -333,16 +336,6 @@ fn archive_reviewed_with_policy(
         || !manifest_digest.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return Err(invalid("invalid reviewed archive identity"));
-    }
-    if !valid_slug(&policy.bucket)
-        || !policy
-            .prefix
-            .split('/')
-            .all(|v| valid_slug(v) && v != "." && v != "..")
-        || policy.durable
-        || policy.retention_days != 7
-    {
-        return Err(invalid("archive requires private seven-day policy"));
     }
     let path = root.join(relative);
     if path.canonicalize()? != path {
@@ -385,7 +378,6 @@ fn archive_reviewed_with_policy(
     let object_id = format!("{:x}", Sha256::digest(key.as_bytes()));
     let name = format!("{}/{}/{}", policy.prefix, run_key, object_id);
     policy.check_bucket(gcloud, &name, false, end)?;
-    policy.check_audience(gcloud, end)?;
     let bucket = format!("gs://{}", policy.bucket);
     let object = format!("{bucket}/{name}");
     let remaining = || end.saturating_duration_since(std::time::Instant::now());
@@ -438,25 +430,18 @@ fn archive_reviewed_with_policy(
         return Err(invalid("pinned archive verification failed"));
     }
     policy.check_bucket(gcloud, &name, false, end)?;
-    policy.check_audience(gcloud, end)?;
     Ok(pinned)
 }
 
 /// Recheck a private short-retention generation without accepting durable or
 /// otherwise configured recovery prefixes.
 pub(crate) fn verify_private_recovery(
+    media: &PrivateMedia,
     uri: &str,
     sha256: &str,
     size: u64,
     end: std::time::Instant,
 ) -> io::Result<()> {
-    let home = std::env::var_os("HOME").ok_or_else(|| invalid("missing home"))?;
-    let config = crate::volume_config::configuration(Path::new(&home))?;
-    let media: PrivateMedia =
-        serde_json::from_value(config["scratch_private_media_offload"].clone())?;
-    if media.durable || media.retention_days != 7 {
-        return Err(invalid("private recovery requires seven-day policy"));
-    }
     let (bucket, object, generation) = pinned_uri(uri)?;
     let expected_prefix = format!("{}/", media.prefix);
     if bucket != media.bucket
@@ -470,7 +455,6 @@ pub(crate) fn verify_private_recovery(
     }
     let gcloud = Path::new("gcloud");
     media.check_bucket(gcloud, object, false, end)?;
-    media.check_audience(gcloud, end)?;
     let pinned = format!("gs://{bucket}/{object}#{generation}");
     let (status, digest, _) = crate::scratch_file_transaction::capture_stream(
         Command::new(gcloud).args(["storage", "cat", &pinned]),
@@ -481,7 +465,7 @@ pub(crate) fn verify_private_recovery(
     if !status.success() || digest != sha256.as_bytes() {
         return Err(invalid("private recovery readback mismatch"));
     }
-    media.check_audience(gcloud, end)
+    Ok(())
 }
 
 pub(crate) fn audience_hash(

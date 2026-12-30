@@ -604,3 +604,25 @@ fn allows_discard_only_xcode_build_db_and_node_modules_fixture_env() {
     fs::set_permissions(&sym_path, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(Handoff::load(&sym_path, &run, &root).is_err());
 }
+
+#[test]
+fn private_empty_file_still_requires_an_exact_digest() {
+    let (base, root, run) = setup();
+    fs::write(run.join("empty.txt"), b"").unwrap();
+    let manifest = base.join("handoff.json");
+    create_sanitized_inventory(
+        &run,
+        &root,
+        "run-1",
+        &["empty.txt".into()],
+        &manifest,
+        &base,
+    )
+    .unwrap();
+    let h = Handoff::load(&manifest, &run, &root).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    h.verify(&run, end, false).unwrap();
+    assert!(h.verify(&run, end, true).is_err());
+    fs::write(run.join("empty.txt"), b"changed").unwrap();
+    assert!(h.verify(&run, end, false).is_err());
+}

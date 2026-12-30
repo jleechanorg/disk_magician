@@ -84,26 +84,30 @@ pub(crate) fn archive_private(h: &Handoff, state: &Path, end: Instant) -> io::Re
         verify_archive_record(&path, &h.digest, h, &h.run, end)?;
         return Ok(path);
     }
-    let mut files = BTreeMap::new();
-    for (rel, entry) in &h.files {
-        if entry.recovery == "private" {
-            let uri = crate::run_handoff::archive_reviewed(
-                &h.run,
-                &h.run_key,
-                rel,
-                &entry.sha256,
-                &h.digest,
-                end,
-            )?;
-            files.insert(
-                rel.clone(),
-                Archive {
-                    uri,
-                    sha256: entry.sha256.clone(),
-                },
-            );
+    let files = crate::run_handoff::with_private_archive(end, |policy| {
+        let mut files = BTreeMap::new();
+        for (rel, entry) in &h.files {
+            if entry.recovery == "private" {
+                let uri = crate::run_handoff::archive_reviewed(
+                    &h.run,
+                    &h.run_key,
+                    rel,
+                    &entry.sha256,
+                    &h.digest,
+                    end,
+                    (policy, Path::new("gcloud")),
+                )?;
+                files.insert(
+                    rel.clone(),
+                    Archive {
+                        uri,
+                        sha256: entry.sha256.clone(),
+                    },
+                );
+            }
         }
-    }
+        Ok(files)
+    })?;
     let receipt = ArchiveReceipt {
         manifest_digest: h.digest.clone(),
         run_key: h.run_key.clone(),
@@ -155,18 +159,20 @@ fn verify_archive_record(
     if expected.len() != r.files.len() {
         return Err(bad("archive receipt coverage mismatch"));
     }
-    for (rel, sha) in expected {
-        let a = r
-            .files
-            .get(rel)
-            .ok_or_else(|| bad("archive receipt missing file"))?;
-        if &a.sha256 != sha {
-            return Err(bad("archive receipt digest mismatch"));
+    crate::run_handoff::with_private_archive(end, |policy| {
+        for (rel, sha) in expected {
+            let a = r
+                .files
+                .get(rel)
+                .ok_or_else(|| bad("archive receipt missing file"))?;
+            if &a.sha256 != sha {
+                return Err(bad("archive receipt digest mismatch"));
+            }
+            let (_, size) = hash_file(&actual.join(rel), end)?;
+            crate::run_handoff::verify_private_recovery(policy, &a.uri, sha, size, end)?;
         }
-        let (_, size) = hash_file(&actual.join(rel), end)?;
-        crate::run_handoff::verify_private_recovery(&a.uri, sha, size, end)?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 const MAX_HANDOFF_MANIFEST_BYTES: u64 = 128 << 20;
@@ -198,6 +204,7 @@ pub(crate) fn create_sanitized_inventory(
         return Err(bad("invalid sanitized inventory target"));
     }
     let mut entries = BTreeMap::new();
+    let end = Instant::now() + crate::time_windows::EXPIRED_SWEEP_DEADLINE;
     for rel in files {
         validate_rel_path(rel, false, false, false, false)?;
         let p = run.join(rel);
@@ -210,7 +217,7 @@ pub(crate) fn create_sanitized_inventory(
         {
             return Err(bad("sanitized inventory requires regular files"));
         }
-        let (sha, size) = hash_file(&p, Instant::now() + std::time::Duration::from_secs(3600))?;
+        let (sha, size) = hash_file(&p, end)?;
         if size != meta.len() {
             return Err(bad("sanitized file changed"));
         }
@@ -456,7 +463,8 @@ impl Handoff {
                         crate::run_handoff::verify_recovery(&expected.recovery, &sha, size, end)?;
                     }
                     seen += 1;
-                    recoverable |= expected.recovery != "discard" && size > 0;
+                    recoverable |= expected.recovery == "private"
+                        || (expected.recovery != "discard" && size > 0);
                 } else if m.file_type().is_fifo() {
                     validate_rel_path(rel, true, true, false, false)?;
                     if !self.fifos.contains(rel) {

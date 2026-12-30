@@ -136,6 +136,8 @@ fn walk(dir: &Path, device: u64, deadline: Instant, found: &mut Observation) {
         let base = collision_base(name).to_ascii_lowercase();
         let object = found.owner.is_none()
             && info.is_file()
+            && info.nlink() == 1
+            && !base.contains(".sqlite")
             && !name.starts_with('.')
             && name.ends_with(".rcgu.o")
             && crate::session_prune::has_db_ext(&name.to_ascii_lowercase())
@@ -354,14 +356,8 @@ impl Run {
                             .as_ref()
                             .is_none_or(|f| f.outcome != scratch_lease::FinishOutcome::Completed))
                     || !self.cleared(&h, &path, &holds)
-                    || probe_open(self, &[&path])?
                 {
                     return Err(io::Error::other("unreleased run"));
-                }
-                if h.files.values().any(|e| e.recovery == "private") {
-                    crate::owner_handoff::archive_private(&h, state, self.deadline)?;
-                } else {
-                    h.verify(&path, self.deadline, true)?;
                 }
                 Ok(h)
             };
@@ -822,15 +818,31 @@ fn collision_base(name: &str) -> &str {
 fn mach_object(path: &Path) -> bool {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
-    let mut header = [0; 16];
-    fs::OpenOptions::new()
+    // 64-bit little-endian MH_OBJECT from Apple Silicon or Intel, with
+    // a complete load-command table and a first LC_SEGMENT_64.
+    let Ok(mut file) = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
-        .and_then(|mut file| file.read_exact(&mut header))
-        .is_ok()
-        && header[..4] == [0xcf, 0xfa, 0xed, 0xfe]
-        && header[12..] == 1u32.to_le_bytes()
+    else {
+        return false;
+    };
+    let mut header = [0u8; 40];
+    if file.read_exact(&mut header).is_err() {
+        return false;
+    }
+    let word = |i: usize| u32::from_le_bytes(header[i..i + 4].try_into().unwrap());
+    word(0) == 0xfeedfacf
+        && matches!(word(4), 0x01000007 | 0x0100000c)
+        && word(12) == 1
+        && word(16) > 0
+        && word(16) <= word(20) / 8
+        && word(32) == 0x19
+        && word(36) >= 72
+        && word(36) <= word(20)
+        && file
+            .metadata()
+            .is_ok_and(|m| m.len() >= 32 + u64::from(word(20)))
 }
 
 fn protected_data(name: &str) -> bool {
@@ -896,7 +908,6 @@ fn completed_build_ready(
     if !seen.complete
         || seen.protected_data
         || seen.handoff_only_artifact
-        || (seen.rust_object_collision && !run.release_build)
         || !seen.repos.is_empty()
         || rel.components().count() != 3
     {
@@ -905,6 +916,19 @@ fn completed_build_ready(
     let staged = (original != actual).then_some(actual);
     let bundle = scratch_lease::lookup_bundle_at(original, &run.root, staged).ok()?;
     let finish = bundle.finish.as_ref()?;
+    // Jeffrey, 2026-12-30: the object-name exception never lowers this floor.
+    if seen.rust_object_collision {
+        let floor = run.observed_now.saturating_sub(
+            i64::from(crate::time_windows::COMPLETED_BUILD_HOURS) * 3600 * 1_000_000_000,
+        );
+        if bundle.owner_process_state != OwnerProcessState::Exited
+            || finish.outcome != scratch_lease::FinishOutcome::Completed
+            || finish.finished_epoch_nanos >= floor
+            || seen.newest.max(seen.newest_file) >= floor
+        {
+            return None;
+        }
+    }
     let id = bundle.lease.bundle_id.to_ascii_lowercase();
     let abandoned_ok = finish.outcome == scratch_lease::FinishOutcome::Abandoned
         && (!run.release_build
@@ -1038,7 +1062,9 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
     {
         return Some("private-backup-required");
     }
-    if seen.rust_object_collision && !run.release_build {
+    if seen.rust_object_collision
+        && completed_build_ready(run, original, actual, seen) != Some(true)
+    {
         return Some("protected-data");
     }
     if run.release_build && completed_build_ready(run, original, actual, seen) != Some(true) {
@@ -1204,6 +1230,11 @@ fn judge(
     Ok(())
 }
 
+// Local removals first. A stable sort preserves rotated order among handoffs.
+fn order_removals(run: &Run, paths: &mut [PathBuf], bytes: &BTreeMap<PathBuf, u64>) {
+    paths.sort_by_key(|p| std::cmp::Reverse((!run.scheduled.contains_key(p)).then(|| bytes[p])));
+}
+
 /// Judge every candidate under the Scratch root. Nothing is changed.
 pub fn plan(run: &Run) -> io::Result<Plan> {
     let (mut found, incomplete_containers) = if run.outputs {
@@ -1302,8 +1333,7 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
         unit["disposition"] = json!(why);
         plan.units.push(unit);
     }
-    plan.removals
-        .sort_by(|a, b| removal_bytes[b].cmp(&removal_bytes[a]));
+    order_removals(run, &mut plan.removals, &removal_bytes);
     plan.timed_out = observe_timed_out || Instant::now() >= run.deadline;
     if let Some(hint_path) = &run.resume_hint {
         if let Err(error) = crate::preview::write_checkpoint(hint_path, &resume_candidate) {
@@ -1730,6 +1760,22 @@ fn stage_unit(
         report.deferred.push(vanished());
         return Ok(None);
     };
+    // Run remote checks only for a selected, idle, unchanged unit. Doing them
+    // during discovery can consume the whole sweep deadline before any removal.
+    if let Some(Some(h)) = run.scheduled.get(path) {
+        let prepared = if h.files.values().any(|e| e.recovery == "private") {
+            crate::owner_handoff::archive_private(h, run.holds.parent().unwrap(), run.deadline)
+                .map(|_| ())
+        } else {
+            h.verify(path, run.deadline, true)
+        };
+        if let Err(e) = prepared {
+            report
+                .deferred
+                .push((path.into(), format!("deferred:handoff:{e}")));
+            return Ok(None);
+        }
+    }
     let backup_digest = match backup_media(run, path, &info) {
         Ok(d) => d,
         Err(e) => {
@@ -1931,6 +1977,13 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
     }
     for path in &plan.removals {
         if Instant::now() >= run.deadline {
+            if let Some(hint) = run
+                .resume_hint
+                .as_ref()
+                .filter(|_| !plan.timed_out && run.scheduled.contains_key(path))
+            {
+                crate::preview::write_checkpoint(hint, &Some(path.clone()))?;
+            }
             report.timed_out = true;
             break;
         }
