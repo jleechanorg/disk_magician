@@ -691,9 +691,37 @@ fn parse_github_repo(raw: &str) -> Option<String> {
         return None;
     }
     let url = raw.trim();
-    let path = url
-        .strip_prefix("https://github.com/")
-        .or_else(|| url.strip_prefix("git@github.com:"))?;
+    let path = if let Some(rest) = url.strip_prefix("https://") {
+        let (authority, path) = rest.split_once('/')?;
+        // `?`, `#`, whitespace and control characters terminate or split the
+        // authority in URLs/git. Reject them before splitting userinfo so a
+        // host like `evil?@github.com` can never pass as github.com.
+        if authority.bytes().any(|b| {
+            matches!(b, b'?' | b'#' | b'/' | b'\\')
+                || b.is_ascii_whitespace()
+                || b.is_ascii_control()
+        }) {
+            return None;
+        }
+        let host = match authority.split_once('@') {
+            // A bare username is allowed; credentials (`user:token`) are not.
+            // Use an allowlist so percent-encoding cannot smuggle separators.
+            Some((user, host)) => {
+                let valid_user = !user.is_empty()
+                    && user
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+                if !valid_user {
+                    return None;
+                }
+                host
+            }
+            None => authority,
+        };
+        (host == "github.com").then_some(path)?
+    } else {
+        url.strip_prefix("git@github.com:")?
+    };
     let repo = path.strip_suffix(".git").unwrap_or(path);
     let valid = |p: &str| {
         !p.is_empty()

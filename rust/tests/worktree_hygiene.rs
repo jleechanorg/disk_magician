@@ -1604,6 +1604,124 @@ fn archive_normalizes_git_suffix_between_fetch_and_push_urls() {
 }
 
 #[test]
+fn archive_accepts_userinfo_github_https_origin() {
+    let root = temp_root("archive-userinfo");
+    let state = root.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let (_origin, repo) = init_origin_and_repo(&root.0, "userinfo-ok");
+    let wt = root.0.join("worktrees/userinfo-ok/wt");
+    add_worktree(&repo, &wt, "topic-userinfo");
+    age_files(&wt, 10);
+    // Route the HTTPS remote to the local fixture origin via a remote helper.
+    git(&wt, &["config", "remote.origin.vcs", "github-fixture"]);
+    git(
+        &wt,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://someuser@github.com/disk-magician-tests/userinfo-ok.git",
+        ],
+    );
+    let out = run_diskm(
+        &[
+            "worktree-archive",
+            "--root",
+            wt.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--clean",
+        ],
+        &[
+            ("WORKTREE_APPROVED", "1"),
+            ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
+            ("DISKM_TEST_GITHUB_ROOT", root.0.to_str().unwrap()),
+        ],
+        None,
+    );
+    assert_eq!(find_wt(&out, &wt)["status"], "archived", "{out}");
+    assert!(!wt.exists());
+}
+
+#[test]
+fn archive_rejects_unsafe_userinfo_github_origins() {
+    let cases = [
+        // Fetch and push name different GitHub repositories.
+        (
+            "userinfo-mismatch",
+            "https://someuser@github.com/disk-magician-tests/userinfo-mismatch.git",
+            "https://someuser@github.com/disk-magician-tests/other-repo.git",
+        ),
+        // Credentials embedded in the URL must never be accepted.
+        (
+            "userinfo-credential",
+            "https://someuser:token@github.com/disk-magician-tests/userinfo-credential.git",
+            "https://someuser:token@github.com/disk-magician-tests/userinfo-credential.git",
+        ),
+        // The userinfo must not let the host be spoofed.
+        (
+            "userinfo-spoof",
+            "https://someuser@github.com.evil/disk-magician-tests/userinfo-spoof.git",
+            "https://someuser@github.com.evil/disk-magician-tests/userinfo-spoof.git",
+        ),
+        // `?` and `#` end the URL authority in git/curl; without rejecting them
+        // this host would be evil.example while the parsed host says github.com.
+        (
+            "userinfo-query-spoof",
+            "https://evil.example?@github.com/disk-magician-tests/userinfo-query-spoof.git",
+            "https://evil.example?@github.com/disk-magician-tests/userinfo-query-spoof.git",
+        ),
+        (
+            "userinfo-fragment-spoof",
+            "https://evil.example#@github.com/disk-magician-tests/userinfo-fragment-spoof.git",
+            "https://evil.example#@github.com/disk-magician-tests/userinfo-fragment-spoof.git",
+        ),
+        // Percent-encoded separators must not smuggle credentials.
+        (
+            "userinfo-percent-credential",
+            "https://user%3Atoken@github.com/disk-magician-tests/userinfo-percent-credential.git",
+            "https://user%3Atoken@github.com/disk-magician-tests/userinfo-percent-credential.git",
+        ),
+        // Non-username characters in the userinfo are not accepted.
+        (
+            "userinfo-other-chars",
+            "https://us/er@github.com/disk-magician-tests/userinfo-other-chars.git",
+            "https://us/er@github.com/disk-magician-tests/userinfo-other-chars.git",
+        ),
+    ];
+    for (name, fetch, push) in cases {
+        let root = temp_root(name);
+        let state = root.0.join("state");
+        fs::create_dir_all(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let (_origin, repo) = init_origin_and_repo(&root.0, name);
+        let wt = root.0.join("worktrees").join(name).join("wt");
+        add_worktree(&repo, &wt, &format!("topic-{name}"));
+        age_files(&wt, 10);
+        git(&wt, &["remote", "set-url", "origin", fetch]);
+        git(&wt, &["remote", "set-url", "--push", "origin", push]);
+        let out = run_diskm(
+            &[
+                "worktree-archive",
+                "--root",
+                wt.to_str().unwrap(),
+                "--state-dir",
+                state.to_str().unwrap(),
+                "--clean",
+            ],
+            &[
+                ("WORKTREE_APPROVED", "1"),
+                ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
+            ],
+            None,
+        );
+        assert_eq!(find_wt(&out, &wt)["reason"], "remote_not_github", "{name}");
+        assert!(wt.exists(), "{name}");
+    }
+}
+
+#[test]
 fn archive_accepts_lfs_worktree_once_github_has_the_commit() {
     let root = temp_root("archive-lfs-unverified");
     let state = root.0.join("state");

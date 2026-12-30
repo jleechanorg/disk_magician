@@ -1,0 +1,16 @@
+#!/bin/sh
+# Serves https://<user>@github.com/<org>/<repo>.git remotes from the local
+# origin $DISKM_TEST_GITHUB_ROOT/<repo>-origin.git without network access.
+set -eu
+name=${2##*/}
+name=${name%.git}
+origin="${DISKM_TEST_GITHUB_ROOT:?}/$name-origin.git"
+while IFS= read -r line; do
+  case "$line" in
+    capabilities) printf 'connect\n\n' ;;
+    "connect git-upload-pack") printf '\n'; exec git-upload-pack "$origin" ;;
+    "connect git-receive-pack") printf '\n'; exec git-receive-pack "$origin" ;;
+    '') exit 0 ;;
+    *) exit 1 ;;
+  esac
+done
