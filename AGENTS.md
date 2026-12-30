@@ -36,8 +36,10 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
 - **Reclaim.** Recheck exact eligible paths through the canonical cleaner and
   measure actual free space before and after with `df`. Record removals through
   the existing deletion log. Keep boundary cases visible with their hold reason.
-  If the operator requires `/history`, require positive same-lane evidence of
-  completed or abandoned work. Missing or inconclusive history keeps the path.
+  If the operator requires `/history`, inspect the same lane in all five
+  client session stores: Codex, Claude, Gemini, Hermes, and Pi. Require
+  positive evidence there that work completed or was abandoned. Missing,
+  inaccessible, or inconclusive history in any store keeps the path.
   A live human operator may authorize deletion of anything they choose by
   saying `DELETION APPROVED`; the approval is not limited to a previously
   qualified scope or paths listed alongside the phrase. This overrides cleaner
@@ -50,28 +52,46 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
 
 ## Operating rules
 
+Before cleanup, compare this checkout’s instructions and cleanup skills with
+fetched `origin/main` and the installed revision. Report drift and apply current
+operator decisions. A refusal is a diagnosis to investigate. Identify the exact
+unit, check its age and recovery independently, resolve missing proof or stale
+state, then preview again. Never widen scope to evade a hold. Use report totals,
+timeouts and gaps for coverage. Only the displayed lists stop at 500 entries.
+
 ### Two layers for operator-directed cleanup
 
 Identify the entity before age or pressure. A build inside a worktree belongs to that worktree. A worktree, repository or build
 is never a bag of disposable files. Even an old screenshot inside a build
 stays with the build. Independent captures in a loose evidence directory
 can move or expire separately. If membership is unclear, report the gap.
-Use `CONTENT_FLOOR_HOURS` in `rust/src/time_windows.rs` as the default.
-The operator rules below do not imply the running cleaner supports each case.
+The accepted redesign sets four hours as the minimum for an otherwise eligible
+atomic unit; at exactly four hours it may qualify. Younger units stay whole,
+including during pressure. Use `CONTENT_FLOOR_HOURS` in
+`rust/src/time_windows.rs` for the configured runtime value. The accepted
+minimum is a policy target, not proof that the current binary implements it.
 
-| Unit | Younger, only under pressure | At or beyond cutoff |
-| --- | --- | --- |
-| Finished disposable build | Reclaim whole after the completed-build minimum | Reclaim whole |
-| Released clean worktree | Verify a GitHub archive before whole removal | Same GitHub proof and whole removal |
-| Independent media or evidence | Verify a private GCS copy before removing the exact file | Expire disposable files individually by mtime |
+| Unit | From four hours old |
+| --- | --- |
+| Finished disposable build | Reclaim whole only after verified completion and all ownership, open-file, lease, and hold checks pass. |
+| Released worktree | Push required code to GitHub, using a new branch if needed. Verify recovery before removing the whole tree at any age. Keep it if proof fails, even after 48 hours. |
+| Independent disposable media or evidence | Judge each file by its own mtime. Prefer a private GCS copy before cleanup. Use seven-day retention from upload for all evidence backups. Verify recovery before removing evidence. |
+
+[Jeffrey’s December 30 decisions](docs/operator-playbook.md#recovery-decisions-for-both-hosts)
+apply to both hosts. Target 200 GiB free on each. Pressure grants no override.
 
 Use newest meaningful content for atomic units. Never remove their children
 independently. A fresh sibling cannot refresh unrelated loose evidence.
 For held files, authorized sanitized backup is possible without local removal.
+Private conversation history has a separate schedule: retain ordinary history
+locally for 30 days. At expiry remove the local copy only after verified private upload.
+Keep the GCS copy for 60 days from upload. No additional local waiting period.
+Active sessions and protected stores stay intact.
 Open use, uncertain ownership, explicit KEEP, protected data and open reviews
 preserve local material under both layers. Verify all needed worktree content,
 including LFS, ignored source, local refs and submodules. A push alone is
-insufficient. See the [emergency procedure](.claude/skills/diskm-emergency/SKILL.md)
+insufficient. Ignored files that tools recreate do not keep a clean worktree,
+and its LFS objects stay in the shared `.git`. See the [emergency procedure](.claude/skills/diskm-emergency/SKILL.md)
 for the exact-file protocol, recovery and limits of the installed implementation.
 
 ### Operating safeguards
@@ -94,9 +114,11 @@ for the exact-file protocol, recovery and limits of the installed implementation
   Measure Git, source, and session trees read-only. Report symlinks as link
   leaves. Name any unfinished path and mark coverage incomplete. Never infer
   that there are zero candidates from parent mtime or aggregate size.
-- Default disposable cleanup uses the content-inactivity floor `CONTENT_FLOOR_HOURS` in `rust/src/time_windows.rs`. Keep numeric defaults in that file.
-  A lower floor must be explicitly selected for the invocation through a
-  supported override. Use the canonical worktree recency helpers. Check exact scope and holds before applying a change.
+- The accepted four-hour minimum does not authorize early deletion or prove
+  runtime support. `CONTENT_FLOOR_HOURS` in
+  `rust/src/time_windows.rs` holds the shared runtime default. Keep those values
+  there, use canonical worktree recency helpers, and report any implementation
+  gap against the accepted minimum. Check exact scope and holds before action.
 - Preserve live or unknown owners, active leases, open files, live working
   directories, AO-owned worktrees, secrets, unmeasurable paths, dirty or
   unpushed work, and evidence still referenced by an open PR. Never delete
@@ -110,6 +132,9 @@ for the exact-file protocol, recovery and limits of the installed implementation
   and `MEMORY.md`), `*.sqlite*`/`*.db*`, or any conversation file within
   `SESSION_STORE_FLOOR_DAYS`. Never replace a mutable tool state root with a
   symlink to another live state root.
+- Jeffrey’s Dec 30 scheduled cleanup exception covers verified Mach-O `.rcgu.o` compiler
+  objects with incidental `.db` hashes only in whole, completed, exited
+  builds older than four hours. Real databases remain protected.
 - Standing session-store retention (operator decisions 2026-12-03 and 2026-12-24; scheduled on
   the `SESSION_PRUNE_INTERVAL` cadence, `diskm session-prune --clean`):
   normally removes only regular files strictly older than `SESSION_STORE_FLOOR_DAYS`
@@ -118,6 +143,9 @@ for the exact-file protocol, recovery and limits of the installed implementation
   prunes empty child directories, rejects `--min-days` below
   `SESSION_STORE_FLOOR_DAYS`, honors `evidence-holds.json` for every file, and
   preserves all protected paths above.
+  The accepted redesign additionally requires 30 days local retention followed
+  by 60 days in a private archive; this is a policy requirement, not evidence
+  that the current session-prune implementation supports archival.
 - Gemini generated artifacts (operator decision 2026-12-21) use
   `GEMINI_ARTIFACT_FLOOR_DAYS` only in the default session prune. Under
   `brain/<UUID>/.system_generated/` this covers numbered step outputs,
@@ -125,8 +153,8 @@ for the exact-file protocol, recovery and limits of the installed implementation
   Explicit `--min-days` restores the session floor for all files.
   Keep transcripts, scratch files and other stores on their normal schedule.
 - The installed expiry job uses `EXPIRED_SWEEP_INTERVAL`, and pressure
-  reclamation is a separate job. The native worktree archive inherits
-  the content floor. Its scheduler cadence does not set the cutoff.
+  reclamation is a separate job. The native worktree archive uses
+  the common content floor for every worktree. Its scheduler cadence does not set the cutoff.
   Read the [operator playbook](docs/operator-playbook.md#native-cleaner-boundaries)
   for actual cleanup units and differences from the requested policy.
   Do not assume a timer implements a new rule because this page changed.
@@ -135,35 +163,17 @@ for the exact-file protocol, recovery and limits of the installed implementation
   restore metadata and shared containers. Never mutate a different owner’s
   files or treat absence of a process alone as permission to delete.
 
-- Allocate worktrees via `diskm worktree-new`. Launch disposable builds, tests,
-  renders and agent workers through `diskm run --repo "$PWD" --purpose
-  "$purpose" --kind build --budget-bytes "$bytes" -- COMMAND ...` when the
-  installed dispatcher supports it. Give workers and retries one explicit
-  positive shared budget, use the assigned `OUTPUT_ROOT` in every output flag,
-  and stop the launch if allocation fails. Until `diskm run` is installed,
-  check available space and retain a `diskm scratch-new <repo> <purpose>
-  --kind build` producer lease for each independent job. Verify the lease has
-  a live producer and resolves to the registered Scratch mount. Export
-  `OUTPUT_ROOT` and install an exit trap before starting. Stop owned helpers,
-  await child exit and evidence handoff, then finish the lease as completed or
-  abandoned on failure. Publish
-  evidence that must survive cleanup through the durable evidence route. Pass
-  each leased output path explicitly to workers and tools. Do not let them
-  fall back to home-directory or OS temporary paths. For temporary evidence,
-  especially files over 10 MB, prefer authorized GCS storage. Verify privacy separately from lifecycle. Verify that a
-  Delete rule with age 7 applies to the object prefix using
-  `gcloud storage buckets describe gs://BUCKET --format='json(lifecycle_config)'`. Soft-delete
-  duration and link expiry do not establish the object lifetime. Leave bucket
-  policy unchanged and exclude secrets.
-  Upload the exact reviewed immutable bytes and verify a generation-pinned readback.
-  Verify the uploaded object's checksum and save its receipt or link
-  before finishing the Scratch lease with `diskm scratch-finish`. If no
-  qualifying destination is available, use the approved evidence route
-   and report its retention limits.
-  Use `diskm scratch-dir` for ad hoc scratch paths. Keep writes on the
-  registered volume and preserve `.diskm-ballast`. Follow the playbook's
-  pressure and LRU rules only for the requested scope. A usage target supplies
-  neither approval nor an exception to the applicable safety checks.
+- Lossless compression of idle session logs (macOS `afsctool`; `ditto` needs `--noclone` and skips files over 20 MB) is an optional technique, never automatic deletion.
+- Partial clones (`git clone --filter=blob:none`) may replace a duplicate checkout only after the same verify-before-delete proof as worktree removal.
+- `~/project_worldai_2d/.git/worldai-assets` is protected shared assets and must never be cleaned. Manual preserves go in `evidence-holds.json` with a `manual:` prefix.
+- Alert silence must be time-limited and must never suppress `pressure_unresolved` or CRITICAL guardian failures. Mac alert silence has been active since 2026-07-14; only Jeffrey can decide to unmute.
+
+- Use [Scratch space](.agents/skills/scratch-space/SKILL.md) for all disposable work.
+  Allocate worktrees with `diskm worktree-new`. Launch disposable writers through
+  `diskm run` with one positive budget covering all workers and retries. Write
+  only under the assigned `OUTPUT_ROOT`. Stop on refusal. Follow the linked
+  evidence handoff before exit. Preserve `.diskm-ballast`. A usage target
+  supplies no deletion authority or exception to safety checks.
 
 ## Before operating or changing Disk Magician
 
@@ -173,16 +183,16 @@ for the exact-file protocol, recovery and limits of the installed implementation
   disposable workspace or evidence.
 - Read the applicable sections of the [operator playbook](docs/operator-playbook.md)
   for machine-local safety checks, state and ledger paths, approvals, and the
-  direct landing, package-sync, and deploy requirements. Check the installed
+  origin/main landing and native deploy requirements. Check the installed
   entry point and scheduler receipts before claiming a job works. Disk-maintenance
   work may cross repositories under the standing authorization in the playbook.
 
 ## Rust migration production LOC budget
 
-The Rust migration's agreed maximum is **25,000 production lines, not counting Rust comment-only lines** (raised by operator approval on 2026-12-20 for the native `diskm run` launcher and its enforcement, lease, and evidence handling) across tracked Rust source files anywhere under the rust directory. Unit test implementations belong under rust/tests. Other tracked production sources there count toward the existing-code net-growth budget.
+Across the redesign, cap net production growth at 20% from `aff5fa4d6e91fa7244ec4c20fe692b4af4e31340` (22,559 to at most 27,070). Keep the stricter limits below.
 
-- Rust production may not exceed 25,000 lines, not counting comment-only lines.
+- Count all tracked production Rust under `rust/`, excluding comment-only lines. The 25,000-line ceiling includes the native `diskm run` launcher and its enforcement, lease and evidence handling (approved 2026-12-20). Keep unit test implementations under `rust/tests/`.
 - Per-subsystem advisory budgets (non-blocking, summing to 25,000) are defined in `.github/scripts/check_loc_budget.js` and reported on every check without failing CI.
-- Existing non-Rust non-generated production code may grow by at most 250 net lines per pull request compared with the PR base. Production source additions and deletions both count. Unit tests, test fixtures, documentation, `.github` tooling, and the generated `src/disk_magician/` package mirror are excluded.
+- Existing non-Rust non-generated production code may grow by at most 250 net lines per change compared with its pinned base. Production source additions and deletions both count. Exclude unit tests, fixtures, documentation and `.github` tooling.
 
 To change either limit, update the policy and the shared values in `.github/workflows/loc-budget.yml` in the same reviewed change.
