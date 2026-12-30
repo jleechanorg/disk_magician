@@ -323,7 +323,7 @@ impl Run {
 
     // A sealed owner inventory is the only automatic release authority.
     pub fn discover_handoffs(&mut self) -> io::Result<()> {
-        if !self.clean || self.outputs || self.system_tmp || !self.paths.is_empty() {
+        if self.outputs || self.system_tmp || self.release_build || self.verified_backup.is_some() {
             return Ok(());
         }
         let state = self
@@ -339,7 +339,8 @@ impl Run {
             if Instant::now() >= self.deadline {
                 break;
             }
-            if !path.starts_with(self.root.join("runs"))
+            if (!self.paths.is_empty() && !self.paths.contains(&path))
+                || !path.starts_with(self.root.join("runs"))
                 || path.strip_prefix(&self.root).unwrap().components().count() != 4
             {
                 continue;
@@ -354,18 +355,12 @@ impl Run {
             let load = || -> io::Result<_> {
                 let h = crate::owner_handoff::Handoff::load(&manifest, &path, &self.root)?;
                 let bundle = scratch_lease::lookup_bundle_under_root(&path, &self.root)?;
-                let pending = bundle.finish.is_none()
-                    && holds.contains_key(&path)
-                    && h.files.values().all(|e| e.recovery == "private");
-                if bundle.lease.kind != BundleKind::Evidence
-                    || (!pending
-                        && bundle
-                            .finish
-                            .as_ref()
-                            .is_none_or(|f| f.outcome != scratch_lease::FinishOutcome::Completed))
-                    || !self.cleared(&h, &path, &holds)
-                {
+                if bundle.lease.kind != BundleKind::Evidence || !self.cleared(&h, &path, &holds) {
                     return Err(io::Error::other("unreleased run"));
+                }
+                // Apply verifies just before staging. Preview must prove recovery too.
+                if !self.clean {
+                    h.verify(&path, self.deadline, true)?;
                 }
                 Ok(h)
             };
@@ -2092,7 +2087,7 @@ pub fn run(
             .then(|| state.join("scratch-resume.json")),
         ..Run::new(root, device, cutoff)
     };
-    if run.resume_hint.is_some() {
+    if options.verified_handoff.is_none() {
         run.discover_handoffs()?;
     }
     if let Some(manifest) = &options.verified_handoff {

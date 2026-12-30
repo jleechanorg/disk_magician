@@ -269,6 +269,20 @@ pub(crate) fn create_sanitized_inventory(
     Ok(digest)
 }
 
+pub(crate) fn approved_digest(state: &Path, key: &str, digest: &str) -> bool {
+    let ack = state
+        .join("owner-clearances")
+        .join(format!("{}.sha256", key));
+    fs::symlink_metadata(&ack).is_ok_and(|m| {
+        m.is_file()
+            && m.nlink() == 1
+            && m.uid() == unsafe { libc::geteuid() }
+            && m.mode() & 0o077 == 0
+    }) && ack.canonicalize().is_ok_and(|p| p == ack)
+        && crate::job_receipt::read_bounded(&ack, 128)
+            .is_ok_and(|b| b == format!("APPROVED {}\n", digest).as_bytes())
+}
+
 impl Handoff {
     pub(crate) fn load(manifest: &Path, run: &Path, root: &Path) -> io::Result<Self> {
         let m = fs::symlink_metadata(manifest)?;
@@ -364,17 +378,7 @@ impl Handoff {
     // The owner supplies this separate acknowledgement after reviewing the
     // exact recovery and discard inventory. Never infer consent from age.
     pub(crate) fn approved(&self, state: &Path) -> bool {
-        let ack = state
-            .join("owner-clearances")
-            .join(format!("{}.sha256", self.run_key));
-        fs::symlink_metadata(&ack).is_ok_and(|m| {
-            m.is_file()
-                && m.nlink() == 1
-                && m.uid() == unsafe { libc::geteuid() }
-                && m.mode() & 0o077 == 0
-        }) && ack.canonicalize().is_ok_and(|p| p == ack)
-            && crate::job_receipt::read_bounded(&ack, 128)
-                .is_ok_and(|b| b == format!("APPROVED {}\n", self.digest).as_bytes())
+        approved_digest(state, &self.run_key, &self.digest)
     }
 
     pub(crate) fn verify(&self, actual: &Path, end: Instant, remote: bool) -> io::Result<()> {

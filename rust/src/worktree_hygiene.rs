@@ -538,7 +538,17 @@ fn archive_one(
     if identity()? != initial || !ok_lease(wt) {
         return Err("changed_after_push");
     }
-    git(&m, &["worktree", "remove", "--", &s]).ok_or("remove_failed")?;
+    // Git also checks untracked files. Match only Finder metadata for this
+    // invocation, without force or edits to the checkout or Git configuration.
+    let exclude = state.join("archive-finder.ignore");
+    if !exclude.exists() {
+        let _ = job_receipt::create_once(&exclude, b".DS_Store\n");
+    }
+    if job_receipt::read_bounded(&exclude, 16).ok().as_deref() != Some(b".DS_Store\n") {
+        return Err("remove_failed");
+    }
+    let config = format!("core.excludesFile={}", exclude.display());
+    git(&m, &["-c", &config, "worktree", "remove", "--", &s]).ok_or("remove_failed")?;
     if let (Ok(log), Ok(ts)) = (
         deletion_log_path(),
         job_receipt::timestamp(SystemTime::now()),
@@ -619,6 +629,39 @@ fn rebuildable(path: &str, tracked: &str) -> bool {
         })
 }
 
+// A shared asset pin is only a link. Never classify local material as a pin.
+fn shared_asset_links(wt: &Path, deadline: Instant) -> bool {
+    let Some(common) = git_out(
+        wt,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        deadline,
+    ) else {
+        return false;
+    };
+    let store = Path::new(common.trim_end()).join("worldai-assets");
+    let pins = wt.join(".assets");
+    fs::symlink_metadata(&pins).is_ok_and(|m| m.is_dir())
+        && fs::read_dir(pins).is_ok_and(|mut entries| {
+            entries.all(|e| {
+                e.is_ok_and(|e| {
+                    let target = store.join(e.file_name());
+                    target.is_dir() && fs::read_link(e.path()).is_ok_and(|link| link == target)
+                })
+            })
+        })
+}
+
+fn finder_metadata(p: &Path) -> bool {
+    use std::io::Read;
+    let mut header = [0; 8];
+    p.file_name() == Some(OsStr::new(".DS_Store"))
+        && fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
+        && fs::File::open(p)
+            .and_then(|mut f| f.read_exact(&mut header))
+            .is_ok()
+        && header == *b"\0\0\0\x01Bud1"
+}
+
 fn dirty_status(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
     let tracked = git_out(wt, &["ls-files", "-v", "-z"], deadline).ok_or("dirty")?;
     if tracked.split('\0').any(|e| {
@@ -644,7 +687,11 @@ fn dirty_status(wt: &Path, deadline: Instant) -> Result<bool, &'static str> {
     let (mut parts, mut dirty) = (out.split('\0').filter(|e| !e.is_empty()), false);
     while let Some(entry) = parts.next() {
         let path = entry.get(3..).filter(|_| entry.len() >= 4).ok_or("dirty")?;
-        if entry.starts_with("!!") && rebuildable(path, &tracked) {
+        if (entry.starts_with("??") && finder_metadata(&wt.join(path)))
+            || (entry.starts_with("!!")
+                && (rebuildable(path, &tracked)
+                    || (path == ".assets/" && shared_asset_links(wt, deadline))))
+        {
             continue;
         }
         dirty = true;

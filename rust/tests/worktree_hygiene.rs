@@ -260,7 +260,13 @@ fn archive_supports_the_twelve_hour_content_floor() {
     fs::write(shared.join("keep"), "asset").unwrap();
     std::os::unix::fs::symlink(&shared, pins.join("revision")).unwrap();
     fs::write(repo.join(".git/info/exclude"), ".assets/\n").unwrap();
-    fs::write(wt_old.join(".DS_Store"), "Finder").unwrap();
+    fs::write(wt_old.join(".DS_Store"), b"\0\0\0\x01Bud1").unwrap();
+    assert!(Command::new("touch")
+        .args(["-h", "-t", "202001010000"])
+        .arg(pins.join("revision"))
+        .status()
+        .unwrap()
+        .success());
     age_files_ago(&wt_old, Duration::from_secs(13 * 3600));
     let old_sha = git(&wt_old, &["rev-parse", "HEAD"]).trim().to_owned();
     let wt_recent = wt_root.join("archive-hours/wt-recent");

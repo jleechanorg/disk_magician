@@ -775,6 +775,52 @@ fn any_native_lease(
     Ok(false)
 }
 
+/// A worktree creator can release one exact checkout while its agent stays
+/// alive. The acknowledgement pins the complete immutable lease record.
+fn explicitly_released_worktree(
+    record_path: &Path,
+    bytes: &[u8],
+    record: &serde_json::Value,
+    original: &Path,
+    metadata: &fs::Metadata,
+) -> bool {
+    if record["creator"] != "worktree-new"
+        || record["kind"] != "worktree"
+        || record["pending"] != false
+        || record["path"].as_str() != original.to_str()
+        || record["checkout_dev"].as_u64() != Some(metadata.dev())
+        || record["checkout_ino"].as_u64() != Some(metadata.ino())
+    {
+        return false;
+    }
+    let Some(owners) = record["owners"]
+        .as_array()
+        .filter(|owners| !owners.is_empty())
+    else {
+        return false;
+    };
+    let unknown = |owner: &serde_json::Value| {
+        owner["pid"].as_u64().is_none_or(|pid| pid <= 1)
+            || owner["uid"].as_u64() != Some(u64::from(unsafe { libc::geteuid() }))
+            || owner["command"].as_str().is_none_or(str::is_empty)
+    };
+    if unknown(&record["owner"]) || !owners.contains(&record["owner"]) || owners.iter().any(unknown)
+    {
+        return false;
+    }
+    let Some(stem) = record_path.file_stem() else {
+        return false;
+    };
+    let Ok(state) = crate::job_receipt::state_dir(None) else {
+        return false;
+    };
+    crate::owner_handoff::approved_digest(
+        &state,
+        &stem.to_string_lossy(),
+        &format!("{:x}", Sha256::digest(bytes)),
+    )
+}
+
 // The recorded device number can change on remount; `root` is the current volume.
 pub(crate) fn moved_bundle(root: &Path, dirs: &std::collections::HashSet<u64>) -> io::Result<bool> {
     any_native_lease(
@@ -822,12 +868,14 @@ pub(crate) fn lease_at(
         if path.extension() != Some(OsStr::new("json")) || name.starts_with(b".") {
             continue;
         }
-        let parse = |bytes: Vec<u8>| {
-            serde_json::from_slice::<serde_json::Value>(&bytes).map_err(io::Error::other)
-        };
-        let record = match crate::job_receipt::read_bounded(&path, 1 << 20).and_then(parse) {
-            Ok(value) => value,
+        let bytes = match crate::job_receipt::read_bounded(&path, 1 << 20) {
+            Ok(bytes) => bytes,
             Err(e) if strict && e.kind() != io::ErrorKind::NotFound => return Err(e),
+            Err(_) => continue,
+        };
+        let record = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(record) => record,
+            Err(error) if strict => return Err(io::Error::other(error)),
             Err(_) => continue,
         };
         // Path and inode are independent ownership signals. A malformed
@@ -885,14 +933,18 @@ pub(crate) fn lease_at(
         // as an owner without a PID.
         let listed = record["owners"].as_array().into_iter().flatten();
         let mut owners = listed.chain(record.get("owner")).peekable();
-        let owner_live = owners.peek().is_none()
-            || owners.any(|owner| {
-                let pid = owner["pid"].as_u64().unwrap_or(0);
-                let pid = libc::pid_t::try_from(pid).unwrap_or(0);
-                pid <= 1
-                    || unsafe { libc::kill(pid, 0) } == 0
-                    || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-            });
+        let acknowledged_release = !strict
+            && moved.is_none()
+            && explicitly_released_worktree(&path, &bytes, &record, original, &metadata);
+        let owner_live = !acknowledged_release
+            && (owners.peek().is_none()
+                || owners.any(|owner| {
+                    let pid = owner["pid"].as_u64().unwrap_or(0);
+                    let pid = libc::pid_t::try_from(pid).unwrap_or(0);
+                    pid <= 1
+                        || unsafe { libc::kill(pid, 0) } == 0
+                        || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+                }));
         let current = if kind == Some("worktree") {
             LegacyLease::Worktree { owner_live }
         } else {

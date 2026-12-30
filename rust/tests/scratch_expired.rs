@@ -5184,6 +5184,10 @@ fn handoff_fixture(automatic: bool, test: &str) {
         run.paths = vec![PathBuf::from(&child_run)];
         run.hooks.open = Box::new(|_, _| Ok(false));
         if automatic {
+            run.clean = false;
+            run.discover_handoffs().unwrap();
+            assert_eq!(sweep(&run).unwrap().would_remove, run.paths);
+            run.clean = true;
             run.paths.clear();
             run.discover_handoffs().unwrap();
         } else {
