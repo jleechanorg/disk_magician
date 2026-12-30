@@ -911,32 +911,49 @@ fn stale_evidence_directory_expires_unless_held_by_evidence_holds() {
 }
 
 #[test]
-fn default_evidence_children_wait_48_hours_as_atomic_units() {
+fn evidence_requires_verified_backup_even_after_48_hours_and_keeps_atomic_units() {
     let fx = Fx::new("default-evidence-backup-window");
     let old = fx.file("evidence/worldai2d/old/old.bin");
     let fresh = fx.file("evidence/worldai2d/old/nested/fresh.bin");
     let other = fx.file("evidence/another/only.bin");
+    let young = fx.file("evidence/young/only.bin");
     let now = now_ns();
     set_mtime(&old, now - 49 * 3600 * 1_000_000_000);
     set_mtime(&fresh, now - 5 * 3600 * 1_000_000_000);
     set_mtime(&other, now - 49 * 3600 * 1_000_000_000);
+    set_mtime(&young, now - 3 * 3600 * 1_000_000_000);
     let run = run_for(&fx, now - 4 * 3600 * 1_000_000_000);
 
-    let mixed = plan(&run).unwrap();
-    assert_eq!(mixed.removals, vec![fx.root.join("evidence/another")]);
+    let preview = plan(&run).unwrap();
+    assert!(preview.removals.is_empty(), "{:?}", preview.removals);
     assert_eq!(
-        kept(&mixed, &fx.root.join("evidence/worldai2d/old")),
+        kept(&preview, &fx.root.join("evidence/worldai2d/old")),
         Some("kept:protected-subtree:private-backup-required")
     );
+    assert_eq!(
+        kept(&preview, &fx.root.join("evidence/another")),
+        Some("kept:protected-subtree:private-backup-required")
+    );
+    assert_eq!(
+        kept(&preview, &fx.root.join("evidence/young")),
+        Some("kept:fresh")
+    );
+
+    // A clean pass without a verified private backup must preserve the same
+    // evidence units; the nested fresh file keeps its containing unit whole.
+    let mut clean = clean_run(&fx, now - 4 * 3600 * 1_000_000_000);
+    clean.observed_now = now;
+    let report = sweep(&clean).unwrap();
+    assert!(old.exists() && fresh.exists() && other.exists() && young.exists());
+    assert!(report.removed.is_empty(), "{:?}", report.removed);
 
     set_mtime(&fresh, now - 49 * 3600 * 1_000_000_000);
     let aged = plan(&run).unwrap();
-    let expected = [
-        fx.root.join("evidence/another"),
-        fx.root.join("evidence/worldai2d/old"),
-    ];
-    assert!(expected.iter().all(|path| aged.removals.contains(path)));
-    assert_eq!(aged.removals.len(), expected.len());
+    assert!(aged.removals.is_empty(), "{:?}", aged.removals);
+    assert_eq!(
+        kept(&aged, &fx.root.join("evidence/worldai2d/old")),
+        Some("kept:protected-subtree:private-backup-required")
+    );
 }
 
 #[test]
@@ -4142,7 +4159,13 @@ fn outputs_use_inclusive_four_hour_boundary_and_keep_backup_window_media() {
             kept(&plan, &backup).is_some_and(|reason| reason.contains("private-backup-required"))
         );
 
-        assert!(plan.removals.contains(&older), "{:?}", plan.kept);
+        assert!(kept(&plan, &older).is_some_and(|r| r.contains("private-backup-required")));
+        run.clean = true;
+        run.log = root.join("deletions.log");
+        run.hooks.open = Box::new(|_, _| Ok(false));
+        let report = sweep(&run).unwrap();
+        assert!(report.removed.is_empty());
+        assert!(older.is_file() && backup.is_file() && young.is_file() && exact.is_file());
         return;
     }
 

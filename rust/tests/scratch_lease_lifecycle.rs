@@ -718,6 +718,46 @@ fn completed_build_finish_at_cutoff_qualifies() {
 }
 
 #[test]
+fn old_finished_build_remains_eligible_after_hardlink_sibling_removal() {
+    let mut f = fixture("hardlink-ctime");
+    let build = allocate(&mut f, "build", &[]);
+    let payload = build.join("payload");
+    fs::write(&payload, b"build output").unwrap();
+    let sibling = f.state.join("hardlink-sibling");
+    fs::hard_link(&payload, &sibling).unwrap();
+    assert!(finish(&f, &build, "completed").status.success());
+    let finished_ns = lease(&f, &build)["finish"]["finished_epoch_nanos"]
+        .as_i64()
+        .unwrap();
+
+    // Removing one hardlink updates the shared inode's ctime even though the
+    // build's bytes and finish record did not change.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::remove_file(sibling).unwrap();
+    let payload_meta = fs::symlink_metadata(&payload).unwrap();
+    let payload_ctime = payload_meta.ctime() * 1_000_000_000 + payload_meta.ctime_nsec();
+    assert!(
+        payload_ctime > finished_ns,
+        "ctime={payload_ctime} finish={finished_ns}"
+    );
+
+    let lease_value = lease(&f, &build);
+    let root = PathBuf::from(lease_value["lease"]["root"].as_str().unwrap());
+    let mut run = Run::new(&root, fs::metadata(&root).unwrap().dev(), finished_ns);
+    run.observed_now = finished_ns + 4 * 60 * 60 * 1_000_000_000 + 1;
+    run.build_cutoff = Some(finished_ns);
+    run.paths = vec![build.clone()];
+    run.holds = f.state.join("evidence-holds.json");
+    run.hooks = Hooks {
+        open: Box::new(|_, _| Ok(false)),
+        ..Hooks::default()
+    };
+
+    let plan = in_fixture_env(&f, || diskm_shadow::scratch_expired::plan(&run).unwrap());
+    assert!(plan.removals.contains(&build), "kept={:?}", plan.kept);
+}
+
+#[test]
 fn system_temp_open_file_is_kept_by_expired_sweep() {
     let f = fixture("tempfile");
     let output = Command::new("sh")
