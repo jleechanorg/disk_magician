@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { readFileSync } = require("node:fs");
-const { LIMIT, GROWTH, POLICY, checkPolicy, checkBudget, measure, main } = require("./check_loc_budget");
+const { LIMIT, GROWTH, POLICY, checkPolicy, checkBudget, checkRelease, measure, main } = require("./check_loc_budget");
 
 const file = (text, mode = "100644") => ({ mode, read: () => text });
 const policy = (text = POLICY) => new Map([
@@ -69,4 +69,21 @@ test("workflow runs the policy tests and the pinned checker without a limit over
   assert.ok(yaml.includes('node .github/scripts/test_loc_budget.js'));
   assert.ok(yaml.includes('node .github/scripts/check_loc_budget.js "$BASE_SHA" "$HEAD_SHA"'));
   assert.throws(() => main(["HEAD", "HEAD", "25000", "250"]), /usage/);
+});
+
+test("an under-budget shim is not an independent release", () => {
+  for (const [path, text] of [
+    ["rust/src/main.rs", 'option_env!("DISKM_HOST_OPERATIONS")'],
+    ["scripts/install", 'read("operations_revision")'],
+    ["rust/Cargo.toml", 'path = "../archive/rust"'],
+    ["tools/start", 'exec archive/scripts/deploy_native.sh'],
+  ]) {
+    const dependencies = [];
+    checkBudget(measure(new Map([[path, file(text)]]), dependencies), program(0, 0));
+    assert.throws(() => checkRelease(dependencies), /deployment blocked/);
+  }
+  const dependencies = [];
+  measure(new Map([["archive/rust/src/main.rs", file("DISKM_HOST_OPERATIONS")],
+    ["rust/src/main.rs", file("fn main() {}")]]), dependencies);
+  checkRelease(dependencies);
 });

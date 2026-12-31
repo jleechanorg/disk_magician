@@ -64,6 +64,10 @@ Use [Scratch space](.agents/skills/scratch-space/SKILL.md) and the [development 
 Jeffrey authorized direct landing on December 28, 2026. Fetch origin/main, test the
 exact diff and get two independent approvals. Recheck the head and fast-forward main
 normally. If it moved, refresh, retest and renew review. Never force push or open a PR.
-Immediately deploy each main advance on Mac and jeff-ubuntu with
+For each main advance, check the [release preflight](docs/operating-details.md#production-code-budget)
+before invoking any installer. The compatibility launcher at `4f95b7fea` still needs
+the old binary. Never invoke that path for the rewrite. While it remains, report
+deployment blocked on both hosts. Immediately deploy verified independent revisions
+on Mac and jeff-ubuntu with
 `scripts/deploy_native.sh --budget-bytes BYTES`. Verify installed binaries and scheduled
 jobs. Report each blocked host separately.

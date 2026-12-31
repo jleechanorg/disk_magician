@@ -6,7 +6,7 @@
 
 **1,000 total active production LOC is a hard ceiling.** Count all languages, including every installer, script, wrapper, scheduled helper and embedded program. Keep the separate 250-line net non-Rust growth limit. CI must pass both before landing. The 1,001st line requires removing another production line or cutting scope. Keep readable, formatted source. Never move runtime logic into an excluded tree, a Markdown code block, generated payload, external private helper or old binary to evade the count.
 
-The replacement must work on a clean host without any previous executable, receipt or archived source. The small launcher on the baseline branch forwards operations to an installed binary. That workaround fails the independence requirement even though its source fits the budget. Keep the oversized experimental branch as research. Start with the small inventory and port only the smallest independently justified operations.
+The replacement must work on a clean host without any previous executable, receipt or archived source. The small launcher on the baseline branch forwards operations to an installed binary. That workaround fails the independence requirement even though its tracked source fits the budget. Do not deploy it. The release preflight checks known forwarding and archive references. Only E1 can prove actual runtime independence. Keep the oversized experimental branch as research. Start with the small inventory and port only the smallest independently justified operations.
 
 ## Allocation
 

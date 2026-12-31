@@ -727,7 +727,10 @@ snapshot collector records capacity only. A separate complete inventory is
 required for directory history. Do not assume a nightly frontier collector
 exists because a legacy template mentions it.
 
-The native deployment entry point is `scripts/deploy_native.sh`. Once code
+Run the [release preflight](operating-details.md#production-code-budget) first.
+If an installer requires a previous-generation executable, report the affected
+hosts blocked and do not start that installer. For an independent release the
+native deployment entry point is `scripts/deploy_native.sh`. Once eligible code
 lands on `origin/main`, deploy and verify that exact revision on both Mac and
 `jeff-ubuntu` with `scripts/deploy_native.sh --budget-bytes BYTES`. Verify the
 installed binary and scheduled receipts before claiming production behavior.

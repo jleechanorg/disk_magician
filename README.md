@@ -48,9 +48,8 @@ In a managed build, set CARGO_TARGET_DIR under OUTPUT_ROOT and run
 inventory and review. The [archived release](https://github.com/jleechanorg/disk_magician/tree/b5e913e8720032a6d03ac1a72048485bc1ab3432) is historical
 source. The new crate never imports or compiles it.
 
-On the two existing hosts, `scripts/deploy_native.sh --budget-bytes 536870912 --check`
-verifies a candidate. Omit `--check` to deploy a reviewed main revision. The
-upgrader preserves the verified, immutable native operations binary recorded in
+Before installing a replacement, run the [release preflight](docs/operating-details.md#production-code-budget).
+The current installer is blocked for the independent rewrite. It preserves the verified, immutable native operations binary recorded in
 deployed.json. The new CLI passes existing commands directly to that binary with
 their original arguments and exit status. Keep that release while the dependency
 exists. Existing jobs stay configured. Linux units may point directly to their

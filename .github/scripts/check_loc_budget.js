@@ -25,13 +25,19 @@ function lines(text, rust = false) {
   return rust ? rows.filter(line => !line.trimStart().startsWith("//")).length : rows.length;
 }
 
-function measure(files) {
+function measure(files, dependencies = []) {
   const totals = { rust: 0, other: 0, total: 0 };
   for (const [path, file] of files) {
-    if (!included(path, file.mode)) continue;
+    const active = included(path, file.mode);
+    if (!active && path !== "rust/Cargo.toml") continue;
     if (!["100644", "100755"].includes(file.mode)) throw new Error("unmeasurable source: " + path);
+    const text = file.read();
+    // E1: reject known predecessor wiring. The clean-host test still proves independence.
+    if (/DISKM_HOST_OPERATIONS|operations_revision|operations_sha256|(?:^|[^\w])archive\/(?:rust|scripts)\b/m.test(text))
+      dependencies.push(path);
+    if (!active) continue;
     const rust = path.endsWith(".rs");
-    const n = lines(file.read(), rust);
+    const n = lines(text, rust);
     totals[rust ? "rust" : "other"] += n;
     totals.total += n;
   }
@@ -70,10 +76,17 @@ function tree(revision) {
   return files;
 }
 
+function checkRelease(dependencies) {
+  if (dependencies.length)
+    throw new Error("Independent deployment blocked by legacy references in " + dependencies.join(", "));
+}
+
 function main(args) {
-  if (args.length !== 2) throw new Error("usage: check_loc_budget.js BASE HEAD");
+  const release = args.length === 3 && args[2] === "--release";
+  if (args.length !== 2 && !release) throw new Error("usage: check_loc_budget.js BASE HEAD [--release]");
   const files = tree(args[1]);
-  const head = measure(files);
+  const dependencies = [];
+  const head = measure(files, dependencies);
   const base = measure(tree(args[0]));
   console.log("Production LOC: " + head.total + " / " + LIMIT + " (Rust " + head.rust + ", other " + head.other + ")");
   console.log("Non-Rust net change: " + (head.other - base.other) + " / +" + GROWTH);
@@ -81,6 +94,8 @@ function main(args) {
   checkPolicy(files);
   if (process.env.LOC_LIMIT !== undefined && process.env.LOC_LIMIT !== String(LIMIT))
     throw new Error("Workflow LOC_LIMIT disagrees with AGENTS.md");
+  if (release) checkRelease(dependencies);
+  else if (dependencies.length) console.warn("Independent deployment blocked by legacy references in " + dependencies.join(", "));
 }
 
 if (require.main === module) {
@@ -88,4 +103,4 @@ if (require.main === module) {
   catch (error) { console.error("LOC budget: " + error.message); process.exitCode = 1; }
 }
 
-module.exports = { LIMIT, GROWTH, POLICY, checkPolicy, checkBudget, measure, main };
+module.exports = { LIMIT, GROWTH, POLICY, checkPolicy, checkBudget, checkRelease, measure, main };

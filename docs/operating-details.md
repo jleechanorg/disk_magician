@@ -138,5 +138,11 @@ The absolute total applies even when a change shrinks an oversized tree.
 
 Use the [CI workflow](../.github/workflows/loc-budget.yml) and its
 [checker](../.github/scripts/check_loc_budget.js) on the exact revision.
+Before deployment run `node .github/scripts/check_loc_budget.js BASE HEAD --release`
+with the actual Git revisions. The ordinary check reports tracked source size and
+flags known legacy dependencies. Release mode rejects them. A policy or documentation
+change cannot make a legacy installation eligible. Even when the static check
+passes, require the clean-install and zero-execution evidence in E1.
+
 A change to the limits requires an explicit operator decision and matching policy,
 checker, tests and workflow in the same reviewed change.
