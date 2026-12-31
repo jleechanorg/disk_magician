@@ -233,6 +233,10 @@ fn run_lease(root: &Path, run: &Path, actual: &Path) -> Option<&'static str> {
             });
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        // A replaced path is a known keep, not an incomplete filesystem probe.
+        Err(e) if e.kind() == io::ErrorKind::InvalidData && run == actual => {
+            return Some("lease-identity-mismatch")
+        }
         Err(_) => return Some("deferred:probe-error:lease-unavailable"),
     }
     legacy_verdict(scratch_lease::legacy_lease(run, Some(actual), true))

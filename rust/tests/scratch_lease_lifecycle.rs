@@ -949,13 +949,14 @@ fn reboot_dev_shift_protects_live_owner_and_inode_mismatch_still_rejects() {
     assert_eq!(
         report
             .kept
-            .get("kept:protected-subtree:deferred:probe-error:lease-unavailable"),
+            .get("kept:protected-subtree:lease-identity-mismatch"),
         Some(&1),
         "deferred={:?} kept={:?}",
         report.deferred,
         report.kept
     );
-    assert!(!report.complete());
+    assert!(run.exists());
+    assert!(report.complete());
 }
 
 #[test]

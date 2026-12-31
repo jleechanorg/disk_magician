@@ -538,7 +538,8 @@ pub(crate) fn bundle_data(
         || metadata.dev() != root_dev
         || lease.inode != metadata.ino()
     {
-        return Err(io::Error::other(
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
             "lease does not match the current bundle identity",
         ));
     }
