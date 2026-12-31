@@ -66,6 +66,12 @@ pub const MAC_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(8 * 3600);
 pub const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
 pub const WRITER_SAMPLE_INTERVAL: Duration = Duration::from_secs(15);
 pub const SCRATCH_PRESSURE_INTERVAL: Duration = Duration::from_secs(20 * 60);
+/// Scheduled pressure-sweep cadence. Separate from SCRATCH_PRESSURE_INTERVAL,
+/// which also bounds how long a growth observation stays current for
+/// writers/intervention. Raised from the 20-minute pressure interval after
+/// the 2026-12-30 CPU audit: each sweep takes 90-460s, so a 20-minute timer
+/// ran almost continuously and overlapped the hourly sweeps.
+pub const SCRATCH_PRESSURE_SCHEDULE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub const TEMP_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub const STATE_COMMIT_INTERVAL: Duration = Duration::from_secs(30 * 60);
 pub const EVIDENCE_HOLDS_INTERVAL: Duration = Duration::from_secs(60 * 60);
@@ -117,6 +123,10 @@ pub fn listing() -> Vec<(&'static str, Duration)> {
         ("MAC_SNAPSHOT_INTERVAL", MAC_SNAPSHOT_INTERVAL),
         ("WRITER_SAMPLE_INTERVAL", WRITER_SAMPLE_INTERVAL),
         ("SCRATCH_PRESSURE_INTERVAL", SCRATCH_PRESSURE_INTERVAL),
+        (
+            "SCRATCH_PRESSURE_SCHEDULE_INTERVAL",
+            SCRATCH_PRESSURE_SCHEDULE_INTERVAL,
+        ),
         ("TEMP_SWEEP_INTERVAL", TEMP_SWEEP_INTERVAL),
         ("STATE_COMMIT_INTERVAL", STATE_COMMIT_INTERVAL),
         ("EVIDENCE_HOLDS_INTERVAL", EVIDENCE_HOLDS_INTERVAL),
