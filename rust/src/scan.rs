@@ -197,7 +197,7 @@ fn mount_facts(path: &Path) -> (u64, String, String) {
             .replace("\\011", "\t")
             .replace("\\012", "\n")
             .replace("\\134", "\\");
-        if !target.starts_with(&mount_point) && !(mount_point == "/") {
+        if !target.starts_with(&mount_point) && mount_point != "/" {
             continue;
         }
         let mut opts = fields.skip(2).collect::<Vec<_>>();

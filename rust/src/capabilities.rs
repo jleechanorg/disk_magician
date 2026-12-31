@@ -53,9 +53,8 @@ fn mount_options(path: &Path) -> (String, String) {
                 best = Some((mount.len(), fstype, opts));
             }
         }
-        return best
-            .map(|(_, fs, opts)| (fs, opts))
-            .unwrap_or((String::new(), String::new()));
+        best.map(|(_, fs, opts)| (fs, opts))
+            .unwrap_or((String::new(), String::new()))
     }
     #[cfg(not(target_os = "linux"))]
     {
