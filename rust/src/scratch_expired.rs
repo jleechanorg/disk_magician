@@ -1911,7 +1911,9 @@ fn stage_unit(
     if let Some(why) = match prot.as_ref().map(|(r, _)| r.as_str()) {
         _ if owner.is_some() && !seen.complete => Some("deferred:incomplete".into()),
         _ if (prot.is_some() || !seen.complete) && gone()? => Some("deferred:vanished".into()),
-        Some(r) if incomplete_reason(r) => Some(format!("deferred:{r}")),
+        Some(r) if incomplete_reason(r) || r.contains("lease-unavailable") => {
+            Some(format!("deferred:{r}"))
+        }
         _ if !seen.complete => Some("deferred:incomplete".into()),
         _ if prot.is_some() || !stale => Some("deferred:changed".into()),
         _ => match probe_open(run, &[path]) {
