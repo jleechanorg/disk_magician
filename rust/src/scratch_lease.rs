@@ -235,8 +235,14 @@ fn owner_group_record(bundle: &Path) -> io::Result<PathBuf> {
     Ok(records(RECORDS_DIR)?.join(format!("{digest:x}.group")))
 }
 
+/// A process group id must be positive and fit the kernel pid type; anything
+/// else is a malformed record (treated as unknown, never as an empty group).
+fn valid_pgid(pgid: u32) -> bool {
+    pgid > 1 && pgid <= i32::MAX as u32
+}
+
 pub(crate) fn record_owner_group(bundle: &Path, pgid: u32) -> io::Result<()> {
-    if pgid <= 1 {
+    if !valid_pgid(pgid) {
         return Err(io::Error::other("missing writer process group"));
     }
     let path = owner_group_record(bundle)?;
@@ -258,7 +264,7 @@ fn recorded_owner_group(bundle: &Path) -> RecordedGroup {
     };
     match fs::read_to_string(&path) {
         Ok(text) => match text.trim().parse::<u32>() {
-            Ok(value) if value > 1 => RecordedGroup::Group(value),
+            Ok(value) if valid_pgid(value) => RecordedGroup::Group(value),
             _ => RecordedGroup::Unknown,
         },
         Err(error) if error.kind() == io::ErrorKind::NotFound => RecordedGroup::None,
@@ -578,13 +584,20 @@ fn owner_process_state(expected: &ProcessOwner, recorded: RecordedGroup) -> Owne
 /// sidecar written by a managed run) still has a live member, or its record
 /// is unreadable. Missing sidecar means not a managed writer group.
 #[cfg(target_os = "macos")]
-pub(crate) fn recorded_writer_group_live(bundle: &Path, owner_pgid: Option<u32>) -> bool {
-    if owner_pgid.is_some_and(group_has_members) {
+pub(crate) fn recorded_writer_group_live(
+    bundle: &Path,
+    owner_pid: u32,
+    owner_pgid: Option<u32>,
+) -> bool {
+    // The owner itself is in its own group; only *other* live members are
+    // writer descendants. Counting the owner would make owner_clear
+    // unreachable for every live owner.
+    if owner_pgid.is_some_and(|pgid| group_has_members_except(pgid, owner_pid)) {
         return true;
     }
     match recorded_owner_group(bundle) {
         RecordedGroup::Unknown => true,
-        RecordedGroup::Group(pgid) => group_has_members(pgid),
+        RecordedGroup::Group(pgid) => group_has_members_except(pgid, owner_pid),
         RecordedGroup::None => false,
     }
 }
@@ -600,6 +613,85 @@ pub(crate) fn owner_identity_matches(expected: &ProcessOwner) -> bool {
                 && boot_id == expected.host_boot_id
                 && started == expected.started
     )
+}
+
+/// True when any live (non-zombie) process other than `exclude` is still in
+/// process group `pgid`.
+fn group_has_members_except(pgid: u32, exclude: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return true;
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => return true,
+            };
+            let name = entry.file_name();
+            let Some(text) = name.to_str() else { continue };
+            let Ok(pid) = text.parse::<u32>() else {
+                continue;
+            };
+            if pid == exclude {
+                continue;
+            }
+            let stat = match fs::read_to_string(entry.path().join("stat")) {
+                Ok(stat) => stat,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return true,
+            };
+            let Some(end) = stat.rfind(')') else {
+                return true;
+            };
+            let fields: Vec<&str> = stat[end + 1..].split_whitespace().collect();
+            if fields.first() == Some(&"Z") {
+                continue;
+            }
+            match fields.get(2).and_then(|v| v.parse::<u32>().ok()) {
+                Some(group) if group == pgid => return true,
+                None => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(output) = Command::new("/bin/ps")
+            .args(["-axo", "pid=,pgid=,stat="])
+            .env("LC_ALL", "C")
+            .output()
+        else {
+            return true;
+        };
+        if !output.status.success() {
+            return true;
+        }
+        let mut parsed = 0usize;
+        let mut found = false;
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let mut fields = line.split_whitespace();
+            let Some(pid) = fields.next().and_then(|v| v.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Some(group) = fields.next().and_then(|v| v.parse::<u32>().ok()) else {
+                continue;
+            };
+            let state = fields.next().unwrap_or("");
+            parsed += 1;
+            if pid != exclude && group == pgid && !state.starts_with('Z') {
+                found = true;
+            }
+        }
+        // An empty or unparseable listing is not proof of absence.
+        parsed == 0 || found
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (pgid, exclude);
+        false
+    }
 }
 
 /// True when any live (non-zombie) process is still in process group `pgid`.
