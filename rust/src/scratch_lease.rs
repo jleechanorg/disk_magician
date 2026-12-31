@@ -676,7 +676,8 @@ pub(crate) fn owner_identity_matches(expected: &ProcessOwner) -> bool {
 }
 
 /// True when any live (non-zombie) process other than `exclude` is still in
-/// process group `pgid`.
+/// process group `pgid`. Only the macOS completed-build clearance calls it.
+#[cfg(target_os = "macos")]
 fn group_has_members_except(pgid: u32, exclude: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -742,7 +743,10 @@ fn group_has_members_except(pgid: u32, exclude: u32) -> bool {
                 // A malformed row could be the writer: uncertainty is live.
                 return true;
             };
-            let state = fields.next().unwrap_or("");
+            let Some(state) = fields.next() else {
+                // A truncated row cannot prove the writer absent.
+                return true;
+            };
             parsed += 1;
             if pid != exclude && group == pgid && !state.starts_with('Z') {
                 found = true;
@@ -823,7 +827,10 @@ fn group_has_members(pgid: u32) -> bool {
                 // A malformed row could be the writer: uncertainty is live.
                 return true;
             };
-            let state = fields.next().unwrap_or("");
+            let Some(state) = fields.next() else {
+                // A truncated row cannot prove the writer absent.
+                return true;
+            };
             parsed += 1;
             if group == pgid && !state.starts_with('Z') {
                 found = true;
