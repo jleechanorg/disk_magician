@@ -308,3 +308,35 @@ fn backup_jobs_can_resolve_the_installed_cloud_client() {
         }
     }
 }
+
+#[test]
+fn launchd_maintenance_serializes_without_blocking_manual_commands() {
+    use std::os::fd::AsRawFd;
+    use std::process::Stdio;
+    use std::time::Duration;
+    let base = std::env::var_os("OUTPUT_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join(format!("launchd-slot-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let f = std::fs::File::create(dir.join("launchd-maintenance.lock")).unwrap();
+    assert_eq!(
+        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_diskm"));
+    cmd.arg("time-windows")
+        .stdout(Stdio::null())
+        .env("DISK_MAGICIAN_STATE_DIR", &dir);
+    let mut child = cmd.env("DISKM_BACKGROUND", "1").spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(child.try_wait().unwrap().is_none());
+    assert!(cmd
+        .env_remove("DISKM_BACKGROUND")
+        .status()
+        .unwrap()
+        .success());
+    drop(f);
+    assert!(child.wait().unwrap().success());
+    std::fs::remove_dir_all(dir).unwrap();
+}
