@@ -4,11 +4,13 @@ on:
   pull_request:
     paths:
       - rust/**
+      - scripts/**
       - .github/workflows/rust-shadow.yml
   push:
-    branches: [main, "verify/**"]
+    branches: [main, "verify/**", "rewrite/**"]
     paths:
       - rust/**
+      - scripts/**
       - .github/workflows/rust-shadow.yml
 
 permissions:
@@ -47,6 +49,10 @@ jobs:
       - name: Lint
         if: ${{ !cancelled() }}
         run: cargo clippy --locked -- -D warnings
+      - name: Independent install proof
+        if: ${{ !cancelled() }}
+        run: bash scripts/tests/independent-install.sh
+        working-directory: ${{ github.workspace }}
       - name: Preserve the tested preview executable
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:

@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Clean-host installer proof. Isolation: fixture HOME/package; no real aliases.
+set -euo pipefail
+repo=$(cd "$(dirname "$0")/../.." && pwd -P)
+work=$(mktemp -d "${OUTPUT_ROOT:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}}/diskm-install.XXXXXX")
+trap 'rm -rf "${work:?}"' EXIT
+package="$work/package" home="$work/home" state="$work/home/.disk_magician_state" bin="$work/home/.local/bin"
+mkdir -p "$package" "$home" "$state" "$bin" "$work/legacy"
+binary="$package/diskm"
+if [ -n "${DISKM_TEST_PACKAGE_BINARY:-}" ]; then
+  cp "$DISKM_TEST_PACKAGE_BINARY" "$binary"
+elif [ -f "${CARGO_TARGET_DIR:-}/debug/diskm" ]; then
+  cp "$CARGO_TARGET_DIR/debug/diskm" "$binary"
+else
+  echo 'provide DISKM_TEST_PACKAGE_BINARY or built CI candidate' >&2; exit 2
+fi
+chmod +x "$binary"
+os=$(uname -s); arch=$(uname -m)
+case "$os" in Darwin) os_name=darwin ;; Linux) os_name=linux ;; *) exit 2 ;; esac
+case "$arch" in arm64|aarch64) cpu=arm64 ;; x86_64) cpu=x86_64 ;; *) exit 2 ;; esac
+identity=""
+if [ "$os" = Darwin ] && [ -n "${DISKM_CODESIGN_IDENTITY:-}" ]; then
+  identity=$DISKM_CODESIGN_IDENTITY
+  codesign --force --timestamp=none --sign "$identity" --identifier com.jleechanorg.disk-magician "$binary" >/dev/null
+fi
+digest=$(shasum -a 256 "$binary" | awk '{print $1}')
+sha=${DISKM_TEST_SOURCE_SHA:-$(git -C "$repo" rev-parse HEAD)}
+python3 - "$work/manifest.json" "$os_name" "$cpu" "$sha" "$digest" "${identity:-}" <<'PY'
+import json, sys
+path, os_name, cpu, sha, digest, identity = sys.argv[1:]
+doc = {"schema_version": 1, "os": os_name, "architecture": cpu,
+       "provenance": "clean-ci-independent-build", "source_sha": sha,
+       "binary": "diskm", "binary_sha256": digest, "version": "0.3.0"}
+if identity: doc["codesign_identity"] = identity
+open(path, "w").write(json.dumps(doc, sort_keys=True))
+PY
+manifest_sha=$(shasum -a 256 "$work/manifest.json" | awk '{print $1}')
+log="$work/legacy.log"
+cat > "$work/legacy/diskm" <<SH
+#!/bin/sh
+echo "\$0 \$*" >> "$log"
+exit 99
+SH
+chmod +x "$work/legacy/diskm"
+cp "$work/legacy/diskm" "$work/legacy/disk-magician"
+ln -s "$work/legacy/diskm" "$bin/diskm"
+ln -s "$work/legacy/disk-magician" "$bin/disk-magician"
+# Reject a corrupted digest manifest.
+python3 - "$work/bad.json" "$os_name" "$cpu" "$sha" <<'PY'
+import json, sys
+path, os_name, cpu, sha = sys.argv[1:]
+open(path, "w").write(json.dumps({"schema_version": 1, "os": os_name, "architecture": cpu,
+  "provenance": "clean-ci-independent-build", "source_sha": sha,
+  "binary": "diskm", "binary_sha256": "0" * 64}))
+PY
+bad_sha=$(shasum -a 256 "$work/bad.json" | awk '{print $1}')
+if HOME="$home" DISK_MAGICIAN_STATE_DIR="$state" "$repo/scripts/deploy_native.sh" \
+  --package "$package" --manifest "$work/bad.json" --manifest-sha256 "$bad_sha" >/dev/null 2>&1; then
+  echo 'corrupted digest accepted' >&2; exit 1
+fi
+# Install from clean fixture state with legacy failure stubs on PATH and aliases.
+HOME="$home" PATH="$work/legacy:$PATH" DISK_MAGICIAN_STATE_DIR="$state" \
+  "$repo/scripts/deploy_native.sh" --package "$package" --manifest "$work/manifest.json" \
+  --manifest-sha256 "$manifest_sha" >/dev/null
+[ -L "$bin/diskm" ] && [ -L "$bin/disk-magician" ]
+[ "$(readlink "$bin/diskm")" = "$(readlink "$bin/disk-magician")" ]
+for alias in diskm disk-magician; do
+  HOME="$home" "$bin/$alias" --help >/dev/null
+  set +e
+  HOME="$home" "$bin/$alias" bogus-command >/dev/null 2>&1
+  code=$?
+  set -e
+  [ "$code" -eq 2 ] || { echo "bad exit $code from $alias" >&2; exit 1; }
+done
+if [ -e "$log" ]; then echo 'legacy executable invoked' >&2; cat "$log" >&2; exit 1; fi
+echo 'independent install proof passed with zero legacy calls'
