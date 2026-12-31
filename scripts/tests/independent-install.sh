@@ -27,12 +27,22 @@ if [ "$os" = Darwin ]; then
   fi
   if [ -z "$identity" ]; then
     echo 'signed macOS package proof unverified: no Apple Development signing identity available in this runner'
-    python3 - "$work/manifest.json" "$binary" "$os_name" "$cpu" <<'PY2'
-import json, pathlib, subprocess, sys
-_, binary, os_name, cpu = sys.argv
-text = pathlib.Path("/dev/null")
-# Positive install requires real signing; confirm unsigned package is rejected.
+    # Keep the signing verification enforced: an unsigned package must be
+    # rejected by the installer rather than silently accepted.
+    python3 - "$work/unsigned.json" "$os_name" "$cpu" "$sha" "$digest" <<'PY2'
+import json, sys
+path, os_name, cpu, sha, digest = sys.argv[1:]
+open(path, "w").write(json.dumps({"schema_version": 1, "os": os_name, "architecture": cpu,
+  "provenance": "clean-ci-independent-build", "source_sha": sha,
+  "binary": "diskm", "binary_sha256": digest, "codesign_identity": "missing-identity"}))
 PY2
+    unsigned_sha=$(shasum -a 256 "$work/unsigned.json" | awk '{print $1}')
+    if HOME="$home" DISK_MAGICIAN_STATE_DIR="$state" "$repo/scripts/deploy_native.sh" \
+      --package "$package" --manifest "$work/unsigned.json" --manifest-sha256 "$unsigned_sha" >/dev/null 2>&1; then
+      echo 'unsigned macOS package unexpectedly accepted' >&2; exit 1
+    fi
+    echo 'macOS signing rejection verified; positive signed install remains unverified'
+    exit 0
   else
     codesign --force --timestamp=none --sign "$identity" --identifier com.jleechanorg.disk-magician "$binary" >/dev/null
   fi
