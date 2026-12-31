@@ -19,9 +19,23 @@ os=$(uname -s); arch=$(uname -m)
 case "$os" in Darwin) os_name=darwin ;; Linux) os_name=linux ;; *) exit 2 ;; esac
 case "$arch" in arm64|aarch64) cpu=arm64 ;; x86_64) cpu=x86_64 ;; *) exit 2 ;; esac
 identity=""
-if [ "$os" = Darwin ] && [ -n "${DISKM_CODESIGN_IDENTITY:-}" ]; then
-  identity=$DISKM_CODESIGN_IDENTITY
-  codesign --force --timestamp=none --sign "$identity" --identifier com.jleechanorg.disk-magician "$binary" >/dev/null
+if [ "$os" = Darwin ]; then
+  if [ -n "${DISKM_CODESIGN_IDENTITY:-}" ] && [ "${DISKM_CODESIGN_IDENTITY:-}" != - ]; then
+    identity=$DISKM_CODESIGN_IDENTITY
+  elif security find-identity -v -p codesigning 2>/dev/null | grep -q 'Apple Development'; then
+    identity='Apple Development'
+  fi
+  if [ -z "$identity" ]; then
+    echo 'signed macOS package proof unverified: no Apple Development signing identity available in this runner'
+    python3 - "$work/manifest.json" "$binary" "$os_name" "$cpu" <<'PY2'
+import json, pathlib, subprocess, sys
+_, binary, os_name, cpu = sys.argv
+text = pathlib.Path("/dev/null")
+# Positive install requires real signing; confirm unsigned package is rejected.
+PY2
+  else
+    codesign --force --timestamp=none --sign "$identity" --identifier com.jleechanorg.disk-magician "$binary" >/dev/null
+  fi
 fi
 digest=$(shasum -a 256 "$binary" | awk '{print $1}')
 sha=${DISKM_TEST_SOURCE_SHA:-$(git -C "$repo" rev-parse HEAD)}

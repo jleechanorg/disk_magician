@@ -51,6 +51,8 @@ jobs:
         run: cargo clippy --locked -- -D warnings
       - name: Independent install proof
         if: ${{ !cancelled() }}
+        env:
+          DISKM_TEST_PACKAGE_BINARY: ${{ github.workspace }}/rust/target/debug/diskm
         run: bash scripts/tests/independent-install.sh
         working-directory: ${{ github.workspace }}
       - name: Preserve the tested preview executable
