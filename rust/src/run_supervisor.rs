@@ -125,16 +125,24 @@ pub(crate) fn supervise(
     // writer group. A failed record aborts the spawn.
     #[cfg(unix)]
     {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::process::CommandExt;
         command.process_group(0);
-        let group_root = root.to_path_buf();
-        let group_build = build.map(|b| b.filepath.clone());
+        let paths: Vec<std::ffi::CString> = std::iter::once(root)
+            .chain(build.map(|b| b.filepath.as_path()))
+            .map(|bundle| {
+                crate::scratch_lease::owner_group_record_path(bundle).and_then(|path| {
+                    CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         unsafe {
             command.pre_exec(move || {
+                // Only async-signal-safe raw syscalls are allowed here.
                 let pgid = libc::getpgrp() as u32;
-                crate::scratch_lease::record_owner_group(&group_root, pgid)?;
-                if let Some(path) = &group_build {
-                    crate::scratch_lease::record_owner_group(path, pgid)?;
+                for path in &paths {
+                    crate::scratch_lease::record_group_file_signal_safe(path, pgid)?;
                 }
                 Ok(())
             });

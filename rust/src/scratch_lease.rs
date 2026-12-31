@@ -241,12 +241,68 @@ fn valid_pgid(pgid: u32) -> bool {
     pgid > 1 && pgid <= i32::MAX as u32
 }
 
-pub(crate) fn record_owner_group(bundle: &Path, pgid: u32) -> io::Result<()> {
+/// Async-signal-safe writer used from a forked child before exec: only raw
+/// syscalls, no allocation, no Rust I/O or locking. The path must already be
+/// resolved by the parent.
+pub(crate) fn record_group_file_signal_safe(path: &std::ffi::CStr, pgid: u32) -> io::Result<()> {
     if !valid_pgid(pgid) {
         return Err(io::Error::other("missing writer process group"));
     }
-    let path = owner_group_record(bundle)?;
-    create_once(&path, format!("{pgid}\n").as_bytes())
+    let mut buffer = [0u8; 12];
+    let mut len = 0usize;
+    let mut value = pgid;
+    let mut digits = [0u8; 10];
+    let mut n = 0usize;
+    while value > 0 {
+        digits[n] = b'0' + (value % 10) as u8;
+        value /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        buffer[len] = digits[n];
+        len += 1;
+    }
+    buffer[len] = b'\n';
+    len += 1;
+    unsafe {
+        let fd = libc::open(
+            path.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+        );
+        if fd < 0 {
+            // An existing record is already the persisted group.
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                return Ok(());
+            }
+            return Err(err);
+        }
+        let mut written = 0usize;
+        while written < len {
+            let got = libc::write(
+                fd,
+                buffer[written..].as_ptr() as *const libc::c_void,
+                len - written,
+            );
+            if got <= 0 {
+                break;
+            }
+            written += got as usize;
+        }
+        let synced = libc::fsync(fd);
+        libc::close(fd);
+        if written != len || synced != 0 {
+            return Err(io::Error::other("writer group record failed"));
+        }
+    }
+    Ok(())
+}
+
+/// Sidecar path for the managed writer process group (parent-resolved).
+pub(crate) fn owner_group_record_path(bundle: &Path) -> io::Result<PathBuf> {
+    owner_group_record(bundle)
 }
 
 /// Recorded writer process group for a bundle. A missing sidecar (older lease
@@ -748,12 +804,21 @@ fn group_has_members(pgid: u32) -> bool {
         if !output.status.success() {
             return true;
         }
-        String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+        let mut parsed = 0usize;
+        let mut found = false;
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
             let mut fields = line.split_whitespace();
-            let group = fields.next().and_then(|v| v.parse::<u32>().ok());
+            let Some(group) = fields.next().and_then(|v| v.parse::<u32>().ok()) else {
+                continue;
+            };
             let state = fields.next().unwrap_or("");
-            group == Some(pgid) && !state.starts_with('Z')
-        })
+            parsed += 1;
+            if group == pgid && !state.starts_with('Z') {
+                found = true;
+            }
+        }
+        // Empty or unparseable output is not proof that the group is empty.
+        parsed == 0 || found
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
