@@ -37,17 +37,21 @@ the installed worktree cleaner. Record the gap and continue other units.
 
 ## Build and upgrade
 
-In a managed build, set CARGO_TARGET_DIR under OUTPUT_ROOT and run
-`cargo test --locked --manifest-path rust/Cargo.toml`. A standalone build supports
-inventory and review. The [archived release](https://github.com/jleechanorg/disk_magician/tree/b5e913e8720032a6d03ac1a72048485bc1ab3432) is historical
-source. The new crate never imports or compiles it.
+The rewrite branch implements standalone admission (`diskm run`), Scratch
+lifecycle (`scratch-new`, `scratch-dir`, `scratch-lease`, `scratch-finish`,
+`scratch-temp-file`), `worktree-new`, `inventory`, `snapshot`, `writers`,
+`time-windows`, `maintenance`, `capabilities`, `scratch-sweep`, `session-prune`,
+`rotate-logs`, `git-temp-packs`, `evidence-holds`, `state-commit`,
+`state-publish`, `volume`, and `review`. Unknown commands return exit 2 and never
+forward to a previous installation. The archived release is historical source
+only and is not imported or compiled.
 
-On the two existing hosts, `scripts/deploy_native.sh --budget-bytes 536870912 --check`
-verifies a candidate. Omit `--check` to deploy a reviewed main revision. The
-upgrader preserves the verified, immutable native operations binary recorded in
-deployed.json. The new CLI passes existing commands directly to that binary with
-their original arguments and exit status. Keep that release while the dependency
-exists. Existing jobs stay configured. Linux units may point directly to their
-installed release. A fresh host needs those operations provisioned separately.
-Neither scheduled model execution nor independent reimplementation of every
-host command is included in this release.
+`diskm capabilities` reports platform-supported controls and explicit gaps.
+Without a verified per-run hard allocation boundary or filesystem write barrier,
+physical removal is never credited; eligible units remain journaled
+`retired_pending` or are restored.
+
+In a managed build, set `OUTPUT_ROOT` and `CARGO_TARGET_DIR` under an admitted
+scratch allocation and run `cargo test --locked --manifest-path rust/Cargo.toml`.
+On CI the workflow sets these under the runner temp directory; headless hosts
+use hosted CI until the independent release can admit local jobs.

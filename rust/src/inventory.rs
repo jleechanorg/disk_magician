@@ -1,24 +1,9 @@
 //! Read-only filesystem facts for model-assisted disk review.
-
+use crate::scan;
 use serde_json::json;
-use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
-
-const LARGE_FILE: u64 = 100 * 1024 * 1024;
-
-#[derive(Default)]
-struct Facts {
-    apparent: u64,
-    allocated: u64,
-    newest_data: Option<i64>,
-    newest_git: Option<i64>,
-    newest_directory: Option<i64>,
-    incomplete: bool,
-}
+use std::path::PathBuf;
 
 fn emit(value: serde_json::Value) -> io::Result<()> {
     let mut out = io::stdout().lock();
@@ -26,187 +11,71 @@ fn emit(value: serde_json::Value) -> io::Result<()> {
     out.write_all(b"\n")
 }
 
-fn newest(slot: &mut Option<i64>, value: i64) {
-    *slot = Some(slot.map_or(value, |old| old.max(value)));
-}
-
-fn row(kind: &str, path: &Path, meta: &fs::Metadata, facts: &Facts) -> serde_json::Value {
-    json!({
-        "schema_version": 1,
-        "kind": kind,
-        "path": path.to_string_lossy(),
-        "device": meta.dev(),
-        "inode": meta.ino(),
-        "hard_links": meta.nlink(),
-        "apparent_bytes": facts.apparent,
-        "allocated_bytes": facts.allocated,
-        "mtime_unix_seconds": meta.mtime(),
-        "newest_data_mtime_unix_seconds": facts.newest_data,
-        "newest_git_admin_mtime_unix_seconds": facts.newest_git,
-        "newest_directory_mtime_unix_seconds": facts.newest_directory,
-        "git_marker": "none",
-        "incomplete": facts.incomplete,
-        "error": null
-    })
-}
-
-fn error_row(path: &Path, error: &io::Error) -> io::Result<()> {
-    emit(json!({
-        "schema_version": 1, "kind": "error", "path": path.to_string_lossy(),
-        "incomplete": true, "error": error.to_string()
-    }))
-}
-
-fn walk(
-    path: &Path,
-    device: u64,
-    all_files: bool,
-    explicit_file: bool,
-    links: &mut HashSet<(u64, u64)>,
-) -> io::Result<Facts> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(error) => {
-            error_row(path, &error)?;
-            return Ok(Facts {
-                incomplete: true,
-                ..Facts::default()
-            });
-        }
-    };
-    if path.to_str().is_none() {
-        error_row(
-            path,
-            &io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 path, display only"),
-        )?;
-        return Ok(Facts {
-            incomplete: true,
-            ..Facts::default()
-        });
-    }
-    if meta.dev() != device {
-        emit(
-            json!({"schema_version":1,"kind":"mount_boundary","path":path.to_string_lossy(),"device":meta.dev(),"incomplete":true}),
-        )?;
-        return Ok(Facts {
-            incomplete: true,
-            ..Facts::default()
-        });
-    }
-    let link = meta.file_type().is_symlink();
-    if meta.is_file() || link {
-        let admin = path.components().any(|part| part.as_os_str() == ".git");
-        let mut facts = Facts {
-            apparent: meta.len(),
-            ..Facts::default()
-        };
-        if meta.nlink() <= 1 || links.insert((meta.dev(), meta.ino())) {
-            facts.allocated = meta.blocks().saturating_mul(512);
-        }
-        if admin {
-            newest(&mut facts.newest_git, meta.mtime());
-        } else {
-            newest(&mut facts.newest_data, meta.mtime());
-        }
-        if link {
-            emit(row("symlink", path, &meta, &facts))?;
-        } else if explicit_file || all_files || meta.len() >= LARGE_FILE {
-            emit(row("file", path, &meta, &facts))?;
-        }
-        return Ok(facts);
-    }
-    if !meta.is_dir() {
-        emit(row("other", path, &meta, &Facts::default()))?;
-        return Ok(Facts::default());
-    }
-
-    let mut facts = Facts {
-        apparent: meta.len(),
-        allocated: meta.blocks().saturating_mul(512),
-        ..Facts::default()
-    };
-    if path.components().any(|part| part.as_os_str() == ".git") {
-        facts.newest_git = Some(meta.mtime());
-    } else {
-        facts.newest_directory = Some(meta.mtime());
-    }
-    let entries = match fs::read_dir(path) {
-        Ok(entries) => entries,
-        Err(error) => {
-            error_row(path, &error)?;
-            facts.incomplete = true;
-            emit(row("directory", path, &meta, &facts))?;
-            return Ok(facts);
-        }
-    };
-    let mut children: Vec<PathBuf> = Vec::new();
-    for entry in entries {
-        match entry {
-            Ok(entry) => children.push(entry.path()),
-            Err(error) => {
-                error_row(path, &error)?;
-                facts.incomplete = true;
-            }
-        }
-    }
-    children.sort();
-    for child in children {
-        let child_facts = walk(&child, device, all_files, false, links)?;
-        facts.apparent = facts.apparent.saturating_add(child_facts.apparent);
-        facts.allocated = facts.allocated.saturating_add(child_facts.allocated);
-        facts.incomplete |= child_facts.incomplete;
-        facts.newest_directory = facts.newest_directory.max(child_facts.newest_directory);
-        if let Some(value) = child_facts.newest_data {
-            newest(&mut facts.newest_data, value);
-        }
-        if let Some(value) = child_facts.newest_git {
-            newest(&mut facts.newest_git, value);
-        }
-    }
-    let mut value = row("directory", path, &meta, &facts);
-    let marker = match fs::symlink_metadata(path.join(".git")) {
-        Ok(git) if git.is_file() => "worktree_file",
-        Ok(git) if git.is_dir() => "repository_directory",
-        _ => "none",
-    };
-    value["git_marker"] = json!(marker);
-    emit(value)?;
-    Ok(facts)
-}
-
-/// Emit a complete read-only JSONL inventory for each supplied root.
-/// Args are paths, optionally preceded by `--files` to emit every regular file.
 pub fn run(args: Vec<OsString>) -> Result<(), String> {
     let mut all_files = false;
-    let paths: Vec<PathBuf> = args
-        .into_iter()
-        .filter_map(|arg| {
-            if arg == "--files" {
-                all_files = true;
-                None
-            } else {
-                Some(PathBuf::from(arg))
-            }
-        })
-        .collect();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for arg in args {
+        if arg == "--files" {
+            all_files = true;
+        } else {
+            paths.push(PathBuf::from(arg));
+        }
+    }
     if paths.is_empty() {
         return Err("inventory requires at least one root".into());
     }
-    let mut links = HashSet::new();
     let mut incomplete = false;
     for path in paths {
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
+        match std::fs::symlink_metadata(&path) {
             Err(error) => {
-                error_row(&path, &error).map_err(|e| e.to_string())?;
+                emit(json!({
+                    "schema_version": 1, "kind": "error", "path": path.to_string_lossy(),
+                    "incomplete": true, "error": error.to_string()
+                }))
+                .map_err(|e| e.to_string())?;
                 incomplete = true;
                 continue;
             }
-        };
-        let explicit_file = meta.is_file();
-        incomplete |= walk(&path, meta.dev(), all_files, explicit_file, &mut links)
-            .map_err(|error| error.to_string())?
-            .incomplete;
+            Ok(_) => {}
+        }
+        match scan::measure_coalesced(&path, all_files) {
+            Ok((snapshot, cached, walks)) => {
+                incomplete |= !snapshot.complete;
+                for item in &snapshot.items {
+                    let mut row = json!({
+                        "schema_version": 1, "kind": item.kind, "path": item.path.to_string_lossy(),
+                        "device": item.dev, "inode": item.ino, "hard_links": item.nlink,
+                        "apparent_bytes": item.apparent, "allocated_bytes": item.allocated,
+                        "mtime_unix_seconds": item.mtime,
+                        "newest_data_mtime_unix_seconds": item.newest_data,
+                        "newest_git_admin_mtime_unix_seconds": item.newest_git,
+                        "newest_directory_mtime_unix_seconds": item.newest_dir,
+                        "git_marker": item.git_marker, "incomplete": item.incomplete,
+                        "error": item.error,
+                        "snapshot": {
+                            "host": snapshot.host, "root": snapshot.root.to_string_lossy(),
+                            "device": snapshot.device, "mount_id": snapshot.mount_id,
+                            "mount_generation": snapshot.mount_generation,
+                            "options": snapshot.options, "coverage": snapshot.coverage,
+                            "complete": snapshot.complete, "cached": cached,
+                            "walks": walks,
+                        }
+                    });
+                    if item.kind == "error" {
+                        row["incomplete"] = json!(true);
+                    }
+                    emit(row).map_err(|e| e.to_string())?;
+                }
+            }
+            Err(error) => {
+                emit(json!({
+                    "schema_version": 1, "kind": "error", "path": path.to_string_lossy(),
+                    "incomplete": true, "error": error.to_string()
+                }))
+                .map_err(|e| e.to_string())?;
+                incomplete = true;
+            }
+        }
     }
     if incomplete {
         Err("inventory incomplete; see error and mount_boundary rows".into())
