@@ -1,14 +1,13 @@
 //! Shared measured inventory with subtree snapshots and traversal coalescing.
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+
 use std::fs;
-use std::io::{self, Write};
+
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug)]
 pub struct WalkItem {
@@ -318,7 +317,7 @@ pub fn invalidate_after_write(path: &Path, scope_fingerprint: Option<&str>) -> b
         for (_, entry) in reg.iter_mut() {
             if same_scope(&entry.scope_root, path) || scope_fingerprint.is_some() {
                 changed = true;
-                let mut invalid = Snapshot {
+                let invalid = Snapshot {
                     root: entry.scope_root.clone(),
                     device: entry.device,
                     invalidated: true,
@@ -339,7 +338,7 @@ pub fn invalidate_after_write(path: &Path, scope_fingerprint: Option<&str>) -> b
 pub fn invalidate_registry_all() {
     let mut reg = shared_registry().lock().unwrap();
     for (_, entry) in reg.iter_mut() {
-        let mut invalid = Snapshot {
+        let invalid = Snapshot {
             root: entry.scope_root.clone(),
             device: entry.device,
             invalidated: true,

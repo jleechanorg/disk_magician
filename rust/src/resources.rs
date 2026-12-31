@@ -15,6 +15,7 @@ struct Ticks {
     total: u64,
 }
 
+#[allow(deprecated)]
 fn cpu_ticks() -> io::Result<Ticks> {
     #[cfg(target_os = "linux")]
     {
@@ -175,6 +176,7 @@ pub fn memory_pressure() -> io::Result<Value> {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(deprecated)]
 fn macos_pressure() -> io::Result<(&'static str, f64)> {
     // sysctl kern.memorystatus_vm_pressure_level: 1 normal, 2 warning, 4 critical.
     let level = std::process::Command::new("/usr/sbin/sysctl")
@@ -205,7 +207,7 @@ fn macos_pressure() -> io::Result<(&'static str, f64)> {
                 0.0
             } else {
                 let vm = info.assume_init();
-                let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+                let page = libc::sysconf(libc::_SC_PAGESIZE) as u64;
                 let free = (vm.free_count as u64 + vm.speculative_count as u64) * page;
                 let total = (vm.free_count as u64
                     + vm.speculative_count as u64

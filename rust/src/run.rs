@@ -5,13 +5,12 @@ use crate::volume;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode, Stdio};
+
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -248,7 +247,7 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
             return deferred(out, &receipt);
         }
     };
-    let Some(mount) = mount else {
+    let Some(_mount) = mount else {
         let receipt = json!({
             "schema_version":1,"event":"deferred","limiting_resource":"scratch",
             "reason":"measurement_failed","message":"registered Scratch mount unavailable or unverified"
@@ -672,7 +671,7 @@ fn execute_child(
     let mut last_scan = Instant::now() - Duration::from_secs(10);
     let mut last_record = Instant::now() - Duration::from_secs(10);
     let mut reason: Option<&'static str> = None;
-    let mut status: u8;
+    let status: u8;
     loop {
         // Interruption of the supervisor stops only its owned process group.
         let sig = SIGNAL.load(Ordering::Relaxed);
@@ -866,10 +865,8 @@ fn measure_outputs(root: &Path, claim: &Claim) -> io::Result<u64> {
             for entry in fs::read_dir(&path)? {
                 pending.push(entry?.path());
             }
-        } else if meta.is_file() {
-            if seen.insert((meta.dev(), meta.ino())) {
-                total = total.saturating_add(meta.blocks().saturating_mul(512));
-            }
+        } else if meta.is_file() && seen.insert((meta.dev(), meta.ino())) {
+            total = total.saturating_add(meta.blocks().saturating_mul(512));
         }
     }
     Ok(total)

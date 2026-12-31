@@ -8,7 +8,6 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const SAFETY_RESERVE: u64 = 10 << 30;
@@ -356,10 +355,8 @@ pub fn measure_claim(claim: &Claim) -> Option<u64> {
                     Err(_) => return None,
                 }
             }
-        } else if meta.is_file() {
-            if meta.dev() == dev && seen.insert((meta.dev(), meta.ino())) {
-                total = total.saturating_add(meta.blocks().saturating_mul(512));
-            }
+        } else if meta.is_file() && meta.dev() == dev && seen.insert((meta.dev(), meta.ino())) {
+            total = total.saturating_add(meta.blocks().saturating_mul(512));
         }
     }
     Some(total)
@@ -561,11 +558,10 @@ pub fn admit(
     }
     if reason.is_none()
         && (spec.kind == "maintenance" || spec.intent.as_deref() == Some("maintenance"))
+        && (sample.idle_percent < resources::CPU_HEAVY_ROOM_BELOW || pressure != "normal")
     {
-        if sample.idle_percent < resources::CPU_HEAVY_ROOM_BELOW || pressure != "normal" {
-            limiting_resource = Some("maintenance".into());
-            reason = Some("maintenance_no_headroom".into());
-        }
+        limiting_resource = Some("maintenance".into());
+        reason = Some("maintenance_no_headroom".into());
     }
     let admitted = reason.is_none();
     let shortfall = if admitted {

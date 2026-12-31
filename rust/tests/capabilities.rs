@@ -25,7 +25,15 @@ fn fixture(name: &str) -> PathBuf {
     fs::create_dir_all(state.join("volumes")).unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     fs::set_permissions(state.join("volumes"), fs::Permissions::from_mode(0o700)).unwrap();
-    fs::write(root.join("config.json"), "{}").unwrap();
+    fs::write(
+        root.join("config.json"),
+        serde_json::json!({"volumes":{"classes":{"scratch":{
+            "name":"diskm-scratch","mountpoint":root.join("scratch"),
+            "quota_gb":1,"trigger_pct":70,"target_pct":50
+        }}}})
+        .to_string(),
+    )
+    .unwrap();
     fs::write(
         state.join("volumes/registry.json"),
         serde_json::json!({"schema_version":1,"volumes":{"scratch":{

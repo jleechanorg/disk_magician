@@ -3,6 +3,7 @@ use crate::util;
 use serde_json::{json, Value};
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,7 +118,7 @@ fn scratch_registered_with(config: &Value) -> io::Result<Option<PathBuf>> {
 /// Resolve the registered Scratch mount, or None when unconfigured.
 pub fn path_scratch(verify: Option<&Path>) -> io::Result<Option<PathBuf>> {
     let config = configuration()?;
-    let Some(mount) = configured_mount(&config)? else {
+    let Some(_mount) = configured_mount(&config)? else {
         if let Some(expected) = verify {
             if expected == Path::new("/") {
                 return Err(io::Error::other("invalid expected Scratch mount"));

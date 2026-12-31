@@ -1,4 +1,5 @@
 //! Disk Magician: standalone admission, supervision and authorized storage operations.
+#![allow(dead_code)]
 
 mod capabilities;
 mod cleanup;

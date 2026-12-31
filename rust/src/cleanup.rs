@@ -378,11 +378,11 @@ fn scratch_sweep(args: &[OsString]) -> io::Result<u8> {
             }
         }
         if let Some(r) = &reason {
-            if approved_override.is_none() || r.starts_with("protected:") {
-                if r != "repo_requires_github_recovery:worktree_file" || approved_override.is_none()
-                {
-                    verdict = "held";
-                }
+            if (approved_override.is_none() || r.starts_with("protected:"))
+                && (r != "repo_requires_github_recovery:worktree_file"
+                    || approved_override.is_none())
+            {
+                verdict = "held";
             }
         }
         let mut removed = false;
@@ -459,8 +459,8 @@ fn classify_file_unit(
     opts: &SweepOptions,
     holds: &BTreeMap<PathBuf, String>,
     approved: Option<&str>,
-    cutoff: i64,
-    backup_cutoff: i64,
+    _cutoff: i64,
+    _backup_cutoff: i64,
     floor: u32,
     backup: u32,
     started: StdInstant,
@@ -773,10 +773,10 @@ fn session_prune(args: &[OsString]) -> io::Result<u8> {
                 && fs::read_dir(&dir)
                     .map(|mut e| e.next().is_none())
                     .unwrap_or(false)
+                && clean
+                && fs::remove_dir(&dir).is_ok()
             {
-                if clean && fs::remove_dir(&dir).is_ok() {
-                    removed_dirs += 1;
-                }
+                removed_dirs += 1;
             }
         }
     }
@@ -1089,7 +1089,6 @@ fn evidence_holds(args: &[OsString]) -> io::Result<u8> {
     let (fresh, fetched) = match out {
         Ok(o) if o.status.success() => {
             let value: Value = serde_json::from_slice(&o.stdout).map_err(io::Error::other)?;
-            let mut found: Vec<String> = Vec::new();
             fn scan_text(text: &str, found: &mut Vec<String>) {
                 for token in text.split(|c: char| c.is_whitespace() || "()[]<>{}`'\"".contains(c)) {
                     if token.starts_with('/') && token.len() > 1 && token.contains('/') {

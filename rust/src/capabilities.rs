@@ -19,6 +19,7 @@ pub struct WriteBarrierCapability {
     pub missing: Option<&'static str>,
 }
 
+#[cfg(target_os = "linux")]
 fn mount_options(path: &Path) -> (String, String) {
     #[cfg(target_os = "linux")]
     {

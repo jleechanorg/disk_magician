@@ -795,16 +795,15 @@ fn archive_one(
         return json!({"path": reported, "status": "skipped", "reason": if dirty { "push_failed" } else { "remote_error" }});
     };
     let remote_exists = !ls.trim().is_empty();
-    if remote_exists {
-        if git_timeout(
+    if remote_exists
+        && git_timeout(
             &canon,
             &["fetch", "--no-tags", "origin", &format!("{rref}:{tref}")],
             deadline.saturating_duration_since(Instant::now()),
         )
         .is_none()
-        {
-            return json!({"path": reported, "status": "skipped", "reason": "remote_error"});
-        }
+    {
+        return json!({"path": reported, "status": "skipped", "reason": "remote_error"});
     }
     let mut push_needed = true;
     if dirty
@@ -843,16 +842,15 @@ fn archive_one(
     {
         return json!({"path": reported, "status": "skipped", "reason": "ref_collision"});
     }
-    if push_needed {
-        if git_timeout(
+    if push_needed
+        && git_timeout(
             &canon,
             &["push", "origin", &format!("{source_head}:{rref}")],
             deadline.saturating_duration_since(Instant::now()),
         )
         .is_none()
-        {
-            return json!({"path": reported, "status": "skipped", "reason": "push_failed"});
-        }
+    {
+        return json!({"path": reported, "status": "skipped", "reason": "push_failed"});
     }
     let remote_sha = git_timeout(
         &canon,
