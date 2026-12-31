@@ -36,10 +36,8 @@ outputs, caches, finished-run logs, and completed scratch artifacts.
 - **Reclaim.** Recheck exact eligible paths through the canonical cleaner and
   measure actual free space before and after with `df`. Record removals through
   the existing deletion log. Keep boundary cases visible with their hold reason.
-  If the operator requires `/history`, inspect the same lane in all five
-  client session stores: Codex, Claude, Gemini, Hermes, and Pi. Require
-  positive evidence there that work completed or was abandoned. Missing,
-  inaccessible, or inconclusive history in any store keeps the path.
+  If requested, use `/history` for attribution.
+  Missing history or a missing completion record does not block cleanup.
   A live human operator may authorize deletion of anything they choose by
   saying `DELETION APPROVED`; the approval is not limited to a previously
   qualified scope or paths listed alongside the phrase. This overrides cleaner
@@ -65,30 +63,34 @@ Identify the entity before age or pressure. A build inside a worktree belongs to
 is never a bag of disposable files. Even an old screenshot inside a build
 stays with the build. Independent captures in a loose evidence directory
 can move or expire separately. If membership is unclear, report the gap.
-The accepted redesign sets four hours as the minimum for an otherwise eligible
-atomic unit; at exactly four hours it may qualify. Younger units stay whole,
-including during pressure. Use `CONTENT_FLOOR_HOURS` in
-`rust/src/time_windows.rs` for the configured runtime value. The accepted
-minimum is a policy target, not proof that the current binary implements it.
+**Four hours is the only age gate.** At exactly four hours since the newest
+meaningful content change, perform the applicable recovery steps and reclaim
+the whole unit. Ignore metadata-only changes. Younger units stay intact.
+There is no 48-hour wait. Pressure never shortens the four hours.
 
-| Unit | From four hours old |
+**Do not wait for an owner.** Owner identity, release, acknowledgement,
+approval files, producer exit, lease status and completion journals are not
+eligibility requirements. A heads-up is informational. If content changes
+during recovery, re-evaluate its age and refresh the backup before removal.
+
+| Unit | Action at four hours |
 | --- | --- |
-| Finished disposable build | Reclaim whole only after verified completion and all ownership, open-file, lease, and hold checks pass. |
-| Released worktree | Push required code to GitHub, using a new branch if needed. Verify recovery before removing the whole tree at any age. Keep it if proof fails, even after 48 hours. |
-| Independent disposable media or evidence | Judge each file by its own mtime. Prefer a private GCS copy before cleanup. Use seven-day retention from upload for all evidence backups. Verify recovery before removing evidence. |
+| Reproducible build or cache | Delete the whole unit. A cache inside a worktree stays with the worktree. |
+| Repository or worktree | Push required work to GitHub, creating a backup branch as needed. Verify remote recovery, then remove the whole tree. |
+| Independent media or evidence | Use each file’s own mtime. Copy needed material to private GCS with seven-day retention from upload, verify it, then delete locally. |
+| Mixed unit | Preserve code and evidence as applicable, then delete the unit atomically. |
 
-[Jeffrey’s December 30 decisions](docs/operator-playbook.md#recovery-decisions-for-both-hosts)
-apply to both hosts. Target 200 GiB free on each. Pressure grants no override.
+Verified recovery at the applicable destination is sufficient. Reuse existing
+verified copies. Resolve failed backups without waiting for owner sign-off.
+Explicit KEEP instructions and separately protected data remain in force.
+These rules supersede conflicting cleanup guidance in skills and playbooks.
+Target 200 GiB free on each host.
 
-Use newest meaningful content for atomic units. Never remove their children
-independently. A fresh sibling cannot refresh unrelated loose evidence.
-For held files, authorized sanitized backup is possible without local removal.
 Private conversation history has a separate schedule: retain ordinary history
 locally for 30 days. At expiry remove the local copy only after verified private upload.
 Keep the GCS copy for 60 days from upload. No additional local waiting period.
 Active sessions and protected stores stay intact.
-Open use, uncertain ownership, explicit KEEP, protected data and open reviews
-preserve local material under both layers. Verify all needed worktree content,
+Verify all needed worktree content,
 including LFS, ignored source, local refs and submodules. A push alone is
 insufficient. Ignored files that tools recreate do not keep a clean worktree,
 and its LFS objects stay in the shared `.git`. See the [emergency procedure](.claude/skills/diskm-emergency/SKILL.md)
@@ -99,7 +101,8 @@ for the exact-file protocol, recovery and limits of the installed implementation
 - Use the shared `diskm` dispatch for cleanup. Direct read-only inspection is welcome. The packaged
   `disk-magician` name uses the same implementation. No hand deletion, ad-hoc
   cleaner, or second operational dispatcher. Use the canonical worktree
-  cleaners and their existing approval and source-preservation checks.
+  cleaners. Report any runtime demand for owner approval as an implementation
+  gap. Never fabricate approval or bypass the canonical deletion log.
 - Measure actual allocated and apparent bytes with `df -kP`, `du`, file
   metadata and open-handle checks. Count hard links once per filesystem,
   distinguish APFS private bytes from shared extents, and never add a
@@ -119,12 +122,9 @@ for the exact-file protocol, recovery and limits of the installed implementation
   `rust/src/time_windows.rs` holds the shared runtime default. Keep those values
   there, use canonical worktree recency helpers, and report any implementation
   gap against the accepted minimum. Check exact scope and holds before action.
-- Preserve live or unknown owners, active leases, open files, live working
-  directories, AO-owned worktrees, secrets, unmeasurable paths, dirty or
-  unpushed work, and evidence still referenced by an open PR. Never delete
-  code repositories or worktrees without pushing unpushed commits to `origin`
-  first; push failures block deletion. Prefer `diskm worktree-archive
-  --push-only` or a verified remote push before removing any worktree. Honor
+- Preserve secrets and unmeasurable paths. Back up dirty and unpushed work
+  to GitHub before removing any repository or worktree. Prefer
+  `diskm worktree-archive --push-only` or a verified remote push. Honor
   machine safety rules, mount identity, and preservation checks. Scoped
   amendments (2026-11-22, 2026-12-03, 2026-12-24) are below. Never delete
   `~/.codex/state*.sqlite`, `~/.codex/log`,
@@ -133,8 +133,8 @@ for the exact-file protocol, recovery and limits of the installed implementation
   `SESSION_STORE_FLOOR_DAYS`. Never replace a mutable tool state root with a
   symlink to another live state root.
 - Jeffrey’s Dec 30 scheduled cleanup exception covers verified Mach-O `.rcgu.o` compiler
-  objects with incidental `.db` hashes only in whole, completed, exited
-  builds older than four hours. Real databases remain protected.
+  objects with incidental `.db` hashes only in whole
+  builds at least four hours old. Real databases remain protected.
 - Standing session-store retention (operator decisions 2026-12-03 and 2026-12-24; scheduled on
   the `SESSION_PRUNE_INTERVAL` cadence, `diskm session-prune --clean`):
   normally removes only regular files strictly older than `SESSION_STORE_FLOOR_DAYS`
@@ -160,8 +160,8 @@ for the exact-file protocol, recovery and limits of the installed implementation
   Do not assume a timer implements a new rule because this page changed.
 - Inspect one candidate at a time. An unreadable item stays local without
   blocking other fully verified units. Preserve user Trash boundaries,
-  restore metadata and shared containers. Never mutate a different owner’s
-  files or treat absence of a process alone as permission to delete.
+  restore metadata and shared containers. Check open handles to identify
+  ongoing writes and verify the measured result of cleanup.
 
 - Lossless compression of idle session logs (macOS `afsctool`; `ditto` needs `--noclone` and skips files over 20 MB) is an optional technique, never automatic deletion.
 - Partial clones (`git clone --filter=blob:none`) may replace a duplicate checkout only after the same verify-before-delete proof as worktree removal.
