@@ -73,9 +73,9 @@ fn report_keeps_locks_links_standalone_worktree_ci_rollback_open_and_keep() {
         "open_use":{"complete":true,"pins":[E]}
     }).to_string()).unwrap();
     let holds = f.0.join("evidence-holds.json");
-    fs::write(&holds, json!({cache.join(E).to_str().unwrap():"manual:fixture"}).to_string()).unwrap();
+    fs::write(&holds, json!({(cache.join(E).to_str().unwrap()):"manual:fixture"}).to_string()).unwrap();
     let out = cli(&[&cache,&game,&evidence,&holds,&f.0], "asset-cache-report");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success(), "partial scan must be nonzero");
     let value: Value = serde_json::from_slice(&out.stdout).unwrap();
     let versions = value["versions"].as_array().unwrap();
     for sha in [A,B,C,D,E] {

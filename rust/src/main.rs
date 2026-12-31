@@ -1,10 +1,13 @@
 mod inventory;
+mod asset_cache;
 
 use std::env;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode};
 
 const USAGE: &str = "diskm inventory [--files] ROOT ...   measure filesystem facts as JSON Lines
+diskm asset-cache-report CACHE GAME EVIDENCE HOLDS SCAN_ROOT ...   inspect protected Battler versions
+diskm asset-cache-restore-check CACHE PIN PRIVATE_GIT_DIR EMPTY_DEST [PRIVATE_LFS_OBJECT_ROOT]   verify isolated reconstruction
 diskm review                        print the cleanup instructions for your agent
 diskm operations-help               show installed host commands, including --outputs";
 
@@ -15,6 +18,15 @@ fn main() -> ExitCode {
         Some("help" | "-h" | "--help") => println!("{USAGE}"),
         Some("inventory") => {
             if let Err(error) = inventory::run(args[1..].to_vec()) {
+                eprintln!("diskm: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        Some("asset-cache-report" | "asset-cache-restore-check") => {
+            let result = if args[0] == "asset-cache-report" {
+                asset_cache::report(args[1..].to_vec())
+            } else { asset_cache::restore_check(args[1..].to_vec()) };
+            if let Err(error) = result {
                 eprintln!("diskm: {error}");
                 return ExitCode::FAILURE;
             }

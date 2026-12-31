@@ -1,0 +1,201 @@
+//! Restore a Git/LFS tree into one existing empty isolated directory. No fetch,
+//! upload, source mutation, eviction, or cleanup. A local copy is not remote durability proof.
+use super::{is_pin, real_dir};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self,File,OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Component,Path,PathBuf};
+use std::process::{Command,Stdio};
+
+fn git(repo:&Path) -> Command {
+    let mut c=Command::new("git");
+    c.arg("--git-dir").arg(repo).env("GIT_OPTIONAL_LOCKS","0").env("GIT_LFS_SKIP_SMUDGE","1");
+    c
+}
+fn output(mut cmd:Command, description:&str) -> Result<Vec<u8>,String> {
+    let out=cmd.output().map_err(|e|format!("{description}: {e}"))?;
+    if !out.status.success() { return Err(format!("{description} failed")); }
+    Ok(out.stdout)
+}
+fn git_bytes(repo:&Path,args:&[&str],desc:&str) -> Result<Vec<u8>,String> {
+    let mut c=git(repo); c.args(args); output(c,desc)
+}
+fn text(bytes:Vec<u8>) -> Result<String,String> {
+    String::from_utf8(bytes).map_err(|_|"non-UTF8 Git output".into())
+}
+fn path_safe(path:&Path) -> bool {
+    !path.as_os_str().is_empty() && path.components().all(|c|matches!(c,Component::Normal(v) if v != OsStr::new(".git") && v != OsStr::new(".verified")))
+}
+fn regular(path:&Path) -> Result<fs::Metadata,String> {
+    let m=fs::symlink_metadata(path).map_err(|e|format!("missing or unreadable {}: {e}",path.display()))?;
+    if !m.is_file() || m.file_type().is_symlink() { return Err(format!("not a regular file: {}",path.display())); }
+    Ok(m)
+}
+fn source_paths(root:&Path,at:&Path,device:u64,paths:&mut BTreeSet<PathBuf>) -> Result<(),String> {
+    for entry in fs::read_dir(at).map_err(|e|e.to_string())? {
+        let entry=entry.map_err(|e|e.to_string())?;
+        let p=entry.path();
+        let rel=p.strip_prefix(root).map_err(|_|"source path escaped root")?;
+        let m=fs::symlink_metadata(&p).map_err(|e|e.to_string())?;
+        if m.dev()!=device { return Err("source crosses filesystem boundary".into()); }
+        if rel == Path::new(".verified") {
+            regular(&p)?;
+            continue;
+        }
+        if !path_safe(rel) || rel.to_str().is_none() { return Err("unsafe source path".into()); }
+        if m.is_dir() && !m.file_type().is_symlink() {
+            source_paths(root,&p,device,paths)?;
+        } else if m.is_file() && !m.file_type().is_symlink() {
+            paths.insert(rel.to_path_buf());
+        } else { return Err(format!("unsafe source entry: {}",rel.display())); }
+    }
+    Ok(())
+}
+fn read_source_paths(root:&Path) -> Result<BTreeSet<PathBuf>,String> {
+    let mut paths=BTreeSet::new();
+    source_paths(root,root,fs::symlink_metadata(root).map_err(|e|e.to_string())?.dev(),&mut paths)?;
+    Ok(paths)
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct Pointer { oid:String, size:u64 }
+fn pointer(bytes:&[u8]) -> Result<Option<Pointer>,String> {
+    const HEADER:&str="version https://git-lfs.github.com/spec/v1";
+    if !bytes.starts_with(b"version https://git-lfs.github.com/") { return Ok(None); }
+    let s=std::str::from_utf8(bytes).map_err(|_|"invalid LFS pointer")?;
+    let lines:Vec<_>=s.lines().collect();
+    if lines.len()!=3 || lines[0]!=HEADER || !s.ends_with('\n') { return Err("unsupported/malformed LFS pointer".into()); }
+    let oid=lines[1].strip_prefix("oid sha256:").ok_or("invalid LFS oid")?;
+    if oid.len()!=64 || !oid.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)) {return Err("invalid LFS oid".into());}
+    let size=lines[2].strip_prefix("size ").ok_or("invalid LFS size")?.parse().map_err(|_|"invalid LFS size")?;
+    Ok(Some(Pointer{oid:oid.to_owned(),size}))
+}
+fn lfs_hash(repo:&Path,file:&Path) -> Result<Pointer,String> {
+    // Git LFS generates the canonical SHA-256/size pointer without changing the file.
+    let mut arg=OsString::from("--file="); arg.push(file);
+    let mut cmd=git(repo); cmd.args(["lfs","pointer"]).arg(arg);
+    pointer(&output(cmd,"git lfs pointer")?)?.ok_or_else(||"missing generated LFS pointer".into())
+}
+fn ordinary_hash(repo:&Path,file:&Path) -> Result<String,String> {
+    let mut cmd=git(repo); cmd.args(["hash-object","--no-filters","--"]).arg(file);
+    Ok(text(output(cmd,"git hash-object")?)?.trim().to_owned())
+}
+fn equal_bytes(a:&Path,b:&Path) -> Result<bool,String> {
+    let mut one=File::open(a).map_err(|e|e.to_string())?;
+    let mut two=File::open(b).map_err(|e|e.to_string())?;
+    let mut x=[0u8;65536];let mut y=[0u8;65536];
+    loop {
+        // read_exact for each equal-sized chunk after checking length.
+        let n=one.read(&mut x).map_err(|e|e.to_string())?;
+        if n==0 { return two.read(&mut y[..1]).map(|n|n==0).map_err(|e|e.to_string()); }
+        if two.read_exact(&mut y[..n]).is_err() || x[..n]!=y[..n] { return Ok(false); }
+    }
+}
+fn open_new(file:&Path)->Result<File,String>{
+    OpenOptions::new().write(true).create_new(true).open(file).map_err(|e|e.to_string())
+}
+fn copy_blob(repo:&Path,oid:&str,dest:&Path)->Result<u64,String>{
+    let mut child=git(repo).args(["cat-file","blob",oid]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e|e.to_string())?;
+    let mut stdout=child.stdout.take().ok_or("missing Git stream")?;
+    let copied=open_new(dest).and_then(|mut f|io::copy(&mut stdout,&mut f).map_err(|e|e.to_string()));
+    drop(stdout);
+    let status=child.wait().map_err(|e|e.to_string())?;
+    if !status.success(){return Err("Git blob restore failed".into());}
+    copied
+}
+fn copy_lfs(source:&Path,dest:&Path)->Result<u64,String>{
+    let mut f=File::open(source).map_err(|e|e.to_string())?;
+    io::copy(&mut f,&mut open_new(dest)?).map_err(|e|e.to_string())
+}
+
+pub(super) fn verify(cache:&Path,pin:&str,repo:&Path,dest:&Path,lfs_root:Option<&Path>)->Result<Value,String>{
+    if !is_pin(pin) {return Err("exact 40-character commit required".into());}
+    let cache=real_dir(cache).map_err(|e|e.to_string())?;
+    let source=real_dir(&cache.join(pin)).map_err(|e|e.to_string())?;
+    if source!=cache.join(pin) {return Err("source path alias".into());}
+    let repo=real_dir(repo).map_err(|e|e.to_string())?;
+    let dest=real_dir(dest).map_err(|e|e.to_string())?;
+    if dest.starts_with(&cache)||dest.starts_with(&repo)||cache.starts_with(&dest)||repo.starts_with(&dest){
+        return Err("restore destination must be separate from source and Git/LFS store".into());
+    }
+    if fs::read_dir(&dest).map_err(|e|e.to_string())?.next().is_some(){return Err("restore destination must be empty".into());}
+    let marker=source.join(".verified");
+    regular(&marker)?;
+    if fs::read_to_string(marker).map_err(|e|e.to_string())?!=format!("{pin}\n"){return Err("source marker does not match exact pin".into());}
+    let commit=text(git_bytes(&repo,&["rev-parse","--verify",&format!("{pin}^{{commit}}")],"exact commit")?)?;
+    if commit.trim()!=pin {return Err("Git commit mismatch".into());}
+    let tree=git_bytes(&repo,&["ls-tree","-r","-z","--full-tree",pin],"exact Git tree")?;
+    let mut entries=Vec::new();
+    let mut expected=BTreeSet::new();
+    for row in tree.split(|&b|b==0).filter(|r|!r.is_empty()) {
+        let record=std::str::from_utf8(row).map_err(|_|"non-UTF8 Git path")?;
+        let (head,name)=record.split_once('\t').ok_or("invalid Git tree row")?;
+        let fields:Vec<_>=head.split(' ').collect();
+        let rel=PathBuf::from(name);
+        if fields.len()!=3 || fields[1]!="blob" || !["100644","100755"].contains(&fields[0])
+            || !is_pin(fields[2]) || !path_safe(&rel) || !expected.insert(rel.clone()){
+            return Err("unsafe/duplicate/non-regular Git entry".into());
+        }
+        entries.push((rel,fields[0].to_owned(),fields[2].to_owned()));
+    }
+    if !expected.contains(Path::new("layout.json")) || read_source_paths(&source)?!=expected {
+        return Err("source path manifest differs from exact Git tree".into());
+    }
+    let explicit_lfs=lfs_root.map(real_dir).transpose().map_err(|e|e.to_string())?;
+    if explicit_lfs.as_ref().is_some_and(|p|dest.starts_with(p)||p.starts_with(&dest)){
+        return Err("destination overlaps LFS storage".into());
+    }
+    let objects=explicit_lfs.unwrap_or_else(||repo.join("lfs/objects"));
+    let mut files=Vec::new();
+    let mut bytes=0u64;
+    for (rel,mode,oid) in entries {
+        let from=source.join(&rel);
+        let to=dest.join(&rel);
+        let m=regular(&from)?;
+        if (m.mode()&0o111!=0)!=(mode=="100755"){return Err("source executable mode differs from Git".into());}
+        let size:u64=text(git_bytes(&repo,&["cat-file","-s",&oid],"Git blob size")?)?.trim().parse().map_err(|_|"invalid Git size")?;
+        let lfs=if size<=1024 {pointer(&git_bytes(&repo,&["cat-file","blob",&oid],"Git pointer")?)?}else{None};
+        fs::create_dir_all(to.parent().ok_or("destination path")?).map_err(|e|e.to_string())?;
+        let actual=if let Some(ref p)=lfs {
+            let object=objects.join(&p.oid[..2]).join(&p.oid[2..4]).join(&p.oid);
+            let om=regular(&object)?;
+            // Do not follow a symlinked object or storage-parent escape.
+            let object_real=object.canonicalize().map_err(|e|e.to_string())?;
+            let root_real=real_dir(&objects).map_err(|e|e.to_string())?;
+            if object_real!=root_real.join(&p.oid[..2]).join(&p.oid[2..4]).join(&p.oid)
+                || om.len()!=p.size || lfs_hash(&repo,&object)?!=*p || m.len()!=p.size || lfs_hash(&repo,&from)?!=*p{
+                return Err(format!("LFS payload missing/corrupt: {}",rel.display()));
+            }
+            let n=copy_lfs(&object,&to)?;
+            if n!=p.size || lfs_hash(&repo,&to)?!=*p {return Err("restored LFS hash/size mismatch".into());}
+            n
+        }else{
+            if m.len()!=size || ordinary_hash(&repo,&from)?!=oid {return Err(format!("source Git blob mismatch: {}",rel.display()));}
+            let n=copy_blob(&repo,&oid,&to)?;
+            if n!=size || ordinary_hash(&repo,&to)?!=oid {return Err("restored Git hash/size mismatch".into());}
+            n
+        };
+        if !equal_bytes(&from,&to)? {return Err("restored bytes differ from exact source".into());}
+        fs::set_permissions(&to,fs::Permissions::from_mode(if mode=="100755"{0o555}else{0o444})).map_err(|e|e.to_string())?;
+        bytes=bytes.checked_add(actual).ok_or("manifest size overflow")?;
+        files.push(json!({"path":rel,"size":actual,"git_blob_oid":oid,"mode":mode,
+            "lfs_sha256":lfs.map(|p|p.oid)}));
+    }
+    if read_source_paths(&source)?!=expected || read_source_paths(&dest)?!=expected {
+        return Err("source or restored manifest changed".into());
+    }
+    Ok(json!({"schema":"asset-cache-restore-proof/v1","pin":pin,"verified":true,"source":source,
+        "destination":dest,"local_repository":repo,"total_bytes":bytes,"files":files,
+        "durable_private_remote_verified":false,"live_release_allowed":false}))
+}
+
+pub(super) fn run(args:Vec<OsString>)->Result<(),String>{
+    if !(4..=5).contains(&args.len()) {return Err("asset-cache-restore-check CACHE PIN PRIVATE_GIT_DIR EMPTY_DEST [PRIVATE_LFS_OBJECT_ROOT]".into());}
+    let pin=args[1].to_str().ok_or("invalid pin")?;
+    let result=verify(Path::new(&args[0]),pin,Path::new(&args[2]),Path::new(&args[3]),args.get(4).map(Path::new))?;
+    println!("{}",serde_json::to_string_pretty(&result).map_err(|e|e.to_string())?);
+    Ok(())
+}
