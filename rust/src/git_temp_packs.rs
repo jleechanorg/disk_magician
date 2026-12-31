@@ -76,7 +76,8 @@ fn sweep(root: &Path, manifest: Option<&Path>) -> io::Result<Value> {
     if !status.success() {
         return Err(io::Error::other("git count-objects failed"));
     }
-    let cutoff = crate::preview::current_cutoff(time_windows::CONTENT_FLOOR_HOURS)?;
+    let (content_hours, _) = time_windows::cleanup_hours()?;
+    let cutoff = crate::preview::current_cutoff(content_hours)?;
     let mut entries = Vec::new();
     let mut removed = 0u64;
     let warnings = String::from_utf8_lossy(&warnings);

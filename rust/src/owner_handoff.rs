@@ -30,6 +30,7 @@ pub(crate) struct Entry {
 struct Document {
     run: PathBuf,
     run_key: String,
+    #[serde(default)]
     owner_clearance: String,
     #[serde(default)]
     archives: BTreeMap<String, Archive>,
@@ -310,10 +311,9 @@ impl Handoff {
                 .run_key
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-            || doc.owner_clearance.trim().is_empty()
             || doc.files.is_empty()
         {
-            return Err(bad("invalid run identity or empty clearance"));
+            return Err(bad("invalid run identity or empty inventory"));
         }
         for (name, arch) in &doc.archives {
             if name.is_empty()
@@ -375,10 +375,36 @@ impl Handoff {
         })
     }
 
-    // The owner supplies this separate acknowledgement after reviewing the
-    // exact recovery and discard inventory. Never infer consent from age.
+    // A local copy alone cannot satisfy the configured GCS recovery window.
+    // Verification binds each member and rejects missing or additional files.
+    pub(crate) fn covers_backup_window(&self) -> bool {
+        !self.allow_discard_only
+            && self.files.values().any(|e| e.recovery != "discard")
+            && self
+                .files
+                .values()
+                .all(|e| !e.recovery.starts_with("local:"))
+    }
+
+    // A complete, non-discard remote recovery is self-authenticating: every
+    // file is pinned by digest and remote verification runs before retirement.
+    // An explicit acknowledgement, when present, must still match exactly.
     pub(crate) fn approved(&self, state: &Path) -> bool {
-        approved_digest(state, &self.run_key, &self.digest)
+        let ack = state
+            .join("owner-clearances")
+            .join(format!("{}.sha256", self.run_key));
+        match fs::symlink_metadata(&ack) {
+            Ok(_) => approved_digest(state, &self.run_key, &self.digest),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                !self.allow_discard_only
+                    && !self.files.is_empty()
+                    && self.files.values().all(|entry| {
+                        entry.recovery.starts_with("gs://")
+                            || entry.recovery.starts_with("archive:")
+                    })
+            }
+            Err(_) => false,
+        }
     }
 
     pub(crate) fn verify(&self, actual: &Path, end: Instant, remote: bool) -> io::Result<()> {

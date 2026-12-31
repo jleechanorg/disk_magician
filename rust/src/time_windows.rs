@@ -3,6 +3,7 @@
 //! scheduler template or document may restate these values.
 
 use std::time::Duration;
+use std::{env, io, path::PathBuf};
 
 /// Content-inactivity floor for disposable cleanup, in hours
 /// (approved redesign 2026-12-28). `--min-hours` may raise it per invocation.
@@ -12,6 +13,41 @@ pub const CONTENT_FLOOR_HOURS: u32 = AUTOMATIC_CLEANUP_MIN_HOURS;
 /// automatic minimum supersedes the prior shorter exception.
 pub const COMPLETED_BUILD_HOURS: u32 = CONTENT_FLOOR_HOURS;
 pub const EVIDENCE_BACKUP_HOURS: u32 = 48;
+
+/// Resolve the cleanup age windows from the installed volume configuration.
+/// Environment variables override the corresponding config entries. Invalid
+/// configured values fail closed instead of silently widening eligibility.
+pub fn cleanup_hours() -> io::Result<(u32, u32)> {
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::other("HOME is unavailable"))?;
+    let config = crate::volume_config::configuration(&home)?;
+    if !config.is_object() {
+        return Err(io::Error::other("cleanup configuration must be an object"));
+    }
+    let read = |key: &str, default: u32| -> io::Result<u32> {
+        let var = format!("DISK_MAGICIAN_{}", key.to_ascii_uppercase());
+        let hours = match env::var(&var) {
+            Ok(raw) => raw.trim().parse().ok(),
+            Err(env::VarError::NotPresent) => match config.get(key) {
+                None => Some(default),
+                Some(v) => v.as_u64().and_then(|n| u32::try_from(n).ok()),
+            },
+            Err(_) => None,
+        };
+        hours
+            .filter(|h| (AUTOMATIC_CLEANUP_MIN_HOURS..=8760).contains(h))
+            .ok_or_else(|| io::Error::other(format!("invalid cleanup hours: {var} or {key}")))
+    };
+    let floor = read("content_floor_hours", CONTENT_FLOOR_HOURS)?;
+    let backup = read("evidence_backup_hours", EVIDENCE_BACKUP_HOURS)?;
+    if backup < floor {
+        return Err(io::Error::other(
+            "evidence_backup_hours must be at least content_floor_hours",
+        ));
+    }
+    Ok((floor, backup))
+}
 
 /// Absolute minimum for automatic disposable cleanup, including CLI overrides.
 /// Reject automatic cleanup windows below the operator-approved minimum.
@@ -23,17 +59,6 @@ pub fn validate_automatic_min_hours(hours: u32) -> Result<u32, String> {
     } else {
         Ok(hours)
     }
-}
-
-/// The floor for one run: `DISK_MAGICIAN_CONTENT_FLOOR_HOURS` when it parses to a
-/// sane hour count at or above the automatic minimum, otherwise
-/// `CONTENT_FLOOR_HOURS`. `--min-hours` may raise this value.
-pub fn resolved_content_floor_hours() -> u32 {
-    std::env::var("DISK_MAGICIAN_CONTENT_FLOOR_HOURS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .filter(|hours| (AUTOMATIC_CLEANUP_MIN_HOURS..=8760).contains(hours))
-        .unwrap_or(CONTENT_FLOOR_HOURS)
 }
 
 /// Bounded discovery budget for `scratch-sweep`. `--deadline-ms` overrides it.
@@ -99,11 +124,15 @@ pub const SESSION_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Every window above, by placeholder name.
 pub fn listing() -> Vec<(&'static str, Duration)> {
+    listing_with_hours((CONTENT_FLOOR_HOURS, EVIDENCE_BACKUP_HOURS))
+}
+
+pub fn listing_with_hours((floor, backup): (u32, u32)) -> Vec<(&'static str, Duration)> {
     let hours = |h: u32| Duration::from_secs(u64::from(h) * 3600);
     vec![
-        ("CONTENT_FLOOR", hours(CONTENT_FLOOR_HOURS)),
-        ("EVIDENCE_BACKUP", hours(EVIDENCE_BACKUP_HOURS)),
-        ("COMPLETED_BUILD_FLOOR", hours(COMPLETED_BUILD_HOURS)),
+        ("CONTENT_FLOOR", hours(floor)),
+        ("EVIDENCE_BACKUP", hours(backup)),
+        ("COMPLETED_BUILD_FLOOR", hours(floor)),
         ("SCAN_DEADLINE", SCAN_DEADLINE),
         ("OPEN_FILE_PROBE_TIMEOUT", OPEN_FILE_PROBE_TIMEOUT),
         ("VOLUME_PROBE_TIMEOUT", VOLUME_PROBE_TIMEOUT),
@@ -131,7 +160,7 @@ pub fn listing() -> Vec<(&'static str, Duration)> {
         ("GIT_REMOTE_PROBE_TIMEOUT", GIT_REMOTE_PROBE_TIMEOUT),
         ("CMUX_PROBE_TIMEOUT", CMUX_PROBE_TIMEOUT),
         ("INCIDENT_SENDER_TIMEOUT", INCIDENT_SENDER_TIMEOUT),
-        ("WORKTREE_FLOOR", hours(WORKTREE_ARCHIVE_FLOOR_HOURS)),
+        ("WORKTREE_FLOOR", hours(floor)),
         ("WORKTREE_HYGIENE_INTERVAL", WORKTREE_HYGIENE_INTERVAL),
         (
             "SESSION_STORE_FLOOR",

@@ -224,7 +224,7 @@ fn owner_manifest(f: &Fixture, path: &Path, id: &str, recovery: &str) -> PathBuf
     fs::write(
         &manifest,
         serde_json::to_vec(&json!({
-            "run":path, "run_key":id, "owner_clearance":"fixture-owner-ack",
+            "run":path, "run_key":id,
             "files":{"payload.bin":{
                 "sha256":format!("{:x}",Sha256::digest(data)),
                 "recovery":recovery
@@ -280,6 +280,7 @@ fn owner_handoff_binds_approval_to_the_exact_staged_run() {
         "new-hold",
         "no-recovery",
         "no-approval",
+        "discard-no-approval",
         "lost-backup",
         "revoked",
         "wrong-hash",
@@ -311,7 +312,7 @@ fn owner_handoff_binds_approval_to_the_exact_staged_run() {
             } else {
                 &id
             },
-            if scenario == "no-recovery" {
+            if matches!(scenario, "no-recovery" | "discard-no-approval") {
                 "discard"
             } else {
                 uri
@@ -322,7 +323,7 @@ fn owner_handoff_binds_approval_to_the_exact_staged_run() {
             .join("owner-clearances")
             .join(format!("{id}.sha256"));
         fs::create_dir_all(ack.parent().unwrap()).unwrap();
-        if scenario != "no-approval" {
+        if !matches!(scenario, "no-approval" | "discard-no-approval") {
             fs::write(
                 &ack,
                 format!(
@@ -337,7 +338,7 @@ fn owner_handoff_binds_approval_to_the_exact_staged_run() {
         let loaded = run.load_handoff(&manifest);
         if !matches!(
             scenario,
-            "success" | "mutated" | "new-hold" | "lost-backup" | "revoked"
+            "success" | "no-approval" | "mutated" | "new-hold" | "lost-backup" | "revoked"
         ) {
             assert!(loaded.is_err(), "{scenario}");
             assert!(path.exists());
@@ -370,7 +371,7 @@ fn owner_handoff_binds_approval_to_the_exact_staged_run() {
         }
         let report = scratch_expired::sweep(&run).unwrap();
         fs::write(&gcloud, script).unwrap();
-        let success = scenario == "success";
+        let success = matches!(scenario, "success" | "no-approval");
         assert_eq!(
             report.removed.len(),
             usize::from(success),

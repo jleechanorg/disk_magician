@@ -17,14 +17,13 @@ finish leases. Use the requested scope. If unspecified, check Mac Data and
    Use the outer unit, even for a nested build, screenshot or ignored
    `.godot` cache. Show cache size separately without counting it twice.
    Only genuinely independent media or evidence qualifies file by file.
-2. **Apply age and recovery to that unit.** Keep anything under four hours.
-   Use newest meaningful content and build finish time, not chmod, link
-   count changes or parent directory age. Use each loose file's own mtime.
-   At four hours or older, classify released disposable builds as whole
-   deletion candidates after confirmed completion or terminal abandonment.
-   Released clean worktrees need verified GitHub recovery of all required
-   content. Evidence needs verified private seven-day GCS recovery even
-   beyond 48 hours. If proof is missing, list the backup needed first.
+2. **Apply age and recovery to that unit.** Use the effective floor and backup
+   limit from the [cleanup settings](../../../docs/operator-playbook.md#cleanup-age-settings).
+   Default to four and 48 hours. Keep younger content. From the floor through
+   the limit inclusive, verify recovery before deletion. Only disposable material
+   expires directly beyond the limit. Code requires verified GitHub recovery and
+   evidence needs private seven-day GCS recovery at any age. Use newest meaningful
+   content and each loose file’s own mtime. Do not wait for owner sign-off.
 
 ## Manual inspection
 
@@ -60,10 +59,10 @@ For evidence check the exact receipt, private access, seven-day Delete rule,
 generation-pinned readback and checksum against the current file.
 
 Check `ps -axo pid,ppid,pgid,comm`, scoped `lsof +D "$unit"` (or
-`lsof "$unit"` for a file), owner release, lease, terminal journal and
+`lsof "$unit"` for a file), lease, terminal journal and
 `~/.disk_magician_state/evidence-holds.json`. An exited shell alone proves
-nothing. Keep active children, open files or working directories, unknown
-owners, KEEP paths, open reviews, protected data, dirty work and uncertain
+nothing. Keep active children, open files or working directories,
+KEEP paths, open reviews, protected data, dirty work and uncertain
 units. A prior cleaner refusal is a clue to investigate. Never bypass a hold.
 
 Report exact path, owner, age, allocated/apparent GiB, proof and verdict

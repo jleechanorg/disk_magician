@@ -75,12 +75,14 @@ during recovery, re-evaluate its age and refresh the backup before removal.
 
 | Unit | Action at four hours |
 | --- | --- |
-| Reproducible build or cache | Delete the whole unit. A cache inside a worktree stays with the worktree. |
+| Reproducible build or cache | Apply the backup window below. Delete whole. A cache inside a worktree stays with the worktree. |
 | Repository or worktree | Push required work to GitHub, creating a backup branch as needed. Verify remote recovery, then remove the whole tree. |
 | Independent media or evidence | Use each file’s own mtime. Copy needed material to private GCS with seven-day retention from upload, verify it, then delete locally. |
 | Mixed unit | Preserve code and evidence as applicable, then delete the unit atomically. |
 
-Verified recovery at the applicable destination is sufficient. Reuse existing
+From the floor through 48 hours inclusive, verify GCS or GitHub recovery before
+deleting nonempty units. Afterward, only disposable material can expire directly.
+Configure both thresholds in [the cleanup settings](docs/operator-playbook.md#cleanup-age-settings). Reuse existing
 verified copies. Resolve failed backups without waiting for owner sign-off.
 Explicit KEEP instructions and separately protected data remain in force.
 These rules supersede conflicting cleanup guidance in skills and playbooks.
@@ -90,8 +92,7 @@ Private conversation history has a separate schedule: retain ordinary history
 locally for 30 days. At expiry remove the local copy only after verified private upload.
 Keep the GCS copy for 60 days from upload. No additional local waiting period.
 Active sessions and protected stores stay intact.
-Verify all needed worktree content,
-including LFS, ignored source, local refs and submodules. A push alone is
+Verify all needed worktree content, including LFS, ignored source, local refs and submodules. A push alone is
 insufficient. Ignored files that tools recreate do not keep a clean worktree,
 and its LFS objects stay in the shared `.git`. See the [emergency procedure](.claude/skills/diskm-emergency/SKILL.md)
 for the exact-file protocol, recovery and limits of the installed implementation.

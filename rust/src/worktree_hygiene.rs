@@ -6,7 +6,7 @@ use crate::job_receipt::{self, Completion};
 use crate::scratch_file_transaction::run_capture;
 use crate::scratch_lease::{legacy_lease, live_cwd_in, LegacyLease};
 use crate::scratch_target::{deletion_log_path, flush_audit};
-use crate::time_windows::{self, CONTENT_FLOOR_HOURS};
+use crate::time_windows;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -55,6 +55,11 @@ fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
     let deadline = Instant::now() + time_windows::EXPIRED_SWEEP_DEADLINE;
     let (mut roots, mut excl, mut clean, mut push) = (Vec::new(), Vec::new(), false, false);
     let (mut cfg, mut state_dir, mut sfx, mut floor) = (None, None, None, None::<(bool, u32)>);
+    let content_hours = if cmd == "worktree-archive" {
+        time_windows::cleanup_hours()?.0
+    } else {
+        time_windows::CONTENT_FLOOR_HOURS
+    };
     let mut it = args.iter();
     let val = |it: &mut std::slice::Iter<'_, OsString>, f: &str| -> io::Result<String> {
         it.next()
@@ -77,7 +82,11 @@ fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
                 if floor.is_some_and(|(previous, _)| previous != hours) {
                     return Err(bad("mixed age units"));
                 }
-                let min = if hours { CONTENT_FLOOR_HOURS } else { 1 };
+                let min = if hours {
+                    content_hours
+                } else {
+                    content_hours.div_ceil(24)
+                };
                 let age = val(&mut it, s)?
                     .parse::<u32>()
                     .ok()
@@ -120,11 +129,7 @@ fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
         json!({"clean": clean, "count": rows.len(), "worktrees": rows})
     } else {
         let app = std::env::var_os("WORKTREE_APPROVED").as_deref() == Some(OsStr::new("1"));
-        let (hours, age) = floor.unwrap_or((
-            true,
-            time_windows::resolved_content_floor_hours()
-                .max(time_windows::WORKTREE_ARCHIVE_FLOOR_HOURS),
-        ));
+        let (hours, age) = floor.unwrap_or((true, content_hours));
         let unit = if hours { 3_600 } else { 86_400 };
         let cut = SystemTime::now() - Duration::from_secs(u64::from(age) * unit);
         let holds = job_receipt::read_json_if_exists::<BTreeMap<PathBuf, String>>(

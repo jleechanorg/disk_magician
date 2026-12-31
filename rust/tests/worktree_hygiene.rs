@@ -290,7 +290,7 @@ fn archive_supports_the_twelve_hour_content_floor() {
         ],
         &[
             ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
-            ("DISK_MAGICIAN_CONTENT_FLOOR_HOURS", "24"),
+            ("DISK_MAGICIAN_CONTENT_FLOOR_HOURS", "8"),
         ],
         None,
     );
@@ -299,6 +299,21 @@ fn archive_supports_the_twelve_hour_content_floor() {
     assert_eq!(find_wt(&dry, &wt_local)["reason"], "dirty", "{dry}");
     assert_eq!(find_wt(&dry, &wt_old)["status"], "candidate", "{dry}");
     assert_eq!(find_wt(&dry, &wt_recent)["reason"], "too_recent");
+
+    let rejected = Command::new(DISKM)
+        .args([
+            "worktree-archive",
+            "--root",
+            wt_root.to_str().unwrap(),
+            "--min-hours",
+            "12",
+        ])
+        .env("DISK_MAGICIAN_CONTENT_FLOOR_HOURS", "24")
+        .env("DISK_MAGICIAN_STATE_DIR", &state)
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("age floor"));
 
     let central_default = run_diskm(
         &[
@@ -310,7 +325,7 @@ fn archive_supports_the_twelve_hour_content_floor() {
         ],
         &[
             ("DISK_MAGICIAN_STATE_DIR", state.to_str().unwrap()),
-            ("DISK_MAGICIAN_CONTENT_FLOOR_HOURS", "1"),
+            ("DISK_MAGICIAN_CONTENT_FLOOR_HOURS", "4"),
         ],
         None,
     );

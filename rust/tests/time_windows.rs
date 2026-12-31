@@ -220,51 +220,6 @@ fn installed_worktree_schedulers_archive_with_standing_approval() {
 }
 
 #[test]
-fn content_floor_env_var_reaches_a_real_run() {
-    // A real subprocess proves the variable is read, without depending on a Scratch
-    // volume being configured.
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let run = |value: Option<&str>| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_diskm"));
-        cmd.current_dir(&root)
-            .arg("time-windows")
-            .stdout(std::process::Stdio::piped());
-        match value {
-            Some(v) => cmd.env("DISK_MAGICIAN_CONTENT_FLOOR_HOURS", v),
-            None => cmd.env_remove("DISK_MAGICIAN_CONTENT_FLOOR_HOURS"),
-        };
-        let output = cmd.output().unwrap();
-        assert!(output.status.success(), "time-windows failed");
-        String::from_utf8_lossy(&output.stdout).to_string()
-    };
-    assert!(run(None).contains("CONTENT_FLOOR_SECONDS"));
-    // Malformed and out-of-range values must not change the reported window.
-    for bad in ["bogus", "", "0", "1", "3", "99999", "-5"] {
-        assert!(
-            run(Some(bad)).contains("14400"),
-            "value {bad:?} must fall back to 4 h"
-        );
-    }
-}
-
-#[test]
-fn malformed_floor_env_falls_back_to_the_constant() {
-    use diskm_shadow::time_windows::{resolved_content_floor_hours, CONTENT_FLOOR_HOURS};
-    for bad in ["", "bogus", "0", "1", "3", "99999"] {
-        // SAFETY: single-threaded assertion helper; no other thread reads this var.
-        std::env::set_var("DISK_MAGICIAN_CONTENT_FLOOR_HOURS", bad);
-        assert_eq!(
-            resolved_content_floor_hours(),
-            CONTENT_FLOOR_HOURS,
-            "value {bad:?} must fall back to the constant"
-        );
-    }
-    std::env::set_var("DISK_MAGICIAN_CONTENT_FLOOR_HOURS", "6");
-    assert_eq!(resolved_content_floor_hours(), 6);
-    std::env::remove_var("DISK_MAGICIAN_CONTENT_FLOOR_HOURS");
-}
-
-#[test]
 fn automatic_cleanup_floor_is_absolute_and_override_can_only_raise_it() {
     use diskm_shadow::time_windows::{
         validate_automatic_min_hours, AUTOMATIC_CLEANUP_MIN_HOURS, CONTENT_FLOOR_HOURS,
@@ -339,4 +294,53 @@ fn launchd_maintenance_serializes_without_blocking_manual_commands() {
     drop(f);
     assert!(child.wait().unwrap().success());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn installed_config_and_environment_control_effective_windows() {
+    let base = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("window-{}.json", std::process::id()));
+    let check = |config: &str, env: Option<(&str, &str)>| {
+        std::fs::write(&base, config).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_diskm"));
+        cmd.arg("time-windows")
+            .env("DISK_MAGICIAN_CONFIG", &base)
+            .env_remove("DISK_MAGICIAN_CONTENT_FLOOR_HOURS")
+            .env_remove("DISK_MAGICIAN_EVIDENCE_BACKUP_HOURS");
+        if let Some((f, b)) = env {
+            cmd.env("DISK_MAGICIAN_CONTENT_FLOOR_HOURS", f)
+                .env("DISK_MAGICIAN_EVIDENCE_BACKUP_HOURS", b);
+        }
+        cmd.output().unwrap()
+    };
+    let cfg = r#"{"content_floor_hours":8,"evidence_backup_hours":72}"#;
+    for (doc, vars, f, b) in [
+        ("{}", None, 4, 48),
+        (cfg, None, 8, 72),
+        (cfg, Some(("6", "36")), 6, 36),
+    ] {
+        let out = check(doc, vars);
+        assert!(out.status.success(), "{:?}", out.stderr);
+        let q: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        for key in [
+            "CONTENT_FLOOR_SECONDS",
+            "WORKTREE_FLOOR_SECONDS",
+            "COMPLETED_BUILD_FLOOR_SECONDS",
+        ] {
+            assert_eq!(q[key], f * 3600);
+        }
+        assert_eq!(q["EVIDENCE_BACKUP_SECONDS"], b * 3600);
+    }
+    for bad in [
+        "null",
+        r#"{"content_floor_hours":0}"#,
+        r#"{"content_floor_hours":6,"evidence_backup_hours":5}"#,
+        r#"{"evidence_backup_hours":"oops"}"#,
+    ] {
+        assert!(!check(bad, None).status.success());
+    }
+    for bad in ["bogus", "", "0", "1", "3", "99999", "-5"] {
+        assert!(!check(cfg, Some((bad, "12"))).status.success());
+    }
+    std::fs::remove_file(base).unwrap();
 }

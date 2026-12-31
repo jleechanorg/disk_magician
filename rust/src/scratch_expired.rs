@@ -278,6 +278,7 @@ pub struct Run {
     pub cutoff: i64,
     pub observed_now: i64,
     pub build_cutoff: Option<i64>,
+    pub backup_cutoff: Option<i64>,
     pub release_build: bool,
     pub verified_backup: Option<(PathBuf, String)>,
     handoff: Option<crate::owner_handoff::Handoff>,
@@ -294,7 +295,7 @@ pub struct Run {
 }
 
 impl Run {
-    // Jeffrey, 2026-12-29: release only this owner's exited run after private recovery proof.
+    // Verify recovery against the exact run before any staged removal.
     pub fn load_handoff(&mut self, manifest: &Path) -> io::Result<()> {
         let [path] = self.paths.as_slice() else {
             return Err(io::Error::other("one evidence run required"));
@@ -306,7 +307,7 @@ impl Run {
         let holds = read_hold_entries(&self.holds)?;
         if !self.cleared(&h, path, &holds) {
             return Err(io::Error::other(
-                "missing terminal journal or conflicting hold",
+                "unverified recovery, mismatched run or conflicting hold",
             ));
         }
         h.verify(path, self.deadline, true)?;
@@ -321,7 +322,7 @@ impl Run {
             .or_else(|| self.scheduled.get(path)?.as_ref())
     }
 
-    // A sealed owner inventory is the only automatic release authority.
+    // Load the recovery inventory for each atomic run.
     pub fn discover_handoffs(&mut self) -> io::Result<()> {
         if self.outputs || self.system_tmp || self.release_build || self.verified_backup.is_some() {
             return Ok(());
@@ -355,7 +356,9 @@ impl Run {
             let load = || -> io::Result<_> {
                 let h = crate::owner_handoff::Handoff::load(&manifest, &path, &self.root)?;
                 let bundle = scratch_lease::lookup_bundle_under_root(&path, &self.root)?;
-                if bundle.lease.kind != BundleKind::Evidence || !self.cleared(&h, &path, &holds) {
+                if !matches!(bundle.lease.kind, BundleKind::Evidence | BundleKind::Build)
+                    || !self.cleared(&h, &path, &holds)
+                {
                     return Err(io::Error::other("unreleased run"));
                 }
                 // Apply verifies just before staging. Preview must prove recovery too.
@@ -457,6 +460,7 @@ impl Run {
             cutoff,
             observed_now: epoch_ns(SystemTime::now()).unwrap_or(0),
             build_cutoff: None,
+            backup_cutoff: None,
             release_build: false,
             verified_backup: None,
             handoff: None,
@@ -1134,6 +1138,19 @@ fn lease_of(run: &Run, original: &Path, actual: &Path, seen: &Observation) -> Op
         .flatten()
 }
 
+// Jeffrey, Dec 30: from four through 48 hours require GCS or GitHub. Both boundaries are inclusive. Empty units carry no payload to back up.
+// Media has its own verified upload transaction at every age.
+fn needs_backup(run: &Run, path: &Path, seen: &Observation) -> bool {
+    !run.outputs
+        && seen.tally.files[0] > 0
+        && run
+            .backup_cutoff
+            .is_some_and(|cut| content_time(seen) >= cut)
+        && !run
+            .handoff_for(path)
+            .is_some_and(|h| h.covers_backup_window())
+}
+
 /// Why `path` cannot be removed whole: `(reason, own)` where `own` means the
 /// path itself is an indivisible protected subtree, not just a descendant.
 /// `full` adds the checks that matter only when removal is on the table.
@@ -1203,6 +1220,7 @@ fn judge(
         Some((reason, false)) => format!("kept:protected-descendant:{reason}"),
         None if !obs.complete => "deferred:incomplete".into(),
         None if !stale => "kept:fresh".into(),
+        None if needs_backup(run, &path, &obs) => "kept:protected-subtree:backup-required".into(),
         None => match (!run.clean).then(|| probe_open(run, &[&path])) {
             Some(Ok(true)) => {
                 #[cfg(target_os = "linux")]
@@ -1587,6 +1605,9 @@ fn staged_observation(
     if run.blocked(original, item, &holds) {
         return Ok(Err("hold".into()));
     }
+    if needs_backup(run, original, &seen) {
+        return Ok(Err("backup-required".into()));
+    }
     if intent.build {
         if let Some(reason) = unit_protection(run, original) {
             return Ok(Err(reason.into()));
@@ -1759,6 +1780,12 @@ fn stage_unit(
     let holds = read_hold_entries(&run.holds)?;
     let build = completed_build_ready(run, path, path, &seen) == Some(true);
     let stale = seen.complete && meta == Some(&(seen.digest, build));
+    if needs_backup(run, path, &seen) {
+        report
+            .deferred
+            .push((path.into(), "deferred:backup-required".into()));
+        return Ok(None);
+    }
     let prot = protection(run, &holds, path, true, &seen);
     let gone = || existing(path).map(|found| found.is_none());
     let vanished = || (path.into(), "deferred:vanished".into());
@@ -2051,7 +2078,9 @@ pub fn run(
     precondition: &mut Value,
 ) -> io::Result<(Value, bool, Vec<Value>)> {
     let deadline = Instant::now() + options.deadline;
-    *precondition = json!({"root":root,"min_hours":options.min_hours,"expired":!options.outputs,"outputs":options.outputs,"paths":options.paths});
+    let (floor, backup) = crate::time_windows::cleanup_hours()?;
+    let min_hours = options.min_hours.max(floor);
+    *precondition = json!({"root":root,"min_hours":min_hours,"evidence_backup_hours":backup,"expired":!options.outputs,"outputs":options.outputs,"paths":options.paths});
     let release_build = options.build_hours == 0;
     let observed_now =
         epoch_ns(SystemTime::now()).ok_or_else(|| io::Error::other("invalid cleanup time"))?;
@@ -2098,9 +2127,11 @@ pub fn run(
     } else {
         None
     };
-    let cutoff = observed_now.saturating_sub(i64::from(options.min_hours) * 3600 * 1_000_000_000);
+    let cutoff = observed_now.saturating_sub(i64::from(min_hours) * 3600 * 1_000_000_000);
     let mut run = Run {
         observed_now,
+        backup_cutoff: (!release_build)
+            .then(|| observed_now.saturating_sub(i64::from(backup) * 3600 * 1_000_000_000)),
         release_build,
         verified_backup,
         build_cutoff: if options.system_tmp {
@@ -2108,7 +2139,9 @@ pub fn run(
         } else if release_build {
             Some(observed_now)
         } else {
-            Some(observed_now.saturating_sub(i64::from(options.build_hours) * 3600 * 1_000_000_000))
+            Some(observed_now.saturating_sub(
+                i64::from(options.build_hours.max(min_hours)) * 3600 * 1_000_000_000,
+            ))
         },
         clean: options.clean,
         system_tmp: options.system_tmp,

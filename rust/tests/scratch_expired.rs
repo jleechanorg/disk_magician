@@ -5630,3 +5630,83 @@ fn mach_object_requires_old_completed_exited_build() {
         String::from_utf8_lossy(&out.stdout)
     );
 }
+
+#[test]
+fn configurable_recovery_window_on_real_cli() {
+    let (base, stale) = user_tmp_fixture("configured-age");
+    let config = base.join("windows.json");
+    let file = stale.join("payload");
+    fs::write(&file, b"unique result").unwrap();
+    let old = SystemTime::now() - Duration::from_secs(5 * 3600);
+    for p in [&file, &stale] {
+        fs::File::open(p).unwrap().set_modified(old).unwrap();
+    }
+    let run = |floor: u32, backup: u32, clean: bool| {
+        fs::write(
+            &config,
+            serde_json::json!({"content_floor_hours":floor,"evidence_backup_hours":backup})
+                .to_string(),
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_diskm"))
+            .args([
+                "scratch-sweep",
+                "--expired",
+                "--root",
+                "system-tmp",
+                "--path",
+            ])
+            .arg(&stale)
+            .args(clean.then_some("--clean"))
+            .env("DISK_MAGICIAN_DELETION_LOG", base.join("deletions.log"))
+            .env("HOME", &base)
+            .env("DISK_MAGICIAN_STATE_DIR", &base)
+            .env("DISK_MAGICIAN_CONFIG", &config)
+            .env_remove("DISK_MAGICIAN_CONTENT_FLOOR_HOURS")
+            .env_remove("DISK_MAGICIAN_EVIDENCE_BACKUP_HOURS")
+            .env(
+                "DISK_MAGICIAN_DARWIN_USER_TEMP_DIR_OVERRIDE",
+                base.join("user-tmp"),
+            )
+            .output()
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        body["report"].clone()
+    };
+    assert_eq!(run(6, 12, true)["kept"]["kept:fresh"], 1);
+    assert_eq!(
+        run(4, 12, true)["kept"]["kept:protected-subtree:backup-required"],
+        1
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"unique result");
+    assert_eq!(run(4, 4, false)["would_remove"][0], stale.to_str().unwrap());
+    assert_eq!(run(4, 4, true)["removed"][0][0], stale.to_str().unwrap());
+    assert!(!stale.exists());
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn backup_boundary_is_inclusive_and_applies_to_the_whole_unit() {
+    let fx = Fx::new("backup-boundary");
+    let p = fx.file("mixed/old");
+    let recent = fx.file("mixed/new");
+    fs::File::open(&p)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1000))
+        .unwrap();
+    fs::File::open(&recent)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(2000))
+        .unwrap();
+    let mut run = run_for(&fx, 2_000_000_000_000);
+    run.hooks.open = Box::new(|_, _| Ok(false));
+    run.backup_cutoff = Some(2_000_000_000_000);
+    assert!(sweep(&run).unwrap().would_remove.is_empty());
+    run.backup_cutoff = Some(2_000_000_000_001);
+    run.cutoff += 1;
+    assert_eq!(
+        sweep(&run).unwrap().would_remove,
+        vec![fx.root.join("mixed")]
+    );
+    assert!(p.exists() && recent.exists());
+}

@@ -457,8 +457,8 @@ pub fn refresh(
     }
     let mut released = Holds::new();
     if query == DEFAULT_QUERY && job_receipt::state_dir(None).ok().as_ref() == Some(&state) {
-        let cutoff = crate::preview::current_cutoff(crate::time_windows::EVIDENCE_BACKUP_HOURS)?
-            * 1_000_000_000;
+        let (_, backup_hours) = crate::time_windows::cleanup_hours()?;
+        let cutoff = crate::preview::current_cutoff(backup_hours)? * 1_000_000_000;
         let deadline = std::time::Instant::now() + crate::time_windows::SCAN_DEADLINE;
         for (unit, reason) in before.unwrap_or_default() {
             if !reason.starts_with("diskm-run:")

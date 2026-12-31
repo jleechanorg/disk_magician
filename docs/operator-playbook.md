@@ -287,11 +287,44 @@ excluded only when their contents are wholly reproducible; credentials,
 unknown ignored files and LFS/source dependencies stay local. Inspect status,
 open use, holds and consumers before using `diskm worktree-archive`.
 
-### Recording owner releases
+### Cleanup age settings
 
-Keep the owner-approved evidence manifest in
+Edit the existing JSON object in `~/.config/disk-magician/config.json` on each host.
+Keep the existing storage and recovery settings. The two optional fields are shown
+here with their defaults.
+
+```json
+{
+  "content_floor_hours": 4,
+  "evidence_backup_hours": 48
+}
+```
+
+Use integer hours, minimum 4 and maximum 8760. The backup limit must be at least
+the floor. Invalid values stop cleanup. For one process, the environment overrides
+the matching field. Check the effective settings in seconds with:
+
+```sh
+diskm time-windows
+DISK_MAGICIAN_CONTENT_FLOOR_HOURS=6 DISK_MAGICIAN_EVIDENCE_BACKUP_HOURS=72 diskm time-windows
+```
+
+The next scheduled invocation reads the file. A stricter `--min-hours` delays
+eligibility. Below the floor keep the whole unit. From the floor through the
+backup limit inclusive, nonempty Scratch and temporary units need verified
+recovery. A missing backup reports `backup-required` and leaves the unit in
+place. Older disposable content can expire directly. Worktrees always require
+GitHub recovery. Evidence and independent media retain private recovery at
+every age. Conversation retention, explicit holds and the exact operator
+override are separate. Unreviewed local files are never uploaded automatically.
+
+### Recording recovery
+
+Keep the exact build or evidence manifest in
 `~/.disk_magician_state/owner-clearances/<run-directory-name>.json`.
-The matching `<run_key>.sha256` contains `APPROVED <SHA-256 of manifest bytes>`
+When every regular file has verified remote recovery, no separate owner
+acknowledgement is needed. For reviewed uploads or discard instructions,
+the matching `<run_key>.sha256` contains `APPROVED <SHA-256 of manifest bytes>`
 and a newline. Keep both files private (0600). Scheduled and exact checks
 use the same approval. For an exited, unheld evidence run a missing finish
 record alone does not invalidate the handoff. An active producer, conflicting
@@ -391,7 +424,7 @@ takes precedence when configured.
 ## Reading hourly expiry holds
 
 `managed-evidence` means the producer left a hold. During a complete
-default review refresh, Disk Magician can retire its own hold after 48 hours
+default review refresh, Disk Magician can retire its own hold after the configured backup window
 for an exited producer with a matching evidence lease and a terminal
 `producer_failed` or `handoff_required` receipt. The lease, journal and
 newest content must all be old. Open files, active reviews, missing receipts
@@ -735,10 +768,9 @@ Keep the disk ledger, exact removal receipts and prior usage history.
   evidence locally if recovery cannot be verified. This decision does not
   change existing objects or the separate 30-day local and 60-day GCS
   conversation policy.
-- **Clean whole units.** Use the four-hour minimum and newest meaningful
-  content for a finished build, released worktree or owner-cleared run.
-  Remove independent loose files individually. Keep active work, open files,
-  uncertain ownership, protected data and explicit holds. A low-space alert
+- **Clean whole units.** Apply the configured age settings to newest meaningful
+  content. Remove independent loose files individually. Keep active work,
+  open files, protected data and explicit holds. A low-space alert
   or an owner saying a build is reproducible does not waive the age floor.
 
 Verify the installed revision and the recovery receipt. File age alone never
