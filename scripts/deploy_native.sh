@@ -73,15 +73,13 @@ for alias in ("diskm", "disk-magician"):
 statedir = pathlib.Path(state)
 statedir.mkdir(parents=True, exist_ok=True)
 receipt = statedir / "deployed.json"
-value = {}
-try:
-    value = json.loads(receipt.read_text())
-    if not isinstance(value, dict): value = {}
-except (OSError, ValueError): pass
-value = {k: v for k, v in value.items() if k not in ("operations_revision", "operations_sha256")}
-value.update({"binary_path": str(bindir / "diskm"), "binary_sha256": digest,
-              "source_sha": revision, "installed_version": doc.get("version", "0.3.0"),
-              "deployed_at": datetime.datetime.now(datetime.timezone.utc).isoformat()})
+value = {
+    "binary_path": str(bindir / "diskm"),
+    "binary_sha256": digest,
+    "source_sha": revision,
+    "installed_version": doc.get("version", "0.3.0"),
+    "deployed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+}
 tmp = receipt.with_name(receipt.name + ".next." + str(os.getpid()))
 tmp.write_text(json.dumps(value, sort_keys=True) + "\n")
 os.replace(tmp, receipt)
