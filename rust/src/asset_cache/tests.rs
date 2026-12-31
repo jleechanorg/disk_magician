@@ -109,9 +109,17 @@ fn whole_version_decision_rechecks_every_hold_and_never_releases_live_store(){
     let check_hold=|fresh:&Value|assert_ne!(fixture_decision(&before,fresh,&proof,&f.pin),"restored_fixture_candidate");
     // A pin arriving after the initial report blocks the fresh decision.
     fs::write(f.game.join("worldai-assets.lock"),format!("{}\n",f.pin)).unwrap();
+    let outer=f.game.join(".worldai-assets");
+    let inner=f.game.join(".assets").join(&f.pin);
+    fs::remove_file(&outer).unwrap();
+    std::os::unix::fs::symlink(f.cache.join(&f.pin),&inner).unwrap();
+    std::os::unix::fs::symlink(format!(".assets/{}",f.pin),&outer).unwrap();
     let fresh=f.report();
+    assert_eq!(fresh["incomplete"],false,"{fresh}");
     assert!(reason(f.row(&fresh),"referenced"));check_hold(&fresh);
     fs::write(f.game.join("worldai-assets.lock"),format!("{A}\n")).unwrap();
+    fs::remove_file(&outer).unwrap();fs::remove_file(&inner).unwrap();
+    std::os::unix::fs::symlink(format!(".assets/{A}"),&outer).unwrap();
 
     // A producer's actual exclusive flock and staging dir are both protected.
     let hold=fs::OpenOptions::new().write(true).open(f.cache.join("setup.lock")).unwrap();

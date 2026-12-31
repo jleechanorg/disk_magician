@@ -265,6 +265,8 @@ fn setup_unlocked(cache: &Path) -> io::Result<bool> {
     let m = fs::symlink_metadata(&path)?;
     if !m.is_file() || m.file_type().is_symlink() { return Err(io::Error::new(io::ErrorKind::InvalidInput,"unsafe setup lock")); }
     let f = File::open(path)?;
+    let opened=f.metadata()?;
+    if opened.dev()!=m.dev() || opened.ino()!=m.ino(){return Err(io::Error::other("setup lock identity changed"));}
     // LOCK_SH | LOCK_NB on macOS/Linux. Closing immediately releases our probe.
     let status = unsafe { flock(f.as_raw_fd(),1 | 4) };
     if status == 0 { return Ok(true); }
@@ -301,15 +303,29 @@ fn sealed(path: &Path, pin: &str) -> bool {
         && fs::symlink_metadata(path.join("layout.json")).is_ok_and(|m|m.is_file() && !m.file_type().is_symlink())
 }
 
+fn snapshot_identity(m:&fs::Metadata,facts:Option<&inventory::Facts>)->Value{
+    json!({
+        "device":m.dev(),"inode":m.ino(),
+        "newest_data_ns":facts.and_then(|f|f.newest_data_ns),
+        "newest_directory_ns":facts.and_then(|f|f.newest_directory_ns),
+        "allocated":facts.map(|f|f.allocated),"apparent":facts.map(|f|f.apparent),
+        "shared_hardlinks":facts.map(|f|f.shared_hardlinks)
+    })
+}
+
 pub(super) fn make_report(cache: &Path, game: &Path, evidence: &Path, holds: &Path, roots: &[PathBuf], time: u64) -> Result<Value,String> {
     let cache = real_dir(cache).map_err(|e|format!("cache: {e}"))?;
     let mut scan = Scan::default();
     let mut pins = BTreeSet::new();
+    let mut setup_sidecars=BTreeSet::new();
     for entry in fs::read_dir(&cache).map_err(|e|e.to_string())? {
         match entry {
             Ok(entry) => {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if is_pin(&name) { pins.insert(name); }
+                else if name.strip_suffix(".index").is_some_and(is_pin) || name.strip_suffix(".lfs").is_some_and(is_pin){
+                    setup_sidecars.insert(name);
+                }
                 else if name.starts_with('.') && name != "." && name != ".." {
                     scan.partials.push(entry.path());
                 } else if !["repository.git","setup.lock"].contains(&name.as_str()) &&
@@ -378,18 +394,27 @@ pub(super) fn make_report(cache: &Path, game: &Path, evidence: &Path, holds: &Pa
         Ok(true)=>(),
         Err(_)=>scan.gap("setup_lock_recheck_unresolved",&cache.join("setup.lock")),
     }
+    let mut current_pins=BTreeSet::new();
     match fs::read_dir(&cache) {
         Ok(entries)=>for e in entries {
             match e {
-                Ok(e) if e.file_name().to_string_lossy().starts_with('.')=>{
-                    let p=e.path();if !scan.partials.contains(&p){scan.partials.push(p);}
+                Ok(e)=>{
+                    let name=e.file_name().to_string_lossy().into_owned();
+                    if name.starts_with('.') {
+                        let p=e.path();if !scan.partials.contains(&p){scan.partials.push(p);}
+                    } else if is_pin(&name){current_pins.insert(name);}
+                    else if name.strip_suffix(".index").is_some_and(is_pin) || name.strip_suffix(".lfs").is_some_and(is_pin){setup_sidecars.insert(name);}
                 }
-                Ok(_)=>(),
                 Err(_)=>scan.gap("cache_recheck_incomplete",&cache)
             }
         },
         Err(_)=>scan.gap("cache_recheck_incomplete",&cache)
     }
+    if current_pins!=pins {
+        scan.gap("cache_version_set_changed",&cache);
+        pins.extend(current_pins);
+    }
+    let orphan_sidecars:Vec<_>=setup_sidecars.iter().filter(|n|!pins.contains(n.split('.').next().unwrap_or(""))).cloned().collect();
     if let Some(edit) = std::env::var_os("WORLDAI_ASSET_EDIT") {
         let path = PathBuf::from(edit);
         match git(&path,&["rev-parse","HEAD"]).and_then(|v|String::from_utf8(v).ok())
@@ -444,11 +469,7 @@ pub(super) fn make_report(cache: &Path, game: &Path, evidence: &Path, holds: &Pa
         if facts.as_ref().is_some_and(|f|f.shared_hardlinks) { reasons.insert("shared_hardlinks"); }
         // APFS clone extents are not exposed by st_nlink/st_blocks; do not infer exclusive allocation.
         if cfg!(target_os="macos") { reasons.insert("shared_extent_measurement_unavailable"); }
-        let identity = metadata.ok().map(|m|json!({
-            "device":m.dev(),"inode":m.ino(),"newest_data":facts.as_ref().and_then(|f|f.newest_data),
-            "newest_directory":facts.as_ref().and_then(|f|f.newest_directory),
-            "allocated":facts.as_ref().map(|f|f.allocated)
-        }));
+        let identity = metadata.ok().map(|m|snapshot_identity(&m,facts.as_ref()));
         versions.push(json!({
             "pin":pin,"path":path,"exists":exists,"references":refs,
             "decision":if reasons.is_empty() {"candidate_needs_recovery"} else {"hold"}, "reasons":reasons,
@@ -460,10 +481,10 @@ pub(super) fn make_report(cache: &Path, game: &Path, evidence: &Path, holds: &Pa
         }));
     }
     Ok(json!({
-        "schema":"asset-cache-report/v1","cache":cache,"checked_at_unix_seconds":time,
+        "schema":"asset-cache-report/v1","cache":cache,"checked_at_unix_seconds":time,"os":std::env::consts::OS,
         "incomplete":!scan.unresolved.is_empty() || version_incomplete,"unresolved":scan.unresolved,
         "scan_roots":scanned,"registered_worktrees":scan.registered,"discovered_checkouts":checkouts,
-        "setup_active":scan.setup_active,"partials":scan.partials.iter().map(|p|p.to_string_lossy()).collect::<Vec<_>>(),"versions":versions,
+        "setup_active":scan.setup_active,"partials":scan.partials.iter().map(|p|p.to_string_lossy()).collect::<Vec<_>>(),"orphan_setup_sidecars":orphan_sidecars,"versions":versions,
         "snapshots_allocated_bytes_hardlinks_deduped":unique_snapshot_allocated,
         "allocation_note":"Per-version allocation includes shared blocks; never sum as reclaimable. APFS cloned extents are unmeasured.",
         "external_note":"External CI/rollback/open evidence is supplied by the operator; no live release authority follows.",
@@ -504,7 +525,7 @@ fn fixture_decision(previous:&Value,fresh:&Value,proof:&Value,pin:&str)->&'stati
         return "hold_identity_changed";
     }
     if proof["schema"]!="asset-cache-restore-proof/v1" || proof["verified"]!=true
-        || proof["pin"]!=pin || proof["source"]!=after["path"]
+        || proof["pin"]!=pin || proof["source"]!=after["path"] || proof["source_identity"]!=after["identity"]
         || proof["files"].as_array().map_or(true,|v|v.is_empty()){
         return "hold_recovery_unverified";
     }

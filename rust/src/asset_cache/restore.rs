@@ -1,6 +1,7 @@
 //! Restore a Git/LFS tree into one existing empty isolated directory. No fetch,
 //! upload, source mutation, eviction, or cleanup. A local copy is not remote durability proof.
-use super::{is_pin, real_dir};
+use super::{is_pin, real_dir,snapshot_identity};
+use crate::inventory;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -35,30 +36,30 @@ fn regular(path:&Path) -> Result<fs::Metadata,String> {
     if !m.is_file() || m.file_type().is_symlink() { return Err(format!("not a regular file: {}",path.display())); }
     Ok(m)
 }
-fn source_paths(root:&Path,at:&Path,device:u64,paths:&mut BTreeSet<PathBuf>) -> Result<(),String> {
+fn source_paths(root:&Path,at:&Path,device:u64,paths:&mut BTreeSet<PathBuf>,allow_marker:bool) -> Result<(),String> {
     for entry in fs::read_dir(at).map_err(|e|e.to_string())? {
         let entry=entry.map_err(|e|e.to_string())?;
         let p=entry.path();
         let rel=p.strip_prefix(root).map_err(|_|"source path escaped root")?;
         let m=fs::symlink_metadata(&p).map_err(|e|e.to_string())?;
         if m.dev()!=device { return Err("source crosses filesystem boundary".into()); }
-        if rel == Path::new(".verified") {
+        if allow_marker && rel == Path::new(".verified") {
             regular(&p)?;
             continue;
         }
         if !path_safe(rel) || rel.to_str().is_none() { return Err("unsafe source path".into()); }
         if m.is_dir() && !m.file_type().is_symlink() {
             paths.insert(rel.to_path_buf());
-            source_paths(root,&p,device,paths)?;
+            source_paths(root,&p,device,paths,allow_marker)?;
         } else if m.is_file() && !m.file_type().is_symlink() {
             paths.insert(rel.to_path_buf());
         } else { return Err(format!("unsafe source entry: {}",rel.display())); }
     }
     Ok(())
 }
-fn read_source_paths(root:&Path) -> Result<BTreeSet<PathBuf>,String> {
+fn read_source_paths(root:&Path,allow_marker:bool) -> Result<BTreeSet<PathBuf>,String> {
     let mut paths=BTreeSet::new();
-    source_paths(root,root,fs::symlink_metadata(root).map_err(|e|e.to_string())?.dev(),&mut paths)?;
+    source_paths(root,root,fs::symlink_metadata(root).map_err(|e|e.to_string())?.dev(),&mut paths,allow_marker)?;
     Ok(paths)
 }
 
@@ -118,6 +119,9 @@ pub(super) fn verify(cache:&Path,pin:&str,repo:&Path,dest:&Path,lfs_root:Option<
     let cache=real_dir(cache).map_err(|e|e.to_string())?;
     let source=real_dir(&cache.join(pin)).map_err(|e|e.to_string())?;
     if source!=cache.join(pin) {return Err("source path alias".into());}
+    let before_facts=inventory::measure(&source).map_err(|e|e.to_string())?;
+    if before_facts.incomplete||before_facts.unsafe_entries{return Err("source inventory incomplete".into());}
+    let before=snapshot_identity(&fs::symlink_metadata(&source).map_err(|e|e.to_string())?,Some(&before_facts));
     let repo=real_dir(repo).map_err(|e|e.to_string())?;
     let dest=real_dir(dest).map_err(|e|e.to_string())?;
     let dm=fs::symlink_metadata(&dest).map_err(|e|e.to_string())?;
@@ -154,7 +158,7 @@ pub(super) fn verify(cache:&Path,pin:&str,repo:&Path,dest:&Path,lfs_root:Option<
             exact_paths.insert(parent.to_path_buf());
         }
     }
-    if !expected.contains(Path::new("layout.json")) || read_source_paths(&source)?!=exact_paths {
+    if !expected.contains(Path::new("layout.json")) || read_source_paths(&source,true)?!=exact_paths {
         return Err("source path manifest differs from exact Git tree".into());
     }
     let explicit_lfs=lfs_root.map(real_dir).transpose().map_err(|e|e.to_string())?;
@@ -201,11 +205,14 @@ pub(super) fn verify(cache:&Path,pin:&str,repo:&Path,dest:&Path,lfs_root:Option<
         files.push(json!({"path":rel,"size":actual,"git_blob_oid":oid,"mode":mode,
             "lfs_sha256":lfs.map(|p|p.oid)}));
     }
-    if read_source_paths(&source)?!=exact_paths || read_source_paths(&dest)?!=exact_paths {
+    if read_source_paths(&source,true)?!=exact_paths || read_source_paths(&dest,false)?!=exact_paths {
         return Err("source or restored manifest changed".into());
     }
+    let after_facts=inventory::measure(&source).map_err(|e|e.to_string())?;
+    let after=snapshot_identity(&fs::symlink_metadata(&source).map_err(|e|e.to_string())?,Some(&after_facts));
+    if after_facts.incomplete||after_facts.unsafe_entries||before!=after{return Err("source identity changed during restore".into());}
     Ok(json!({"schema":"asset-cache-restore-proof/v1","pin":pin,"verified":true,"source":source,
-        "destination":dest,"local_repository":repo,"total_bytes":bytes,"files":files,
+        "destination":dest,"local_repository":repo,"total_bytes":bytes,"files":files,"source_identity":after,
         "durable_private_remote_verified":false,"live_release_allowed":false}))
 }
 

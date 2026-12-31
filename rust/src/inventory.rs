@@ -20,6 +20,8 @@ pub(crate) struct Facts {
     pub(crate) writable_entries: bool,
     pub(crate) unsafe_entries: bool,
     pub(crate) newest_data: Option<i64>,
+    pub(crate) newest_data_ns: Option<i64>,
+    pub(crate) newest_directory_ns: Option<i64>,
     pub(crate) newest_git: Option<i64>,
     pub(crate) newest_directory: Option<i64>,
     pub(crate) incomplete: bool,
@@ -121,6 +123,7 @@ fn walk(
             newest(&mut facts.newest_git, meta.mtime());
         } else {
             newest(&mut facts.newest_data, meta.mtime());
+            newest(&mut facts.newest_data_ns, meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec()));
         }
         if emit_rows {
             if link { emit(row("symlink", path, &meta, &facts))?; }
@@ -145,6 +148,7 @@ fn walk(
         facts.newest_git = Some(meta.mtime());
     } else {
         facts.newest_directory = Some(meta.mtime());
+        facts.newest_directory_ns = Some(meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec()));
     }
     let entries = match fs::read_dir(path) {
         Ok(entries) => entries,
@@ -177,6 +181,8 @@ fn walk(
         facts.unsafe_entries |= child_facts.unsafe_entries;
         facts.incomplete |= child_facts.incomplete;
         facts.newest_directory = facts.newest_directory.max(child_facts.newest_directory);
+        facts.newest_data_ns=facts.newest_data_ns.max(child_facts.newest_data_ns);
+        facts.newest_directory_ns=facts.newest_directory_ns.max(child_facts.newest_directory_ns);
         if let Some(value) = child_facts.newest_data {
             newest(&mut facts.newest_data, value);
         }
