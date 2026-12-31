@@ -618,7 +618,7 @@ pub(crate) fn is_node_modules_memory_dir(p: &Path) -> bool {
     last == "memory" && ancestors.iter().any(|c| c == "node_modules")
 }
 
-fn validate_rel_path(
+pub(crate) fn validate_rel_path(
     p: &Path,
     allow_repo_or_jsonl: bool,
     allow_discard_tokens: bool,

@@ -3,6 +3,12 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[test]
+fn missing_lease_is_reported_without_making_the_sweep_partial() {
+    assert!(!incomplete_reason("deferred:lease-unavailable"));
+    assert!(incomplete_reason("incomplete:lease-record"));
+}
+
 static OBSERVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn counted_observation(_: &Path) {
@@ -94,7 +100,7 @@ fn scheduled_handoffs_follow_local_work_and_rotate_after_timeout() {
 }
 
 #[test]
-fn scheduled_manual_hold_skips_tree_observation_and_reports_unmeasured() {
+fn scheduled_manual_hold_is_measured_once_and_kept() {
     use serde_json::json;
     use std::time::Duration;
 
@@ -123,14 +129,14 @@ fn scheduled_manual_hold_skips_tree_observation_and_reports_unmeasured() {
     run.hooks.before_observe = Some(counted_observation);
 
     let plan = plan(&run).unwrap();
-    assert_eq!(OBSERVED.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(OBSERVED.load(std::sync::atomic::Ordering::Relaxed), 2);
     let unit = plan
         .units
         .iter()
         .find(|unit| unit["path"] == json!(held))
         .unwrap();
-    assert_eq!(unit["measurement"], "skipped");
-    assert!(unit["bytes"].is_null());
+    assert_ne!(unit["measurement"], "skipped");
+    assert!(unit["bytes"].as_u64().unwrap() >= 4096);
     assert!(plan
         .kept
         .contains(&(held, "kept:protected-subtree:pr-evidence".into())));

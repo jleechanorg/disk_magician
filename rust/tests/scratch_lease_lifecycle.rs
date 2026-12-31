@@ -226,11 +226,11 @@ fn owner_pid_rejects_a_missing_process() {
 }
 
 #[test]
-fn unfinished_build_with_exited_owner_is_kept() {
+fn exited_build_can_expire_without_finish_journal() {
     let mut f = fixture("abandoned");
     let run = allocate(&mut f, "build", &[]);
     assert_eq!(lease(&f, &run)["owner_process_state"], "exited");
-    assert_eq!(verdict(&f, &run), Err("kept:build-not-ready"));
+    assert_eq!(verdict(&f, &run), Ok(()));
 }
 
 #[test]
@@ -491,12 +491,11 @@ fn expired_sweep_reclaims_only_old_completed_builds_with_live_owners() {
         .iter()
         .any(|(reason, count)| *count == 2 && reason.contains("build-not-ready")));
 
-    // Even when ordinary expiry sees stale content, a new completion holds it.
+    // A late finish record cannot renew an exited build.
     fresh.cutoff = future_cutoff_ns();
     fresh.paths = vec![exited.clone()];
     let report = in_fixture_env(&f, || sweep(&fresh).unwrap());
-    assert!(report.would_remove.is_empty());
-    assert!(report.kept.keys().any(|r| r.contains("build-not-ready")));
+    assert_eq!(report.would_remove, vec![exited.clone()]);
     fresh.build_cutoff = Some(future_cutoff_ns());
     assert_eq!(
         in_fixture_env(&f, || sweep(&fresh).unwrap()).would_remove,
@@ -950,7 +949,7 @@ fn reboot_dev_shift_protects_live_owner_and_inode_mismatch_still_rejects() {
     assert_eq!(
         report
             .kept
-            .get("kept:protected-subtree:deferred:lease-unavailable"),
+            .get("kept:protected-subtree:deferred:probe-error:lease-unavailable"),
         Some(&1),
         "deferred={:?} kept={:?}",
         report.deferred,
@@ -1216,7 +1215,11 @@ fn finished_builds_expire_after_four_hours_while_evidence_requires_recovery() {
     // At five hours, finished exited builds qualify; evidence and protected data stay.
     let report = in_fixture_env(&f, || sweep(&make_run(300)).unwrap());
     let mut got = report.would_remove.clone();
-    let mut expected = vec![completed.clone(), abandoned.clone()];
+    let mut expected = vec![
+        completed.clone(),
+        abandoned.clone(),
+        unfinished_exited.clone(),
+    ];
     got.sort();
     expected.sort();
     assert_eq!(got, expected, "kept={:?}", report.kept);
@@ -1226,7 +1229,7 @@ fn finished_builds_expire_after_four_hours_while_evidence_requires_recovery() {
         .keys()
         .any(|k| k.contains("private-backup-required")));
     assert!(report.kept.keys().any(|k| k.contains("protected-data")));
-    assert!(report.kept.keys().any(|k| k.contains("build-not-ready")));
+    assert!(!report.would_remove.contains(&active_build));
     assert!(report
         .kept
         .keys()
@@ -1243,16 +1246,15 @@ fn finished_builds_expire_after_four_hours_while_evidence_requires_recovery() {
         .keys()
         .any(|k| k.contains("not-completed-exited-build")));
 
-    // Clean sweep at five hours removes only completed + abandoned exited builds.
+    // Clean sweep includes an exited build with no finish journal.
     let mut clean = make_run(300);
     clean.clean = true;
     let removed = in_fixture_env(&f, || sweep(&clean).unwrap());
-    assert_eq!(removed.removed.len(), 2, "deferred={:?}", removed.deferred);
-    assert!(!completed.exists() && !abandoned.exists());
+    assert_eq!(removed.removed.len(), 3, "deferred={:?}", removed.deferred);
+    assert!(!completed.exists() && !abandoned.exists() && !unfinished_exited.exists());
     for kept in [
         &abandoned_live,
         &active_build,
-        &unfinished_exited,
         &evidence,
         &build_db,
         &build_hold,

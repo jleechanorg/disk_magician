@@ -2488,7 +2488,7 @@ fn incomplete_observation_marks_report_incomplete() {
     }
     for reason in [
         "deferred:incomplete",
-        "kept:protected-subtree:deferred:lease-unavailable",
+        "kept:protected-subtree:deferred:probe-error:lease",
     ] {
         let mut r = diskm_shadow::scratch_expired::Report::default();
         r.kept.insert(reason.into(), 1);

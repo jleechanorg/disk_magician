@@ -563,3 +563,151 @@ fn fresh_live_unjournaled_and_manual_holds_remain() {
     kill_child(live);
     std::env::remove_var("DISK_MAGICIAN_STATE_DIR");
 }
+
+#[test]
+fn scheduled_recovery_upload_and_failure_controls() {
+    let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = Fixture::new("scheduled-auto");
+    let original = f.root.clone();
+    f.root = original.join("scratch");
+    fs::create_dir(&f.root).unwrap();
+    let mut settings = recovery_env(&f, b"private evidence");
+    settings.push((
+        "DISK_MAGICIAN_STATE_DIR".into(),
+        f.state.clone().into_os_string(),
+    ));
+    settings.push((
+        "DISK_MAGICIAN_TRIGGER".into(),
+        "scratch-expired-timer".into(),
+    ));
+    settings.push((
+        "DISK_MAGICIAN_DELETION_LOG".into(),
+        f.state.join("deletions.log").into_os_string(),
+    ));
+    let previous: Vec<_> = settings
+        .iter()
+        .map(|(k, _)| (k, std::env::var_os(k)))
+        .collect();
+    for (k, v) in &settings {
+        std::env::set_var(k, v);
+    }
+    let cloud = f.state.join("bin/gcloud");
+    let stub = fs::read_to_string(&cloud)
+        .unwrap()
+        .replace("unrelated/", "diskm/reviewed-media-7d/")
+        .replace(
+            "case \"$*\" in",
+            r#"dir=$(dirname "$0")
+case "$*" in
+ "storage objects describe"*) test -f "$dir/object" || exit 1; printf '{"generation":42,"size":%s}' "$(wc -c < "$dir/object")"  ;;
+ "storage cp"*) cat > "$dir/object" ;;
+ "storage cat"*) if test -f "$dir/fail"; then printf 'tampered';else cat "$dir/object";fi ;;
+"#,
+        );
+    fs::write(&cloud, stub).unwrap();
+    let config = f.state.join("config.json");
+    for scenario in [
+        "fresh",
+        "manual",
+        "failed",
+        "unreviewed",
+        "success",
+        "build",
+        "mixed",
+        "private-object",
+    ] {
+        let age = if scenario == "fresh" {
+            now_ns()
+        } else {
+            now_ns() - 6 * 3600_000_000_000
+        };
+        let (path, id) = f.bundle(scenario, exited_owner(), age);
+        if matches!(scenario, "build" | "private-object" | "mixed") {
+            let lp = f.state.join("scratch-runs").join(format!(
+                "{:x}.json",
+                Sha256::digest(path.as_os_str().as_bytes())
+            ));
+            let mut lease: Value = serde_json::from_slice(&fs::read(&lp).unwrap()).unwrap();
+            lease["kind"] = json!("build");
+            fs::write(lp, serde_json::to_vec(&lease).unwrap()).unwrap();
+        } else {
+            f.hold_journal(&path, &id, "handoff_required", OLD_NS);
+        }
+        if scenario == "manual" {
+            fs::write(
+                f.state.join("evidence-holds.json"),
+                json!({(path.to_str().unwrap()):"manual:keep"}).to_string(),
+            )
+            .unwrap();
+        }
+        let payload = path.strip_prefix(&f.root).unwrap().join("payload.bin");
+        let mut cfg: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        cfg["scratch_private_media_offload"]["reviewed"] = json!({(payload.to_str().unwrap()):format!("{:x}",Sha256::digest(b"private evidence"))});
+        if matches!(scenario, "private-object" | "mixed") {
+            cfg["scratch_private_media_offload"]["reviewed"] = json!({});
+            let file = path.join("compiled.o");
+            let source = f.state.join("private.c");
+            fs::write(
+                &source,
+                r#"const char private_record[] = "Example patient, private medical notes";"#,
+            )
+            .unwrap();
+            assert!(Command::new("cc")
+                .arg("-c")
+                .arg(&source)
+                .arg("-o")
+                .arg(&file)
+                .status()
+                .unwrap()
+                .success());
+            if scenario == "private-object" {
+                fs::remove_file(path.join("payload.bin")).unwrap();
+            }
+            set_old(&file, age);
+            set_old(&path, age);
+        }
+        fs::write(&config, cfg.to_string()).unwrap();
+        let obj = f.state.join("bin/object");
+        let fail = f.state.join("bin/fail");
+        if scenario == "failed" {
+            fs::write(&fail, []).unwrap();
+        }
+        if scenario == "unreviewed" {
+            let p = path.join("another");
+            fs::write(&p, b"private").unwrap();
+            set_old(&p, age);
+            set_old(&path, age);
+        }
+        let options = diskm_shadow::scratch_sweep::Options {
+            expired: true,
+            clean: true,
+            deadline: Duration::from_secs(45),
+            ..Default::default()
+        };
+        let (report, _, _) = scratch_expired::run(
+            &f.state,
+            &options,
+            &f.root,
+            fs::metadata(&f.root).unwrap().dev(),
+            &mut Value::Null,
+        )
+        .unwrap();
+        let success = matches!(scenario, "success" | "build");
+        assert_eq!(!path.exists(), success, "{scenario}: {report}");
+        assert_eq!(obj.exists(), success || scenario == "failed", "{scenario}");
+        if obj.exists() {
+            fs::remove_file(obj).unwrap();
+        }
+        if fail.exists() {
+            fs::remove_file(fail).unwrap();
+        }
+    }
+    for (k, v) in previous {
+        if let Some(v) = v {
+            std::env::set_var(k, v)
+        } else {
+            std::env::remove_var(k)
+        }
+    }
+    f.root = original;
+}

@@ -233,7 +233,7 @@ fn run_lease(root: &Path, run: &Path, actual: &Path) -> Option<&'static str> {
             });
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return Some("deferred:lease-unavailable"),
+        Err(_) => return Some("deferred:probe-error:lease-unavailable"),
     }
     legacy_verdict(scratch_lease::legacy_lease(run, Some(actual), true))
 }
@@ -242,7 +242,7 @@ fn legacy_verdict(result: io::Result<Option<LegacyLease>>) -> Option<&'static st
         Ok(None) => None,
         Ok(Some(LegacyLease::Build { owner_live: false })) => Some("kept:unfinished-build"),
         Ok(Some(_)) => Some("kept:live-or-unknown-owner"),
-        Err(_) => Some("deferred:lease-unavailable"),
+        Err(_) => Some("deferred:probe-error:lease-unavailable"),
     }
 }
 
@@ -332,9 +332,16 @@ impl Run {
             .parent()
             .ok_or_else(|| io::Error::other("no state"))?;
         let dir = state.join("owner-clearances");
-        if !dir.try_exists()? {
+        let policy = if self.clean {
+            crate::auto_recovery::policy()?
+        } else {
+            None
+        };
+        if policy.is_none() && !dir.try_exists()? {
             return Ok(());
         }
+        let now = Instant::now();
+        let prepare_end = now + self.deadline.saturating_duration_since(now) / 2;
         let holds = read_hold_entries(&self.holds)?;
         for path in candidates(self)?.0 {
             if Instant::now() >= self.deadline {
@@ -349,9 +356,22 @@ impl Run {
             let Some(id) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let manifest = dir.join(format!("{id}.json"));
+            let mut manifest = dir.join(format!("{id}.json"));
             if !manifest.try_exists()? {
-                continue;
+                let Some(policy) = &policy else {
+                    continue;
+                };
+                if Instant::now() >= prepare_end {
+                    continue;
+                }
+                match self.prepare_recovery(&path, state, &holds, policy, prepare_end) {
+                    Ok(Some(new)) => manifest = new,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        eprintln!("diskm: recovery deferred {id}: {e}");
+                        continue;
+                    }
+                }
             }
             let load = || -> io::Result<_> {
                 let h = crate::owner_handoff::Handoff::load(&manifest, &path, &self.root)?;
@@ -374,6 +394,75 @@ impl Run {
             self.scheduled.insert(path, result.ok());
         }
         Ok(())
+    }
+
+    fn prepare_recovery(
+        &self,
+        path: &Path,
+        state: &Path,
+        holds: &BTreeMap<PathBuf, String>,
+        policy: &crate::run_handoff::PrivateMedia,
+        end: Instant,
+    ) -> io::Result<Option<PathBuf>> {
+        if holds
+            .keys()
+            .any(|p| p != path && (held_under(path, p) || held_under(p, path)))
+        {
+            return Ok(None);
+        }
+        if !policy
+            .reviewed
+            .keys()
+            .any(|p| self.root.join(p).starts_with(path))
+        {
+            return Ok(None);
+        }
+        let bundle = scratch_lease::lookup_bundle_under_root(path, &self.root)?;
+        let lease = &bundle.lease;
+        let build = lease.kind == BundleKind::Build;
+        if !matches!(lease.kind, BundleKind::Build | BundleKind::Evidence)
+            || !matches!(
+                bundle.owner_process_state,
+                OwnerProcessState::Exited | OwnerProcessState::IdentityChanged
+            )
+        {
+            return Ok(None);
+        }
+        let key = if let Some(reason) = holds.get(path) {
+            if crate::run_hold::terminal(
+                state,
+                &self.root,
+                path,
+                Some(path),
+                reason,
+                self.cutoff,
+                end,
+            )
+            .is_none()
+            {
+                return Ok(None);
+            }
+            reason.trim_start_matches("diskm-run:")
+        } else {
+            &lease.bundle_id
+        };
+        let seen = observe(path, self.device, end, self.cutoff);
+        if !seen.complete
+            || seen.protected_data
+            || !seen.repos.is_empty()
+            || seen.dot_git
+            || seen.jsonl_data
+            || seen.handoff_only_artifact
+            || unit_protection(self, path).is_some()
+            || content_time(&seen) > self.cutoff
+            || (build
+                && (!needs_backup(self, path, &seen)
+                    || completed_build_ready(self, path, path, &seen) != Some(true)))
+            || crate::scratch_file_transaction::open_paths_any_until(&[path], end)?
+        {
+            return Ok(None);
+        }
+        crate::auto_recovery::prepare(&self.root, path, state, key, policy, end)
     }
 
     fn cleared(
@@ -430,10 +519,6 @@ impl Run {
                     BundleKind::Build => {
                         let bcut = self.build_cutoff.unwrap_or(self.cutoff);
                         bundle.lease.created_epoch_nanos < bcut
-                            && bundle
-                                .finish
-                                .as_ref()
-                                .is_some_and(|f| f.finished_epoch_nanos <= bcut)
                     }
                     _ => false,
                 };
@@ -922,7 +1007,7 @@ fn completed_build_ready(
     }
     let staged = (original != actual).then_some(actual);
     let bundle = scratch_lease::lookup_bundle_at(original, &run.root, staged).ok()?;
-    let finish = bundle.finish.as_ref()?;
+    let finish = bundle.finish.as_ref();
     // Jeffrey, 2026-12-30: automatic object release has a four-hour floor.
     // The separate exact-path operator override still requires a verified build.
     if seen.rust_object_collision && !run.release_build {
@@ -930,28 +1015,42 @@ fn completed_build_ready(
             i64::from(crate::time_windows::COMPLETED_BUILD_HOURS) * 3600 * 1_000_000_000,
         );
         if bundle.owner_process_state != OwnerProcessState::Exited
-            || finish.outcome != scratch_lease::FinishOutcome::Completed
-            || finish.finished_epoch_nanos > floor
+            || finish.is_none_or(|f| {
+                f.outcome != scratch_lease::FinishOutcome::Completed
+                    || f.finished_epoch_nanos > floor
+            })
             || seen.build_content > floor
         {
             return None;
         }
     }
     let id = bundle.lease.bundle_id.to_ascii_lowercase();
-    let abandoned_ok = finish.outcome == scratch_lease::FinishOutcome::Abandoned
-        && (!run.release_build
-            || (run.paths.len() == 1 && run.paths[0] == original && run.verified_backup.is_some()))
-        && bundle.owner_process_state == OwnerProcessState::Exited;
     if !matches!(bundle.lease.kind, BundleKind::Build)
-        || (finish.outcome != scratch_lease::FinishOutcome::Completed && !abandoned_ok)
+        || (run.release_build
+            && (bundle.owner_process_state != OwnerProcessState::Exited
+                || finish.is_none_or(|f| {
+                    f.outcome != scratch_lease::FinishOutcome::Completed
+                        && run.verified_backup.is_none()
+                })))
+        || (bundle.owner_process_state == OwnerProcessState::Live
+            && finish.is_none_or(|f| f.outcome != scratch_lease::FinishOutcome::Completed))
         || id.contains("backup")
         || id.contains("archive")
     {
         return None;
     }
-    // Child ctime catches restored mtimes. The staged root contributes
-    // only its mtime because the cleaner itself changed its ctime.
-    if finish.finished_epoch_nanos > cutoff || seen.build_content > cutoff {
+    // The transaction digest still catches changes during recovery. File birth
+    // and parent metadata alone do not refresh idle build content.
+    let age_time =
+        if seen.tally.files[0] == 0 || bundle.owner_process_state == OwnerProcessState::Live {
+            seen.build_content
+        } else {
+            content_time(seen)
+        };
+    if age_time > cutoff
+        || (bundle.owner_process_state == OwnerProcessState::Live
+            && finish.is_some_and(|f| f.finished_epoch_nanos > cutoff))
+    {
         return Some(false);
     }
     match bundle.owner_process_state {
@@ -971,7 +1070,7 @@ fn completed_build_ready(
                 Some(owner_clear(bundle.lease.owner.pid, actual, run.deadline))
             }
         }
-        OwnerProcessState::Exited => Some(true),
+        OwnerProcessState::Exited | OwnerProcessState::IdentityChanged => Some(true),
         _ => None,
     }
 }
@@ -1283,28 +1382,10 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
         resume_order(&mut found, read_resume_hint(path).as_deref());
     }
     let mut plan = Plan::default();
-    // A hold is sufficient to keep a tree. Do not stat its descendants just
-    // to count them. A cleared handoff and explicit inventories still walk it.
-    if run.resume_hint.is_some() && run.paths.is_empty() {
-        let holds = read_hold_entries(&run.holds)?;
-        found.retain(|path| {
-            if run.handoff_for(path).is_some() || !run.blocked(path, path, &holds) {
-                return true;
-            }
-            let reason = if holds.get(path).is_some_and(|v| v.starts_with("diskm-run:")) {
-                "kept:protected-subtree:managed-evidence"
-            } else if holds.keys().any(|p| held_under(path, p)) {
-                "kept:protected-subtree:pr-evidence"
-            } else {
-                "kept:protected-descendant:pr-evidence"
-            };
-            plan.kept.push((path.clone(), reason.into()));
-            plan.units
-                .push(json!({"path":path.to_string_lossy(),"disposition":reason,
-                "measurement":"skipped","bytes":null,"old_bytes":null}));
-            false
-        });
-    }
+    // Keep held units in the ordinary observation pass so reports retain their
+    // measured byte counts. `judge` applies the hold after this single walk.
+    let holds = read_hold_entries(&run.holds)?;
+    let scheduled_full = run.resume_hint.is_some() && run.paths.is_empty();
     let (device, cutoff, before_observe) = (run.device, run.cutoff, run.hooks.before_observe);
     let now = Instant::now();
     let remaining = run.deadline.saturating_duration_since(now);
@@ -1314,15 +1395,44 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
     } else {
         run.deadline
     };
-    let items: Vec<_> = found.iter().map(|p| (p, trash_owner(run, p))).collect();
-    let observed = crate::scan::parallel(&items, None, |&(path, owner)| {
-        if let Some(hook) = before_observe {
-            hook(path);
-        }
-        inspect(path, device, observe_deadline, cutoff, owner)
-    });
+    // Scheduled sweeps are background work. Keep them to one worker, scan
+    // unheld units first, and reserve the final bounded slice for held units
+    // so one large hold cannot consume the whole scheduled pass.
+    let held =
+        |p: &Path| scheduled_full && run.handoff_for(p).is_none() && run.blocked(p, p, &holds);
+    if scheduled_full {
+        found.sort_by_cached_key(|p| held(p));
+    }
+    let reserve = if found.last().is_some_and(|p| held(p)) {
+        (remaining / 4).min(Duration::from_secs(120))
+    } else {
+        Duration::ZERO
+    };
+    let items: Vec<_> = found
+        .iter()
+        .map(|p| {
+            (
+                p,
+                trash_owner(run, p),
+                if held(p) {
+                    observe_deadline
+                } else {
+                    observe_deadline - reserve
+                },
+            )
+        })
+        .collect();
+    let observed = crate::scan::parallel(
+        &items,
+        scheduled_full.then_some(1),
+        |&(path, owner, deadline)| {
+            if let Some(hook) = before_observe {
+                hook(path);
+            }
+            inspect(path, device, deadline, cutoff, owner)
+        },
+    );
     let observe_timed_out = Instant::now() >= observe_deadline;
-    let holds = read_hold_entries(&run.holds)?;
     let mut removal_bytes = BTreeMap::new();
     for path in incomplete_containers {
         plan.kept.push((path.clone(), "deferred:incomplete".into()));
@@ -1475,17 +1585,16 @@ impl Report {
         self.unreadable_sources.is_empty()
             && !self.timed_out
             && !self.kept.keys().any(|k| incomplete_reason(k))
-            && !self.deferred.iter().any(|(_, r)| incomplete_reason(r))
+            && !self
+                .deferred
+                .iter()
+                .any(|(_, r)| incomplete_reason(r) || r.contains("lease-unavailable"))
     }
 }
 
 fn incomplete_reason(r: &str) -> bool {
     let a = ["incomplete", "probe-error:", "check-error:"];
-    let b = [
-        "lease-unavailable",
-        "restore-blocked",
-        "repository-metadata",
-    ];
+    let b = ["restore-blocked", "repository-metadata"];
     r.contains("restore-parent-identity") || a.iter().chain(&b).any(|s| r.contains(s))
 }
 
@@ -1554,7 +1663,7 @@ fn staged_ok(run: &Run, item: &Path, intent: &Intent) -> io::Result<Verdict> {
         }
     }
     let after = staged_observation(run, item, &original, intent, Some(seen.digest))?;
-    if receipt.is_some_and(|old| !matches!(old, Some((_, Some(_)))) || read() != old) {
+    if receipt.is_some_and(|old| old.is_none() || read() != old) {
         return Ok(Err("completed-lease-changed".into()));
     }
     Ok(after.map(|_| ()))

@@ -92,7 +92,7 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
     };
     let kind = value("--kind").ok_or_else(invalid)?;
     let publish = flags.get("--publish-sanitized").map(Path::new);
-    if (!archive.is_empty() && (publish.is_some() || kind != "evidence"))
+    if (!archive.is_empty() && publish.is_some())
         || !matches!(kind, "build" | "evidence")
         || (publish.is_some() && kind != "evidence")
     {
@@ -260,7 +260,7 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
         })
         .transpose();
     verify(&lease)?;
-    if evidence {
+    if evidence || (!archive.is_empty() && status == 0) {
         let held = |reason: &str| json!({"event":"held","id":id,"run_key":run_key,"root":root,"record_file":record_file,"reason":reason,"peak":peak,"child_status":status});
         if let Err(error) = build_finish {
             emit(held(if status == 0 {
