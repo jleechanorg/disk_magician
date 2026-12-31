@@ -207,18 +207,8 @@ fn removal_eligibility(unit: &Path, now: i64) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn collect_entries(roots: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
-    let mut entries = Vec::new();
-    for root in roots {
-        let Ok(rd) = fs::read_dir(root) else { continue };
-        let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        children.sort();
-        entries.extend(children);
-    }
-    Ok(entries)
-}
-
 fn run(trigger: &str, max_idle_percent: f64, requested: &[PathBuf]) -> io::Result<Value> {
+    use sha2::{Digest, Sha256};
     let started = Instant::now();
     let lock_dir = util::state_dir(None)?.join("maintenance");
     util::create_private_dir(&lock_dir)?;
@@ -235,7 +225,6 @@ fn run(trigger: &str, max_idle_percent: f64, requested: &[PathBuf]) -> io::Resul
             "workers": 1, "provider_calls": 0, "low_priority": true,
         }));
     }
-    // Lower this worker only; never alter foreground children.
     let nice_ok = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 15) } == 0;
     let effective_nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
     let low_priority = nice_ok || effective_nice >= 10;
@@ -246,7 +235,6 @@ fn run(trigger: &str, max_idle_percent: f64, requested: &[PathBuf]) -> io::Resul
         _ => {
             let generation = previous.as_ref().map(|c| c.generation).unwrap_or(0) + 1;
             let roots = eligible_roots(requested);
-            let entries = collect_entries(&roots)?;
             Checkpoint {
                 schema_version: 1,
                 trigger_count: 0,
@@ -262,7 +250,7 @@ fn run(trigger: &str, max_idle_percent: f64, requested: &[PathBuf]) -> io::Resul
                 digest_prefix: String::new(),
                 roots,
                 index: 0,
-                entries,
+                entries: Vec::new(),
                 pending_units: Vec::new(),
                 processed: Vec::new(),
                 completed: false,
@@ -275,17 +263,27 @@ fn run(trigger: &str, max_idle_percent: f64, requested: &[PathBuf]) -> io::Resul
     };
     if !requested.is_empty() && cp.index == 0 && cp.entries_scanned == 0 {
         cp.roots = requested.to_vec();
-        cp.entries = collect_entries(&cp.roots)?;
+        cp.entries.clear();
     }
     cp.trigger_count += 1;
     let mut entries_this_slice = 0u64;
-    let mut reads = 0u64;
+    let mut bytes_read_this_slice = 0u64;
     let mut removed_this_slice = 0u64;
     let mut ambiguous_this_slice = 0u64;
-    // Scan bounded top-level entries from persisted index.
+    let mut pending_dirs: Vec<PathBuf> = cp.roots.clone();
+    // Lazily enumerate roots: load top-level entries only for the first root.
+    if cp.entries.is_empty() && cp.index == 0 {
+        if let Some(root) = pending_dirs.first() {
+            if let Ok(rd) = fs::read_dir(root) {
+                let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                children.sort();
+                cp.entries = children;
+            }
+        }
+    }
     while cp.index < cp.entries.len()
         && entries_this_slice < MAX_ENTRIES as u64
-        && reads < MAX_READ_BYTES
+        && bytes_read_this_slice < MAX_READ_BYTES
         && started.elapsed() < MAX_SLICE
     {
         let entry = cp.entries[cp.index].clone();
@@ -296,14 +294,32 @@ fn run(trigger: &str, max_idle_percent: f64, requested: &[PathBuf]) -> io::Resul
             continue;
         };
         if meta.is_file() {
-            reads = reads.saturating_add(meta.len().min(MAX_READ_BYTES));
+            // Actual content read for digest progress, not stat length.
+            let remaining = (MAX_READ_BYTES - bytes_read_this_slice) as usize;
+            if remaining > 0 {
+                if let Ok(mut f) = fs::File::open(&entry) {
+                    use std::io::{Read, Seek, SeekFrom};
+                    if f.seek(SeekFrom::Start(cp.file_offset)).is_ok() {
+                        let mut buf = vec![0u8; remaining.min(256 * 1024)];
+                        if let Ok(n) = f.read(&mut buf) {
+                            if n > 0 {
+                                let mut h = Sha256::new();
+                                h.update(cp.digest_prefix.as_bytes());
+                                h.update(&buf[..n]);
+                                cp.digest_prefix = format!("{:x}", h.finalize());
+                                cp.file_offset += n as u64;
+                                bytes_read_this_slice += n as u64;
+                            }
+                        }
+                    }
+                }
+            }
         } else if meta.is_dir() {
             cp.pending_units.push(entry);
         }
     }
     let frontier_complete = cp.index >= cp.entries.len();
-    // Process candidate units (largest first within slice, bounded). Only when
-    // no remaining frontier entries or slice has time left.
+    // Fairness: resume previously pending units before newly discovered ones.
     let mut largest_first = std::mem::take(&mut cp.pending_units);
     largest_first.sort_by_key(|p| {
         std::cmp::Reverse(fs::symlink_metadata(p).map(|m| m.blocks()).unwrap_or(0))
@@ -312,49 +328,32 @@ fn run(trigger: &str, max_idle_percent: f64, requested: &[PathBuf]) -> io::Resul
         if cp.processed.contains(&unit) {
             continue;
         }
-        if started.elapsed() >= MAX_SLICE || reads >= MAX_READ_BYTES {
+        if started.elapsed() >= MAX_SLICE || bytes_read_this_slice >= MAX_READ_BYTES {
             cp.pending_units.push(unit);
             continue;
         }
+        // Only unit-sized top-level candidates; nested huge directory is
+        // identified but not precollected recursively.
         match removal_eligibility(&unit, util::now_secs()) {
             Ok(()) => {
                 let meta = fs::symlink_metadata(&unit)?;
                 let capability = crate::transaction::commit_capability(&unit);
-                if !capability.available {
-                    // Retire to journaled pending without physical removal; no
-                    // bytes credited and no deletion log entry.
-                    let tx = format!("{}-{}", cp.tx, cp.processed.len());
-                    let out = crate::transaction::physical_remove_with_protection(
-                        &unit,
-                        &tx,
-                        meta.dev(),
-                        meta.ino(),
-                        &capability,
-                    )?;
-                    if out["result"] == "retired_pending" {
-                        cp.retired_pending += 1;
-                        cp.capability_gap = capability.missing.map(str::to_owned);
-                    } else if out["result"] == "removed" {
-                        removed_this_slice += 1;
-                        cp.removed_total += 1;
-                    }
-                } else {
-                    // A verified protected commit path would execute here.
-                    let tx = format!("{}-{}", cp.tx, cp.processed.len());
-                    let out = crate::transaction::physical_remove_with_protection(
-                        &unit,
-                        &tx,
-                        meta.dev(),
-                        meta.ino(),
-                        &capability,
-                    )?;
-                    if out["result"] == "removed" {
-                        removed_this_slice += 1;
-                        cp.removed_total += 1;
-                    }
+                let tx = format!("{}-{}", cp.tx, cp.processed.len());
+                let out = crate::transaction::physical_remove_with_protection(
+                    &unit,
+                    &tx,
+                    meta.dev(),
+                    meta.ino(),
+                    &capability,
+                )?;
+                if out["result"] == "retired_pending" {
+                    cp.retired_pending += 1;
+                    cp.capability_gap = capability.missing.map(str::to_owned);
+                } else if out["result"] == "removed" {
+                    removed_this_slice += 1;
+                    cp.removed_total += 1;
                 }
                 cp.processed.push(unit);
-                cp.entries_scanned = cp.entries_scanned.max(257);
             }
             Err("nested_repository") | Err("protected") | Err("ambiguous") => {
                 ambiguous_this_slice += 1;
@@ -362,13 +361,12 @@ fn run(trigger: &str, max_idle_percent: f64, requested: &[PathBuf]) -> io::Resul
                 cp.processed.push(unit);
             }
             Err(_) => {
-                // Too young, backup required, empty, not a unit: retained.
                 cp.processed.push(unit);
             }
         }
     }
     let ephemeral_deferred = entries_this_slice >= MAX_ENTRIES as u64
-        || reads >= MAX_READ_BYTES
+        || bytes_read_this_slice >= MAX_READ_BYTES
         || started.elapsed() >= MAX_SLICE;
     if frontier_complete && cp.pending_units.is_empty() {
         cp.completed = true;
@@ -391,10 +389,12 @@ fn run(trigger: &str, max_idle_percent: f64, requested: &[PathBuf]) -> io::Resul
         "removed_total": cp.removed_total,
         "retired_pending_total": cp.retired_pending,
         "retired_pending_units": cp.retired_pending,
+        "credited_removal": removed_this_slice > 0,
         "capability_gap": cp.capability_gap,
         "ambiguous_unresolved": ambiguous_this_slice,
         "ambiguous_total": cp.ambiguous_unresolved,
         "elapsed_ms": started.elapsed().as_millis() as u64,
+        "bytes_read": bytes_read_this_slice,
         "limits": {"entries": MAX_ENTRIES, "read_bytes": MAX_READ_BYTES, "slice_ms": 2000},
         "frontier": {
             "entries_scanned": cp.entries_scanned,

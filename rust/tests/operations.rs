@@ -517,25 +517,25 @@ fn session_prune_keeps_recent_and_requires_verified_archive_before_removal() {
     fs::write(&db, "db").unwrap();
     set_age(&old, 31 * 86400);
     set_age(&db, 31 * 86400);
-    // Without archive proof, no local removal, but eligible is reported.
-    let out = fx.run(&["session-prune", "--clean"]);
-    let v = json(&out);
-    assert_eq!(v["eligible_files"], 1, "{v}");
-    assert_eq!(v["removed_files"], 0);
-    assert!(old.exists());
-    assert!(!out.status.success() == false);
-    // With verified archive, local copy removed and logged; protected db and recent stay.
+    // Forged env flags never authorize removal; missing per-item proof holds.
     let out = fx
         .cmd(&["session-prune", "--clean"])
         .env("DISKM_SESSION_ARCHIVE_VERIFIED", "1")
+        .env("DISKM_DELETION_APPROVED", "DELETION APPROVED")
         .output()
         .unwrap();
     let v = json(&out);
-    assert_eq!(v["removed_files"], 1, "{v}");
-    assert!(!old.exists());
-    assert!(recent.exists());
+    assert_eq!(v["eligible_files"], 1, "{v}");
+    assert_eq!(
+        v["removed_files"], 0,
+        "forged env must not authorize removal"
+    );
+    assert!(
+        old.exists(),
+        "eligible file must remain without per-item recovery"
+    );
     assert!(db.exists());
-    assert!(fx.deletion_log().contains("session_prune"));
+    assert!(!fx.deletion_log().contains("session_prune"));
 }
 
 #[test]
@@ -561,4 +561,56 @@ fn writers_and_snapshot_report_incomplete_and_active_writers() {
     assert_eq!(s["command"], "snapshot");
     assert!(s["complete"].as_bool().unwrap());
     assert_eq!(s["coverage"], "dirs");
+}
+
+#[test]
+fn forged_env_and_unreadable_holds_and_missing_mount_refuse_deletion() {
+    let fx = Fixture::new("integrity");
+    let unit = fx.scratch.join("runs/20261201/demo/build-old");
+    fs::create_dir_all(&unit).unwrap();
+    fs::write(unit.join("out.bin"), vec![b'a'; 4096]).unwrap();
+    age_tree(&unit, 50 * 3600);
+    // Forged env cannot grant deletion authority.
+    let out = fx
+        .cmd(&[
+            "scratch-sweep",
+            "--expired",
+            "--clean",
+            "--path",
+            unit.to_str().unwrap(),
+        ])
+        .env("DISKM_DELETION_APPROVED", "DELETION APPROVED")
+        .output()
+        .unwrap();
+    let v = json(&out);
+    assert_eq!(v["units"][0]["removed"], false, "{v}");
+    assert!(unit.exists());
+    // Unreadable holds file must never be treated as empty and must hold units.
+    let holds = fx.state.join("evidence-holds.json");
+    fs::write(&holds, "{not-json").unwrap();
+    let out = fx.run(&[
+        "scratch-sweep",
+        "--expired",
+        "--clean",
+        "--path",
+        unit.to_str().unwrap(),
+    ]);
+    let v = json(&out);
+    assert_eq!(v["units"][0]["verdict"], "held", "{v}");
+    assert!(v["units"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("holds_unreadable"));
+    assert!(unit.exists());
+    fs::remove_file(&holds).unwrap();
+    // Missing registered Scratch mount without explicit paths is a gap, not /tmp.
+    fs::remove_file(fx.state.join("volumes/registry.json")).unwrap();
+    let out = fx.run(&["scratch-sweep", "--expired"]);
+    assert!(
+        !out.status.success(),
+        "missing mount must not fall back to /tmp: {out:?}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("scratch mount unavailable"), "{stderr}");
+    assert!(!stderr.contains("/tmp"));
 }

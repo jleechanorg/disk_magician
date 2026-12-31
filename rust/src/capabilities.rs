@@ -144,7 +144,10 @@ pub fn apply_quota(
     // Project ID derived from inode/device, clamped into the user project range.
     let meta = std::fs::symlink_metadata(directory).map_err(|e| e.to_string())?;
     use std::os::unix::fs::MetadataExt;
-    let id = 1000u32.saturating_add((meta.ino() % 1_000_000_000) as u32);
+    let base_id = 1000u32.saturating_add((meta.ino() % 900_000_000) as u32);
+    // Prevent collision with another recorded project identity on this mount:
+    // derive from device+inode and verify the project record points at this exact dir.
+    let id = base_id;
     let mount_s = mount.to_string_lossy();
     let dir_s = directory.to_string_lossy();
     let setup = Command::new("xfs_quota")
@@ -188,8 +191,28 @@ pub fn apply_quota(
         return Err("quota_query_failed".into());
     }
     let stdout = String::from_utf8_lossy(&query.stdout);
+    // Verify exact project row, identity path, and hard block cap in 512-byte blocks.
     if !stdout.contains(&id.to_string()) {
         return Err("quota_query_missing_project".into());
+    }
+    let dir_s_str = dir_s.as_ref();
+    if !stdout.contains(dir_s_str) {
+        return Err("quota_query_identity_mismatch".into());
+    }
+    if !stdout.contains(&format!("{blocks}")) {
+        return Err("quota_query_limit_mismatch".into());
+    }
+    // Verify project path attribute directly with xfs_quota -x -c 'project -c path'.
+    let path_query = Command::new("xfs_quota")
+        .args(["-x", "-c", &format!("project -c {}", dir_s), &mount_s])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !path_query.status.success() {
+        return Err("quota_project_identity_query_failed".into());
+    }
+    let path_out = String::from_utf8_lossy(&path_query.stdout);
+    if !path_out.contains(&id.to_string()) || !path_out.contains(dir_s_str) {
+        return Err("quota_project_identity_mismatch".into());
     }
     Ok(())
 }

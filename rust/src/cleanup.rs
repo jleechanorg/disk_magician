@@ -292,8 +292,14 @@ fn parse_sweep(args: &[OsString]) -> io::Result<SweepOptions> {
         i += 1;
     }
     if opts.paths.is_empty() {
-        opts.paths
-            .push(volume::path_scratch(None)?.unwrap_or_else(|| PathBuf::from("/tmp")));
+        match volume::path_scratch(None)? {
+            Some(scratch) => opts.paths.push(scratch),
+            None => {
+                return Err(io::Error::other(
+                    "scratch mount unavailable: no registered Scratch mount; supply explicit --path or repair mount",
+                ))
+            }
+        }
     }
     Ok(opts)
 }
@@ -304,16 +310,18 @@ fn scratch_sweep(args: &[OsString]) -> io::Result<u8> {
     let deadline = Duration::from_millis(opts.deadline_ms.unwrap_or(3_600_000));
     let (floor, backup) = hours()?;
     let floor = opts.min_hours.unwrap_or(floor);
-    let holds: BTreeMap<PathBuf, String> = util::state_dir(None)
-        .ok()
-        .and_then(|s| util::read_json_if_exists(&s.join("evidence-holds.json"), 16 << 20).ok())
-        .flatten()
-        .unwrap_or_default();
-    let approved_override = opts.deletion_approved.clone().or_else(|| {
-        std::env::var("DISKM_DELETION_APPROVED")
-            .ok()
-            .filter(|v| v == "DELETION APPROVED")
-    });
+    let (holds, holds_readable): (BTreeMap<PathBuf, String>, bool) = match util::state_dir(None) {
+        Ok(state) => {
+            match util::read_json_if_exists(&state.join("evidence-holds.json"), 16 << 20) {
+                Ok(Some(map)) => (map, true),
+                Ok(None) => (BTreeMap::new(), true),
+                Err(_) => (BTreeMap::new(), false),
+            }
+        }
+        Err(_) => (BTreeMap::new(), false),
+    };
+    // Environment variables cannot grant operator deletion authority.
+    let approved_override: Option<String> = None;
     let free_before = measure_free_all();
     let now = now_secs();
     let cutoff = now - i64::from(floor) * 3600;
@@ -368,7 +376,9 @@ fn scratch_sweep(args: &[OsString]) -> io::Result<u8> {
         let age = now - meaningful;
         let mut verdict = classify_age(age, floor, backup, opts.verified_backup.is_some());
         let mut reason: Option<String> = None;
-        if let Some(hold) = matches_hold(root, &holds) {
+        if !holds_readable {
+            reason = Some("holds_unreadable".into());
+        } else if let Some(hold) = matches_hold(root, &holds) {
             reason = Some(format!("hold:{hold}"));
         } else if let Some(p) = protected_path(root) {
             reason = Some(format!("protected:{p}"));
@@ -379,23 +389,10 @@ fn scratch_sweep(args: &[OsString]) -> io::Result<u8> {
                 reason = Some(format!("repo_requires_github_recovery:{marker}"));
             }
         }
-        if let Some(r) = &reason {
-            if (approved_override.is_none() || r.starts_with("protected:"))
-                && (r != "repo_requires_github_recovery:worktree_file"
-                    || approved_override.is_none())
-            {
-                verdict = "held";
-            }
+        if reason.is_some() {
+            verdict = "held";
         }
         let mut removed = false;
-        if opts.clean && approved_override.is_some() {
-            // Live operator DELETION APPROVED overrides cleaner holds except
-            // protected paths and path/mount safety.
-            if protected_path(root).is_none() {
-                verdict = "eligible";
-                reason = None;
-            }
-        }
         if opts.clean && verdict == "eligible" {
             if started.elapsed() >= deadline {
                 verdict = "held";
@@ -498,16 +495,24 @@ fn classify_file_unit(
         let dev = meta.dev();
         let ino = meta.ino();
         if verify_identity(&path, dev, ino, &opts.clean, holds, approved).is_ok() {
-            match fs::remove_file(&path) {
-                Ok(()) => {
-                    let absent = fs::symlink_metadata(&path).is_err();
-                    let _ = util::append_deletion(
-                        "scratch_remove_file",
-                        meta.blocks().saturating_mul(512),
-                        &path,
-                        &format!("absent={absent}"),
-                    );
-                    removed = absent;
+            let cap = crate::transaction::commit_capability(&path);
+            let tx = format!(
+                "sweep-{}",
+                util::sha256_bytes(path.as_os_str().as_encoded_bytes())
+            );
+            match crate::transaction::physical_remove_with_protection(&path, &tx, dev, ino, &cap) {
+                Ok(result) => {
+                    if result["result"] == "removed" {
+                        removed = true;
+                    } else {
+                        verdict = "held";
+                        reason = Some(
+                            result["reason"]
+                                .as_str()
+                                .unwrap_or("protected_commit_unavailable")
+                                .to_owned(),
+                        );
+                    }
                 }
                 Err(e) => {
                     verdict = "held";
@@ -589,6 +594,17 @@ fn remove_whole_unit(
     }
     // Remove children rather than following links. Verify each child identity.
     let (_, allocated, _, _, _, _) = walk_usage(root)?;
+    let capability = crate::transaction::commit_capability(root);
+    if !capability.available {
+        *verdict = "held";
+        *reason = Some(
+            capability
+                .missing
+                .unwrap_or("protected_commit_unavailable")
+                .to_owned(),
+        );
+        return Ok(false);
+    }
     let result = remove_tree_checked(root, expected_dev);
     match result {
         Ok(()) => {
@@ -665,18 +681,23 @@ fn session_prune(args: &[OsString]) -> io::Result<u8> {
         ".hermes/sessions",
         ".pi/agent/sessions",
     ];
-    let holds: BTreeMap<PathBuf, String> = util::state_dir(None)
-        .ok()
-        .and_then(|s| util::read_json_if_exists(&s.join("evidence-holds.json"), 16 << 20).ok())
-        .flatten()
-        .unwrap_or_default();
+    let (holds, holds_readable): (BTreeMap<PathBuf, String>, bool) = match util::state_dir(None) {
+        Ok(state) => {
+            match util::read_json_if_exists(&state.join("evidence-holds.json"), 16 << 20) {
+                Ok(Some(map)) => (map, true),
+                Ok(None) => (BTreeMap::new(), true),
+                Err(_) => (BTreeMap::new(), false),
+            }
+        }
+        Err(_) => (BTreeMap::new(), false),
+    };
     let mut eligible_files = 0u64;
     let mut eligible_bytes = 0u64;
     let mut removed_files = 0u64;
     let mut removed_bytes = 0u64;
     let mut removed_dirs = 0u64;
     let mut protected_skipped = 0u64;
-    let mut incomplete = false;
+    let mut incomplete = !holds_readable;
     let free_before = util::free_bytes(&home).ok();
     for store in stores {
         let root = home.join(store);
@@ -736,50 +757,48 @@ fn session_prune(args: &[OsString]) -> io::Result<u8> {
                 if meta.mtime() >= cutoff {
                     continue;
                 }
-                if matches_hold(&path, &holds).is_some() {
+                if !holds_readable || matches_hold(&path, &holds).is_some() {
                     continue;
                 }
                 eligible_files += 1;
                 eligible_bytes += meta.blocks().saturating_mul(512);
                 if clean && started.elapsed() < deadline {
-                    // Standing retention requires verified private upload before
-                    // local removal. Hold when no archival proof exists.
-                    let archived = match std::env::var_os("DISKM_SESSION_ARCHIVE_VERIFIED") {
-                        Some(v) => v == "1",
-                        None => false,
-                    };
-                    if !archived {
-                        continue;
-                    }
-                    if open_writer(&path) {
-                        continue;
-                    }
-                    match fs::remove_file(&path) {
-                        Ok(()) => {
-                            let bytes = meta.blocks().saturating_mul(512);
-                            let _ = util::append_deletion(
-                                "session_prune",
-                                bytes,
-                                &path,
-                                "private_archive_verified",
-                            );
-                            removed_files += 1;
-                            removed_bytes += bytes;
+                    // Per-item verified private recovery is mandatory. Forged
+                    // environment variables are never accepted.
+                    let proof = match verify_session_recovery(&path, &meta) {
+                        Ok(p) => p,
+                        Err(_) => {
+                            incomplete = true;
+                            continue;
                         }
-                        Err(_) => incomplete = true,
+                    };
+                    if proof.is_none() {
+                        // Missing verified per-item recovery record holds item.
+                        continue;
+                    }
+                    // Same M8 protocol: physical removal only through a verified
+                    // commit capability; otherwise retire pending with no credit.
+                    let cap = crate::transaction::commit_capability(&path);
+                    let tx = format!(
+                        "sess-{}",
+                        util::sha256_bytes(path.as_os_str().as_encoded_bytes())
+                    );
+                    let result = crate::transaction::physical_remove_with_protection(
+                        &path,
+                        &tx,
+                        meta.dev(),
+                        meta.ino(),
+                        &cap,
+                    )?;
+                    if result["result"] == "removed" {
+                        removed_files += 1;
+                        removed_bytes += meta.blocks().saturating_mul(512);
                     }
                 }
             }
-            // Prune empty child dirs bottom-up.
-            if dir != root
-                && fs::read_dir(&dir)
-                    .map(|mut e| e.next().is_none())
-                    .unwrap_or(false)
-                && clean
-                && fs::remove_dir(&dir).is_ok()
-            {
-                removed_dirs += 1;
-            }
+            // Do not remove empty directories without the protected commit
+            // capability; they remain for normal retention.
+            let _ = (&root, removed_dirs);
         }
     }
     let report = json!({
@@ -793,12 +812,51 @@ fn session_prune(args: &[OsString]) -> io::Result<u8> {
         "removed_bytes": removed_bytes,
         "removed_dirs": removed_dirs,
         "protected_skipped": protected_skipped,
+        "holds_readable": holds_readable,
         "incomplete": incomplete,
         "free_before": free_before,
         "free_after": util::free_bytes(&home).ok(),
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(if incomplete { 75 } else { 0 })
+}
+
+/// Verify a per-item private recovery record bound to exact file identity and
+/// content digest. Returns Ok(None) when no record; Err on mismatched/invalid.
+fn verify_session_recovery(path: &Path, meta: &fs::Metadata) -> io::Result<Option<bool>> {
+    let state = util::state_dir(None)?;
+    let dir = state.join("session-recovery");
+    let digest = util::sha256_bytes(path.as_os_str().as_encoded_bytes());
+    let record_path = dir.join(format!("{digest}.json"));
+    let Some(record) = util::read_json_if_exists::<Value>(&record_path, 1 << 20)? else {
+        return Ok(None);
+    };
+    let expected_path = record["path"].as_str().unwrap_or("");
+    let expected_dev = record["device"].as_u64().unwrap_or(u64::MAX);
+    let expected_ino = record["inode"].as_u64().unwrap_or(u64::MAX);
+    let expected_size = record["size"].as_u64().unwrap_or(u64::MAX);
+    let expected_sha = record["content_sha256"].as_str().unwrap_or("");
+    let generation = record["generation"].as_u64().unwrap_or(0);
+    let retention = record["retention_days"].as_u64().unwrap_or(0);
+    let uri = record["uri"].as_str().unwrap_or("");
+    if expected_path != path.to_string_lossy()
+        || expected_dev != meta.dev()
+        || expected_ino != meta.ino()
+        || expected_size != meta.len()
+        || expected_sha.len() != 64
+        || generation == 0
+        || retention < 60
+        || !uri.starts_with("gs://")
+    {
+        return Err(io::Error::other("invalid session recovery proof"));
+    }
+    let (local_sha, _) = util::sha256_file(path)?;
+    if local_sha != expected_sha {
+        return Err(io::Error::other(
+            "session content changed from recovery proof",
+        ));
+    }
+    Ok(Some(true))
 }
 
 fn rotate_logs(args: &[OsString]) -> io::Result<u8> {

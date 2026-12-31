@@ -205,26 +205,78 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
     };
     // Nested managed run: share the parent's budget, never reserve again.
     if std::env::var_os("DISKM_MANAGED_RUN").is_some() {
-        let parent_budget = std::env::var("DISKM_BUDGET_BYTES")
+        let parent_budget = match std::env::var("DISKM_BUDGET_BYTES")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
+        {
+            Some(b) if b > 0 => b,
+            _ => {
+                let receipt = json!({
+                    "schema_version": 1, "event": "deferred",
+                    "reason": "nested_parent_budget_unbound",
+                    "message": "nested run lacks verified inherited budget"
+                });
+                return deferred(out, &receipt);
+            }
+        };
+        let parent_output = match std::env::var_os("OUTPUT_ROOT").map(PathBuf::from) {
+            Some(p) if p.is_absolute() => p,
+            _ => {
+                let receipt = json!({
+                    "schema_version": 1, "event": "deferred",
+                    "reason": "nested_parent_output_unbound",
+                    "message": "nested run lacks absolute inherited OUTPUT_ROOT"
+                });
+                return deferred(out, &receipt);
+            }
+        };
+        let parent_pid = std::env::var("DISKM_PARENT_PID")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or_else(|| std::os::unix::process::parent_id());
+        // Bind nested dispatch to an actual active parent claim matching live
+        // process identity, output root and inherited budget. Refuse otherwise.
+        let claims = ledger::active_claims().unwrap_or_default();
+        let bound = claims.iter().find(|c| {
+            c.process.pid == parent_pid
+                && ledger::identity_alive(&c.process)
+                && parent_output.starts_with(&c.root)
+                && parent_budget <= c.budget_bytes
+        });
+        let Some(parent_claim) = bound else {
+            let receipt = json!({
+                "schema_version": 1, "event": "deferred",
+                "reason": "nested_parent_not_active",
+                "message": "nested run refused: no matching active parent reservation bound to process, output and inherited budget"
+            });
+            return deferred(out, &receipt);
+        };
+        // Never expand beyond the parent's actual remaining allowance.
+        if budget > parent_claim.budget_bytes {
+            let receipt = json!({
+                "schema_version": 1, "event": "deferred",
+                "reason": "nested_budget_exceeds_parent",
+                "parent_budget_bytes": parent_claim.budget_bytes,
+                "requested_budget_bytes": budget,
+                "message": "nested request exceeds inherited parent budget"
+            });
+            return deferred(out, &receipt);
+        }
         let receipt = json!({
             "schema_version":1,"event":"nested","reason":"nested_run_shared_budget",
-            "parent_budget_bytes": parent_budget, "requested_budget_bytes": budget,
-            "message":"nested run shares the parent's reservation and concurrency allocation"
+            "parent_id": parent_claim.id, "parent_generation": parent_claim.generation,
+            "parent_budget_bytes": parent_claim.budget_bytes, "requested_budget_bytes": budget,
+            "effective_budget_bytes": budget.min(parent_claim.budget_bytes),
+            "message":"nested run shares the active parent's reservation and concurrency allocation"
         });
         writeln!(out, "{receipt}")?;
-        let parent_output = std::env::var_os("OUTPUT_ROOT").map(PathBuf::from);
         let parent_build = std::env::var_os("DISKM_BUILD_ROOT").map(PathBuf::from);
-        let output = parent_output
-            .ok_or_else(|| io::Error::other("managed nested run has no parent OUTPUT_ROOT"))?;
-        let build = parent_build.unwrap_or_else(|| output.clone());
+        let build = parent_build.unwrap_or_else(|| parent_output.clone());
         return execute_child(
             argv,
-            &output,
+            &parent_output,
             &build,
-            parent_budget.max(budget),
+            budget.min(parent_claim.budget_bytes),
             parent_budget,
             kind,
             purpose,
@@ -580,6 +632,7 @@ fn execute_child(
         .env("DISKM_BROWSER_PROFILE_DIR", &profile)
         .env("DISKM_JOB_ID", id)
         .env("DISKM_MANAGED_RUN", "1")
+        .env("DISKM_PARENT_PID", std::process::id().to_string())
         .env("DISKM_BUDGET_BYTES", shared_parent_budget.to_string())
         .env("DISKM_BUILD_ROOT", build_root)
         .env("CARGO_TARGET_DIR", build_root.join("target"))
@@ -946,11 +999,6 @@ pub mod handoff {
     }
 
     fn upload_private(source: &Path, uri: &str) -> io::Result<Value> {
-        if std::env::var_os("DISKM_HANDOFF_STUB").is_some() {
-            // Deterministic local fixture: record publication without network.
-            let (digest, size) = util::sha256_file(source)?;
-            return Ok(json!({"uri": uri, "generation": 1, "sha256": digest, "bytes": size}));
-        }
         let out = Command::new("gcloud")
             .args(["storage", "cp"])
             .arg(source)
@@ -967,17 +1015,47 @@ pub mod handoff {
             serde_json::from_slice(&out.stdout).map_err(|e| io::Error::other(e.to_string()))?;
         let generation = value
             .get("generation")
-            .and_then(|g| g.as_str().or_else(|| g.as_u64().map(|_| "")))
-            .map(|s| s.to_owned())
-            .or_else(|| {
-                value
-                    .get("generation")
-                    .and_then(|g| g.as_u64())
-                    .map(|g| g.to_string())
-            })
+            .and_then(|g| g.as_u64())
+            .map(|g| g.to_string())
+            .filter(|g| !g.is_empty())
             .ok_or_else(|| io::Error::other("upload returned no generation"))?;
-        let (digest, size) = util::sha256_file(source)?;
-        Ok(json!({"uri": uri, "generation": generation, "sha256": digest, "bytes": size}))
+        // Require remote generation-pinned readback matching local bytes.
+        let temp = util::state_dir(None)?.join("handoff-readback.tmp");
+        let pinned = format!("{uri}#{generation}");
+        let dl = Command::new("gcloud")
+            .args(["storage", "cp", &pinned])
+            .arg(&temp)
+            .output()?;
+        if !dl.status.success() {
+            let _ = fs::remove_file(&temp);
+            return Err(io::Error::other("remote readback failed"));
+        }
+        let (local_digest, local_size) = util::sha256_file(source)?;
+        let (remote_digest, remote_size) = util::sha256_file(&temp)?;
+        let _ = fs::remove_file(&temp);
+        if local_digest != remote_digest || local_size != remote_size {
+            return Err(io::Error::other("remote readback content mismatch"));
+        }
+        // Verify seven-day retention rule on the bucket.
+        let lifecycle = Command::new("gcloud")
+            .args([
+                "storage",
+                "buckets",
+                "describe",
+                "gs://wa-test-evidence",
+                "--format=json(lifecycle_config)",
+            ])
+            .output()?;
+        if !lifecycle.status.success() {
+            return Err(io::Error::other("retention policy probe failed"));
+        }
+        let lifecycle_text = String::from_utf8_lossy(&lifecycle.stdout);
+        if !lifecycle_text.contains("7") {
+            return Err(io::Error::other("seven-day retention rule not confirmed"));
+        }
+        Ok(
+            json!({"uri": uri, "generation": generation, "sha256": local_digest, "bytes": local_size}),
+        )
     }
 
     pub fn publish(root: &Path, repo: &Path, id: &str, file: &Path) -> io::Result<Value> {

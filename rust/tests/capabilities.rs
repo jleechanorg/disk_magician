@@ -219,3 +219,43 @@ fn shared_walk_coalesces_across_independent_pool_generation() {
     assert_eq!(row_c["snapshot"]["cached"], false, "{row_c}");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn bootstrap_script_has_no_path_diskm_or_legacy_stub_call() {
+    let deploy = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/deploy_native.sh"),
+    )
+    .unwrap();
+    for forbidden in [
+        "exec diskm run",
+        "DISKM_HOST_OPERATIONS",
+        "operations_revision",
+        "operations_sha256",
+    ] {
+        assert!(
+            !deploy.contains(forbidden),
+            "deploy bootstrap retains {forbidden}"
+        );
+    }
+    let installer = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/install_independent.sh"),
+    )
+    .unwrap();
+    for required in [
+        "clean-ci-independent-build",
+        "manifest digest mismatch",
+        "architecture",
+        "binary_sha256",
+        "codesign",
+    ] {
+        assert!(
+            installer.contains(required),
+            "installer missing proof {required}"
+        );
+    }
+    assert!(
+        !installer.contains("cargo build"),
+        "installer must not compile"
+    );
+    assert!(!installer.contains("DISKM_HOST_OPERATIONS"));
+}

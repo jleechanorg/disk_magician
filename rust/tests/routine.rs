@@ -186,3 +186,148 @@ fn maintenance_slice_is_bounded_to_128_entries_and_checkpoints_rotation() {
     let c: Value = serde_json::from_slice(&fs::read(&checkpoint).unwrap()).unwrap();
     assert_eq!(c["generation"], 1);
 }
+
+#[test]
+fn maintenance_progress_counts_real_enumeration_for_1_129_and_300_inputs() {
+    for count in [1usize, 129, 300] {
+        let fx = Fixture::new(&format!("count-{count}"));
+        let root = fx.scratch.join("root");
+        fs::create_dir_all(&root).unwrap();
+        for i in 0..count {
+            fs::write(root.join(format!("e{i:04}")), b"x").unwrap();
+        }
+        let expected_slices = count.div_ceil(128);
+        let mut seen = 0u64;
+        for trigger in 0..expected_slices {
+            let out = fx.run(&[
+                "maintenance",
+                "--trigger",
+                &format!("c{trigger}"),
+                "--max-idle-percent",
+                "5",
+                "--roots",
+                root.to_str().unwrap(),
+            ]);
+            let v = json(&out);
+            seen = v["frontier"]["entries_scanned"].as_u64().unwrap();
+            assert!(
+                seen <= ((trigger as u64 + 1) * 128).min(count as u64),
+                "count={count} trigger={trigger} seen={seen}"
+            );
+            if trigger + 1 < expected_slices {
+                assert_eq!(v["result"], "partial", "{v}");
+            }
+        }
+        assert_eq!(
+            seen, count as u64,
+            "count={count} must count real entries only"
+        );
+        let _ = fs::remove_dir_all(&fx.root);
+    }
+}
+
+#[test]
+fn maintenance_does_not_precollect_unbounded_nested_tree_and_reads_real_bytes() {
+    let fx = Fixture::new("nested-bytes");
+    let root = fx.scratch.join("root");
+    fs::create_dir_all(&root).unwrap();
+    let nested = root.join("huge-dir");
+    fs::create_dir_all(&nested).unwrap();
+    // Large nested tree must not be pre-enumerated in one slice; only the
+    // top-level nested directory entry is counted.
+    for i in 0..300 {
+        fs::write(nested.join(format!("n{i:03}")), b"x").unwrap();
+    }
+    let out = fx.run(&[
+        "maintenance",
+        "--trigger",
+        "n0",
+        "--max-idle-percent",
+        "5",
+        "--roots",
+        root.to_str().unwrap(),
+    ]);
+    let v = json(&out);
+    assert!(
+        v["frontier"]["entries_scanned"].as_u64().unwrap() <= 128,
+        "{v}"
+    );
+    assert_eq!(
+        v["frontier"]["entries_scanned"], 1,
+        "only top-level nested dir entry: {v}"
+    );
+    // A large top-level file spanning slices shows real bytes read progress,
+    // not stat size.
+    let fx2 = Fixture::new("largefile");
+    let root2 = fx2.scratch.join("root");
+    fs::create_dir_all(&root2).unwrap();
+    let big = root2.join("large.bin");
+    fs::write(&big, vec![b'z'; 20 * 1024 * 1024]).unwrap();
+    let out = fx2.run(&[
+        "maintenance",
+        "--trigger",
+        "f0",
+        "--max-idle-percent",
+        "5",
+        "--roots",
+        root2.to_str().unwrap(),
+    ]);
+    let v = json(&out);
+    let read = v["bytes_read"].as_u64().unwrap();
+    let offset = v["frontier"]["file_offset"].as_u64().unwrap();
+    assert!(
+        read > 0 && read <= 16 * 1024 * 1024,
+        "real bounded bytes read: {v}"
+    );
+    assert_eq!(read, offset, "file offset tracks actual read bytes: {v}");
+    assert!(v["frontier"]["digest_prefix"].as_str().unwrap().len() == 64);
+    // Restart continues from the persisted offset.
+    let out2 = fx2.run(&[
+        "maintenance",
+        "--trigger",
+        "f1",
+        "--max-idle-percent",
+        "5",
+        "--roots",
+        root2.to_str().unwrap(),
+    ]);
+    let v2 = json(&out2);
+    assert!(
+        v2["frontier"]["file_offset"].as_u64().unwrap() >= offset,
+        "restart must not reset digest progress: {v}"
+    );
+}
+
+#[test]
+fn five_percent_idle_slice_runs_under_contention_and_one_worker_lock_enforced() {
+    let fx = Fixture::new("contention");
+    let root = fx.scratch.join("root");
+    fs::create_dir_all(&root).unwrap();
+    for i in 0..20 {
+        fs::write(root.join(format!("f{i}")), b"x").unwrap();
+    }
+    // Hold the worker lock in another process while a trigger runs: second
+    // invocation reports already_running without doing competing work.
+    let lock_dir = fx.state.join("maintenance");
+    fs::create_dir_all(&lock_dir).unwrap();
+    let script = format!(
+        "python3 -c 'import fcntl,os,time; f=open(\"{}\",\"a+\"); fcntl.flock(f,fcntl.LOCK_EX); time.sleep(5)' & sleep 0.5; HOME='{}' DISK_MAGICIAN_STATE_DIR='{}' DISK_MAGICIAN_CONFIG='{}' '{}' maintenance --trigger busy --max-idle-percent 5 --roots '{}'; wait $!",
+        lock_dir.join("worker.lock").display(),
+        fx.home.display(),
+        fx.state.display(),
+        fx.root.join("config.json").display(),
+        DISKM,
+        root.display()
+    );
+    let out = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .output()
+        .unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| Value::Null);
+    assert_eq!(
+        v["result"], "already_running",
+        "lock contention enforced: {v}"
+    );
+    assert_eq!(v["workers"], 1);
+}
