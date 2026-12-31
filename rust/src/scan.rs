@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use std::path::{Path, PathBuf};

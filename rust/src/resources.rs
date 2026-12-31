@@ -1,5 +1,6 @@
 //! Host resource observations and CPU/memory admission thresholds.
 use serde_json::{json, Value};
+use std::fs;
 use std::io;
 use std::time::{Duration, Instant};
 
