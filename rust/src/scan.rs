@@ -1,6 +1,7 @@
 //! Shared measured inventory with subtree snapshots and traversal coalescing.
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 
 use std::fs;
 

@@ -5,12 +5,14 @@ use crate::volume;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::ffi::OsString;
-
+use std::fs::{self, File};
 use std::io::{self, Write};
+use std::os::fd::FromRawFd;
+use std::os::unix::fs::MetadataExt;
 
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -247,7 +249,7 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
             return deferred(out, &receipt);
         }
     };
-    let Some(_mount) = mount else {
+    let Some(mount) = mount else {
         let receipt = json!({
             "schema_version":1,"event":"deferred","limiting_resource":"scratch",
             "reason":"measurement_failed","message":"registered Scratch mount unavailable or unverified"
