@@ -60,6 +60,9 @@ pub const RUN_SCAN_NEAR_LIMIT: Duration = Duration::from_secs(1);
 /// Scheduler cadences and run budgets. Templates in `launchd/` and `systemd/`
 /// carry `@<NAME>_SECONDS@` placeholders that `scripts/render_template.py`
 /// fills from `diskm time-windows`.
+// Dec 30 Mac CPU relief: leave alert sampling and hourly Scratch expiry intact.
+pub const MAC_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(4 * 3600);
+pub const MAC_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(8 * 3600);
 pub const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
 pub const WRITER_SAMPLE_INTERVAL: Duration = Duration::from_secs(15);
 pub const SCRATCH_PRESSURE_INTERVAL: Duration = Duration::from_secs(20 * 60);
@@ -110,6 +113,8 @@ pub fn listing() -> Vec<(&'static str, Duration)> {
             Duration::from_secs_f64(LEDGER_STALE_HOURS * 3600.0),
         ),
         ("SNAPSHOT_INTERVAL", SNAPSHOT_INTERVAL),
+        ("MAC_MAINTENANCE_INTERVAL", MAC_MAINTENANCE_INTERVAL),
+        ("MAC_SNAPSHOT_INTERVAL", MAC_SNAPSHOT_INTERVAL),
         ("WRITER_SAMPLE_INTERVAL", WRITER_SAMPLE_INTERVAL),
         ("SCRATCH_PRESSURE_INTERVAL", SCRATCH_PRESSURE_INTERVAL),
         ("TEMP_SWEEP_INTERVAL", TEMP_SWEEP_INTERVAL),

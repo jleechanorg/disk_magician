@@ -148,6 +148,14 @@ fn pressure_due(sample: &Value, available: Option<u64>) -> bool {
         || available.is_some_and(|free| free < HOST_TARGET)
 }
 
+// Launchd already runs hourly expiry. Avoid a duplicate full inventory on
+// each pressure sample unless a constrained pool reaches the admission floor.
+fn emergency_scan(sample: &Value) -> bool {
+    sample["free_bytes"]
+        .as_u64()
+        .is_some_and(|free| free <= crate::run_admission::SAFETY_RESERVE)
+}
+
 fn goal_report(before: Option<u64>, after: Option<u64>) -> Value {
     json!({"target_bytes":HOST_TARGET,"before_bytes":before,"after_bytes":after,
         "deficit_bytes":after.map(|n| HOST_TARGET.saturating_sub(n)),
@@ -266,20 +274,35 @@ fn pressure_tick(
             crate::incident::observe(&dir, &alert)
         })
     });
-    let result = if due {
-        let remaining = end.saturating_duration_since(Instant::now());
-        sweep(
-            state,
-            &Options {
-                expired: true,
-                deadline: remaining,
-                ..options.clone()
-            },
-            precondition,
-        )
+    let background = std::env::var_os("DISKM_BACKGROUND").is_some();
+    let scan = due && (!background || emergency_scan(&before));
+    let result = if scan {
+        let _slot = if background {
+            crate::evidence_holds::UpdateLock::try_named(state, "launchd-maintenance.lock")?
+        } else {
+            None
+        };
+        if background && _slot.is_none() {
+            Ok((
+                json!({"status":"maintenance_busy","removed":0}),
+                false,
+                Vec::new(),
+            ))
+        } else {
+            let remaining = end.saturating_duration_since(Instant::now());
+            sweep(
+                state,
+                &Options {
+                    expired: true,
+                    deadline: remaining,
+                    ..options.clone()
+                },
+                precondition,
+            )
+        }
     } else {
         Ok((
-            json!({"status":"below_trigger","removed":0}),
+            json!({"status":if due {"hourly_expiry"} else {"below_trigger"},"removed":0}),
             true,
             Vec::new(),
         ))
@@ -303,7 +326,8 @@ fn pressure_tick(
         report["capacity_gap"] = sample.clone();
         done = false;
     }
-    crate::intervention::measure(state, &mut sample, &inventory, done)?;
+    report["sweep_status"] = report["status"].clone();
+    crate::intervention::measure(state, &mut sample, &inventory, done && (scan || !due))?;
     drop(lock);
     let warning = warning.map(|worker| {
         worker

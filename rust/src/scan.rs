@@ -26,6 +26,9 @@ pub fn parallel<T: Sync, R: Send>(
     work: impl Fn(&T) -> R + Sync,
 ) -> Vec<R> {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    if std::env::var_os("DISKM_BACKGROUND").is_some() {
+        return items.iter().map(work).collect();
+    }
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let next = AtomicUsize::new(0);
     let slots: Vec<_> = items.iter().map(|_| std::sync::Mutex::new(None)).collect();

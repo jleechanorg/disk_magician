@@ -83,6 +83,9 @@ def main():
         raise ValueError("symlinked pack directory")
     state = Path.home() / ".disk_magician_state/git-pack-maintenance"
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.environ.pop("DISKM_BACKGROUND", None):
+        slot = os.open(state.parent / "launchd-maintenance.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(slot, fcntl.LOCK_EX)
     with (state / (hashlib.sha256(os.fsencode(pack)).hexdigest() + ".lock")).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         cmd = [diskm, "git-temp-packs", "--repo", repo]

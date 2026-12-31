@@ -1252,6 +1252,29 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
     if let Some(path) = &run.resume_hint {
         resume_order(&mut found, read_resume_hint(path).as_deref());
     }
+    let mut plan = Plan::default();
+    // A hold is sufficient to keep a tree. Do not stat its descendants just
+    // to count them. A cleared handoff and explicit inventories still walk it.
+    if run.resume_hint.is_some() && run.paths.is_empty() {
+        let holds = read_hold_entries(&run.holds)?;
+        found.retain(|path| {
+            if run.handoff_for(path).is_some() || !run.blocked(path, path, &holds) {
+                return true;
+            }
+            let reason = if holds.get(path).is_some_and(|v| v.starts_with("diskm-run:")) {
+                "kept:protected-subtree:managed-evidence"
+            } else if holds.keys().any(|p| held_under(path, p)) {
+                "kept:protected-subtree:pr-evidence"
+            } else {
+                "kept:protected-descendant:pr-evidence"
+            };
+            plan.kept.push((path.clone(), reason.into()));
+            plan.units
+                .push(json!({"path":path.to_string_lossy(),"disposition":reason,
+                "measurement":"skipped","bytes":null,"old_bytes":null}));
+            false
+        });
+    }
     let (device, cutoff, before_observe) = (run.device, run.cutoff, run.hooks.before_observe);
     let now = Instant::now();
     let remaining = run.deadline.saturating_duration_since(now);
@@ -1270,7 +1293,6 @@ pub fn plan(run: &Run) -> io::Result<Plan> {
     });
     let observe_timed_out = Instant::now() >= observe_deadline;
     let holds = read_hold_entries(&run.holds)?;
-    let mut plan = Plan::default();
     let mut removal_bytes = BTreeMap::new();
     for path in incomplete_containers {
         plan.kept.push((path.clone(), "deferred:incomplete".into()));
@@ -2087,6 +2109,13 @@ pub fn run(
             .then(|| state.join("scratch-resume.json")),
         ..Run::new(root, device, cutoff)
     };
+    #[cfg(target_os = "macos")]
+    if !run.system_tmp && std::env::var_os("DISKM_BACKGROUND").is_some() {
+        let mount = root.to_owned();
+        run.hooks.open = Box::new(move |paths, limit| {
+            crate::scratch_file_transaction::open_on_mount(&mount, paths, limit)
+        });
+    }
     if options.verified_handoff.is_none() {
         run.discover_handoffs()?;
     }

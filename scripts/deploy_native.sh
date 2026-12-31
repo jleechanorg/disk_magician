@@ -238,11 +238,19 @@ else
   mkdir -p "$agent_dir"
   retire_launch_agent com.jleechanorg.disk-magician-scratch-index
   retire_launch_agent com.jleechanorg.disk-magician-cleanup-health
-  for job in snapshot scratch-pressure scratch-expired tmp-scratch evidence-holds state-commit session-prune log-rotate worktree-hygiene; do
-    if [ "$job" = state-commit ] && [ "${DISK_MAGICIAN_DEPLOY_STATE_COMMIT:-0}" != 1 ]; then
+  for job in snapshot scratch-pressure scratch-expired tmp-scratch evidence-holds state-commit session-prune log-rotate worktree-hygiene git-packs; do
+    label="com.jleechanorg.disk-magician-$job"
+    extra=(--diskm "$stable_diskm")
+    if [ "$job" = state-commit ] && [ "${DISK_MAGICIAN_DEPLOY_STATE_COMMIT:-0}" != 1 ] && [ ! -f "$agent_dir/$label.plist" ]; then
       continue
     fi
-    label="com.jleechanorg.disk-magician-$job"
+    if [ "$job" = git-packs ]; then
+      [ -f "$agent_dir/$label.plist" ] || continue
+      pack_repo=$(python3 -c 'import plistlib,sys; a=plistlib.load(open(sys.argv[1],"rb"))["ProgramArguments"];print(a[a.index("--repo")+1])' "$agent_dir/$label.plist")
+      mkdir -p "$libexec/scripts"
+      install -m 0755 "$repo/scripts/git_pack_maintenance.py" "$libexec/scripts/git_pack_maintenance.py"
+      extra+=(--set "REPO=$libexec" --set "GIT_REPO=$pack_repo")
+    fi
     template="$repo/launchd/$label.plist.template"
     [ -f "$template" ] || continue
     first_auto_install=false
@@ -250,9 +258,7 @@ else
     snapshot "$agent_dir/$label.plist"
     touched_jobs+=("$label")
     if launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; then loaded_jobs+=("$label"); fi
-    plist_diskm="$libexec/diskm"
-    if [ "$platform" = Darwin ]; then plist_diskm="$stable_diskm"; fi
-    python3 "$repo/scripts/render_template.py" "$template" "$agent_dir/$label.plist" --diskm "$plist_diskm"
+    python3 "$repo/scripts/render_template.py" "$template" "$agent_dir/$label.plist" "${extra[@]}"
     if [[ " ${loaded_jobs[*]-} " == *" $label "* ]]; then
       launchctl bootout "gui/$(id -u)/$label"
       launchctl bootstrap "gui/$(id -u)" "$agent_dir/$label.plist"

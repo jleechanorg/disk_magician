@@ -3,6 +3,12 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+static OBSERVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn counted_observation(_: &Path) {
+    OBSERVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn candidates(names: &[&str]) -> Vec<PathBuf> {
     names.iter().map(PathBuf::from).collect()
 }
@@ -85,4 +91,48 @@ fn scheduled_handoffs_follow_local_work_and_rotate_after_timeout() {
     resume_order(&mut second, Some(&first[2]));
     order_removals(&run, &mut second, &bytes);
     assert_eq!(second, candidates(&["local", "next", "slow"]));
+}
+
+#[test]
+fn scheduled_manual_hold_skips_tree_observation_and_reports_unmeasured() {
+    use serde_json::json;
+    use std::time::Duration;
+
+    let base = std::env::var_os("OUTPUT_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
+    let dir = base.join(format!("scratch-hold-prefilter-{}", std::process::id()));
+    let root = dir.join("scratch");
+    let run_root = root.join("runs/2026/project");
+    let held = run_root.join("held");
+    let clear = run_root.join("clear");
+    fs::create_dir_all(&held).unwrap();
+    fs::create_dir_all(&clear).unwrap();
+    fs::write(held.join("large"), [0; 4096]).unwrap();
+    fs::write(clear.join("small"), b"ok").unwrap();
+    let holds = dir.join("evidence-holds.json");
+    fs::write(
+        &holds,
+        json!({held.to_string_lossy().to_string():"manual:operator"}).to_string(),
+    )
+    .unwrap();
+    let resume = dir.join("resume.json");
+    OBSERVED.store(0, std::sync::atomic::Ordering::Relaxed);
+    let mut run = Run::new(&root, fs::metadata(&root).unwrap().dev(), 0);
+    run.holds = holds;
+    run.resume_hint = Some(resume);
+    run.deadline = Instant::now() + Duration::from_secs(5);
+    run.hooks.before_observe = Some(counted_observation);
+
+    let plan = plan(&run).unwrap();
+    assert_eq!(OBSERVED.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let unit = plan
+        .units
+        .iter()
+        .find(|unit| unit["path"] == json!(held))
+        .unwrap();
+    assert_eq!(unit["measurement"], "skipped");
+    assert!(unit["bytes"].is_null());
+    assert!(plan
+        .kept
+        .contains(&(held, "kept:protected-subtree:pr-evidence".into())));
+    fs::remove_dir_all(dir).unwrap();
 }

@@ -431,6 +431,20 @@ fn native_volume(args: &[OsString]) -> Option<ExitCode> {
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     let command = args.first().and_then(|arg| arg.to_str());
+    let _slot = if env::var_os("DISKM_BACKGROUND").is_some()
+        && env::var_os("DISK_MAGICIAN_TRIGGER").as_deref()
+            != Some(std::ffi::OsStr::new("scratch-pressure-timer"))
+    {
+        match evidence_holds::maintenance_slot() {
+            Ok(lock) => Some(lock),
+            Err(e) => {
+                eprintln!("diskm: maintenance lock: {e}");
+                return ExitCode::from(TEMPORARY_FAILURE);
+            }
+        }
+    } else {
+        None
+    };
     if let Some(status) = diskm_shadow::managed_run::dispatch(&args)
         .or_else(|| diskm_shadow::scratch_lease::dispatch(&args))
         .or_else(|| diskm_shadow::worktree_hygiene::dispatch(&args))

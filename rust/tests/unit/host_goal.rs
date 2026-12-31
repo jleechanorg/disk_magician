@@ -57,3 +57,12 @@ fn timer_scope_excludes_manual_and_targeted_work() {
     o.paths.push("/one".into());
     assert!(!timer_scope(&o, "timer"));
 }
+
+#[test]
+fn mac_pressure_reserves_extra_scans_for_the_capacity_floor() {
+    let floor = crate::run_admission::SAFETY_RESERVE;
+    assert!(emergency_scan(&json!({"free_bytes":floor})));
+    assert!(emergency_scan(&json!({"free_bytes":0})));
+    assert!(!emergency_scan(&json!({"percent":93,"free_bytes":floor+1})));
+    assert!(!emergency_scan(&json!({"incomplete":true})));
+}

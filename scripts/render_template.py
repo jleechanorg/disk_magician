@@ -12,6 +12,7 @@ override a time window.
 """
 import json
 import os
+import plistlib
 import re
 import subprocess
 import sys
@@ -42,10 +43,22 @@ def main(argv):
     left = sorted(set(re.findall(r"@[A-Z_]+@", rendered)))
     if left:
         sys.exit(f"unfilled placeholders in {template}: {', '.join(left)}")
+    rendered = configure_launchd_job(rendered)
     temporary = f"{output}.tmp.{os.getpid()}"
     with open(temporary, "w", encoding="utf-8") as handle:
         handle.write(rendered)
     os.replace(temporary, output)
+
+
+def configure_launchd_job(text):
+    if "<plist" not in text or "com.jleechanorg.disk-magician-" not in text:
+        return text
+    job = plistlib.loads(text.encode())
+    if not job.get("Label", "").startswith("com.jleechanorg.disk-magician-"):
+        return text
+    job.update(ProcessType="Background", Nice=15, LowPriorityIO=True)
+    job.setdefault("EnvironmentVariables", {})["DISKM_BACKGROUND"] = "1"
+    return plistlib.dumps(job, sort_keys=False).decode()
 
 
 if __name__ == "__main__":

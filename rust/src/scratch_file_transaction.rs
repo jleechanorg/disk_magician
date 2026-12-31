@@ -689,6 +689,25 @@ pub(crate) fn open_paths_any_until(paths: &[&Path], deadline: Instant) -> io::Re
     }
 }
 
+/// Query open descriptors on the verified Scratch filesystem, never walk it
+/// with +D. Keep an FD on the mount so an empty listing is still an error.
+#[cfg(target_os = "macos")]
+pub(crate) fn open_on_mount(root: &Path, paths: &[&Path], timeout: Duration) -> io::Result<bool> {
+    let _mount = File::open(root)?;
+    let mount = root
+        .to_str()
+        .ok_or_else(|| io::Error::other("invalid mount"))?;
+    let listing = run_lsof(
+        default_lsof(),
+        &["-nP", "-F", "n", "+f", "--", mount],
+        paths,
+        false,
+        timeout,
+    )?
+    .ok_or_else(|| io::Error::other("lsof listed nothing on Scratch"))?;
+    listing_busy(&listing, paths)
+}
+
 /// As `open_paths_any`, with the `lsof` executable named. The listing must parse.
 pub fn open_paths_any_with(paths: &[&Path], lsof: &Path) -> io::Result<bool> {
     open_paths_any_with_limit(paths, lsof, crate::time_windows::OPEN_FILE_PROBE_TIMEOUT)

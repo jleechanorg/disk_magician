@@ -24,6 +24,13 @@ pub type Holds = BTreeMap<PathBuf, String>;
 /// Serializes hold updates and producer lease publication with final cleanup.
 pub(crate) struct UpdateLock(fs::File);
 
+// One blocking flock for launchd maintenance. It is released on process exit.
+// Pressure sampling stays outside so warnings never wait on a long snapshot.
+pub fn maintenance_slot() -> io::Result<fs::File> {
+    let state = job_receipt::state_dir(None)?;
+    Ok(UpdateLock::named(&state, "launchd-maintenance.lock", None)?.0)
+}
+
 impl UpdateLock {
     pub(crate) fn acquire(state: &Path) -> io::Result<Self> {
         Self::acquire_before(state, None)
