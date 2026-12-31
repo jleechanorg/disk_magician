@@ -273,14 +273,13 @@ pub(crate) fn record_group_file_signal_safe(path: &std::ffi::CStr, pgid: u32) ->
         );
         if fd < 0 {
             // raw_os_error keeps this allocation-free and portable across
-            // the macOS/Linux errno locations.
+            // the macOS/Linux errno locations. A pre-existing sidecar is
+            // never trusted: the bundle path could have been reused and its
+            // stale pgid would hide the new writer group, so fail closed and
+            // let spawn abort.
             let raw = io::Error::last_os_error()
                 .raw_os_error()
                 .unwrap_or(libc::EIO);
-            // An existing record is already the persisted group.
-            if raw == libc::EEXIST {
-                return Ok(());
-            }
             return Err(io::Error::from_raw_os_error(raw));
         }
         let mut written = 0usize;
@@ -679,87 +678,40 @@ pub(crate) fn owner_identity_matches(expected: &ProcessOwner) -> bool {
 /// process group `pgid`. Only the macOS completed-build clearance calls it.
 #[cfg(target_os = "macos")]
 fn group_has_members_except(pgid: u32, exclude: u32) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        let Ok(entries) = fs::read_dir("/proc") else {
+    let Ok(output) = Command::new("/bin/ps")
+        .args(["-axo", "pid=,pgid=,stat="])
+        .env("LC_ALL", "C")
+        .output()
+    else {
+        return true;
+    };
+    if !output.status.success() {
+        return true;
+    }
+    let mut parsed = 0usize;
+    let mut found = false;
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let (Some(pid), Some(group)) = (
+            fields.next().and_then(|v| v.parse::<u32>().ok()),
+            fields.next().and_then(|v| v.parse::<u32>().ok()),
+        ) else {
+            // A malformed row could be the writer: uncertainty is live.
             return true;
         };
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(_) => return true,
-            };
-            let name = entry.file_name();
-            let Some(text) = name.to_str() else { continue };
-            let Ok(pid) = text.parse::<u32>() else {
-                continue;
-            };
-            if pid == exclude {
-                continue;
-            }
-            let stat = match fs::read_to_string(entry.path().join("stat")) {
-                Ok(stat) => stat,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(_) => return true,
-            };
-            let Some(end) = stat.rfind(')') else {
-                return true;
-            };
-            let fields: Vec<&str> = stat[end + 1..].split_whitespace().collect();
-            if fields.first() == Some(&"Z") {
-                continue;
-            }
-            match fields.get(2).and_then(|v| v.parse::<u32>().ok()) {
-                Some(group) if group == pgid => return true,
-                None => return true,
-                _ => {}
-            }
-        }
-        false
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let Ok(output) = Command::new("/bin/ps")
-            .args(["-axo", "pid=,pgid=,stat="])
-            .env("LC_ALL", "C")
-            .output()
-        else {
+        let Some(state) = fields.next() else {
             return true;
         };
-        if !output.status.success() {
-            return true;
+        parsed += 1;
+        if pid != exclude && group == pgid && !state.starts_with('Z') {
+            found = true;
         }
-        let mut parsed = 0usize;
-        let mut found = false;
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let mut fields = line.split_whitespace();
-            let (Some(pid), Some(group)) = (
-                fields.next().and_then(|v| v.parse::<u32>().ok()),
-                fields.next().and_then(|v| v.parse::<u32>().ok()),
-            ) else {
-                // A malformed row could be the writer: uncertainty is live.
-                return true;
-            };
-            let Some(state) = fields.next() else {
-                // A truncated row cannot prove the writer absent.
-                return true;
-            };
-            parsed += 1;
-            if pid != exclude && group == pgid && !state.starts_with('Z') {
-                found = true;
-            }
-        }
-        // An empty or unparseable listing is not proof of absence.
-        parsed == 0 || found
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (pgid, exclude);
-        false
-    }
+    // Empty or unparseable output is not proof of absence.
+    parsed == 0 || found
 }
 
 /// True when any live (non-zombie) process is still in process group `pgid`.

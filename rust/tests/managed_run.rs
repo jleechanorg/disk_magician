@@ -139,7 +139,7 @@ fn json_values(output: &Output) -> Vec<Value> {
 fn managed_run_exports_leased_output_and_finishes_successful_child() {
     let fixture = Fixture::new("success");
     let registered_root = fixture.registered_root();
-    let child = r#"test -n "$OUTPUT_ROOT" && test "$OUTPUT_ROOT" != "$DISKM_TEST_ROOT" && test ! -e "$DISKM_RECORD_FILE" && printf '%s\n' '{"event":"producer"}' > "$DISKM_RECORD_FILE" && "$DISKM_BIN" scratch-lease "$OUTPUT_ROOT""#;
+    let child = r#"test -n "$OUTPUT_ROOT" && test "$OUTPUT_ROOT" != "$DISKM_TEST_ROOT" && test ! -e "$DISKM_RECORD_FILE" && printf '%s\n' '{"event":"producer"}' > "$DISKM_RECORD_FILE" && printf '%s\n' "$$" > "$OUTPUT_ROOT/child.pid" && "$DISKM_BIN" scratch-lease "$OUTPUT_ROOT""#;
     let output = fixture.invoke("success", Some(1_000_000_000), child);
 
     if registered_root.is_none() {
@@ -221,6 +221,26 @@ fn managed_run_exports_leased_output_and_finishes_successful_child() {
         .expect("finished lease row");
     assert_eq!(finished_lease["owner_process_state"], "exited");
     assert_eq!(finished_lease["finish"]["outcome"], "completed");
+    // The writer's process group is recorded so liveness can follow it after
+    // the supervisor exits instead of judging the run idle.
+    let child_pid: u32 = fs::read_to_string(run.join("child.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let group_records: Vec<String> = fs::read_dir(fixture.state.join("scratch-runs"))
+        .unwrap()
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            (path.extension()? == "group").then(|| fs::read_to_string(path).ok())?
+        })
+        .collect();
+    assert!(
+        group_records
+            .iter()
+            .any(|content| content.trim().parse::<u32>().ok() == Some(child_pid)),
+        "writer group {child_pid} not recorded: {group_records:?}"
+    );
     fs::remove_file(record_file).unwrap();
 }
 
