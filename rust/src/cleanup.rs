@@ -695,7 +695,7 @@ fn session_prune(args: &[OsString]) -> io::Result<u8> {
     let mut eligible_bytes = 0u64;
     let mut removed_files = 0u64;
     let mut removed_bytes = 0u64;
-    let mut removed_dirs = 0u64;
+    let removed_dirs = 0u64;
     let mut protected_skipped = 0u64;
     let mut incomplete = !holds_readable;
     let free_before = util::free_bytes(&home).ok();

@@ -1,6 +1,6 @@
 use serde_json::Value;
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -306,25 +306,39 @@ fn five_percent_idle_slice_runs_under_contention_and_one_worker_lock_enforced() 
     for i in 0..20 {
         fs::write(root.join(format!("f{i}")), b"x").unwrap();
     }
-    // Hold the worker lock in another process while a trigger runs: second
-    // invocation reports already_running without doing competing work.
     let lock_dir = fx.state.join("maintenance");
     fs::create_dir_all(&lock_dir).unwrap();
-    let script = format!(
-        "python3 -c 'import fcntl,os,time; f=open(\"{}\",\"a+\"); fcntl.flock(f,fcntl.LOCK_EX); time.sleep(5)' & sleep 0.5; HOME='{}' DISK_MAGICIAN_STATE_DIR='{}' DISK_MAGICIAN_CONFIG='{}' '{}' maintenance --trigger busy --max-idle-percent 5 --roots '{}'; wait $!",
-        lock_dir.join("worker.lock").display(),
-        fx.home.display(),
-        fx.state.display(),
-        fx.root.join("config.json").display(),
-        DISKM,
-        root.display()
-    );
-    let out = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(script)
-        .output()
+    let helper = fx.root.join("hold-lock.py");
+    fs::write(
+        &helper,
+        format!(
+            "import fcntl,time\nf=open({:?},'a+')\nfcntl.flock(f,fcntl.LOCK_EX)\nprint('locked',flush=True)\ntime.sleep(4)\n",
+            lock_dir.join("worker.lock").display().to_string()
+        ),
+    )
+    .unwrap();
+    let mut holder = Command::new("python3")
+        .arg(&helper)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
         .unwrap();
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| Value::Null);
+    use std::io::BufRead;
+    let mut line = String::new();
+    std::io::BufReader::new(holder.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line.trim(), "locked");
+    let out = fx.run(&[
+        "maintenance",
+        "--trigger",
+        "busy",
+        "--max-idle-percent",
+        "5",
+        "--roots",
+        root.to_str().unwrap(),
+    ]);
+    let _ = holder.wait();
+    let v = json(&out);
     assert_eq!(
         v["result"], "already_running",
         "lock contention enforced: {v}"

@@ -270,7 +270,7 @@ fn run(trigger: &str, max_idle_percent: f64, requested: &[PathBuf]) -> io::Resul
     let mut bytes_read_this_slice = 0u64;
     let mut removed_this_slice = 0u64;
     let mut ambiguous_this_slice = 0u64;
-    let mut pending_dirs: Vec<PathBuf> = cp.roots.clone();
+    let pending_dirs: Vec<PathBuf> = cp.roots.clone();
     // Lazily enumerate roots: load top-level entries only for the first root.
     if cp.entries.is_empty() && cp.index == 0 {
         if let Some(root) = pending_dirs.first() {

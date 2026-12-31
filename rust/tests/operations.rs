@@ -344,11 +344,20 @@ fn scratch_sweep_previews_and_cleans_aged_whole_unit_with_log_and_free_space() {
         unit.to_str().unwrap(),
     ]);
     let cleaned = json(&clean);
-    assert_eq!(cleaned["units"][0]["removed"], true, "{cleaned}");
-    assert!(!unit.exists());
+    // Without a verified platform write barrier no physical removal or credited
+    // log may occur; eligible unit is explicitly held with capability gap.
+    assert_eq!(cleaned["units"][0]["removed"], false, "{cleaned}");
+    assert!(cleaned["units"][0]["verdict"] == "held", "{cleaned}");
+    assert!(cleaned["units"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("protected_commit_interval_unavailable"));
+    assert!(unit.exists(), "no unsafe physical purge without protection");
     let log = fx.deletion_log();
-    assert!(log.contains("scratch_remove_unit"), "{log}");
-    assert!(log.contains(unit.to_string_lossy().as_ref()));
+    assert!(
+        !log.contains("scratch_remove_unit"),
+        "no removal log without capability: {log}"
+    );
     // Fresh unit stays under both preview and clean.
     let young = fx.run(&[
         "scratch-sweep",

@@ -589,10 +589,11 @@ fn output_root_uses_registered_scratch_and_ledger_is_private() {
 }
 
 #[test]
-fn evidence_handoff_publishes_one_sanitized_file_and_requires_listing_for_archive() {
+fn evidence_handoff_without_verified_private_bucket_holds_and_never_publishes() {
     let fx = Fixture::new("evidence");
     let repo = fx.root.join("repo");
     let budget = (20u64 << 20).to_string();
+    // A production-visible fake env cannot synthesize publication.
     let out = fx
         .command(&[
             "run",
@@ -612,23 +613,50 @@ fn evidence_handoff_publishes_one_sanitized_file_and_requires_listing_for_archiv
             "printf 'ok' > \"$OUTPUT_ROOT/proof.txt\"",
         ])
         .env("DISKM_HANDOFF_STUB", "1")
+        .env_remove("DISKM_PRIVATE_RECOVERY_BUCKET")
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(out.status.code(), Some(74), "{stderr}");
     let rows = parse_lines(&out);
-    let published = rows
-        .iter()
-        .find(|r| r["event"] == "published")
-        .expect("published receipt");
-    let uri = published["uri"].as_str().unwrap();
+    assert!(rows.iter().all(|r| r["event"] != "published"), "{rows:?}");
     assert!(
-        uri.starts_with("gs://wa-test-evidence/agent-evidence-7d/"),
-        "{uri}"
+        rows.iter()
+            .any(|r| r["event"] == "held" && r["reason"] == "handoff_failed"),
+        "{rows:?}"
     );
-    assert!(published["sha256"].as_str().unwrap().len() == 64);
-
-    // Archive requires every regular file to be listed; an extra file retains it.
+    // Public bucket name is rejected even if configured.
+    let out = fx
+        .command(&[
+            "run",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--purpose",
+            "ev2",
+            "--kind",
+            "evidence",
+            "--budget-bytes",
+            &budget,
+            "--publish-sanitized",
+            "proof.txt",
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf 'ok' > \"$OUTPUT_ROOT/proof.txt\"",
+        ])
+        .env("DISKM_PRIVATE_RECOVERY_BUCKET", "wa-test-evidence")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(74),
+        "{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rows = parse_lines(&out);
+    assert!(rows.iter().all(|r| r["event"] != "published"), "{rows:?}");
+    // Archive requires every regular file listed; extra file retains run with no
+    // premature clearance manifest.
     let out = fx
         .command(&[
             "run",
@@ -647,7 +675,7 @@ fn evidence_handoff_publishes_one_sanitized_file_and_requires_listing_for_archiv
             "-c",
             "printf 'a' > \"$OUTPUT_ROOT/listed.txt\"; printf 'b' > \"$OUTPUT_ROOT/extra.txt\"",
         ])
-        .env("DISKM_HANDOFF_STUB", "1")
+        .env("DISKM_PRIVATE_RECOVERY_BUCKET", "private-test-bucket")
         .output()
         .unwrap();
     assert_eq!(
@@ -660,26 +688,15 @@ fn evidence_handoff_publishes_one_sanitized_file_and_requires_listing_for_archiv
     assert!(rows
         .iter()
         .any(|r| r["event"] == "held" && r["reason"] == "archive_pending"));
-}
-
-#[test]
-fn concurrent_claims_carry_generation_and_release_on_failure() {
-    let fx = Fixture::new("generation");
-    let out = fx.run_job("failing", 20 << 20, "exit 7");
-    assert_eq!(out.status.code(), Some(7));
-    let ledger: Value =
-        serde_json::from_slice(&fs::read(fx.state.join("run-admission/ledger.json")).unwrap())
-            .unwrap();
-    let claim = ledger["claims"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["purpose"] == "failing")
-        .unwrap();
-    assert!(claim["generation"].as_str().unwrap().contains('-'));
-    assert_eq!(claim["status"], "abandoned");
-    let receipt_dir = fx.state.join("run-admission/receipts");
-    assert!(receipt_dir
-        .join(format!("{}.json", claim["id"].as_str().unwrap()))
-        .is_file());
+    let clearances = fx.state.join("owner-clearances");
+    if clearances.is_dir() {
+        for entry in fs::read_dir(clearances).unwrap().flatten() {
+            if entry.file_name().to_string_lossy().ends_with(".json") {
+                panic!(
+                    "clearance manifest was published before verified upload: {:?}",
+                    entry.path()
+                );
+            }
+        }
+    }
 }

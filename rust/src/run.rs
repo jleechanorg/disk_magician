@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::fd::FromRawFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -233,7 +233,7 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
         let parent_pid = std::env::var("DISKM_PARENT_PID")
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or_else(|| std::os::unix::process::parent_id());
+            .unwrap_or_else(std::os::unix::process::parent_id);
         // Bind nested dispatch to an actual active parent claim matching live
         // process identity, output root and inherited budget. Refuse otherwise.
         let claims = ledger::active_claims().unwrap_or_default();
@@ -949,18 +949,40 @@ pub mod handoff {
     use std::process::Command;
 
     pub const EVIDENCE_THRESHOLD: u64 = 10_000_000;
-    pub const BUCKET: &str = "wa-test-evidence";
     pub const PREFIX: &str = "agent-evidence-7d";
 
-    fn gcs_uri(repo: &Path, id: &str, relative: &Path) -> io::Result<String> {
-        let repo_name = repo
+    fn private_bucket() -> io::Result<String> {
+        let bucket = std::env::var("DISKM_PRIVATE_RECOVERY_BUCKET")
+            .ok()
+            .filter(|b| !b.is_empty())
+            .ok_or_else(|| {
+                io::Error::other(
+                    "private recovery bucket not configured; public evidence bucket is never used for recovery",
+                )
+            })?;
+        if !util::safe_slug(&bucket) || bucket == "wa-test-evidence" {
+            return Err(io::Error::other(
+                "private recovery bucket must be a configured non-public bucket",
+            ));
+        }
+        Ok(bucket)
+    }
+
+    fn gcs_uri(scope: &Path, id: &str, relative: &Path) -> io::Result<String> {
+        let bucket = private_bucket()?;
+        let scope_name = scope
             .file_name()
             .and_then(|s| s.to_str())
             .filter(|s| util::safe_slug(s))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid repo name"))?;
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid repository or archive scope name",
+                )
+            })?;
         let run = format!("{}-{}", id, util::now_ns()?);
         Ok(format!(
-            "gs://{BUCKET}/{PREFIX}/{repo_name}/{run}/{}",
+            "gs://{bucket}/{PREFIX}/{scope_name}/{run}/{}",
             relative.to_string_lossy()
         ))
     }
@@ -1020,7 +1042,21 @@ pub mod handoff {
             .filter(|g| !g.is_empty())
             .ok_or_else(|| io::Error::other("upload returned no generation"))?;
         // Require remote generation-pinned readback matching local bytes.
-        let temp = util::state_dir(None)?.join("handoff-readback.tmp");
+        // Use a unique private temp path so concurrent handoffs cannot collide.
+        let tmp_dir = util::state_dir(None)?.join("handoff-readback");
+        util::create_private_dir(&tmp_dir)?;
+        let temp = tmp_dir.join(format!(
+            "{}.{}.{}.tmp",
+            std::process::id(),
+            util::now_ns()?,
+            util::sha256_bytes(uri.as_bytes())
+        ));
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temp);
         let pinned = format!("{uri}#{generation}");
         let dl = Command::new("gcloud")
             .args(["storage", "cp", &pinned])
@@ -1042,16 +1078,28 @@ pub mod handoff {
                 "storage",
                 "buckets",
                 "describe",
-                "gs://wa-test-evidence",
+                format!("gs://{}", private_bucket().unwrap_or_default()),
                 "--format=json(lifecycle_config)",
             ])
             .output()?;
         if !lifecycle.status.success() {
             return Err(io::Error::other("retention policy probe failed"));
         }
-        let lifecycle_text = String::from_utf8_lossy(&lifecycle.stdout);
-        if !lifecycle_text.contains("7") {
-            return Err(io::Error::other("seven-day retention rule not confirmed"));
+        let lifecycle_doc: Value = serde_json::from_slice(&lifecycle.stdout)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let seven_day = lifecycle_doc["lifecycle_config"]["rule"]
+            .as_array()
+            .is_some_and(|rules| {
+                rules.iter().any(|rule| {
+                    rule["action"]["type"] == "Delete"
+                        && rule["condition"]["age"] == 7
+                        && rule["condition"]["age_is_exact"] != true
+                })
+            });
+        if !seven_day {
+            return Err(io::Error::other(
+                "seven-day retention Delete rule not confirmed by structured lifecycle check",
+            ));
         }
         Ok(
             json!({"uri": uri, "generation": generation, "sha256": local_digest, "bytes": local_size}),
@@ -1126,15 +1174,30 @@ pub mod handoff {
             "schema_version":1,"run":root,"files":listed.iter().collect::<Vec<_>>()
         }))
         .map_err(io::Error::other)?;
-        util::write_atomic(&manifest, &bytes)?;
-        // Upload each sanitized file privately (stub-aware).
+        // Upload each reviewed file privately and verify before publishing
+        // any clearance manifest.
+        let scope = root
+            .file_name()
+            .map(PathBuf::from)
+            .filter(|name| name.to_str().is_some_and(util::safe_slug))
+            .unwrap_or_else(|| PathBuf::from("archive-run"));
+        let object_root = util::state_dir(None)?
+            .join("owner-clearances")
+            .join(format!(
+                "{}.objects",
+                util::sha256_bytes(root.as_os_str().as_encoded_bytes())
+            ));
+        let _ = object_root;
         let mut uploaded = Vec::new();
+        let archive_id = util::sha256_bytes(root.as_os_str().as_encoded_bytes());
         for rel in &listed {
             let full = validate_relative(root, rel)?;
-            let uri = gcs_uri(Path::new("/"), "archive", rel)?;
+            let uri = gcs_uri(&scope, &archive_id[..16], rel)?;
             let receipt = upload_private(&full, &uri)?;
             uploaded.push(receipt);
         }
+        // Clearance manifest written only after every upload and readback succeeded.
+        util::write_atomic(&manifest, &bytes)?;
         Ok(json!({
             "schema_version":1,"event":"archived","manifest":manifest,
             "files": uploaded, "retention_days": 7
