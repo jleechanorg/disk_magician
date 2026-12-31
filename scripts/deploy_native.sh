@@ -252,7 +252,8 @@ else
     if launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; then loaded_jobs+=("$label"); fi
     plist_diskm="$libexec/diskm"
     if [ "$platform" = Darwin ]; then plist_diskm="$stable_diskm"; fi
-    python3 "$repo/scripts/render_template.py" "$template" "$agent_dir/$label.plist" --diskm "$plist_diskm"
+    python3 "$repo/scripts/render_template.py" "$template" "$agent_dir/$label.plist" --diskm "$plist_diskm" \
+      --set DISK_MAGICIAN_NICE="${DISK_MAGICIAN_NICE:-10}"
     if [[ " ${loaded_jobs[*]-} " == *" $label "* ]]; then
       launchctl bootout "gui/$(id -u)/$label"
       launchctl bootstrap "gui/$(id -u)" "$agent_dir/$label.plist"

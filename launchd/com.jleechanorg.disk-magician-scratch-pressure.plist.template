@@ -22,10 +22,14 @@
     <string>@HOME@</string>
   </dict>
   <key>StartInterval</key>
-  <integer>@SCRATCH_PRESSURE_INTERVAL_SECONDS@</integer>
+  <integer>@SCRATCH_PRESSURE_SCHEDULE_INTERVAL_SECONDS@</integer>
   <key>StandardOutPath</key>
   <string>@HOME@/Library/Logs/disk-magician-scratch-pressure.log</string>
   <key>StandardErrorPath</key>
   <string>@HOME@/Library/Logs/disk-magician-scratch-pressure.log</string>
+  <key>Nice</key>
+  <integer>@DISK_MAGICIAN_NICE@</integer>
+  <key>LowPriorityIO</key>
+  <true/>
 </dict>
 </plist>

@@ -66,7 +66,10 @@ fn active_templates_take_every_window_from_time_windows() {
     for template in ACTIVE_TEMPLATES {
         let text = std::fs::read_to_string(root.join(template)).unwrap();
         for line in text.lines() {
-            let window_line = line.contains("<integer>")
+            // The process priority is not a time window and takes its own
+            // placeholder.
+            let priority_line = line.contains("@DISK_MAGICIAN_NICE@");
+            let window_line = (line.contains("<integer>") && !priority_line)
                 || line.starts_with("OnBootSec=")
                 || line.starts_with("OnUnitActiveSec=")
                 || line.starts_with("OnCalendar=")

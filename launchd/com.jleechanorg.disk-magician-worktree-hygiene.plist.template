@@ -29,5 +29,9 @@
   <string>@HOME@/Library/Logs/disk-magician-worktree-hygiene.log</string>
   <key>StandardErrorPath</key>
   <string>@HOME@/Library/Logs/disk-magician-worktree-hygiene.log</string>
+  <key>Nice</key>
+  <integer>@DISK_MAGICIAN_NICE@</integer>
+  <key>LowPriorityIO</key>
+  <true/>
 </dict>
 </plist>
