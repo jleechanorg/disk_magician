@@ -4,6 +4,8 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 use std::fs;
+use std::io;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -318,7 +320,7 @@ pub fn invalidate_after_write(path: &Path, scope_fingerprint: Option<&str>) -> b
         for (_, entry) in reg.iter_mut() {
             if same_scope(&entry.scope_root, path) || scope_fingerprint.is_some() {
                 changed = true;
-                let invalid = Snapshot {
+                let mut invalid = Snapshot {
                     root: entry.scope_root.clone(),
                     device: entry.device,
                     invalidated: true,
@@ -339,7 +341,7 @@ pub fn invalidate_after_write(path: &Path, scope_fingerprint: Option<&str>) -> b
 pub fn invalidate_registry_all() {
     let mut reg = shared_registry().lock().unwrap();
     for (_, entry) in reg.iter_mut() {
-        let invalid = Snapshot {
+        let mut invalid = Snapshot {
             root: entry.scope_root.clone(),
             device: entry.device,
             invalidated: true,
