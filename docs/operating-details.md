@@ -2,7 +2,22 @@
 
 [AGENTS.md](../AGENTS.md) sets policy. This companion retains operational requirements, exceptions and development limits.
 
+## Recovery at four hours
+
+| Unit | Action |
+|---|---|
+| Whole build or cache | Apply the backup window, then remove whole. Keep nested caches with their worktree. |
+| Repository or worktree | Push required work to GitHub, creating an archive branch as needed. Verify complete recovery before removing the tree. |
+| Independent evidence or media | Use each file’s own mtime. Copy needed files to private GCS for seven days from upload, verify and then remove locally. |
+| Mixed unit | Preserve both code and evidence as applicable, then remove the entire unit atomically. |
+
+Use the [cleanup settings](operator-playbook.md#cleanup-age-settings). Reuse verified copies.
+Keep shared LFS objects in the common Git directory. Missing history or completion records alone never prevent cleanup.
+
 ## Measurement
+
+Flag stale ledger data separately. Mark capped, timed-out or directory-only coverage partial.
+Name inaccessible and unchecked classes. For an explicit sample, state the number of deferred verdicts.
 
 Use report totals, timeouts and coverage gaps. The 500-entry limit applies only to display. For exact-file recovery use the [emergency procedure](../.claude/skills/diskm-emergency/SKILL.md).
 

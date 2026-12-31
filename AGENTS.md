@@ -7,7 +7,7 @@ Measure the result. A target grants no deletion authority.
 
 1. **Identify the whole unit first.** A repository or worktree includes its builds and caches.
    A build includes its captures. Remove the whole unit or leave it intact.
-   Independent loose files use their own age. Resolve unclear membership before acting.
+   Independent loose files use their own mtime. Resolve unclear membership before acting.
 2. **Use the newest meaningful content change.** Ignore metadata-only activity.
    Keep anything younger than four hours, even under pressure. At four hours, recover
    and reclaim. Through 48 hours inclusive verify private GCS or GitHub recovery for
@@ -41,10 +41,10 @@ Preserve explicit KEEP, secrets, unreadable paths, shared assets, Trash boundari
 protected databases and stores, Claude memory and active sessions. Ordinary private
 history stays local for 30 days. At expiry verify private upload, then remove locally.
 Keep the remote copy for 60 days from upload. Follow the [protected paths and exceptions](docs/operating-details.md#protections).
-Only a live human saying `DELETION APPROVED` may override cleaner holds for anything
+A live human saying `DELETION APPROVED` may override cleaner holds for anything
 they choose, including items outside a previously qualified list. Record approval in
 the receipt. Path, mount, command safety and canonical logging still apply.
-Editing instructions authorizes no deletion. These rules override conflicting guidance.
+Edit instructions when requested. Editing them authorizes no deletion. These rules override conflicting guidance.
 
 ## Development and deployment
 
