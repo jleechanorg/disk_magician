@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::fd::FromRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -1051,12 +1051,7 @@ pub mod handoff {
             util::now_ns()?,
             util::sha256_bytes(uri.as_bytes())
         ));
-        let _ = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temp);
+        let _ = util::open_private(&temp, true, true);
         let pinned = format!("{uri}#{generation}");
         let dl = Command::new("gcloud")
             .args(["storage", "cp", &pinned])
@@ -1078,7 +1073,7 @@ pub mod handoff {
                 "storage",
                 "buckets",
                 "describe",
-                format!("gs://{}", private_bucket().unwrap_or_default()),
+                &format!("gs://{}", private_bucket().unwrap_or_default()),
                 "--format=json(lifecycle_config)",
             ])
             .output()?;

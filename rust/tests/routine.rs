@@ -308,11 +308,12 @@ fn five_percent_idle_slice_runs_under_contention_and_one_worker_lock_enforced() 
     }
     let lock_dir = fx.state.join("maintenance");
     fs::create_dir_all(&lock_dir).unwrap();
+    fs::set_permissions(&lock_dir, fs::Permissions::from_mode(0o700)).unwrap();
     let helper = fx.root.join("hold-lock.py");
     fs::write(
         &helper,
         format!(
-            "import fcntl,time\nf=open({:?},'a+')\nfcntl.flock(f,fcntl.LOCK_EX)\nprint('locked',flush=True)\ntime.sleep(4)\n",
+            "import fcntl,os,time\nf=os.open({:?},os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)\nfcntl.flock(f,fcntl.LOCK_EX)\nprint('locked',flush=True)\ntime.sleep(4)\n",
             lock_dir.join("worker.lock").display().to_string()
         ),
     )
