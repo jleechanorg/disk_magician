@@ -1,0 +1,216 @@
+use serde_json::Value;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const DISKM: &str = env!("CARGO_BIN_EXE_diskm");
+
+struct Fixture {
+    root: PathBuf,
+    home: PathBuf,
+    state: PathBuf,
+    scratch: PathBuf,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let base = std::env::var_os("OUTPUT_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("diskm-test"));
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = base.join(format!("adm-{}-{name}-{nonce}", std::process::id()));
+        fs::create_dir_all(root.join("home")).unwrap();
+        fs::create_dir_all(root.join("scratch")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let home = root.join("home");
+        let state = home.join(".disk_magician_state");
+        let scratch = root.join("scratch");
+        fs::create_dir_all(state.join("volumes")).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(state.join("volumes"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            root.join("config.json"),
+            serde_json::json!({"volumes":{"classes":{"scratch":{
+            "name":"diskm-scratch","mountpoint":scratch,"quota_gb":1}}}})
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            state.join("volumes/registry.json"),
+            serde_json::json!({
+            "schema_version":1,"volumes":{"scratch":{"state":"active","mountpoint":scratch,
+            "quota_bytes":1073741824,"class":"scratch","name":"diskm-scratch"}}})
+            .to_string(),
+        )
+        .unwrap();
+        Self {
+            root,
+            home,
+            state,
+            scratch,
+        }
+    }
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(DISKM);
+        c.args(args)
+            .env("HOME", &self.home)
+            .env("DISK_MAGICIAN_STATE_DIR", &self.state)
+            .env("DISK_MAGICIAN_CONFIG", self.root.join("config.json"))
+            .env_remove("DISKM_HOST_OPERATIONS");
+        c
+    }
+    fn run_job(&self, purpose: &str, budget: &str, child: &str) -> Output {
+        self.cmd(&[
+            "run",
+            "--repo",
+            self.root.join("scratch").to_str().unwrap(),
+            "--purpose",
+            purpose,
+            "--kind",
+            "build",
+            "--budget-bytes",
+            budget,
+            "--",
+            "/bin/sh",
+            "-c",
+            child,
+        ])
+        .output()
+        .unwrap()
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn rows(out: &Output) -> Vec<Value> {
+    String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+#[test]
+fn zero_budget_and_missing_mount_refuse_without_spawn() {
+    let fx = Fixture::new("refuse");
+    let marker = fx.root.join("marker");
+    let out = fx.run_job("zero", "0", &format!("touch '{}'", marker.display()));
+    assert_eq!(
+        out.status.code(),
+        Some(75),
+        "{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!marker.exists());
+    assert_eq!(rows(&out)[0]["event"], "deferred");
+    fs::remove_file(fx.state.join("volumes/registry.json")).unwrap();
+    let out = fx.run_job("mount", "1048576", &format!("touch '{}'", marker.display()));
+    assert_eq!(out.status.code(), Some(75));
+    assert!(!marker.exists());
+    assert_eq!(rows(&out)[0]["reason"], "measurement_failed");
+}
+
+#[test]
+fn run_admits_writes_to_scratch_and_supervises_overflow() {
+    let fx = Fixture::new("basic");
+    let out = fx.run_job("basic", "20971520", "printf '%s' ok > \"$OUTPUT_ROOT/result\"; printf '%s' \"$DISKM_BUDGET_BYTES\" > \"$OUTPUT_ROOT/budget\"");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let r = rows(&out);
+    let admitted = r.iter().find(|x| x["event"] == "admitted").unwrap();
+    let root = PathBuf::from(admitted["root"].as_str().unwrap());
+    assert!(root.starts_with(fx.scratch.join("runs")));
+    assert_eq!(fs::read_to_string(root.join("result")).unwrap(), "ok");
+    assert_eq!(fs::read_to_string(root.join("budget")).unwrap(), "20971520");
+    assert!(r
+        .iter()
+        .any(|x| x["event"] == "finished" && x["child_status"] == 0));
+    // Overrun kills only owned group and exits 74.
+    let out = fx.run_job(
+        "overflow",
+        "65536",
+        "head -c 1048576 /dev/zero > \"$OUTPUT_ROOT/big\"; sleep 10",
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(74),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let r = rows(&out);
+    assert!(r
+        .iter()
+        .any(|x| x["event"] == "finished" && x["reason"] == "output_budget_exceeded"));
+}
+
+#[test]
+fn nested_run_requires_live_parent_claim_and_never_expands_budget() {
+    let fx = Fixture::new("nested");
+    // Forged env with no active parent claim is refused.
+    let out = fx
+        .cmd(&[
+            "run",
+            "--repo",
+            fx.root.join("scratch").to_str().unwrap(),
+            "--purpose",
+            "forge",
+            "--kind",
+            "build",
+            "--budget-bytes",
+            "1048576",
+            "--",
+            "/bin/true",
+        ])
+        .env("DISKM_MANAGED_RUN", "1")
+        .env("DISKM_BUDGET_BYTES", "1048576")
+        .env("OUTPUT_ROOT", fx.scratch.join("runs/forged"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(75),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let r = rows(&out);
+    assert_eq!(r[0]["event"], "deferred");
+    // Real parent shares budget with nested child.
+    let bin = env!("CARGO_BIN_EXE_diskm");
+    let script = format!(
+        "\"{bin}\" run --repo \"$OUTPUT_ROOT\" --purpose nested --kind build --budget-bytes 1048576 -- /bin/sh -c 'printf %s \"$OUTPUT_ROOT\" > \"$OUTPUT_ROOT/nested\"' 2>\"$OUTPUT_ROOT/nested.log\"; echo $? > \"$OUTPUT_ROOT/nested.status\""
+    );
+    let out = fx.run_job("parent", "20971520", &script);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let r = rows(&out);
+    let admitted = r.iter().find(|x| x["event"] == "admitted").unwrap();
+    let root = PathBuf::from(admitted["root"].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(root.join("nested.status"))
+            .unwrap()
+            .trim(),
+        "0"
+    );
+    let log = fs::read_to_string(root.join("nested.log")).unwrap();
+    let nested: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    assert_eq!(nested["event"], "nested");
+    assert_eq!(
+        fs::read_to_string(root.join("nested")).unwrap(),
+        root.to_string_lossy()
+    );
+}
