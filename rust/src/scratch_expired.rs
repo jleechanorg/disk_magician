@@ -958,6 +958,7 @@ fn completed_build_ready(
             // inspects the owner pid, not child writers.
             if scratch_lease::recorded_writer_group_live(
                 &bundle.lease.filepath,
+                bundle.lease.owner.pid,
                 bundle.lease.owner.pgid,
             ) || !scratch_lease::owner_identity_matches(&bundle.lease.owner)
             {
