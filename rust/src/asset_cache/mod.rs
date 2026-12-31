@@ -1,6 +1,7 @@
 //! Read-only Battler snapshot inventory. A report is evidence, never cleanup authority.
 //! The live store remains protected; this module never removes or moves a version.
 mod restore;
+mod open_use;
 use crate::inventory;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,7 +29,9 @@ fn real_dir(path: &Path) -> io::Result<PathBuf> {
     if !m.is_dir() || m.file_type().is_symlink() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a real directory"));
     }
-    path.canonicalize()
+    let canonical=path.canonicalize()?;
+    if canonical.to_str().is_none(){return Err(io::Error::new(io::ErrorKind::InvalidInput,"non-UTF8 directory"));}
+    Ok(canonical)
 }
 fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let o = Command::new("git").arg("-C").arg(root).args(args)
@@ -51,11 +54,11 @@ struct Scan {
 }
 impl Scan {
     fn gap(&mut self, kind: &str, path: &Path) {
-        self.unresolved.push(json!({"kind":kind,"path":path}));
+        self.unresolved.push(json!({"kind":kind,"path":path.to_string_lossy()}));
     }
     fn reference(&mut self, pin: &str, kind: &str, source: &Path) {
         if !is_pin(pin) { self.gap("invalid_pin", source); return; }
-        let row = json!({"kind":kind,"source":source});
+        let row = json!({"kind":kind,"source":source.to_string_lossy()});
         let rows = self.refs.entry(pin.to_owned()).or_default();
         if !rows.contains(&row) { rows.push(row); }
     }
@@ -157,6 +160,7 @@ impl Scan {
         }
     }
     fn walk(&mut self, root: &Path, cache: &Path, dev: u64) {
+        if root.to_str().is_none(){self.gap("non_utf8_scan_path",root);return;}
         let m = match fs::symlink_metadata(root) {
             Ok(m) => m,
             Err(_) => { self.gap("unreadable_scan_path",root); return; }
@@ -324,7 +328,7 @@ pub(super) fn make_report(cache: &Path, game: &Path, evidence: &Path, holds: &Pa
     }
     let game = match real_dir(game) {
         Ok(p) => { scan.git_checkouts(&p); p }
-        Err(_) => { scan.gap("game_root_unresolved",game); game.to_path_buf() }
+        Err(_) => { scan.gap("game_root_unresolved",game); PathBuf::from(game.to_string_lossy().into_owned()) }
     };
     scan.primary_root=Some(game.clone());
     scan.checkouts.insert(game.clone());
@@ -350,6 +354,42 @@ pub(super) fn make_report(cache: &Path, game: &Path, evidence: &Path, holds: &Pa
     let checkouts: Vec<_> = scan.checkouts.iter().cloned().collect();
     for p in &checkouts { scan.checkout(p,&cache); }
     scan.external(evidence,time);
+    match open_use::names(&cache) {
+        Ok(paths) => for raw in paths {
+            let without_deleted=raw.strip_suffix(" (deleted)").unwrap_or(&raw);
+            let lexical=Path::new(without_deleted);
+            let canonical=lexical.canonicalize().unwrap_or_else(|_|lexical.to_path_buf());
+            let p=canonical.as_path();
+            if let Ok(rel)=p.strip_prefix(&cache) {
+                if let Some(id)=rel.components().next().and_then(|v|v.as_os_str().to_str()) {
+                    if is_pin(id){scan.reference(id,"local_open_use",p);}
+                    else if id=="setup.lock"||id.starts_with('.') {scan.setup_active=true;}
+                    else if id!="repository.git" && !id.ends_with(".index") && !id.ends_with(".lfs"){
+                        scan.gap("unresolved_open_cache_path",p);
+                    }
+                } else { scan.gap("open_cache_root",p); }
+            } else { scan.gap("unresolved_open_cache_path",&cache); }
+        },
+        Err(_) => scan.gap("local_open_use_probe_incomplete",&cache),
+    }
+    // Rerun cold-lock and staging observations after the consumer pass.
+    match setup_unlocked(&cache) {
+        Ok(false)=>scan.setup_active=true,
+        Ok(true)=>(),
+        Err(_)=>scan.gap("setup_lock_recheck_unresolved",&cache.join("setup.lock")),
+    }
+    match fs::read_dir(&cache) {
+        Ok(entries)=>for e in entries {
+            match e {
+                Ok(e) if e.file_name().to_string_lossy().starts_with('.')=>{
+                    let p=e.path();if !scan.partials.contains(&p){scan.partials.push(p);}
+                }
+                Ok(_)=>(),
+                Err(_)=>scan.gap("cache_recheck_incomplete",&cache)
+            }
+        },
+        Err(_)=>scan.gap("cache_recheck_incomplete",&cache)
+    }
     if let Some(edit) = std::env::var_os("WORLDAI_ASSET_EDIT") {
         let path = PathBuf::from(edit);
         match git(&path,&["rev-parse","HEAD"]).and_then(|v|String::from_utf8(v).ok())
@@ -369,6 +409,8 @@ pub(super) fn make_report(cache: &Path, game: &Path, evidence: &Path, holds: &Pa
     pins.extend(scan.refs.keys().cloned());
     let mut versions = Vec::new();
     let mut version_incomplete = false;
+    let mut unique_snapshot_allocated=0u64;
+    let mut shared_seen=BTreeSet::new();
     for pin in pins {
         let path = cache.join(&pin);
         let metadata = fs::symlink_metadata(&path);
@@ -389,6 +431,13 @@ pub(super) fn make_report(cache: &Path, game: &Path, evidence: &Path, holds: &Pa
             inventory::measure(&path).ok()
         } else { None };
         if exists && facts.as_ref().map_or(true,|f|f.incomplete || f.unsafe_entries) { reasons.insert("incomplete_version"); version_incomplete = true; }
+        if let Some(f)=&facts {
+            if f.writable_entries {reasons.insert("writable_version_entry");}
+            unique_snapshot_allocated=unique_snapshot_allocated.saturating_add(f.allocated.saturating_sub(f.shared_hardlink_bytes));
+            for (id,bytes) in &f.shared_hardlink_inodes {
+                if shared_seen.insert(*id){unique_snapshot_allocated=unique_snapshot_allocated.saturating_add(*bytes);}
+            }
+        }
         let age = facts.as_ref().and_then(|f|f.newest_data).and_then(|m|u64::try_from(m).ok())
             .and_then(|m|time.checked_sub(m));
         if exists && age.map_or(true,|a|a < AGE_FLOOR) { reasons.insert("younger_than_four_hours_or_unknown"); }
@@ -414,7 +463,8 @@ pub(super) fn make_report(cache: &Path, game: &Path, evidence: &Path, holds: &Pa
         "schema":"asset-cache-report/v1","cache":cache,"checked_at_unix_seconds":time,
         "incomplete":!scan.unresolved.is_empty() || version_incomplete,"unresolved":scan.unresolved,
         "scan_roots":scanned,"registered_worktrees":scan.registered,"discovered_checkouts":checkouts,
-        "setup_active":scan.setup_active,"partials":scan.partials,"versions":versions,
+        "setup_active":scan.setup_active,"partials":scan.partials.iter().map(|p|p.to_string_lossy()).collect::<Vec<_>>(),"versions":versions,
+        "snapshots_allocated_bytes_hardlinks_deduped":unique_snapshot_allocated,
         "allocation_note":"Per-version allocation includes shared blocks; never sum as reclaimable. APFS cloned extents are unmeasured.",
         "external_note":"External CI/rollback/open evidence is supplied by the operator; no live release authority follows.",
         "protected_store":true,"live_release_allowed":false
@@ -431,3 +481,60 @@ pub(super) fn report(args: Vec<OsString>) -> Result<(),String> {
 
 pub(super) fn restore_check(args: Vec<OsString>) -> Result<(),String> { restore::run(args) }
 
+
+/// Re-evaluate a candidate against a fresh report and proof from the same exact
+/// source. This returns a fixture decision only; it is not an actuator or a
+/// permission to remove data. Existing protected-store policy is unchanged.
+fn fixture_decision(previous:&Value,fresh:&Value,proof:&Value,pin:&str)->&'static str{
+    if !is_pin(pin) || previous["schema"]!="asset-cache-report/v1"
+        || fresh["schema"]!="asset-cache-report/v1" || previous["cache"]!=fresh["cache"]
+        || previous["incomplete"]!=false || fresh["incomplete"]!=false {return "hold_incomplete";}
+    let Some(before)=previous["versions"].as_array().and_then(|v|v.iter().find(|r|r["pin"]==pin))
+        else{return "hold_no_prior_identity";};
+    let after=fresh["versions"].as_array().and_then(|v|v.iter().find(|r|r["pin"]==pin));
+    if after.is_none() {
+        return if before["exists"]==true {"already_absent"}else{"hold_no_prior_identity"};
+    }
+    let after=after.unwrap();
+    if before["exists"]!=true || after["exists"]!=true {return "hold_missing_or_referenced";}
+    if before["decision"]!="candidate_needs_recovery" || after["decision"]!="candidate_needs_recovery"{
+        return "hold_consumer_age_shared_or_setup";
+    }
+    if before["identity"].is_null() || before["identity"]!=after["identity"]{
+        return "hold_identity_changed";
+    }
+    if proof["schema"]!="asset-cache-restore-proof/v1" || proof["verified"]!=true
+        || proof["pin"]!=pin || proof["source"]!=after["path"]
+        || proof["files"].as_array().map_or(true,|v|v.is_empty()){
+        return "hold_recovery_unverified";
+    }
+    "restored_fixture_candidate"
+}
+
+/// Explicit read-only decision recheck plus a fresh restore into a caller's
+/// separate empty directory. No live archival command is introduced.
+pub(super) fn recheck(args:Vec<OsString>)->Result<(),String>{
+    if args.len()<9{
+        return Err("asset-cache-recheck CACHE GAME EVIDENCE HOLDS PRIOR_REPORT PIN PRIVATE_GIT_DIR EMPTY_DEST SCAN_ROOT ...".into());
+    }
+    let paths:Vec<PathBuf>=args.into_iter().map(PathBuf::from).collect();
+    let pin=paths[5].to_str().ok_or("invalid pin")?;
+    let prior:Value=serde_json::from_slice(&read_small(&paths[4]).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+    // Check absence before attempting reconstruction, so repeat reviews are idempotent.
+    let first=make_report(&paths[0],&paths[1],&paths[2],&paths[3],&paths[8..],now())?;
+    let initial=fixture_decision(&prior,&first,&Value::Null,pin);
+    if initial!="hold_recovery_unverified" {
+        println!("{}",json!({"fixture_decision":initial,"fresh_report":first,"live_release_allowed":false}));
+        return if initial=="already_absent" {Ok(())} else {Err("candidate recheck held".into())};
+    }
+    let proof=restore::verify(&paths[0],pin,&paths[6],&paths[7],None)?;
+    let fresh=make_report(&paths[0],&paths[1],&paths[2],&paths[3],&paths[8..],now())?;
+    let result=fixture_decision(&prior,&fresh,&proof,pin);
+    println!("{}",serde_json::to_string_pretty(&json!({"fixture_decision":result,
+        "fresh_report":fresh,"restore_proof":proof,"live_release_allowed":false})).map_err(|e|e.to_string())?);
+    if result=="restored_fixture_candidate" || result=="already_absent" {Ok(())}
+    else {Err("candidate recheck held".into())}
+}
+
+#[cfg(test)]
+mod tests;

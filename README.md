@@ -26,6 +26,12 @@ partial coverage. Scan other mounts explicitly. Git administration, directory ch
 have separate modification times. Check meaningful changes and enclosing units
 before applying the age rule. Paths in the output are data, never commands.
 
+## Battler shared asset versions
+
+For read-only pin/link/reference reporting and exact isolated Git/LFS restore
+proof, see [the asset-cache review guide](docs/asset-cache-review.md). The live
+shared asset store remains protected; these commands have no deletion path.
+
 ## Act with an agent
 
 Use the [diskm skill](.agents/skills/diskm/SKILL.md) in the active agent session.

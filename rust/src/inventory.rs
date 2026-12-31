@@ -1,7 +1,7 @@
 //! Read-only filesystem facts for model-assisted disk review.
 
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
@@ -16,6 +16,8 @@ pub(crate) struct Facts {
     pub(crate) allocated: u64,
     pub(crate) shared_hardlink_bytes: u64,
     pub(crate) shared_hardlinks: bool,
+    pub(crate) shared_hardlink_inodes: BTreeMap<(u64,u64),u64>,
+    pub(crate) writable_entries: bool,
     pub(crate) unsafe_entries: bool,
     pub(crate) newest_data: Option<i64>,
     pub(crate) newest_git: Option<i64>,
@@ -107,9 +109,13 @@ fn walk(
         };
         facts.shared_hardlinks = meta.nlink() > 1;
         facts.unsafe_entries = link;
+        facts.writable_entries = force_data && meta.mode() & 0o222 != 0;
         if meta.nlink() <= 1 || links.insert((meta.dev(), meta.ino())) {
             facts.allocated = meta.blocks().saturating_mul(512);
-            if meta.nlink() > 1 { facts.shared_hardlink_bytes = facts.allocated; }
+            if meta.nlink() > 1 {
+                facts.shared_hardlink_bytes = facts.allocated;
+                if force_data { facts.shared_hardlink_inodes.insert((meta.dev(),meta.ino()),facts.allocated); }
+            }
         }
         if admin {
             newest(&mut facts.newest_git, meta.mtime());
@@ -132,6 +138,7 @@ fn walk(
     let mut facts = Facts {
         apparent: meta.len(),
         allocated: meta.blocks().saturating_mul(512),
+        writable_entries: force_data && meta.mode() & 0o222 != 0,
         ..Facts::default()
     };
     if !force_data && path.components().any(|part| part.as_os_str() == ".git") {
@@ -165,6 +172,8 @@ fn walk(
         facts.allocated = facts.allocated.saturating_add(child_facts.allocated);
         facts.shared_hardlink_bytes = facts.shared_hardlink_bytes.saturating_add(child_facts.shared_hardlink_bytes);
         facts.shared_hardlinks |= child_facts.shared_hardlinks;
+        facts.shared_hardlink_inodes.extend(child_facts.shared_hardlink_inodes);
+        facts.writable_entries |= child_facts.writable_entries;
         facts.unsafe_entries |= child_facts.unsafe_entries;
         facts.incomplete |= child_facts.incomplete;
         facts.newest_directory = facts.newest_directory.max(child_facts.newest_directory);

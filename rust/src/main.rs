@@ -8,6 +8,7 @@ use std::process::{Command, ExitCode};
 const USAGE: &str = "diskm inventory [--files] ROOT ...   measure filesystem facts as JSON Lines
 diskm asset-cache-report CACHE GAME EVIDENCE HOLDS SCAN_ROOT ...   inspect protected Battler versions
 diskm asset-cache-restore-check CACHE PIN PRIVATE_GIT_DIR EMPTY_DEST [PRIVATE_LFS_OBJECT_ROOT]   verify isolated reconstruction
+diskm asset-cache-recheck CACHE GAME EVIDENCE HOLDS PRIOR_REPORT PIN PRIVATE_GIT_DIR EMPTY_DEST SCAN_ROOT ...   fixture decision only
 diskm review                        print the cleanup instructions for your agent
 diskm operations-help               show installed host commands, including --outputs";
 
@@ -22,10 +23,12 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
-        Some("asset-cache-report" | "asset-cache-restore-check") => {
+        Some("asset-cache-report" | "asset-cache-restore-check" | "asset-cache-recheck") => {
             let result = if args[0] == "asset-cache-report" {
                 asset_cache::report(args[1..].to_vec())
-            } else { asset_cache::restore_check(args[1..].to_vec()) };
+            } else if args[0] == "asset-cache-restore-check" {
+                asset_cache::restore_check(args[1..].to_vec())
+            } else { asset_cache::recheck(args[1..].to_vec()) };
             if let Err(error) = result {
                 eprintln!("diskm: {error}");
                 return ExitCode::FAILURE;

@@ -12,7 +12,8 @@ use std::process::{Command,Stdio};
 
 fn git(repo:&Path) -> Command {
     let mut c=Command::new("git");
-    c.arg("--git-dir").arg(repo).env("GIT_OPTIONAL_LOCKS","0").env("GIT_LFS_SKIP_SMUDGE","1");
+    c.arg("--git-dir").arg(repo).env("GIT_OPTIONAL_LOCKS","0").env("GIT_LFS_SKIP_SMUDGE","1")
+        .env_remove("GIT_INDEX_FILE").env_remove("GIT_WORK_TREE");
     c
 }
 fn output(mut cmd:Command, description:&str) -> Result<Vec<u8>,String> {
@@ -47,6 +48,7 @@ fn source_paths(root:&Path,at:&Path,device:u64,paths:&mut BTreeSet<PathBuf>) -> 
         }
         if !path_safe(rel) || rel.to_str().is_none() { return Err("unsafe source path".into()); }
         if m.is_dir() && !m.file_type().is_symlink() {
+            paths.insert(rel.to_path_buf());
             source_paths(root,&p,device,paths)?;
         } else if m.is_file() && !m.file_type().is_symlink() {
             paths.insert(rel.to_path_buf());
@@ -67,7 +69,7 @@ fn pointer(bytes:&[u8]) -> Result<Option<Pointer>,String> {
     if !bytes.starts_with(b"version https://git-lfs.github.com/") { return Ok(None); }
     let s=std::str::from_utf8(bytes).map_err(|_|"invalid LFS pointer")?;
     let lines:Vec<_>=s.lines().collect();
-    if lines.len()!=3 || lines[0]!=HEADER || !s.ends_with('\n') { return Err("unsupported/malformed LFS pointer".into()); }
+    if lines.len()!=3 || lines[0]!=HEADER || s.contains('\r') || !s.ends_with('\n') { return Err("unsupported/malformed LFS pointer".into()); }
     let oid=lines[1].strip_prefix("oid sha256:").ok_or("invalid LFS oid")?;
     if oid.len()!=64 || !oid.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)) {return Err("invalid LFS oid".into());}
     let size=lines[2].strip_prefix("size ").ok_or("invalid LFS size")?.parse().map_err(|_|"invalid LFS size")?;
@@ -118,6 +120,10 @@ pub(super) fn verify(cache:&Path,pin:&str,repo:&Path,dest:&Path,lfs_root:Option<
     if source!=cache.join(pin) {return Err("source path alias".into());}
     let repo=real_dir(repo).map_err(|e|e.to_string())?;
     let dest=real_dir(dest).map_err(|e|e.to_string())?;
+    let dm=fs::symlink_metadata(&dest).map_err(|e|e.to_string())?;
+    if dm.uid()!=unsafe{super::geteuid()} || dm.mode()&0o022!=0 {
+        return Err("isolated destination must be owned by caller and not writable by group/others".into());
+    }
     if dest.starts_with(&cache)||dest.starts_with(&repo)||cache.starts_with(&dest)||repo.starts_with(&dest){
         return Err("restore destination must be separate from source and Git/LFS store".into());
     }
@@ -141,7 +147,14 @@ pub(super) fn verify(cache:&Path,pin:&str,repo:&Path,dest:&Path,lfs_root:Option<
         }
         entries.push((rel,fields[0].to_owned(),fields[2].to_owned()));
     }
-    if !expected.contains(Path::new("layout.json")) || read_source_paths(&source)?!=expected {
+    // Git does not track empty directories; any unlisted directory is also a mismatch.
+    let mut exact_paths=expected.clone();
+    for path in &expected {
+        for parent in path.ancestors().skip(1).filter(|p|!p.as_os_str().is_empty()) {
+            exact_paths.insert(parent.to_path_buf());
+        }
+    }
+    if !expected.contains(Path::new("layout.json")) || read_source_paths(&source)?!=exact_paths {
         return Err("source path manifest differs from exact Git tree".into());
     }
     let explicit_lfs=lfs_root.map(real_dir).transpose().map_err(|e|e.to_string())?;
@@ -158,7 +171,11 @@ pub(super) fn verify(cache:&Path,pin:&str,repo:&Path,dest:&Path,lfs_root:Option<
         if (m.mode()&0o111!=0)!=(mode=="100755"){return Err("source executable mode differs from Git".into());}
         let size:u64=text(git_bytes(&repo,&["cat-file","-s",&oid],"Git blob size")?)?.trim().parse().map_err(|_|"invalid Git size")?;
         let lfs=if size<=1024 {pointer(&git_bytes(&repo,&["cat-file","blob",&oid],"Git pointer")?)?}else{None};
-        fs::create_dir_all(to.parent().ok_or("destination path")?).map_err(|e|e.to_string())?;
+        let parent=to.parent().ok_or("destination path")?;
+        fs::create_dir_all(parent).map_err(|e|e.to_string())?;
+        if parent.canonicalize().map_err(|e|e.to_string())? != parent {
+            return Err("destination parent alias".into());
+        }
         let actual=if let Some(ref p)=lfs {
             let object=objects.join(&p.oid[..2]).join(&p.oid[2..4]).join(&p.oid);
             let om=regular(&object)?;
@@ -184,7 +201,7 @@ pub(super) fn verify(cache:&Path,pin:&str,repo:&Path,dest:&Path,lfs_root:Option<
         files.push(json!({"path":rel,"size":actual,"git_blob_oid":oid,"mode":mode,
             "lfs_sha256":lfs.map(|p|p.oid)}));
     }
-    if read_source_paths(&source)?!=expected || read_source_paths(&dest)?!=expected {
+    if read_source_paths(&source)?!=exact_paths || read_source_paths(&dest)?!=exact_paths {
         return Err("source or restored manifest changed".into());
     }
     Ok(json!({"schema":"asset-cache-restore-proof/v1","pin":pin,"verified":true,"source":source,
