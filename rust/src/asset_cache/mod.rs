@@ -33,9 +33,17 @@ fn real_dir(path: &Path) -> io::Result<PathBuf> {
     if canonical.to_str().is_none(){return Err(io::Error::new(io::ErrorKind::InvalidInput,"non-UTF8 directory"));}
     Ok(canonical)
 }
+fn offline_git() -> Command {
+    let mut c=Command::new("git");
+    // Disallow all transport protocols even on Git versions that predate
+    // GIT_NO_LAZY_FETCH. Never resolve replacement objects as the pinned tree.
+    c.env("GIT_NO_LAZY_FETCH","1").env("GIT_ALLOW_PROTOCOL","")
+        .env("GIT_NO_REPLACE_OBJECTS","1").env("GIT_OPTIONAL_LOCKS","0")
+        .env("GIT_LFS_SKIP_SMUDGE","1");
+    c
+}
 fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let o = Command::new("git").arg("-C").arg(root).args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0").output().ok()?;
+    let o = offline_git().arg("-C").arg(root).args(args).output().ok()?;
     o.status.success().then_some(o.stdout)
 }
 
@@ -404,6 +412,7 @@ pub(super) fn make_report(cache: &Path, game: &Path, evidence: &Path, holds: &Pa
                         let p=e.path();if !scan.partials.contains(&p){scan.partials.push(p);}
                     } else if is_pin(&name){current_pins.insert(name);}
                     else if name.strip_suffix(".index").is_some_and(is_pin) || name.strip_suffix(".lfs").is_some_and(is_pin){setup_sidecars.insert(name);}
+                    else if !["repository.git","setup.lock"].contains(&name.as_str()){scan.gap("unknown_cache_entry_recheck",&e.path());}
                 }
                 Err(_)=>scan.gap("cache_recheck_incomplete",&cache)
             }
@@ -430,6 +439,19 @@ pub(super) fn make_report(cache: &Path, game: &Path, evidence: &Path, holds: &Pa
             scan.gap("cache_is_not_game_common_store",&cache);
         }
     }
+    // Canonical path + containing identity bind the selected input source while
+    // permitting normal atomic evidence/hold file replacement at that path.
+    let input_identity=|path:&Path|->Option<Value>{
+        let real=path.canonicalize().ok()?;
+        let parent=fs::metadata(real.parent()?).ok()?;
+        Some(json!({"path":real,"parent_device":parent.dev(),"parent_inode":parent.ino()}))
+    };
+    scanned.sort();scanned.dedup();
+    let root_identity:Vec<_>=scanned.iter().filter_map(|p|fs::metadata(p).ok().map(|m|json!({"path":p,"device":m.dev(),"inode":m.ino()}))).collect();
+    let game_identity=fs::metadata(&game).ok().map(|m|json!({"path":game,"device":m.dev(),"inode":m.ino()}));
+    let evidence_identity=input_identity(evidence);let holds_identity=input_identity(holds);
+    if root_identity.len()!=scanned.len()||game_identity.is_none()||evidence_identity.is_none()||holds_identity.is_none(){scan.gap("scan_identity_unresolved",&cache);}
+    let coverage=json!({"roots":root_identity,"game":game_identity,"evidence":evidence_identity,"holds":holds_identity});
     let held = hold_paths(&mut scan,holds);
     pins.extend(scan.refs.keys().cloned());
     let mut versions = Vec::new();
@@ -483,7 +505,7 @@ pub(super) fn make_report(cache: &Path, game: &Path, evidence: &Path, holds: &Pa
     Ok(json!({
         "schema":"asset-cache-report/v1","cache":cache,"checked_at_unix_seconds":time,"os":std::env::consts::OS,
         "incomplete":!scan.unresolved.is_empty() || version_incomplete,"unresolved":scan.unresolved,
-        "scan_roots":scanned,"registered_worktrees":scan.registered,"discovered_checkouts":checkouts,
+        "scan_roots":scanned,"coverage":coverage,"registered_worktrees":scan.registered,"discovered_checkouts":checkouts,
         "setup_active":scan.setup_active,"partials":scan.partials.iter().map(|p|p.to_string_lossy()).collect::<Vec<_>>(),"orphan_setup_sidecars":orphan_sidecars,"versions":versions,
         "snapshots_allocated_bytes_hardlinks_deduped":unique_snapshot_allocated,
         "allocation_note":"Per-version allocation includes shared blocks; never sum as reclaimable. APFS cloned extents are unmeasured.",
@@ -510,6 +532,7 @@ fn fixture_decision(previous:&Value,fresh:&Value,proof:&Value,pin:&str)->&'stati
     if !is_pin(pin) || previous["schema"]!="asset-cache-report/v1"
         || fresh["schema"]!="asset-cache-report/v1" || previous["cache"]!=fresh["cache"]
         || previous["incomplete"]!=false || fresh["incomplete"]!=false {return "hold_incomplete";}
+    if previous["coverage"].is_null() || previous["coverage"]!=fresh["coverage"] {return "hold_coverage_changed";}
     let Some(before)=previous["versions"].as_array().and_then(|v|v.iter().find(|r|r["pin"]==pin))
         else{return "hold_no_prior_identity";};
     let after=fresh["versions"].as_array().and_then(|v|v.iter().find(|r|r["pin"]==pin));

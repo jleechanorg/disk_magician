@@ -1,6 +1,6 @@
 //! Restore a Git/LFS tree into one existing empty isolated directory. No fetch,
 //! upload, source mutation, eviction, or cleanup. A local copy is not remote durability proof.
-use super::{is_pin, real_dir,snapshot_identity};
+use super::{is_pin, real_dir,snapshot_identity,offline_git};
 use crate::inventory;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -12,8 +12,8 @@ use std::path::{Component,Path,PathBuf};
 use std::process::{Command,Stdio};
 
 fn git(repo:&Path) -> Command {
-    let mut c=Command::new("git");
-    c.arg("--git-dir").arg(repo).env("GIT_OPTIONAL_LOCKS","0").env("GIT_LFS_SKIP_SMUDGE","1")
+    let mut c=offline_git();
+    c.arg("--git-dir").arg(repo)
         .env_remove("GIT_INDEX_FILE").env_remove("GIT_WORK_TREE");
     c
 }
@@ -27,6 +27,37 @@ fn git_bytes(repo:&Path,args:&[&str],desc:&str) -> Result<Vec<u8>,String> {
 }
 fn text(bytes:Vec<u8>) -> Result<String,String> {
     String::from_utf8(bytes).map_err(|_|"non-UTF8 Git output".into())
+}
+// Existing symlinks resolve fully, including ancestors. Missing suffixes are
+// allowed only below an existing canonical parent and with ordinary names.
+fn canonical_storage(path:&Path)->Result<PathBuf,String>{
+    match fs::symlink_metadata(path) {
+        Ok(_)=>path.canonicalize().map_err(|e|format!("LFS storage alias unresolved: {e}")),
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>{
+            let name=path.file_name().ok_or("LFS storage has no resolvable parent")?;
+            let parent=path.parent().ok_or("LFS storage has no parent")?;
+            if !matches!(Path::new(name).components().next(),Some(Component::Normal(_))){return Err("unsafe missing storage suffix".into());}
+            Ok(canonical_storage(parent)?.join(name))
+        }
+        Err(e)=>Err(format!("LFS storage unavailable: {e}"))
+    }
+}
+fn overlap(a:&Path,b:&Path)->bool{a.starts_with(b)||b.starts_with(a)}
+fn effective_lfs_storage(repo:&Path)->Result<PathBuf,String>{
+    // Git LFS resolves non-absolute lfs.storage relative to the Git repository
+    // directory; protect the entire configured base as well as its objects.
+    let mut command=git(repo);command.args(["config","--path","--get-all","lfs.storage"]);
+    let out=command.output().map_err(|e|e.to_string())?;
+    let path=if out.status.success(){
+        let raw=text(out.stdout)?;
+        let mut lines=raw.lines();
+        let value=lines.next().filter(|v|!v.is_empty()).ok_or("empty LFS storage")?;
+        if lines.next().is_some(){return Err("ambiguous LFS storage configuration".into());}
+        let value=PathBuf::from(value);
+        if value.is_absolute(){value}else{repo.join(value)}
+    }else if out.status.code()==Some(1) && out.stdout.is_empty() && out.stderr.is_empty(){repo.join("lfs")}
+    else{return Err("cannot resolve LFS storage configuration".into());};
+    canonical_storage(&path)
 }
 fn path_safe(path:&Path) -> bool {
     !path.as_os_str().is_empty() && path.components().all(|c|matches!(c,Component::Normal(v) if v != OsStr::new(".git") && v != OsStr::new(".verified")))
@@ -132,6 +163,22 @@ pub(super) fn verify(cache:&Path,pin:&str,repo:&Path,dest:&Path,lfs_root:Option<
         return Err("restore destination must be separate from source and Git/LFS store".into());
     }
     if fs::read_dir(&dest).map_err(|e|e.to_string())?.next().is_some(){return Err("restore destination must be empty".into());}
+    let common=text(git_bytes(&repo,&["rev-parse","--path-format=absolute","--git-common-dir"],"common Git store")?)?;
+    let common=real_dir(Path::new(common.trim_end_matches('\n'))).map_err(|e|e.to_string())?;
+    if common!=repo{return Err("private restore Git directory cannot be a linked worktree".into());}
+    if overlap(&dest,&common){return Err("destination overlaps common Git store".into());}
+    let effective=effective_lfs_storage(&common)?;
+    let default=canonical_storage(&common.join("lfs"))?;
+    let configured_objects=canonical_storage(&effective.join("objects"))?;
+    let default_objects=canonical_storage(&default.join("objects"))?;
+    let explicit_lfs=lfs_root.map(canonical_storage).transpose()?;
+    // Protect configured and default storage, even when an explicit fixture
+    // object root is used or when this snapshot contains no LFS entries.
+    for storage in [&effective,&default,&configured_objects,&default_objects].into_iter().chain(explicit_lfs.iter()){
+        if overlap(&dest,storage){return Err("destination overlaps LFS storage".into());}
+    }
+    if let Some(root)=&explicit_lfs{real_dir(root).map_err(|e|e.to_string())?;}
+    let objects=explicit_lfs.unwrap_or(configured_objects);
     let marker=source.join(".verified");
     regular(&marker)?;
     if fs::read_to_string(marker).map_err(|e|e.to_string())?!=format!("{pin}\n"){return Err("source marker does not match exact pin".into());}
@@ -161,11 +208,6 @@ pub(super) fn verify(cache:&Path,pin:&str,repo:&Path,dest:&Path,lfs_root:Option<
     if !expected.contains(Path::new("layout.json")) || read_source_paths(&source,true)?!=exact_paths {
         return Err("source path manifest differs from exact Git tree".into());
     }
-    let explicit_lfs=lfs_root.map(real_dir).transpose().map_err(|e|e.to_string())?;
-    if explicit_lfs.as_ref().is_some_and(|p|dest.starts_with(p)||p.starts_with(&dest)){
-        return Err("destination overlaps LFS storage".into());
-    }
-    let objects=explicit_lfs.unwrap_or_else(||repo.join("lfs/objects"));
     let mut files=Vec::new();
     let mut bytes=0u64;
     for (rel,mode,oid) in entries {

@@ -185,3 +185,37 @@ fn restore_rejects_destination_overlapping_effective_lfs_storage_even_without_lf
     assert!(!cli(&[&cache,Path::new(&sha),&git_dir,&dest,&dest],"asset-cache-restore-check").status.success());
     assert_eq!(fs::read_dir(&dest).unwrap().count(),0);
 }
+
+#[test]
+fn cli_recheck_rejects_narrowed_root_with_newly_pinned_consumer(){
+    let f=Fixture::new();
+    let game=f.0.join("game");init(&game);
+    let cache=game.join(".git/worldai-assets");fs::create_dir(&cache).unwrap();
+    fs::write(cache.join("setup.lock"),"").unwrap();
+    for sha in [A,B]{pin(&cache,sha);}
+    fs::write(game.join("worldai-assets.lock"),format!("{A}\n")).unwrap();
+    fs::create_dir(game.join(".assets")).unwrap();
+    std::os::unix::fs::symlink(cache.join(A),game.join(".assets").join(A)).unwrap();
+    std::os::unix::fs::symlink(format!(".assets/{A}"),game.join(".worldai-assets")).unwrap();
+    git(&game,&["add","worldai-assets.lock",".worldai-assets"]);git(&game,&["commit","-qm","fixture"]);
+    git(&game,&["update-ref","refs/remotes/origin/main","HEAD"]);
+    let evidence=f.0.join("consumers.json");
+    fs::write(&evidence,json!({"schema":"asset-consumer-evidence/v1","checked_at_unix_seconds":now(),
+        "ci":{"complete":true,"pins":[]},"rollback":{"complete":true,"pins":[]},"open_use":{"complete":true,"pins":[]}}).to_string()).unwrap();
+    let holds=f.0.join("holds.json");fs::write(&holds,"{}").unwrap();
+    let prior=f.0.join("prior.json");
+    let report=cli(&[&cache,&game,&evidence,&holds,&f.0],"asset-cache-report");
+    assert!(report.status.success(),"{}",String::from_utf8_lossy(&report.stdout));
+    fs::write(&prior,report.stdout).unwrap();
+    let extra=f.0.join("new-consumer");fs::create_dir(&extra).unwrap();
+    fs::write(extra.join("worldai-assets.lock"),format!("{B}\n")).unwrap();
+    fs::create_dir(extra.join(".assets")).unwrap();
+    std::os::unix::fs::symlink(cache.join(B),extra.join(".assets").join(B)).unwrap();
+    std::os::unix::fs::symlink(format!(".assets/{B}"),extra.join(".worldai-assets")).unwrap();
+    let dest=f.0.join("restore");fs::create_dir(&dest).unwrap();
+    let result=cli(&[&cache,&game,&evidence,&holds,&prior,Path::new(B),&game.join(".git"),&dest,&game],"asset-cache-recheck");
+    assert!(!result.status.success());
+    let value:Value=serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(value["fixture_decision"],"hold_coverage_changed");
+    assert_eq!(fs::read_dir(&dest).unwrap().count(),0);
+}
