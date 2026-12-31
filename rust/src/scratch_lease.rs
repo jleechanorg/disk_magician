@@ -246,7 +246,7 @@ fn valid_pgid(pgid: u32) -> bool {
 /// resolved by the parent.
 pub(crate) fn record_group_file_signal_safe(path: &std::ffi::CStr, pgid: u32) -> io::Result<()> {
     if !valid_pgid(pgid) {
-        return Err(io::Error::other("missing writer process group"));
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
     let mut buffer = [0u8; 12];
     let mut len = 0usize;
@@ -272,12 +272,16 @@ pub(crate) fn record_group_file_signal_safe(path: &std::ffi::CStr, pgid: u32) ->
             0o600,
         );
         if fd < 0 {
+            // raw_os_error keeps this allocation-free and portable across
+            // the macOS/Linux errno locations.
+            let raw = io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
             // An existing record is already the persisted group.
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::AlreadyExists {
+            if raw == libc::EEXIST {
                 return Ok(());
             }
-            return Err(err);
+            return Err(io::Error::from_raw_os_error(raw));
         }
         let mut written = 0usize;
         while written < len {
@@ -294,7 +298,7 @@ pub(crate) fn record_group_file_signal_safe(path: &std::ffi::CStr, pgid: u32) ->
         let synced = libc::fsync(fd);
         libc::close(fd);
         if written != len || synced != 0 {
-            return Err(io::Error::other("writer group record failed"));
+            return Err(io::Error::from_raw_os_error(libc::EIO));
         }
     }
     Ok(())
@@ -727,12 +731,16 @@ fn group_has_members_except(pgid: u32, exclude: u32) -> bool {
         let mut parsed = 0usize;
         let mut found = false;
         for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
             let mut fields = line.split_whitespace();
-            let Some(pid) = fields.next().and_then(|v| v.parse::<u32>().ok()) else {
-                continue;
-            };
-            let Some(group) = fields.next().and_then(|v| v.parse::<u32>().ok()) else {
-                continue;
+            let (Some(pid), Some(group)) = (
+                fields.next().and_then(|v| v.parse::<u32>().ok()),
+                fields.next().and_then(|v| v.parse::<u32>().ok()),
+            ) else {
+                // A malformed row could be the writer: uncertainty is live.
+                return true;
             };
             let state = fields.next().unwrap_or("");
             parsed += 1;
@@ -807,9 +815,13 @@ fn group_has_members(pgid: u32) -> bool {
         let mut parsed = 0usize;
         let mut found = false;
         for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
             let mut fields = line.split_whitespace();
             let Some(group) = fields.next().and_then(|v| v.parse::<u32>().ok()) else {
-                continue;
+                // A malformed row could be the writer: uncertainty is live.
+                return true;
             };
             let state = fields.next().unwrap_or("");
             parsed += 1;
