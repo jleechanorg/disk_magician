@@ -120,11 +120,11 @@ Run these exact commands from the repository root in the authorized fixture envi
 | ID | Required command | Binary predicate and independent anchor |
 |---|---|---|
 | E1 | `bash scripts/tests/independent-install.sh` | Platform administrator compares package manifest, OS execution trace and loaded definitions. Both platforms must satisfy every E1 scenario including M6, zero legacy invocations and no missing consumers. |
-| E2 | `cargo test --locked --manifest-path rust/Cargo.toml --test admission --test supervision` | Independent process observer counts exactly one winner held at a barrier until the other decision, one losing exit 75 and no loser marker. No leaked or double charges after failure. Replayed active ID gets no second grant. Match M1 exactly. |
+| E2 | `cargo test --locked --manifest-path rust/Cargo.toml --test admission --test supervision` and `bash scripts/tests/reserve-boundary.sh` | Require every M9 physical limit and failed-probe result. Independent process observer counts exactly one winner held at a barrier until the other decision, one losing exit 75 and no loser marker. No leaked or double charges after failure. Replayed active ID gets no second grant. Match M1 exactly. |
 | E3 | `cargo test --locked --manifest-path rust/Cargo.toml --test resources` | Compare raw OS counter deltas and actual simultaneous worker markers against M3 and all E3 boundaries. No launch on critical pressure or oversubscribed reservation. |
-| E4 | `cargo test --locked --manifest-path rust/Cargo.toml --test inventory --test maintenance` | An independent OS observer verifies the M4 traversal count and priorities. Release benchmark counters must show no duplicate unchanged intermediate pass. |
-| E5 | `cargo test --locked --manifest-path rust/Cargo.toml --test review --test recovery` | Compare private object readback, directory identities and log with M2, M5 and all E5 faults. No wrong identity removed, no overwritten replacement and exactly one log entry per completed removal. |
-| E6 | `bash scripts/tests/scheduled-cycle.sh` | A second operator correlates OS trigger IDs, executed paths and receipts on both platforms. Require one run per trigger, M5 failure records and M6 generation consistency. Online controlled recovery must match its fixture log and actual free-space observations. |
+| E4 | `cargo test --locked --manifest-path rust/Cargo.toml --test inventory --test maintenance` | Require M7 cursor progress under sustained contention via `bash scripts/tests/scheduled-cycle.sh`. An independent OS observer verifies the M4 traversal count and priorities. Release benchmark counters must show no duplicate unchanged intermediate pass. |
+| E5 | `cargo test --locked --manifest-path rust/Cargo.toml --test review --test recovery` | Require M8 live-descriptor, mapping, alias and interruption tests with proven protection. Compare private object readback, directory identities and log with M2, M5, M5a and all E5 faults. No wrong identity removed, no overwritten replacement and exactly one log entry per completed removal. |
+| E6 | `bash scripts/tests/scheduled-cycle.sh` | A second operator correlates OS trigger IDs, executed paths and receipts on both platforms. Require every M7 offline-progress result, one run per trigger, M5 failure records and M6 generation consistency. Online controlled recovery must match its fixture log and actual free-space observations. |
 
 ### M3 • Worker allowance
 
@@ -165,7 +165,7 @@ For removal persist and sync a unique transaction ID, original parent and entry 
 
 ### M5a • Successful scheduled recovery
 
-Use a synthetic isolated mount and an existing, authorized controlled trigger. Repeat independently on real test hosts with measured values and actual private readback. The input and private transaction record before the deterministic run are:
+This no-writer example proves only the nominal transaction on a supported barrier. E5 and E6 require the separate live-writer M8 proof on the same platform as well. Pending or restored results are required for unsupported cases but never count as successful physical recovery. Use a synthetic isolated mount and an existing, authorized controlled trigger. Repeat independently on real test hosts with measured values and actual private readback. The input and private transaction record before the deterministic run are:
 
 ```json
 {"trigger":"t7","tx":"tx7","pool":"p","path":"/scratch/media/a.bin","parent_inode":80,"device":4,"inode":93,"kind":"independent_evidence","age_seconds":14400,"size":3,"allocated_bytes":4096,"content_hex":"616263","holds":[],"writers":[],"authorized":true,"coverage":"complete"}
