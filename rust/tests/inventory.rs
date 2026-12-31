@@ -87,3 +87,25 @@ fn large_sparse_file_at_threshold_and_small_explicit_root() {
     assert_eq!(rows[0]["apparent_bytes"], 100 * 1024 * 1024);
     assert_eq!(scan(&[&root.join("small")], true)[0]["kind"], "file");
 }
+
+#[test]
+fn nested_rename_is_visible_separately_from_old_file_contents() {
+    let root = fixture("rename");
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    let old = UNIX_EPOCH + Duration::from_secs(100000);
+    let file = nested.join("before");
+    File::create(&file).unwrap().set_modified(old).unwrap();
+    File::open(&root).unwrap().set_modified(old).unwrap();
+    fs::rename(file, nested.join("after")).unwrap();
+    let rows = scan(&[&root], true);
+    let unit = rows.last().unwrap();
+    assert_eq!(unit["newest_data_mtime_unix_seconds"], 100000);
+    assert_eq!(unit["mtime_unix_seconds"], 100000);
+    assert!(
+        unit["newest_directory_mtime_unix_seconds"]
+            .as_i64()
+            .unwrap()
+            > 100000
+    );
+}

@@ -22,7 +22,7 @@ Allocation is based on filesystem blocks and can include shared extents. Do not
 sum overlapping rows or infer recoverable bytes from these numbers.
 
 A scan reports inaccessible paths and filesystem boundaries and exits nonzero on
-partial coverage. Scan other mounts explicitly. Git administration and working data
+partial coverage. Scan other mounts explicitly. Git administration, directory changes and working data
 have separate modification times. Check meaningful changes and enclosing units
 before applying the age rule. Paths in the output are data, never commands.
 
@@ -39,7 +39,7 @@ the installed worktree cleaner. Record the gap and continue other units.
 
 In a managed build, set CARGO_TARGET_DIR under OUTPUT_ROOT and run
 `cargo test --locked --manifest-path rust/Cargo.toml`. A standalone build supports
-inventory and review. The [archived release](archive/README.md) is historical
+inventory and review. The [archived release](https://github.com/jleechanorg/disk_magician/tree/b5e913e8720032a6d03ac1a72048485bc1ab3432) is historical
 source. The new crate never imports or compiles it.
 
 On the two existing hosts, `scripts/deploy_native.sh --budget-bytes 536870912 --check`

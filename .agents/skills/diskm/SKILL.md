@@ -20,7 +20,9 @@ Use the current agent session. No additional model provider or paid request is n
    establish purpose. A Git directory can be a standalone clone. A Git file may be
    a linked worktree or submodule. Verify with Git. Check ancestors outside the scan.
    Separate working data from administrative changes, checking actual Git refs and
-   unpushed work. A missing timestamp or incomplete walk requires investigation.
+   unpushed work. Investigate recent directory changes even if surviving files are
+   old. Renames and removals can be meaningful. Metadata-only changes never reset
+   age. A missing timestamp or incomplete walk requires investigation.
 3. Apply the [two rules](../../../AGENTS.md#two-layers-for-operator-directed-cleanup).
    A build includes old captures, and a worktree includes nested builds. Loose files
    can stand alone. Keep fresh units. At four through 48 hours inclusive verify

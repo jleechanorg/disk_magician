@@ -16,6 +16,7 @@ struct Facts {
     allocated: u64,
     newest_data: Option<i64>,
     newest_git: Option<i64>,
+    newest_directory: Option<i64>,
     incomplete: bool,
 }
 
@@ -42,6 +43,7 @@ fn row(kind: &str, path: &Path, meta: &fs::Metadata, facts: &Facts) -> serde_jso
         "mtime_unix_seconds": meta.mtime(),
         "newest_data_mtime_unix_seconds": facts.newest_data,
         "newest_git_admin_mtime_unix_seconds": facts.newest_git,
+        "newest_directory_mtime_unix_seconds": facts.newest_directory,
         "git_marker": "none",
         "incomplete": facts.incomplete,
         "error": null
@@ -123,6 +125,11 @@ fn walk(
         allocated: meta.blocks().saturating_mul(512),
         ..Facts::default()
     };
+    if path.components().any(|part| part.as_os_str() == ".git") {
+        facts.newest_git = Some(meta.mtime());
+    } else {
+        facts.newest_directory = Some(meta.mtime());
+    }
     let entries = match fs::read_dir(path) {
         Ok(entries) => entries,
         Err(error) => {
@@ -148,6 +155,7 @@ fn walk(
         facts.apparent = facts.apparent.saturating_add(child_facts.apparent);
         facts.allocated = facts.allocated.saturating_add(child_facts.allocated);
         facts.incomplete |= child_facts.incomplete;
+        facts.newest_directory = facts.newest_directory.max(child_facts.newest_directory);
         if let Some(value) = child_facts.newest_data {
             newest(&mut facts.newest_data, value);
         }
