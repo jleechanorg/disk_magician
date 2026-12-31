@@ -24,7 +24,7 @@ ignored `.assets/<pin>` links, dangling or disagreeing pointers, edit-checkout
 HEADs and the current `WORLDAI_ASSET_EDIT` override. It does not follow arbitrary
 directory symlinks during discovery. Missing roots, non-UTF8/unreadable entries,
 mount boundaries, invalid locks and unresolved links produce explicit gaps.
-Scan every separate mount; a report cannot prove that omitted roots were scanned.
+Scan every separate mount; a report cannot prove that omitted roots were scanned. The recheck binds exact canonical root paths and device/inode identities, canonical game root, holds and external evidence source path and parent directory identity from the original report. Fresh evidence content is read again; omitting a root, changing input source, or discovering unknown cache markers holds the result.
 
 The external evidence file is a fresh operator-supplied input, not authority.
 Use one timestamp from the actual check, and list all exact pins from current CI
@@ -64,7 +64,7 @@ the version. A partial report prints JSON and exits nonzero.
 
 Use a verified private Git/LFS mirror already available locally. A Git commit
 that resolves is not proof that all LFS content exists. If the private LFS
-objects live outside the normal `GIT_DIR/lfs/objects`, pass their verified root.
+objects live outside the default `GIT_DIR/lfs/objects`, the effective local `lfs.storage` is resolved. An explicit verified object root may be used in an isolated fixture. Default, configured and explicit storage paths are protected after canonicalizing existing ancestor links; a destination must not overlap any of them in either direction. The Git command is explicitly offline (no lazy fetch or allowed transport protocols, no replacement refs), and a missing object is a failure, not a hydration request.
 This command never fetches, uploads, or changes the source or mirror.
 
 ```sh
@@ -112,7 +112,7 @@ cargo test --locked --manifest-path rust/Cargo.toml
 
 Fixtures require Git, Git LFS, lsof and a writable disposable temp root. They
 create no real assets or remote refs. They cover missing links and disconnected
-checkouts, registered/main/CI/rollback/open pins and KEEP, exact Git/LFS restore,
+checkouts, registered/main/CI/rollback/open pins and KEEP, exact Git/LFS restore, missing promisor object/replacement ref refusal, configured and aliased LFS destination overlap, narrowed-root CLI recheck,
 missing/corrupt payload and extra path rejection, and fresh decision rejection
 for a new pin, actual setup lock, staging partial, incomplete coverage, hardlink,
 KEEP, recent data and open file. The isolated Linux fixture moves its generated
