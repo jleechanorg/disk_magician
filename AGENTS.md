@@ -84,6 +84,7 @@ From the floor through 48 hours inclusive, verify GCS or GitHub recovery before
 deleting nonempty units. Afterward, only disposable material can expire directly.
 Configure both thresholds in [the cleanup settings](docs/operator-playbook.md#cleanup-age-settings). Reuse existing
 verified copies. Resolve failed backups without waiting for owner sign-off.
+When in doubt about older files, use [diskm-backup](.claude/skills/diskm-backup/SKILL.md) before cleanup.
 Explicit KEEP instructions and separately protected data remain in force.
 These rules supersede conflicting cleanup guidance in skills and playbooks.
 Target 200 GiB free on each host.
