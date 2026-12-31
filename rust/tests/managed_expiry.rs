@@ -678,22 +678,13 @@ case "$*" in
             set_old(&p, age);
             set_old(&path, age);
         }
-        let options = diskm_shadow::scratch_sweep::Options {
-            expired: true,
-            clean: true,
-            deadline: Duration::from_secs(45),
-            ..Default::default()
-        };
-        let (report, _, _) = scratch_expired::run(
-            &f.state,
-            &options,
-            &f.root,
-            fs::metadata(&f.root).unwrap().dev(),
-            &mut Value::Null,
-        )
-        .unwrap();
+        let mut run = handoff_run(&f, &path);
+        run.backup_cutoff = Some(now_ns() - 48 * 3600_000_000_000);
+        run.build_cutoff = Some(run.cutoff);
+        run.paths.clear();
+        let report = run.scheduled_sweep().unwrap();
         let success = matches!(scenario, "success" | "build");
-        assert_eq!(!path.exists(), success, "{scenario}: {report}");
+        assert_eq!(!path.exists(), success, "{scenario}: {:?}", report.kept);
         assert_eq!(obj.exists(), success || scenario == "failed", "{scenario}");
         if obj.exists() {
             fs::remove_file(obj).unwrap();

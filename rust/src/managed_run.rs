@@ -166,15 +166,20 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
         }
         Ok(bundle.lease)
     };
+    // An explicitly archived build needs the same durable recovery hold as
+    // evidence, but its build output must still go into the primary root.
+    let split = kind == "evidence";
+    let kind = if archive.is_empty() { kind } else { "evidence" };
     let lease = allocate(purpose, kind)?;
     let root = lease.filepath.clone();
     let record_file = root.with_file_name(format!("{}.records.jsonl", lease.bundle_id));
     let profile = run_supervisor::browser_profile(&root);
     let evidence = kind == "evidence";
-    let build = if evidence {
-        let intermediates = allocate("intermediates", "build")?;
+    if evidence {
         run_hold::hold(&root, &run_key)?;
-        Some(intermediates)
+    }
+    let build = if split {
+        Some(allocate("intermediates", "build")?)
     } else {
         None
     };
@@ -260,7 +265,7 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
         })
         .transpose();
     verify(&lease)?;
-    if evidence || (!archive.is_empty() && status == 0) {
+    if evidence {
         let held = |reason: &str| json!({"event":"held","id":id,"run_key":run_key,"root":root,"record_file":record_file,"reason":reason,"peak":peak,"child_status":status});
         if let Err(error) = build_finish {
             emit(held(if status == 0 {

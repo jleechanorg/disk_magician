@@ -322,6 +322,12 @@ impl Run {
             .or_else(|| self.scheduled.get(path)?.as_ref())
     }
 
+    /// Discover and apply automatic recovery in the same order as the timer.
+    pub fn scheduled_sweep(&mut self) -> io::Result<Report> {
+        self.discover_handoffs()?;
+        sweep(self)
+    }
+
     // Load the recovery inventory for each atomic run.
     pub fn discover_handoffs(&mut self) -> io::Result<()> {
         if self.outputs || self.system_tmp || self.release_build || self.verified_backup.is_some() {
@@ -2270,9 +2276,6 @@ pub fn run(
             crate::scratch_file_transaction::open_on_mount(&mount, paths, limit)
         });
     }
-    if options.verified_handoff.is_none() {
-        run.discover_handoffs()?;
-    }
     if let Some(manifest) = &options.verified_handoff {
         run.load_handoff(manifest)?;
         if let Some(h) = &run.handoff {
@@ -2282,7 +2285,11 @@ pub fn run(
     let u = crate::scratch_target::measure_usage;
     let measure = || u(root, device);
     let before = options.clean.then(measure).transpose()?;
-    let report = sweep(&run)?;
+    let report = if options.verified_handoff.is_none() {
+        run.scheduled_sweep()?
+    } else {
+        sweep(&run)?
+    };
     let after = options.clean.then(measure).transpose()?;
     let delta = |(b, a)| i128::from(b) - i128::from(a);
     let freed = before.zip(after).map(delta);
