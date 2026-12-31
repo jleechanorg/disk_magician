@@ -174,3 +174,19 @@ fn whole_version_decision_rechecks_every_hold_and_never_releases_live_store(){
         assert!(archived.is_dir());
     }
 }
+
+#[test]
+fn recheck_cannot_drop_scan_root_or_change_input_sources(){
+    let f=Fixture::new();
+    let before=f.report();let proof=f.restore();
+    let extra=f.root.join("unregistered");fs::create_dir(&extra).unwrap();
+    fs::write(extra.join("worldai-assets.lock"),format!("{}\n",f.pin)).unwrap();
+    fs::create_dir(extra.join(".assets")).unwrap();
+    std::os::unix::fs::symlink(f.cache.join(&f.pin),extra.join(".assets").join(&f.pin)).unwrap();
+    std::os::unix::fs::symlink(format!(".assets/{}",f.pin),extra.join(".worldai-assets")).unwrap();
+    let narrowed=make_report(&f.cache,&f.game,&f.evidence,&f.holds,&[f.game.clone()],f.time).unwrap();
+    assert_eq!(fixture_decision(&before,&narrowed,&proof,&f.pin),"hold_coverage_changed");
+    let alternate=f.root.join("alternate-holds");fs::write(&alternate,b"{}").unwrap();
+    let changed=make_report(&f.cache,&f.game,&f.evidence,&alternate,&[f.root.clone()],f.time).unwrap();
+    assert_eq!(fixture_decision(&before,&changed,&proof,&f.pin),"hold_coverage_changed");
+}

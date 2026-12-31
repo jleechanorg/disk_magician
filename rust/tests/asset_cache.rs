@@ -128,3 +128,60 @@ fn exact_git_and_lfs_restore_requires_all_payloads_and_paths() {
     fs::write(source.join("unexpected"), "extra").unwrap();
     assert!(!run("extra").1.status.success());
 }
+
+#[test]
+fn restore_ignores_replace_refs_and_never_fetches_missing_promisor_object() {
+    let f=Fixture::new();
+    let repo=f.0.join("repo");init(&repo);
+    fs::write(repo.join("layout.json"),"{}").unwrap();
+    git(&repo,&["add","."]);git(&repo,&["commit","-qm","original"]);
+    let sha=git(&repo,&["rev-parse","HEAD"]);
+    let blob=git(&repo,&["rev-parse","HEAD:layout.json"]);
+    fs::write(repo.join("layout.json"),"{\"alternate\":true}").unwrap();
+    git(&repo,&["add","."]);git(&repo,&["commit","-qm","alternate"]);
+    let replacement=git(&repo,&["rev-parse","HEAD"]);
+    git(&repo,&["replace",&sha,&replacement]);
+    let cache=f.0.join("cache");fs::create_dir(&cache).unwrap();
+    pin(&cache,&sha);
+    let dest=f.0.join("restore");fs::create_dir(&dest).unwrap();
+    let git_dir=repo.join(".git");
+    let out=cli(&[&cache,Path::new(&sha),&git_dir,&dest],"asset-cache-restore-check");
+    assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+    assert_eq!(fs::read(dest.join("layout.json")).unwrap(),b"{}");
+    git(&repo,&["replace","-d",&sha]);
+    // A local fixture-only promisor remote can provide the missing blob; proof must
+    // refuse to contact it or hydrate the Git object store.
+    let remote=f.0.join("promisor");
+    git(&repo,&["clone","-q","--bare",repo.to_str().unwrap(),remote.to_str().unwrap()]);
+    git(&repo,&["config","extensions.partialClone","origin"]);
+    git(&repo,&["config","remote.origin.promisor","true"]);
+    git(&repo,&["config","remote.origin.url",remote.to_str().unwrap()]);
+    let object=git_dir.join("objects").join(&blob[..2]).join(&blob[2..]);
+    fs::remove_file(&object).unwrap();
+    let missing=f.0.join("missing");fs::create_dir(&missing).unwrap();
+    assert!(!cli(&[&cache,Path::new(&sha),&git_dir,&missing],"asset-cache-restore-check").status.success());
+    assert!(!object.exists(),"missing blob must not be hydrated");
+    assert_eq!(fs::read_dir(&missing).unwrap().count(),0);
+}
+
+#[test]
+fn restore_rejects_destination_overlapping_effective_lfs_storage_even_without_lfs_files() {
+    let f=Fixture::new();
+    let repo=f.0.join("repo");init(&repo);
+    fs::write(repo.join("layout.json"),"{}").unwrap();
+    git(&repo,&["add","."]);git(&repo,&["commit","-qm","fixture"]);
+    let sha=git(&repo,&["rev-parse","HEAD"]);
+    let cache=f.0.join("cache");fs::create_dir(&cache).unwrap();pin(&cache,&sha);
+    let git_dir=repo.join(".git");
+    let dest=f.0.join("destination");fs::create_dir(&dest).unwrap();
+    std::os::unix::fs::symlink(&dest,git_dir.join("lfs")).unwrap();
+    assert!(!cli(&[&cache,Path::new(&sha),&git_dir,&dest],"asset-cache-restore-check").status.success());
+    assert_eq!(fs::read_dir(&dest).unwrap().count(),0);
+    fs::remove_file(git_dir.join("lfs")).unwrap();
+    git(&repo,&["config","lfs.storage",dest.to_str().unwrap()]);
+    assert!(!cli(&[&cache,Path::new(&sha),&git_dir,&dest],"asset-cache-restore-check").status.success());
+    assert_eq!(fs::read_dir(&dest).unwrap().count(),0);
+    git(&repo,&["config","--unset","lfs.storage"]);
+    assert!(!cli(&[&cache,Path::new(&sha),&git_dir,&dest,&dest],"asset-cache-restore-check").status.success());
+    assert_eq!(fs::read_dir(&dest).unwrap().count(),0);
+}
