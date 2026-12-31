@@ -42,7 +42,7 @@ Use report totals, timeouts and coverage gaps. The 500-entry limit applies only 
   that there are zero candidates from parent mtime or aggregate size.
 - The accepted four-hour minimum does not authorize early deletion or prove
   runtime support. `CONTENT_FLOOR_HOURS` in
-  `rust/src/time_windows.rs` holds the shared runtime default. Keep those values
+  `archive/rust/src/time_windows.rs` holds the shared runtime default. Keep those values
   there, use canonical worktree recency helpers, and report any implementation
   gap against the accepted minimum. Check exact scope and holds before action.
 

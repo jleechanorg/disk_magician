@@ -1,5 +1,7 @@
 # Disk Magician operator playbook
 
+> **December 31 migration.** See the [current CLI](../README.md). This reference describes retained host operations. Archived sources document the earlier release. The current upgrade preserves installed jobs and forwards host operations. Use `diskm inventory` for discovery.
+
 Start with the [repository instructions](../AGENTS.md). Use this playbook for the operating procedure and historical context. See [Find a Scratch creator](#find-a-scratch-creator) for attribution.
 
 **Measurement invariant (hard):** For a complete size, age, or reclaimability claim, recurse every real directory at or above 100 MiB until the measured directories are strictly under 100 MiB or each remaining leaf is a file. Exactly 100 MiB descends. If descent cannot finish, report incomplete coverage. Details: the measurement rule below.
@@ -368,7 +370,7 @@ process is an observed holder, not proof of exclusive authorship. Closed,
 shared, unreadable or newly opened files cannot supply comparable deltas.
 Only matching device, inode, PID, start time and command pairs contribute.
 These observations can block a pause but never authorize signalling a PID.
-Use `python3 -B scripts/tests/live_writer.py` for the real two-sample check.
+Use `python3 -B archive/scripts/tests/live_writer.py` for the real two-sample check.
 
 `diskm alert-drill` sends a **live** labeled self-text and requires explicit
 operator authorization. It uses the enrolled host route and a durable claim
@@ -410,7 +412,7 @@ section uses the same policy keys as media with `retention_days` set to 60.
 Keep unreviewed, private or unsanitized conversations local. A bucket lifecycle
 clock starts at upload. Soft deletion may retain objects beyond that clock.
 
-For a Mac operator opting into critical texts, install `scripts/incident_text.py`
+For a Mac operator opting into critical texts, install `archive/scripts/incident_text.py`
 as the private executable `text-sender` under the disk state directory. Store
 the verified numeric self-chat row in `text-chat-id` there. A Linux host can
 forward the JSON request on stdin over its authenticated SSH connection to
@@ -492,7 +494,7 @@ and any file whose recovery check fails.
 Under the 2026-12-03 standing operator rule (floor lowered on 2026-12-24), `diskm session-prune` manages aged transcript files inside the six explicit agent session roots under `$HOME`: `.codex/sessions`, `.codex/sessions_archive`, `.claude/projects`, `.gemini/antigravity-cli/brain`, `.hermes/sessions`, and `.pi/agent/sessions`.
 
 - Use `diskm session-prune` for a read-only preview. Scheduled Mac (`launchd`) and Linux (`systemd`) jobs call `diskm session-prune --clean` on the `SESSION_PRUNE_INTERVAL` cadence.
-- For ordinary session files, only regular files strictly older than `SESSION_STORE_FLOOR_DAYS` (defined in `rust/src/time_windows.rs`) are eligible. `--min-days` may only raise the retention floor above `SESSION_STORE_FLOOR_DAYS`; lower values are rejected with exit code `2`.
+- For ordinary session files, only regular files strictly older than `SESSION_STORE_FLOOR_DAYS` (defined in `archive/rust/src/time_windows.rs`) are eligible. `--min-days` may only raise the retention floor above `SESSION_STORE_FLOOR_DAYS`; lower values are rejected with exit code `2`.
 - `evidence-holds.json` keeps any file it covers.
 - The default run applies `GEMINI_ARTIFACT_FLOOR_DAYS` to individual generated files strictly older than that floor under `~/.gemini/antigravity-cli/brain/<UUID>/.system_generated/`. The exact formats are `steps/<n>/output.txt`, `tasks/task-<n>.log`, and `logs/media/step_<n>_media_<n>.jpg` or `.png`, with decimal indices. An explicit `--min-days` disables the shorter window. Transcripts, JSONL chunks, scratch files, arbitrary images and other stores retain the session floor.
 - Conversation files within `SESSION_STORE_FLOOR_DAYS`, Claude auto-memory (`*/memory/*` and `MEMORY.md`), SQLite/database files (`*.sqlite*`, `*.db*`), `~/.codex/state*.sqlite`, `~/.codex/log`, `~/.gemini/antigravity-cli/conversations`, config files (`settings.json`, `settings.local.json`, `.gitignore`), symlinks, and cross-device or non-user-owned entries are always preserved.
@@ -668,7 +670,7 @@ Do not write or run ad-hoc cleanup scripts. Use the canonical `diskm` cleaner so
 ## Content age and worktree activity
 
 The worktree floor is
-derived from the content floor in [time_windows.rs](../rust/src/time_windows.rs).
+derived from the content floor in [time_windows.rs](../archive/rust/src/time_windows.rs).
 Use meaningful content changes, excluding Git metadata. Do not confuse the
 history window, worktree scheduler interval or Gemini retention with cleanup
 age. Keep any longer applicable retention and existing owner safeguards.
@@ -712,7 +714,7 @@ commands. Capacity snapshots remain separate from directory attribution.
 
 ### Configuration resolution
 
-See [the native resolver](../rust/src/volume_config.rs). An explicit
+See [the native resolver](../archive/rust/src/volume_config.rs). An explicit
 `DISK_MAGICIAN_CONFIG` takes precedence. Otherwise check the user config,
 the selected state repository’s `config/config.json` and the packaged defaults.
 A user file containing only state or snapshot settings can point to the
@@ -781,7 +783,7 @@ item through a supported path; do not widen scope or bypass holds.
 
 `diskm scratch-sweep --expired --clean` (job `scratch-expired`; interval and
 deadline are `EXPIRED_SWEEP_INTERVAL` and `EXPIRED_SWEEP_DEADLINE` in
-`rust/src/time_windows.rs`) applies the whole-directory rule to direct children
+`archive/rust/src/time_windows.rs`) applies the whole-directory rule to direct children
 of registered Scratch, each run
 under `runs/<date>/<repo>/<run>` (operator decision 2026-11-22), and direct
 children of the shared umbrella containers `tmp/` and `worldarchitect.ai/`
@@ -918,7 +920,7 @@ The age threshold is CONTENT_FLOOR_HOURS. This command never prunes Git
 objects or removes published packs, indexes, refs or working files.
 
 For an authorized cleanup, run
-`python3 scripts/git_pack_maintenance.py --diskm /absolute/path/to/diskm --repo /absolute/checkout --clean`.
+`python3 archive/scripts/git_pack_maintenance.py --diskm /absolute/path/to/diskm --repo /absolute/checkout --clean`.
 Omit `--clean` to prepare the backup only. The helper requires Git, Python
 3.9+, zstd and registered Scratch. It serializes maintenance per repository,
 writes a private `packs.tar.zst` to a fresh run and verifies all decompressed
@@ -936,7 +938,7 @@ with df because the backup also consumes space. Review any changed or skipped
 files before reporting completion.
 
 On macOS the opt-in launchd template uses CLEANUP_HEALTH_INTERVAL. Render it
-with scripts/render_template.py, setting REPO to the trusted installed helper
+with archive/scripts/render_template.py, setting REPO to the trusted installed helper
 root and GIT_REPO to the single authorized checkout. Check that the stable
 binary supports this command and that the launchd PATH includes zstd. Install
 one job for that checkout only. Boot out its exact label to disable it.

@@ -113,7 +113,7 @@ function measure(revision) {
     const parts = path.toLowerCase().split("/");
     const filename = parts.pop();
     if (type !== "blob" || !["100644", "100755"].includes(mode) ||
-        !suffixes.has(extname(filename)) || parts[0] === ".github" ||
+        !suffixes.has(extname(filename)) || parts[0] === ".github" || parts[0] === "archive" ||
         parts.some(part => excluded.has(part)) || path.startsWith("src/disk_magician/") ||
         /(?:^test_|_test\.|\.test\.|\.spec\.)/.test(filename)) continue;
     sources.push({ path, oid, rust: path.startsWith("rust/") && path.endsWith(".rs") });

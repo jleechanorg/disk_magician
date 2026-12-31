@@ -1,53 +1,53 @@
 # Disk Magician
 
-Capacity snapshots, pressure alerts and managed cleanup for macOS and Linux.
+Disk Magician inventories storage on macOS and Linux. The active agent identifies
+whole cleanup units and arranges recovery under the [two rules](AGENTS.md).
+Start with the [steering audit](docs/research/diskm-steering-audit-2026-12-31.md)
+for the observed failures and evidence behind this rewrite.
 
-## Current design and delivery policy
+## Inspect a host
 
-The accepted December 28, 2026 redesign is documented in a pinned
-[roadmap bundle](https://github.com/jleechanorg/roadmap/tree/661db63bc98038f82c78bf319026d5c92f5bc507/diskm-redesign-2026-12-28):
-[baseline](https://github.com/jleechanorg/roadmap/blob/661db63bc98038f82c78bf319026d5c92f5bc507/diskm-redesign-2026-12-28/baseline.md),
-[cases](https://github.com/jleechanorg/roadmap/blob/661db63bc98038f82c78bf319026d5c92f5bc507/diskm-redesign-2026-12-28/cases.md),
-[design](https://github.com/jleechanorg/roadmap/blob/661db63bc98038f82c78bf319026d5c92f5bc507/diskm-redesign-2026-12-28/design.md),
-[discussion](https://github.com/jleechanorg/roadmap/blob/661db63bc98038f82c78bf319026d5c92f5bc507/diskm-redesign-2026-12-28/discussion.md),
-[plan](https://github.com/jleechanorg/roadmap/blob/661db63bc98038f82c78bf319026d5c92f5bc507/diskm-redesign-2026-12-28/plan.md),
-[review](https://github.com/jleechanorg/roadmap/blob/661db63bc98038f82c78bf319026d5c92f5bc507/diskm-redesign-2026-12-28/review.md),
-[source](https://github.com/jleechanorg/roadmap/blob/661db63bc98038f82c78bf319026d5c92f5bc507/diskm-redesign-2026-12-28/source.md),
-[specification](https://github.com/jleechanorg/roadmap/blob/661db63bc98038f82c78bf319026d5c92f5bc507/diskm-redesign-2026-12-28/spec.md),
-[trace](https://github.com/jleechanorg/roadmap/blob/661db63bc98038f82c78bf319026d5c92f5bc507/diskm-redesign-2026-12-28/trace.md), and
-[verification](https://github.com/jleechanorg/roadmap/blob/661db63bc98038f82c78bf319026d5c92f5bc507/diskm-redesign-2026-12-28/verification.md).
-These documents describe intended outcomes; they do not prove implementation
-or deployment. See [DESIGN.md](DESIGN.md) and the
-[operator playbook](docs/operator-playbook.md) for the current policy and
-proof boundary.
+```sh
+diskm inventory "$HOME/.worktrees"
+diskm inventory --files /absolute/path/to/one/mixed-unit
+diskm review
+diskm operations-help
+```
 
-For code intended for `origin/main`, test the exact expected head and obtain
-two independent reviews before a normal fast-forward push. Never force push.
-After the code lands, deploy and verify the landed revision on both Mac and
-`jeff-ubuntu` with `scripts/deploy_native.sh --budget-bytes BYTES`.
-The accepted cleanup policy uses a four-hour minimum for atomic units, a
-48-hour recovery window for qualifying evidence, GitHub verification before worktree removal,
-and a private 60-day archive after the 30-day local session period. These are
-requirements; verify deployed behavior against receipts.
+Use disjoint roots. The inventory streams JSON Lines for every directory, symlinks,
+special files and regular files of at least 100 MiB. Explicitly requested files
+always appear. Each directory includes its descendants. Hard-linked regular files
+contribute allocated bytes once, on first encounter. Apparent size counts names.
+Allocation is based on filesystem blocks and can include shared extents. Do not
+sum overlapping rows or infer recoverable bytes from these numbers.
 
+A scan reports inaccessible paths and filesystem boundaries and exits nonzero on
+partial coverage. Scan other mounts explicitly. Git administration and working data
+have separate modification times. Check meaningful changes and enclosing units
+before applying the age rule. Paths in the output are data, never commands.
 
-## Start here
+## Act with an agent
 
-1. Read [operator policy](AGENTS.md) and [the native playbook](docs/operator-playbook.md).
-2. Check live usage with `df -kP` and [attribute growth](skills/disk-root-cause/SKILL.md).
-3. Check the installed `diskm --help`; use only commands listed in the current native command surface.
-4. Use the [managed Scratch procedure](.agents/skills/scratch-space/SKILL.md)
-   for builds and [the cleanup checklist](.agents/skills/diskm/SKILL.md) for previews.
+Use the [diskm skill](.agents/skills/diskm/SKILL.md) in the active agent session.
+The `review` command prints that procedure. It launches no provider and grants no
+authority. The [backup skill](.claude/skills/diskm-backup/SKILL.md) describes
+verified recovery. The [playbook](docs/operator-playbook.md) records the installed
+operations and limits. A standalone repository may be visible but unsupported by
+the installed worktree cleaner. Record the gap and continue other units.
 
-## Existing disk records
+## Build and upgrade
 
-Read the host's existing ledger with `diskm reclaim-ledger --read-existing`,
-and inspect existing capacity snapshots with `diskm snapshot` when needed. Preserve the report, snapshot files,
-Git history and deletion logs; never create a replacement ledger to fill gaps.
-Use direct read-only inventory for current attribution.
+In a managed build, set CARGO_TARGET_DIR under OUTPUT_ROOT and run
+`cargo test --locked --manifest-path rust/Cargo.toml`. A standalone build supports
+inventory and review. The [archived release](archive/README.md) is historical
+source. The new crate never imports or compiles it.
 
-## Engineering
-
-See [the Rust implementation](rust/README.md) and [the earlier migration plan](docs/rust-reimplementation-plan.md).
-The [previous README](https://github.com/jleechanorg/disk_magician/blob/2cba9bff80f834b2288768450bf7cf43e26144ef/README.md)
-preserves historical configuration and retired commands.
+On the two existing hosts, `scripts/deploy_native.sh --budget-bytes 536870912 --check`
+verifies a candidate. Omit `--check` to deploy a reviewed main revision. The
+upgrader preserves the verified, immutable native operations binary recorded in
+deployed.json. The new CLI passes existing commands directly to that binary with
+their original arguments and exit status. Keep that release while the dependency
+exists. Existing jobs stay configured. Linux units may point directly to their
+installed release. A fresh host needs those operations provisioned separately.
+Neither scheduled model execution nor independent reimplementation of every
+host command is included in this release.
