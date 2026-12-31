@@ -117,12 +117,26 @@ Keep `AGENTS.md` <= 200 lines and < 24,000 bytes (extract overflow detail into r
   entry point and scheduler receipts before claiming a job works. Disk-maintenance
   work may cross repositories under the standing authorization in the playbook.
 
-## Rust migration production LOC budget
+## Production code budget
 
-Across the redesign, cap net production growth at 20% from `aff5fa4d6e91fa7244ec4c20fe692b4af4e31340` (22,559 to at most 27,070). Keep the stricter limits below.
+[AGENTS.md](../AGENTS.md#production-code-budget) sets a hard ceiling of 1,000 production
+lines for the entire release. The count includes Rust, other languages, launchers,
+embedded code, helper scripts, installer and runtime maintenance logic. Count each
+physical line, including blank lines and a final unterminated line. Preserve the
+existing exclusion for Rust lines whose first non-whitespace characters are `//`.
+Keep unit and integration test implementations under `rust/tests/`.
 
-- Count all tracked production Rust under `rust/`, excluding comment-only lines. The 25,000-line ceiling includes the native `diskm run` launcher and its enforcement, lease and evidence handling (approved 2026-12-20). Keep unit test implementations under `rust/tests/`.
-- Per-subsystem advisory budgets (non-blocking, summing to 25,000) are defined in `.github/scripts/check_loc_budget.js` and reported on every check without failing CI.
-- Existing non-Rust non-generated production code may grow by at most 250 net lines per change compared with its pinned base. Production source additions and deletions both count. Exclude unit tests, fixtures, documentation and `.github` tooling.
+Exclude inactive archived material, documentation, tests, fixtures and CI-only tooling.
+An exclusion applies only while the material is outside the runtime. Review the build
+graph, installed helpers, skill scripts and scheduled commands for misplaced code.
+Do not package code from excluded paths. A small wrapper that still calls the old
+runtime fails the design regardless of its line count.
 
-To change either limit, update the policy and the shared values in `.github/workflows/loc-budget.yml` in the same reviewed change.
+Separately, net non-Rust production growth per change may not exceed 250 lines.
+This is an additional constraint within the 1,000 lines, never an extra allowance.
+The absolute total applies even when a change shrinks an oversized tree.
+
+Use the [CI workflow](../.github/workflows/loc-budget.yml) and its
+[checker](../.github/scripts/check_loc_budget.js) on the exact revision.
+A change to the limits requires an explicit operator decision and matching policy,
+checker, tests and workflow in the same reviewed change.

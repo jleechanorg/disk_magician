@@ -46,6 +46,18 @@ they choose, including items outside a previously qualified list. Record approva
 the receipt. Path, mount, command safety and canonical logging still apply.
 Edit instructions when requested. Editing them authorizes no deletion. These rules override conflicting guidance.
 
+## Production code budget
+
+**Hard limit: 1,000 total production LOC across all languages, including scripts.**
+
+Jeffrey set this ceiling on December 31, 2026. Count the whole active tree on each
+change. Include the CLI, helpers, installers and scheduled code in that one total.
+Keep net non-Rust growth at or below 250 lines per change as well. If either check
+fails, remove scope or simplify before landing. Never hide active code in tests,
+skills, CI or the archive, compress lines to pass, or delegate to an old binary.
+Follow the [counting rules](docs/operating-details.md#production-code-budget)
+and [design](DESIGN.md). Keep the policy and CI enforcement synchronized.
+
 ## Development and deployment
 
 Use [Scratch space](.agents/skills/scratch-space/SKILL.md) and the [development rules](docs/operating-details.md#development).

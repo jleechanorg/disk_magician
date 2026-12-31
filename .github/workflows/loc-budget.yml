@@ -3,7 +3,6 @@ name: Production LOC budget
 on:
   pull_request:
   push:
-    branches: [main, "verify/**"]
 
 permissions:
   contents: read
@@ -18,12 +17,24 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      BASE_SHA: ${{ github.event.pull_request.base.sha || (github.ref == 'refs/heads/main' && github.event.before) || 'origin/main' }}
-      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      LOC_LIMIT: "1000"
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - name: Enforce Rust ceiling and legacy net-growth limit
-        run: node .github/scripts/check_loc_budget.js "$BASE_SHA" "$HEAD_SHA" 25000 250
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Test the hard production LOC guard
+        run: node .github/scripts/test_loc_budget.js
+      - name: Enforce the 1,000 production LOC limit
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            BASE_SHA=origin/main
+          fi
+          BASE_SHA=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+          node .github/scripts/check_loc_budget.js "$BASE_SHA" "$HEAD_SHA"

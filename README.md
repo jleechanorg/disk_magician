@@ -1,5 +1,11 @@
 # Disk Magician
 
+[Current design](DESIGN.md) · [Implementation plan](docs/sq-diskm-independent-plan-2026-12-31.md)
+
+The active release has a **hard limit of 1,000 production lines**, including scripts.
+The existing installation still depends on a previous executable. The independent
+replacement must pass both the size check and the operational tests before cutover.
+
 Disk Magician inventories storage on macOS and Linux. The active agent identifies
 whole cleanup units and arranges recovery under the [two rules](AGENTS.md).
 Start with the [steering audit](docs/research/diskm-steering-audit-2026-12-31.md)
