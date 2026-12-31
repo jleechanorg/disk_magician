@@ -26,17 +26,14 @@ pub fn run(args: Vec<OsString>) -> Result<(), String> {
     }
     let mut incomplete = false;
     for path in paths {
-        match std::fs::symlink_metadata(&path) {
-            Err(error) => {
-                emit(json!({
-                    "schema_version": 1, "kind": "error", "path": path.to_string_lossy(),
-                    "incomplete": true, "error": error.to_string()
-                }))
-                .map_err(|e| e.to_string())?;
-                incomplete = true;
-                continue;
-            }
-            Ok(_) => {}
+        if let Err(error) = std::fs::symlink_metadata(&path) {
+            emit(json!({
+                "schema_version": 1, "kind": "error", "path": path.to_string_lossy(),
+                "incomplete": true, "error": error.to_string()
+            }))
+            .map_err(|e| e.to_string())?;
+            incomplete = true;
+            continue;
         }
         match scan::measure_coalesced(&path, all_files) {
             Ok((snapshot, cached, walks)) => {

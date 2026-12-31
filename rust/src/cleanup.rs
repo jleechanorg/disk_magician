@@ -92,7 +92,9 @@ fn hours() -> io::Result<(u32, u32)> {
     Ok((floor, backup))
 }
 
-fn walk_usage(path: &Path) -> io::Result<(u64, u64, u64, bool, Option<i64>, Option<i64>)> {
+type WalkUsage = (u64, u64, u64, bool, Option<i64>, Option<i64>);
+
+fn walk_usage(path: &Path) -> io::Result<WalkUsage> {
     // Returns (apparent, allocated, hardlink_unique, incomplete, newest_content, newest_dir)
     let mut seen = HashSet::new();
     let mut apparent = 0u64;

@@ -116,7 +116,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Some(cmd) if cmd == "time-windows" => {
+        Some("time-windows") => {
             println!(
                 "{}",
                 serde_json::json!({

@@ -1,6 +1,5 @@
 //! Host resource observations and CPU/memory admission thresholds.
 use serde_json::{json, Value};
-use std::fs;
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -82,7 +81,8 @@ fn cpu_ticks() -> io::Result<Ticks> {
 /// Measure idle percentage over an interval. Never uses load average.
 pub fn cpu_idle_percent(interval: Duration) -> io::Result<f64> {
     let a = cpu_ticks()?;
-    std::thread::sleep(interval);
+    let wait = interval.max(Duration::from_secs(1));
+    std::thread::sleep(wait);
     let b = cpu_ticks()?;
     let total = b.total.saturating_sub(a.total);
     if total == 0 {
@@ -284,7 +284,7 @@ pub fn cpu_decision(
     let cpus = cpus.max(1.0);
     let capacity = (cpus * idle / 100.0).floor().max(1.0) as u32;
     // Parallelism allowance is bounded by measured free cores and by 4 workers.
-    let parallel = capacity.min(4).max(1);
+    let parallel = capacity.clamp(1, 4);
     let used = heavy_committed.saturating_add(1);
     if used > capacity {
         return (false, 0);

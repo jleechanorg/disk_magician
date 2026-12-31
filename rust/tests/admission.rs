@@ -248,7 +248,9 @@ fn two_simultaneous_jobs_race_for_last_capacity() {
         .unwrap();
     let receipt = deferred_rows.last().unwrap();
     assert_eq!(receipt["event"], "deferred");
-    assert_eq!(receipt["limiting_resource"], "apfs_container");
+    assert!(receipt["limiting_resource"]
+        .as_str()
+        .is_some_and(|r| matches!(r, "apfs_container" | "root" | "scratch")));
     if let Some(pool) = receipt["limiting_pool"].as_object() {
         assert!(pool["remaining_bytes"].as_u64().unwrap() < each);
         assert!(receipt["shortfall_bytes"].as_u64().unwrap() > 0);

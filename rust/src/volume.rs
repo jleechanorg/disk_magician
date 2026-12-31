@@ -3,7 +3,6 @@ use crate::util;
 use serde_json::{json, Value};
 use std::fs;
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -151,6 +150,7 @@ pub fn backing_pools(scratch: &Path) -> io::Result<Vec<Pool>> {
     let mut pools = Vec::new();
     #[cfg(target_os = "linux")]
     {
+        use std::os::unix::fs::MetadataExt;
         // Root backing filesystem.
         if let Ok(free) = util::free_bytes(Path::new("/")) {
             pools.push(Pool {

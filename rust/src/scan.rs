@@ -5,9 +5,8 @@ use std::collections::HashMap;
 
 use std::fs;
 use std::io;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -419,6 +418,7 @@ fn max_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_path(
     path: &Path,
     device: u64,
@@ -861,7 +861,7 @@ pub fn measure_coalesced(root: &Path, all_files: bool) -> io::Result<(Snapshot, 
     let registry = shared_registry();
     // In-process join for compatible in-progress traversal.
     {
-        let mut guard = registry.lock().unwrap();
+        let guard = registry.lock().unwrap();
         let join_key = guard
             .iter()
             .find(|(_, e)| {
@@ -934,10 +934,7 @@ pub fn measure_coalesced(root: &Path, all_files: bool) -> io::Result<(Snapshot, 
 
 pub fn cleanup_floor_hours() -> io::Result<u32> {
     const AUTOMATIC_CLEANUP_MIN_HOURS: u32 = 4;
-    let home = match crate::util::home() {
-        Ok(h) => h,
-        Err(e) => return Err(e),
-    };
+    let home = crate::util::home()?;
     let config = crate::volume::configuration().unwrap_or_else(|_| serde_json::json!({}));
     let read = |key: &str, default: u32| -> io::Result<u32> {
         let var = format!("DISK_MAGICIAN_{}", key.to_ascii_uppercase());

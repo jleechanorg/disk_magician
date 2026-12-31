@@ -273,7 +273,7 @@ fn run(trigger: &str, max_idle_percent: f64, requested: &[PathBuf]) -> io::Resul
             }
         }
     };
-    if requested.len() > 0 && cp.index == 0 && cp.entries_scanned == 0 {
+    if !requested.is_empty() && cp.index == 0 && cp.entries_scanned == 0 {
         cp.roots = requested.to_vec();
         cp.entries = collect_entries(&cp.roots)?;
     }

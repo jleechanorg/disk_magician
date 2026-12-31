@@ -8,6 +8,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -493,7 +494,7 @@ pub fn admit(
     }
     pools.sort_by_key(|p| p.remaining_bytes);
     let limiting = pools.first();
-    let disk_fits = limiting.map_or(false, |p| spec.budget_bytes <= p.remaining_bytes);
+    let disk_fits = limiting.is_some_and(|p| spec.budget_bytes <= p.remaining_bytes);
     let req = Request {
         heavy: resources::heavy_kind(&spec.kind, spec.intent.as_deref().unwrap_or(""), &[]),
         test_suite: resources::test_suite(&spec.kind, spec.intent.as_deref().unwrap_or("")),

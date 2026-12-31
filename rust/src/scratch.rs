@@ -88,7 +88,7 @@ fn allocate(args: &[OsString], temp_file: bool) -> io::Result<PathBuf> {
         .to_str()
         .filter(|s| util::safe_slug(s))
         .ok_or_else(|| bad("purpose must be a filesystem slug"))?;
-    let mut kind = if temp_file { "scratch" } else { "scratch" };
+    let mut kind = "scratch";
     let mut i = 2;
     while i < args.len() {
         match args[i].to_str() {

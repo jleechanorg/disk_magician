@@ -229,7 +229,7 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
             kind,
             purpose,
             &repo,
-            &repo_name,
+            repo_name,
             intent.as_deref(),
             true,
             None,
@@ -292,7 +292,7 @@ fn launch(args: &[OsString]) -> io::Result<u8> {
         create_reservation(
             scratch,
             &repo,
-            &repo_name,
+            repo_name,
             purpose,
             kind,
             budget,

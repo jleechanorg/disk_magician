@@ -70,6 +70,7 @@ pub fn hard_quota(volume_root: &Path) -> HardQuotaCapability {
     #[cfg(target_os = "linux")]
     {
         let (fstype, opts) = mount_options(volume_root);
+        let _ = &fstype;
         let has_project_quota = opts.split(',').any(|o| {
             matches!(
                 o,

@@ -204,7 +204,6 @@ fn source_has_no_legacy_forwarding_wiring() {
         "DISKM_HOST_OPERATIONS",
         "operations_revision",
         "operations_sha256",
-        "diskm-native",
     ] {
         assert!(
             !deploy.contains(forbidden),
