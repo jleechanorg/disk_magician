@@ -3,12 +3,14 @@ name: Rust shadow
 on:
   pull_request:
     paths:
+      - .agents/skills/diskm/SKILL.md
       - rust/**
       - scripts/**
       - .github/workflows/rust-shadow.yml
   push:
     branches: [main, "verify/**", "rewrite/**"]
     paths:
+      - .agents/skills/diskm/SKILL.md
       - rust/**
       - scripts/**
       - .github/workflows/rust-shadow.yml

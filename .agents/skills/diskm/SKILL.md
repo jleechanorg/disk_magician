@@ -31,18 +31,16 @@ Use the current agent session. No additional model provider or paid request is n
 4. Prepare missing recovery with [diskm-backup](../../../.claude/skills/diskm-backup/SKILL.md).
    Verify GitHub coverage of source and private GCS readback for evidence. A backup
    request is work to perform. Continue independent paths while resolving gaps.
-5. Preview one exact unit using the applicable installed operation. Examples are
-   `diskm scratch-sweep --expired --path PATH` for a whole Scratch unit,
-   `diskm scratch-sweep --outputs --path FILE` for independent media and
-   `diskm worktree-archive --root TREE` for a linked worktree. Check that the
-   result names the requested unit. A zero-result preview for a standalone repo
-   is a capability gap. Never pass a parent to get around a refusal.
-6. Within live authority, recheck identity, changes, recovery and protected paths,
-   then apply the exact preview with the canonical cleaner and its required flags.
-   Use [the playbook](../../../docs/operator-playbook.md) for operation specifics.
-   Never execute model-written shell text as a deletion plan. If the cleaner cannot
-   act, report the exact reason and continue the remaining units. Do not wait for
-   owner sign-off. Preserve the operator override and all required logging.
+5. Use the independent release only. For routine handling, `cleanup --root`
+   accepts the exact `runs` directory on registered Scratch. It is an **apply**
+   command. Review inventory first. Only a producer that explicitly selected
+   `run --kind build --disposable` declares its precreated `artifact` disposable.
+   The unit must still contain that file alone. The file must already be immutable
+   under Linux fs-verity. Ordinary files and all Mac builds remain local.
+6. Under live authority, inspect the held paths, per-path reasons and transaction
+   records. A hold can require separate recovery or investigation. Never use an
+   old binary for unsupported commands. Resolve any interrupted operation using
+   the exact private journal and check for new data at the original path.
 7. Verify absence, the matching deletion record and new free space independently.
    Report old bytes versus whole-unit eligible bytes, remaining deficit, incomplete
    coverage and concurrent growth. Continue until the requested outcome is met or

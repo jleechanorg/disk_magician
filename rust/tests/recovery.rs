@@ -28,6 +28,7 @@ impl Fx {
         let home = root.join("home");
         let state = home.join(".disk_magician_state");
         let scratch = root.join("scratch");
+        fs::set_permissions(scratch.join("runs"), fs::Permissions::from_mode(0o700)).unwrap();
         let log = root.join("deletions.log");
         fs::create_dir_all(state.join("volumes")).unwrap();
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();

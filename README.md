@@ -3,8 +3,8 @@
 [Current design](DESIGN.md) · [Implementation plan](docs/sq-diskm-independent-plan-2026-12-31.md)
 
 The active release has a **hard limit of 1,000 production lines**, including scripts.
-The existing installation still depends on a previous executable. The independent
-replacement must pass both the size check and the operational tests before cutover.
+This branch builds an independent release candidate. It never calls an earlier
+cleaner. Keep both installed services unchanged while the deployment gaps below remain.
 
 Disk Magician inventories storage on macOS and Linux. The active agent identifies
 whole cleanup units and arranges recovery under the [two rules](AGENTS.md).
@@ -17,7 +17,6 @@ for the observed failures and evidence behind this rewrite.
 diskm inventory "$HOME/.worktrees"
 diskm inventory --files /absolute/path/to/one/mixed-unit
 diskm review
-diskm operations-help
 ```
 
 Use disjoint roots. The inventory streams JSON Lines for every directory, symlinks,
@@ -41,18 +40,41 @@ verified recovery. The [playbook](docs/operator-playbook.md) records the install
 operations and limits. A standalone repository may be visible but unsupported by
 the installed worktree cleaner. Record the gap and continue other units.
 
-## Build and upgrade
+## Launch and recover
 
-In a managed build, set CARGO_TARGET_DIR under OUTPUT_ROOT and run
-`cargo test --locked --manifest-path rust/Cargo.toml`. A standalone build supports
-inventory and review. The [archived release](https://github.com/jleechanorg/disk_magician/tree/b5e913e8720032a6d03ac1a72048485bc1ab3432) is historical
-source. The new crate never imports or compiles it.
+Use the verified candidate by its absolute path in an isolated environment. The
+installed aliases can point to a different release. The [operator journeys](docs/USER_STORIES.md#independent-runtime)
+describe the supported commands and limitations. All examples assume the candidate.
 
-Before installing a replacement, run the [release preflight](docs/operating-details.md#production-code-budget).
-The current installer is blocked for the independent rewrite. It preserves the verified, immutable native operations binary recorded in
-deployed.json. The new CLI passes existing commands directly to that binary with
-their original arguments and exit status. Keep that release while the dependency
-exists. Existing jobs stay configured. Linux units may point directly to their
-installed release. A fresh host needs those operations provisioned separately.
-Neither scheduled model execution nor independent reimplementation of every
-host command is included in this release.
+```sh
+"$candidate" run --repo "$PWD" --purpose build --kind build --budget-bytes 2147483648 -- cargo build --release
+"$candidate" cleanup --help
+```
+
+Admission reserves the entire budget against the smaller of Scratch and backing
+free space, after a 10 GiB reserve. Each job has one output tree. Evidence builds
+use a subdirectory of it. A failed measurement keeps the claim. The supervisor
+measures allocated output periodically and at exit. This can detect overruns after
+they happen. A request for a hard quota defers. Writes outside the output tree and
+descendants that close inherited descriptors require additional isolation.
+
+## Verification and deployment status
+
+The [release workflow](.github/workflows/rust-shadow.yml) builds with Rust 1.85
+on Ubuntu and macOS. The [volume fixture](scripts/tests/mounted-scratch.sh)
+creates a fresh loop filesystem or APFS disk image on a disposable runner. These
+integration tests need real mount boundaries, an image path, and Linux fs-verity.
+Do not run the fixture against a live Scratch mount.
+
+The installer consumes a package and an externally trusted manifest digest.
+It has no build step or compatibility dispatcher. A fixture verifies that both
+aliases resolve to a new Linux release. Unsigned Mac runners exercise rejection
+only. The [release preflight](docs/operating-details.md#production-code-budget)
+is necessary for deployment. Neither host is ready for replacement.
+
+| Requirement | Remaining gap |
+|---|---|
+| Automatic reclaim | Only declared, immutable single-file builds qualify. Ordinary mutable builds, APFS files, repositories, evidence and history stay intact. |
+| Recovery | The storage client protocol is exercised with a local fixture. Real private GCS retention and restore still need verification. Interrupted staging can require manual recovery from the recorded path. |
+| Admission | No aggregate hard quota, automatic repair of failed measurements, or supervision of unmanaged output locations. Nested dispatch defers. |
+| Installation | Signed Mac activation, coordinated rollback, scheduler migration and the existing Scratch and worktree callers still need verification. |
