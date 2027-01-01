@@ -13,7 +13,12 @@ fn read_capped(pipe:impl Read)->io::Result<Vec<u8>>{
     if bytes.len() as u64>LIMIT {return Err(io::Error::other("lsof output too large"));}
     Ok(bytes)
 }
-pub(super) fn names(cache:&Path)->Result<Vec<String>,String>{
+pub(super) struct Probe {
+    pub paths:Vec<String>,
+    pub complete:bool,
+}
+
+pub(super) fn names(cache:&Path)->Result<Probe,String>{
     let mut child=Command::new("lsof").args(["-nP","-F0n","+D"]).arg(cache)
         .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e|e.to_string())?;
     let out=child.stdout.take().ok_or("missing lsof stdout")?;
@@ -34,19 +39,29 @@ pub(super) fn names(cache:&Path)->Result<Vec<String>,String>{
     };
     let out=a.join().map_err(|_|"lsof output reader failed")?.map_err(|e|e.to_string())?;
     let err=b.join().map_err(|_|"lsof error reader failed")?.map_err(|e|e.to_string())?;
-    let status=status.ok_or("lsof timed out")?;
-    if !err.is_empty() || !(status.success() || status.code()==Some(1)&&out.is_empty()){
-        return Err("lsof could not establish complete open-file coverage".into());
-    }
+    Ok(classify_output(status.and_then(|s|s.code()),&out,&err))
+}
+
+/// Nonzero status or stderr never proves complete coverage, but complete name
+/// records still establish positive use. The documented rc=1/empty/no-stderr
+/// no-match result is the sole exception; never treat a partial record as clear.
+fn classify_output(code:Option<i32>,out:&[u8],err:&[u8])->Probe{
     let mut paths=Vec::new();
-    for field in out.split(|&b|b==0){
+    let mut fields=out.split(|&b|b==0).peekable();
+    let mut malformed=false;
+    while let Some(field)=fields.next(){
         let field=field.strip_prefix(b"\n").unwrap_or(field);
+        if fields.peek().is_none()&&!field.is_empty(){malformed=true;break;}
         if let Some(raw)=field.strip_prefix(b"n"){
-            paths.push(String::from_utf8(raw.to_vec()).map_err(|_|"non-UTF8 lsof path")?);
+            match std::str::from_utf8(raw){
+                Ok(path) if !path.is_empty()=>paths.push(path.to_owned()),
+                _=>malformed=true,
+            }
         }
     }
-    if status.success() && paths.is_empty(){return Err("lsof returned no path fields".into());}
-    Ok(paths)
+    let complete=err.is_empty()&&!malformed&&
+        (code==Some(0)&&!paths.is_empty()||code==Some(1)&&out.is_empty());
+    Probe{paths,complete}
 }
 
 

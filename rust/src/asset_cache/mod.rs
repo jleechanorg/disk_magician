@@ -379,20 +379,23 @@ pub(super) fn make_report(cache: &Path, game: &Path, evidence: &Path, holds: &Pa
     for p in &checkouts { scan.checkout(p,&cache); }
     scan.external(evidence,time);
     match open_use::names(&cache) {
-        Ok(paths) => for raw in paths {
-            let without_deleted=raw.strip_suffix(" (deleted)").unwrap_or(&raw);
-            let lexical=Path::new(without_deleted);
-            let canonical=lexical.canonicalize().unwrap_or_else(|_|lexical.to_path_buf());
-            let p=canonical.as_path();
-            if let Ok(rel)=p.strip_prefix(&cache) {
-                if let Some(id)=rel.components().next().and_then(|v|v.as_os_str().to_str()) {
-                    if is_pin(id){scan.reference(id,"local_open_use",p);}
-                    else if id=="setup.lock"||id.starts_with('.') {scan.setup_active=true;}
-                    else if id!="repository.git" && !id.ends_with(".index") && !id.ends_with(".lfs"){
-                        scan.gap("unresolved_open_cache_path",p);
-                    }
-                } else { scan.gap("open_cache_root",p); }
-            } else { scan.gap("unresolved_open_cache_path",&cache); }
+        Ok(probe) => {
+            if !probe.complete { scan.gap("local_open_use_probe_incomplete",&cache); }
+            for raw in probe.paths {
+                let without_deleted=raw.strip_suffix(" (deleted)").unwrap_or(&raw);
+                let lexical=Path::new(without_deleted);
+                let canonical=lexical.canonicalize().unwrap_or_else(|_|lexical.to_path_buf());
+                let p=canonical.as_path();
+                if let Ok(rel)=p.strip_prefix(&cache) {
+                    if let Some(id)=rel.components().next().and_then(|v|v.as_os_str().to_str()) {
+                        if is_pin(id){scan.reference(id,"local_open_use",p);}
+                        else if id=="setup.lock"||id.starts_with('.') {scan.setup_active=true;}
+                        else if id!="repository.git" && !id.ends_with(".index") && !id.ends_with(".lfs"){
+                            scan.gap("unresolved_open_cache_path",p);
+                        }
+                    } else { scan.gap("open_cache_root",p); }
+                } else { scan.gap("unresolved_open_cache_path",&cache); }
+            }
         },
         Err(_) => scan.gap("local_open_use_probe_incomplete",&cache),
     }
