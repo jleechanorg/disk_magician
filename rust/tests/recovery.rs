@@ -448,3 +448,53 @@ fn launcher_declaration_drives_an_offline_cleanup_cycle() {
     assert!(!unit.exists());
     assert!(fx.scratch.join("unit").exists());
 }
+
+#[test]
+fn staged_recovery_preserves_the_original_and_does_not_block_siblings() {
+    let fx = Fx::new("interrupted-stage");
+    let stage = fx
+        .scratch
+        .parent()
+        .unwrap()
+        .join(".diskm-retired/previous-1");
+    fs::create_dir_all(&stage).unwrap();
+    let retained = stage.join("artifact");
+    fs::write(&retained, "recover me").unwrap();
+    let live = fx.scratch.join("previous");
+    fs::create_dir(&live).unwrap();
+    fs::write(live.join("artifact"), "replacement").unwrap();
+    let pending = fx.state.join("cleanup/pending.json");
+    fs::create_dir(pending.parent().unwrap()).unwrap();
+    fs::set_permissions(pending.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+    let tx = serde_json::json!({"state":"committing","id":"previous","staged":retained,"unit":live,"recovery":{"uri":"generation-pinned"}});
+    fs::write(&pending, tx.to_string()).unwrap();
+    fs::set_permissions(&pending, fs::Permissions::from_mode(0o600)).unwrap();
+    let sibling = fx.scratch.join("unit");
+    let path = sibling.join("artifact");
+    fs::write(&path, b"sibling").unwrap();
+    #[cfg(target_os = "linux")]
+    seal(&path);
+    age(&path, 49 * 3600);
+    declare(&fx, &sibling);
+    let first = fx.cleanup(&[]);
+    assert!(first.status.success(), "{first:?}");
+    let r = report(&first);
+    assert_eq!(r["pending_recovery"], tx);
+    assert_eq!(fs::read(&retained).unwrap(), b"recover me");
+    assert_eq!(fs::read(live.join("artifact")).unwrap(), b"replacement");
+    assert_eq!(r["entries_total"], 2);
+    assert_eq!(sibling.exists(), !cfg!(target_os = "linux"));
+    let second = report(&fx.cleanup(&[]));
+    assert_eq!(second["physical_deletion"], false);
+    let log = fs::read_to_string(&fx.log).unwrap_or_default();
+    assert!(!log.contains("tx=previous"));
+    assert_eq!(log.lines().count(), usize::from(cfg!(target_os = "linux")));
+    assert!(fs::read_dir(fx.state.join("cleanup"))
+        .unwrap()
+        .flatten()
+        .any(|entry| entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("unresolved-")
+            && serde_json::from_slice::<Value>(&fs::read(entry.path()).unwrap()).unwrap() == tx));
+}

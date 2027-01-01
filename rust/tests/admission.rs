@@ -440,6 +440,10 @@ fn installed_callers_share_one_verified_scratch_resolver() {
     }
     assert!(!fx.home.join("escape").exists());
     assert!(!fx.root.join("escape").exists());
+    assert!(
+        !fx.scratch.join("nested").exists(),
+        "invalid path created a prefix"
+    );
     fs::remove_file(fx.state.join("volumes/registry.json")).unwrap();
     for args in [
         vec!["volume", "path", "scratch"],
