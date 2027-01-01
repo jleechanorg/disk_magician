@@ -476,10 +476,10 @@ fn supervise(
     cmd.args(&argv[1..]);
     cmd.env("OUTPUT_ROOT", &root)
         .env("DISKM_BUILD_ROOT", &build)
-        .env("DISKM_BUDGET_BYTES", budget)
+        .env("DISKM_BUDGET_BYTES", budget.to_string())
         .env("DISKM_MANAGED_RUN", "1")
-        .env("DISKM_PARENT_PID", std::process::id())
-        .env("DISKM_WORKERS", granted)
+        .env("DISKM_PARENT_PID", std::process::id().to_string())
+        .env("DISKM_WORKERS", granted.to_string())
         .env("CARGO_BUILD_JOBS", granted.to_string())
         .env("DISKM_KIND", claim["kind"].as_str().unwrap_or(""))
         .env("DISKM_PURPOSE", claim["purpose"].as_str().unwrap_or(""));
