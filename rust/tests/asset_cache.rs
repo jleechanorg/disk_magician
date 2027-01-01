@@ -17,7 +17,17 @@ impl Fixture {
     }
 }
 impl Drop for Fixture {
-    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    fn drop(&mut self) {
+        // Test-local sealed directories need owner-write before removal; never follow links.
+        use std::os::unix::fs::PermissionsExt;
+        fn unseal(path:&Path) {
+            if fs::symlink_metadata(path).is_ok_and(|m|m.is_dir()&&!m.file_type().is_symlink()) {
+                let _=fs::set_permissions(path,fs::Permissions::from_mode(0o755));
+                if let Ok(entries)=fs::read_dir(path) {for e in entries.flatten(){unseal(&e.path());}}
+            }
+        }
+        unseal(&self.0);let _ = fs::remove_dir_all(&self.0);
+    }
 }
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
@@ -218,4 +228,188 @@ fn cli_recheck_rejects_narrowed_root_with_newly_pinned_consumer(){
     let value:Value=serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(value["fixture_decision"],"hold_coverage_changed");
     assert_eq!(fs::read_dir(&dest).unwrap().count(),0);
+}
+
+fn loose_object(repo:&Path,oid:&str)->PathBuf {
+    repo.join(".git/objects").join(&oid[..2]).join(&oid[2..])
+}
+
+#[test]
+fn restore_rejects_corrupt_commit_and_tree_objects_at_expected_oid() {
+    for kind in ["commit","root_tree","nested_tree"] {
+        let f=Fixture::new();
+        let repo=f.0.join("repo");init(&repo);
+        fs::write(repo.join("layout.json"),"{}").unwrap();
+        fs::create_dir(repo.join("art")).unwrap();
+        fs::write(repo.join("art/paint.png"),"old").unwrap();
+        git(&repo,&["add","."]);git(&repo,&["commit","-qm","original"]);
+        let sha=git(&repo,&["rev-parse","HEAD"]);
+        let selector=match kind {"commit"=>"HEAD","root_tree"=>"HEAD^{tree}",_=>"HEAD:art"};
+        let original=git(&repo,&["rev-parse",selector]);
+        fs::write(repo.join("art/paint.png"),"new").unwrap();
+        git(&repo,&["add","."]);git(&repo,&["commit","-qm","alternate"]);
+        let alternate=git(&repo,&["rev-parse",selector]);
+        assert_ne!(original,alternate);
+        // Substitute valid alternate compressed bytes under the expected OID.
+        // An object lookup by name alone does not prove the object's contents.
+        let bad=loose_object(&repo,&original);
+        fs::set_permissions(&bad,std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        fs::copy(loose_object(&repo,&alternate),&bad).unwrap();
+        let cache=f.0.join("cache");fs::create_dir(&cache).unwrap();
+        let source=pin(&cache,&sha);fs::create_dir(source.join("art")).unwrap();
+        fs::write(source.join("art/paint.png"),"new").unwrap();
+        let dest=f.0.join("restore");fs::create_dir(&dest).unwrap();
+        let out=cli(&[&cache,Path::new(&sha),&repo.join(".git"),&dest],"asset-cache-restore-check");
+        assert!(!out.status.success(),"{kind}: corrupt Git object accepted: {}",String::from_utf8_lossy(&out.stdout));
+        assert!(out.stdout.is_empty(),"{kind}: must not emit proof");
+    }
+}
+
+#[test]
+fn restore_rejects_corrupt_lfs_pointer_git_blob_even_with_matching_payload() {
+    let f=Fixture::new();
+    let repo=f.0.join("repo");init(&repo);
+    fs::write(repo.join("layout.json"),"{}").unwrap();
+    fs::write(repo.join("paint.png"),format!("version https://git-lfs.github.com/spec/v1\noid sha256:{LFS}\nsize 3\n")).unwrap();
+    git(&repo,&["add","."]);git(&repo,&["commit","-qm","original"]);
+    let sha=git(&repo,&["rev-parse","HEAD"]);
+    let pointer_oid=git(&repo,&["rev-parse","HEAD:paint.png"]);
+    let alternate=f.0.join("alternate-payload");fs::write(&alternate,b"xyz").unwrap();
+    let out=Command::new("git").arg("-C").arg(&repo).args(["lfs","pointer"])
+        .arg(format!("--file={}",alternate.display())).output().unwrap();
+    assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+    let alt_pointer=String::from_utf8(out.stdout).unwrap();
+    let alternate_lfs=alt_pointer.lines().nth(1).unwrap().strip_prefix("oid sha256:").unwrap();
+    assert_ne!(alternate_lfs,LFS);
+    fs::write(repo.join("paint.png"),&alt_pointer).unwrap();
+    let alternate_oid=git(&repo,&["hash-object","-w","--no-filters","paint.png"]);
+    let bad=loose_object(&repo,&pointer_oid);
+    fs::set_permissions(&bad,std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    fs::copy(loose_object(&repo,&alternate_oid),&bad).unwrap();
+    let cache=f.0.join("cache");fs::create_dir(&cache).unwrap();
+    let source=pin(&cache,&sha);fs::write(source.join("paint.png"),b"xyz").unwrap();
+    let git_dir=repo.join(".git");
+    let lfs=git_dir.join("lfs/objects").join(&alternate_lfs[..2]).join(&alternate_lfs[2..4]).join(alternate_lfs);
+    fs::create_dir_all(lfs.parent().unwrap()).unwrap();fs::write(&lfs,b"xyz").unwrap();
+    let dest=f.0.join("restore");fs::create_dir(&dest).unwrap();
+    let out=cli(&[&cache,Path::new(&sha),&git_dir,&dest],"asset-cache-restore-check");
+    assert!(!out.status.success(),"corrupt LFS pointer accepted: {}",String::from_utf8_lossy(&out.stdout));
+    assert!(out.stdout.is_empty(),"must not emit a recovery proof");
+}
+
+#[cfg(target_os="linux")]
+#[test]
+fn cli_recheck_composes_exact_lfs_restore_fresh_pins_and_idempotent_absence() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+    fn seal_version(path:&Path) {
+        let old=SystemTime::now()-Duration::from_secs(5*60*60);
+        for entry in fs::read_dir(path).unwrap() {
+            let p=entry.unwrap().path();
+            fs::File::open(&p).unwrap().set_times(fs::FileTimes::new().set_modified(old)).unwrap();
+            fs::set_permissions(p,fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        fs::set_permissions(path,fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    fn consumer_evidence(pins:&[&str])->String {
+        json!({"schema":"asset-consumer-evidence/v1","checked_at_unix_seconds":now(),
+            "ci":{"complete":true,"pins":pins},"rollback":{"complete":true,"pins":[]},"open_use":{"complete":true,"pins":[]}}).to_string()
+    }
+    let f=Fixture::new();
+    let game=f.0.join("game");init(&game);
+    let cache=game.join(".git/worldai-assets");fs::create_dir(&cache).unwrap();
+    fs::write(cache.join("setup.lock"),"").unwrap();
+    let live=pin(&cache,A);seal_version(&live);
+    fs::write(game.join("worldai-assets.lock"),format!("{A}\n")).unwrap();
+    fs::create_dir(game.join(".assets")).unwrap();
+    std::os::unix::fs::symlink(&live,game.join(".assets").join(A)).unwrap();
+    std::os::unix::fs::symlink(format!(".assets/{A}"),game.join(".worldai-assets")).unwrap();
+    git(&game,&["add","worldai-assets.lock",".worldai-assets"]);git(&game,&["commit","-qm","fixture"]);
+    git(&game,&["update-ref","refs/remotes/origin/main","HEAD"]);
+    let repo=f.0.join("repo");init(&repo);
+    fs::write(repo.join("layout.json"),"{}").unwrap();
+    fs::write(repo.join("paint.png"),format!("version https://git-lfs.github.com/spec/v1\noid sha256:{LFS}\nsize 3\n")).unwrap();
+    git(&repo,&["add","."]);git(&repo,&["commit","-qm","assets"]);
+    let sha=git(&repo,&["rev-parse","HEAD"]);
+    let git_dir=repo.join(".git");
+    let lfs=git_dir.join("lfs/objects").join(&LFS[..2]).join(&LFS[2..4]).join(LFS);
+    fs::create_dir_all(lfs.parent().unwrap()).unwrap();fs::write(&lfs,b"abc").unwrap();
+    let source=pin(&cache,&sha);fs::write(source.join("paint.png"),b"abc").unwrap();seal_version(&source);
+    for suffix in [".index",".lfs"] {fs::write(cache.join(format!("{sha}{suffix}")),b"keep sidecar").unwrap();}
+    let holds=f.0.join("holds.json");fs::write(&holds,"{}").unwrap();
+    let evidence=f.0.join("consumers.json");fs::write(&evidence,consumer_evidence(&[])).unwrap();
+    let prior=f.0.join("prior.json");
+    let report=cli(&[&cache,&game,&evidence,&holds,&f.0],"asset-cache-report");
+    assert!(report.status.success(),"{}",String::from_utf8_lossy(&report.stdout));
+    let before:Value=serde_json::from_slice(&report.stdout).unwrap();
+    let row=before["versions"].as_array().unwrap().iter().find(|r|r["pin"]==sha).unwrap();
+    assert_eq!(row["decision"],"candidate_needs_recovery","{row}");
+    fs::write(&prior,report.stdout).unwrap();
+
+    // External test-only Git wrapper introduces a CI pin while LFS restore is
+    // executing, strictly after the first report. The real Git still runs.
+    let wrapper_dir=f.0.join("fixture-bin");fs::create_dir(&wrapper_dir).unwrap();
+    let wrapper=wrapper_dir.join("git");
+    let real_git=env::split_paths(&env::var_os("PATH").unwrap()).map(|p|p.join("git"))
+        .find(|p|p.is_absolute()&&p.is_file()).unwrap();
+    fs::write(&wrapper,r#"#!/bin/sh
+set -eu
+if [ "${3-}" = lfs ] && [ "${4-}" = pointer ]; then
+    cp "$FIXTURE_LATE" "$FIXTURE_EVIDENCE.tmp"
+    mv "$FIXTURE_EVIDENCE.tmp" "$FIXTURE_EVIDENCE"
+fi
+exec "$FIXTURE_GIT" "$@"
+"#).unwrap();
+    fs::set_permissions(&wrapper,fs::Permissions::from_mode(0o700)).unwrap();
+    let late=f.0.join("late.json");fs::write(&late,consumer_evidence(&[&sha])).unwrap();
+    let path=env::join_paths(std::iter::once(wrapper_dir).chain(env::split_paths(&env::var_os("PATH").unwrap()))).unwrap();
+    let dest=f.0.join("restore-late");fs::create_dir(&dest).unwrap();
+    let late_args:[&Path;9]=[&cache,&game,&evidence,&holds,&prior,Path::new(&sha),&git_dir,&dest,&f.0];
+    let late_output=Command::new(env!("CARGO_BIN_EXE_diskm")).arg("asset-cache-recheck")
+        .args(late_args)
+        .env("PATH",path).env("FIXTURE_GIT",real_git).env("FIXTURE_LATE",&late).env("FIXTURE_EVIDENCE",&evidence)
+        .output().unwrap();
+    assert!(!late_output.status.success(),"late pin should block composed CLI recheck");
+    let value:Value=serde_json::from_slice(&late_output.stdout).unwrap();
+    assert_eq!(value["fixture_decision"],"hold_consumer_age_shared_or_setup","{value}");
+    assert_eq!(value["restore_proof"]["verified"],true,"must reach actual restore before rejection");
+    assert_eq!(fs::read(dest.join("paint.png")).unwrap(),b"abc");
+    assert!(value["fresh_report"]["versions"].as_array().unwrap().iter().find(|r|r["pin"]==sha).unwrap()["references"].as_array().unwrap().iter().any(|r|r["kind"]=="ci"));
+    assert!(source.exists());
+
+    fs::write(&evidence,consumer_evidence(&[])).unwrap();
+    let dest=f.0.join("restore-positive");fs::create_dir(&dest).unwrap();
+    let args:[&Path;9]=[&cache,&game,&evidence,&holds,&prior,Path::new(&sha),&git_dir,&dest,&f.0];
+    let out=cli(&args,"asset-cache-recheck");
+    assert!(out.status.success(),"stdout={} stderr={}",String::from_utf8_lossy(&out.stdout),String::from_utf8_lossy(&out.stderr));
+    let value:Value=serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["fixture_decision"],"restored_fixture_candidate");
+    assert_eq!(value["live_release_allowed"],false);
+    assert_eq!(value["restore_proof"]["verified"],true);
+    assert_eq!(value["restore_proof"]["durable_private_remote_verified"],false);
+    assert!(value["restore_proof"]["files"].as_array().unwrap().iter().any(|r|r["path"]=="paint.png"&&r["lfs_sha256"]==LFS));
+    assert_eq!(fs::read(dest.join("layout.json")).unwrap(),b"{}");
+    assert_eq!(fs::read(dest.join("paint.png")).unwrap(),b"abc");
+    assert!(source.exists(),"CLI is read-only with respect to live store");
+
+    // Only the generated fixture is moved by the test (not CLI). Linux needs
+    // temporary owner-write for the directory's changed parent; reseal afterward.
+    let archived=f.0.join("archived-version");
+    let bytes=fs::read(source.join("paint.png")).unwrap();
+    fs::set_permissions(&source,fs::Permissions::from_mode(0o755)).unwrap();
+    fs::rename(&source,&archived).unwrap();
+    fs::set_permissions(&archived,fs::Permissions::from_mode(0o555)).unwrap();
+    let repeated=cli(&args,"asset-cache-recheck");
+    assert!(repeated.status.success(),"{}",String::from_utf8_lossy(&repeated.stderr));
+    let value:Value=serde_json::from_slice(&repeated.stdout).unwrap();
+    assert_eq!(value["fixture_decision"],"already_absent");
+    assert!(value["restore_proof"].is_null(),"absence does not establish archived recovery");
+    assert_eq!(value["live_release_allowed"],false);
+    assert_eq!(fs::read(archived.join("paint.png")).unwrap(),bytes);
+    assert!(!source.exists());
+    for suffix in [".index",".lfs"] {assert_eq!(fs::read(cache.join(format!("{sha}{suffix}"))).unwrap(),b"keep sidecar");}
+    assert!(live.is_dir()&&git_dir.is_dir()&&lfs.is_file());
+    // Unseal only generated fixture directories before Fixture's cleanup.
+    fs::set_permissions(&archived,fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&live,fs::Permissions::from_mode(0o755)).unwrap();
 }
