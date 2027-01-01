@@ -3,14 +3,18 @@ name: Rust shadow
 on:
   pull_request:
     paths:
+      - .agents/skills/diskm/SKILL.md
       - archive/**
       - rust/**
+      - scripts/**
       - .github/workflows/rust-shadow.yml
   push:
-    branches: [main, "verify/**"]
+    branches: [main, "verify/**", "rewrite/**"]
     paths:
+      - .agents/skills/diskm/SKILL.md
       - archive/**
       - rust/**
+      - scripts/**
       - .github/workflows/rust-shadow.yml
 
 permissions:
@@ -38,21 +42,30 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Check that release sources are independent of the retired implementation
+        working-directory: ${{ github.workspace }}
+        run: node .github/scripts/check_loc_budget.js HEAD HEAD --release
       - name: Install the minimum supported Rust toolchain
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
       - name: Check formatting
         run: cargo fmt --check
       - name: Build and run the candidate executable
-        run: cargo run --locked -- --help
+        run: cargo run --release --locked -- --help
       - name: Unit tests
-        run: cargo test --locked --no-fail-fast
+        run: bash ../scripts/tests/mounted-scratch.sh
       - name: Lint
         if: ${{ !cancelled() }}
         run: cargo clippy --locked -- -D warnings
+      - name: Independent install proof
+        if: ${{ !cancelled() }}
+        env:
+          DISKM_TEST_PACKAGE_BINARY: ${{ github.workspace }}/rust/target/release/diskm
+        run: bash scripts/tests/independent-install.sh
+        working-directory: ${{ github.workspace }}
       - name: Preserve the tested preview executable
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: diskm-rust-${{ matrix.os }}
-          path: rust/target/debug/diskm
+          path: rust/target/release/diskm
           if-no-files-found: error
           retention-days: 3
