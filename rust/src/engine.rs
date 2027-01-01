@@ -113,7 +113,8 @@ fn atomic_json(path: &Path, value: &Value) -> io::Result<()> {
         fs::create_dir_all(p)?;
     }
     let tmp = path.with_extension(format!("tmp-{}-{}", std::process::id(), now_ns()));
-    let opts = OpenOptions::new().write(true).create_new(true).mode(0o600);
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true).mode(0o600);
     let mut file = opts.custom_flags(ffi::O_NOFOLLOW).open(&tmp)?;
     file.write_all(&serde_json::to_vec(value).map_err(io::Error::other)?)?;
     file.sync_all()?;
@@ -547,7 +548,10 @@ fn run_cmd(args: &[OsString]) -> io::Result<u8> {
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|b| *b > 0)
     else {
-        emit(out, json!({"event":"deferred","reason":"budget_required"}))?;
+        emit(
+            &mut out,
+            json!({"event":"deferred","reason":"budget_required"}),
+        )?;
         return Ok(75);
     };
     let kind = val("--kind").ok_or_else(|| bad("missing kind"))?;
@@ -570,14 +574,14 @@ fn run_cmd(args: &[OsString]) -> io::Result<u8> {
     let repo = fs::canonicalize(flags.get("--repo").ok_or_else(|| bad("missing repo"))?)?;
     if std::env::var_os("DISKM_MANAGED_RUN").is_some() {
         emit(
-            out,
+            &mut out,
             json!({"event":"deferred","reason":"nested_parent_unverified"}),
         )?;
         return Ok(75);
     }
     if scratch_mount()?.is_none() {
         emit(
-            out,
+            &mut out,
             json!({"event":"deferred","limiting_resource":"scratch","reason":"measurement_failed"}),
         )?;
         return Ok(75);
@@ -585,12 +589,12 @@ fn run_cmd(args: &[OsString]) -> io::Result<u8> {
     let (claim, granted) = match admit(&repo, budget, kind, purpose, workers, mem, suite)? {
         Ok(v) => v,
         Err(r) => {
-            emit(out, r)?;
+            emit(&mut out, r)?;
             return Ok(75);
         }
     };
     emit(
-        out,
+        &mut out,
         json!({"event":"admitted","id":claim["id"],"generation":claim["generation"],"root":claim["root"],"build_root":claim["build_root"],"budget":budget,"workers":granted,"requested_workers":workers,"kind":kind,"purpose":purpose}),
     )?;
     let prev = (
@@ -675,7 +679,7 @@ fn supervise(
             stop_group(pgid);
             let _ = child.wait();
             emit(
-                out,
+                &mut out,
                 json!({"event":"finished","id":id,"child_status":128 + sig as u8,"reason":"interrupted"}),
             )?;
             return Ok(128u8.saturating_add(sig as u8));
@@ -684,7 +688,7 @@ fn supervise(
             stop_group(pgid);
             let code = status.code().unwrap_or(128).clamp(0, 255) as u8;
             emit(
-                out,
+                &mut out,
                 json!({"event":"finished","id":id,"child_status":code,"peak_bytes":peak,"reason":null}),
             )?;
             return Ok(code);
@@ -703,7 +707,7 @@ fn supervise(
             stop_group(pgid);
             let _ = child.wait();
             emit(
-                out,
+                &mut out,
                 json!({"event":"finished","id":id,"child_status":74,"peak_bytes":peak,"reason":"output_budget_exceeded"}),
             )?;
             return Ok(74);
