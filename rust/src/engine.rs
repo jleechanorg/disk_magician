@@ -679,7 +679,7 @@ fn supervise(
             stop_group(pgid);
             let _ = child.wait();
             emit(
-                &mut out,
+                out,
                 json!({"event":"finished","id":id,"child_status":128 + sig as u8,"reason":"interrupted"}),
             )?;
             return Ok(128u8.saturating_add(sig as u8));
@@ -688,7 +688,7 @@ fn supervise(
             stop_group(pgid);
             let code = status.code().unwrap_or(128).clamp(0, 255) as u8;
             emit(
-                &mut out,
+                out,
                 json!({"event":"finished","id":id,"child_status":code,"peak_bytes":peak,"reason":null}),
             )?;
             return Ok(code);
@@ -707,7 +707,7 @@ fn supervise(
             stop_group(pgid);
             let _ = child.wait();
             emit(
-                &mut out,
+                out,
                 json!({"event":"finished","id":id,"child_status":74,"peak_bytes":peak,"reason":"output_budget_exceeded"}),
             )?;
             return Ok(74);
