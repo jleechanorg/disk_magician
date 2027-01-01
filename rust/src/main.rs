@@ -20,7 +20,7 @@ fn main() -> ExitCode {
         Some("review") if args.len() == 1 => {
             print!("{}", include_str!("../../.agents/skills/diskm/SKILL.md"))
         }
-        Some(cmd @ ("run")) => {
+        Some(cmd @ "run") => {
             let all: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
             let _ = cmd;
             return engine::dispatch(&all).unwrap_or(ExitCode::from(2));

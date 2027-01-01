@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -16,7 +16,7 @@ mod ffi {
     pub const SIGINT: i32 = 2;
     pub const SIGTERM: i32 = 15;
     extern "C" {
-        pub fn getunsafe { ffi::geteuid() } -> u32;
+        pub fn geteuid() -> u32;
         pub fn flock(fd: i32, op: i32) -> i32;
         pub fn kill(pid: i32, sig: i32) -> i32;
         pub fn signal(sig: i32, handler: usize) -> usize;
@@ -29,15 +29,16 @@ extern "C" fn on_signal(signal: i32) {
     SIGNAL.store(signal, Ordering::Relaxed);
 }
 
+fn emit(out: &mut File, v: Value) -> io::Result<()> {
+    writeln!(out, "{v}")
+}
 fn now_ns() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0)
 }
-fn now_secs() -> i64 {
-    (now_ns() / 1_000_000_000) as i64
-}
+
 fn home() -> io::Result<PathBuf> {
     std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
@@ -55,7 +56,9 @@ fn state_dir() -> io::Result<PathBuf> {
     Ok(path)
 }
 fn private_dir(path: &Path) -> io::Result<()> {
-    let ok = |m: &fs::Metadata| m.is_dir() && m.uid() == unsafe { ffi::geteuid() } && m.mode() & 0o077 == 0;
+    let ok = |m: &fs::Metadata| {
+        m.is_dir() && m.uid() == unsafe { ffi::geteuid() } && m.mode() & 0o077 == 0
+    };
     match fs::symlink_metadata(path) {
         Ok(m) if ok(&m) => Ok(()),
         Ok(_) => Err(io::Error::other("unsafe private dir")),
@@ -80,12 +83,13 @@ fn private_dir(path: &Path) -> io::Result<()> {
     }
 }
 fn open_private(path: &Path, write: bool, create: bool) -> io::Result<File> {
-    let opts = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .write(write)
         .create(create)
-        .mode(0o600);
-    let file = opts.custom_flags(ffi::O_NOFOLLOW).open(path)?;
+        .mode(0o600)
+        .custom_flags(ffi::O_NOFOLLOW)
+        .open(path)?;
     let m = file.metadata()?;
     if !m.is_file() || m.uid() != unsafe { ffi::geteuid() } || m.mode() & 0o077 != 0 {
         return Err(io::Error::other("unsafe private file"));
@@ -94,7 +98,7 @@ fn open_private(path: &Path, write: bool, create: bool) -> io::Result<File> {
 }
 fn read_json(path: &Path) -> io::Result<Option<Value>> {
     match open_private(path, false, false) {
-        Ok(mut f) => {
+        Ok(f) => {
             let mut text = String::new();
             f.take(64 << 20).read_to_string(&mut text)?;
             serde_json::from_str(&text)
@@ -116,9 +120,7 @@ fn atomic_json(path: &Path, value: &Value) -> io::Result<()> {
     file.sync_all()?;
     fs::rename(&tmp, path)
 }
-fn lock(file: &File) -> bool {
-    unsafe { ffi::flock(file.as_raw_fd(), ffi::LOCK_EX) == 0 }
-}
+
 fn stop_group(pgid: u32) {
     if pgid <= 1 {
         return;
@@ -278,7 +280,7 @@ fn lock_ledger() -> io::Result<(File, PathBuf)> {
     let dir = state_dir()?.join("run-admission");
     private_dir(&dir)?;
     let file = open_private(&dir.join("ledger.lock"), true, true)?;
-    if !lock(&file) {
+    if unsafe { ffi::flock(file.as_raw_fd(), ffi::LOCK_EX) } != 0 {
         return Err(io::Error::other("ledger lock failed"));
     }
     Ok((file, dir.join("ledger.json")))
@@ -450,7 +452,7 @@ fn admit(
     let rname = repo.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
     let base = scratch
         .join("runs")
-        .join(format!("{}", now_secs() / 86400))
+        .join(format!("{}", (now_ns() / 1_000_000_000) as i64 / 86400))
         .join(rname)
         .join(format!("{purpose}-{pid}-{nonce}"));
     let stem = base.file_name().unwrap().to_string_lossy();
