@@ -41,22 +41,6 @@ fn walk(
 ) -> io::Result<Facts> {
     let mut f = Facts::default();
     let meta = match fs::symlink_metadata(path) {
-        Ok(m) if path.to_str().is_none() || device.is_some_and(|dev| dev != m.dev()) => {
-            let kind = if path.to_str().is_none() {
-                "error"
-            } else {
-                "mount_boundary"
-            };
-            f.incomplete = true;
-            let mut value = row(kind, path, &m, &f);
-            value["error"] = json!(if kind == "error" {
-                "non-UTF-8 path"
-            } else {
-                "different device"
-            });
-            emit(value)?;
-            return Ok(f);
-        }
         Ok(m) => m,
         Err(e) => {
             error_row(path, &e)?;
@@ -64,6 +48,20 @@ fn walk(
             return Ok(f);
         }
     };
+    let gap = match path.to_str() {
+        None => Some(("error", "non-UTF-8 path")),
+        _ if device.is_some_and(|d| d != meta.dev()) => {
+            Some(("mount_boundary", "different device"))
+        }
+        _ => None,
+    };
+    if let Some((kind, reason)) = gap {
+        f.incomplete = true;
+        let mut value = row(kind, path, &meta, &f);
+        value["error"] = json!(reason);
+        emit(value)?;
+        return Ok(f);
+    }
     f.apparent = meta.len();
     if meta.is_dir() || meta.nlink() <= 1 || links.insert((meta.dev(), meta.ino())) {
         f.allocated = meta.blocks().saturating_mul(512);

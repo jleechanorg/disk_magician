@@ -108,11 +108,8 @@ impl Job {
         let mut out = unsafe { File::from_raw_fd(fd) };
         let budget = self.budget_bytes;
         let mut defer = |reason: &str| -> Result<u8> {
-            writeln!(
-                out,
-                "{}",
-                json!({"event":"deferred","reason":reason,"workers":0})
-            )?;
+            let event = json!({"event":"deferred","reason":reason,"workers":0});
+            writeln!(out, "{event}")?;
             Ok(75)
         };
         if budget == 0 {
@@ -124,14 +121,8 @@ impl Job {
         if env::var_os("DISKM_MANAGED_RUN").is_some() {
             return defer("nested_parent_unverified");
         }
-        ensure!(
-            self.repo.is_dir()
-                && self.workers > 0
-                && self.memory_bytes > 0
-                && !self.purpose.is_empty()
-                && !self.purpose.contains('/'),
-            "invalid request"
-        );
+        validate(&self.repo, &self.purpose)?;
+        ensure!(self.workers > 0 && self.memory_bytes > 0, "invalid request");
         ensure!(
             !self.disposable || self.kind == "build",
             "only disposable builds"
@@ -142,11 +133,7 @@ impl Job {
         let dir = directory(&state().join("admission-v2"))?;
         let ledger = dir.join("claims.json");
         let guard = lock(&dir.join("lock"), 0)?;
-        let mut claims = if ledger.try_exists()? {
-            read(&ledger)?
-        } else {
-            json!({})
-        };
+        let mut claims = optional(&ledger, json!({}))?;
         let rows = claims.as_object_mut().context("invalid ledger")?;
         let (mut disk, mut ram, mut jobs, mut suite) =
             (budget, self.memory_bytes, self.workers, false);
@@ -179,12 +166,8 @@ impl Job {
         if ram > mem {
             return defer("memory_pressure");
         }
-        if !capacity(
-            idle,
-            available_parallelism()?.get(),
-            jobs,
-            suite && self.kind == "test",
-        ) {
+        let cores = available_parallelism()?.get();
+        if !capacity(idle, cores, jobs, suite && self.kind == "test") {
             return defer("cpu_pressure");
         }
         let id = format!("run-{}-{}", std::process::id(), now());
@@ -264,12 +247,8 @@ impl Job {
                     let Ok(exit) = child.wait() else {
                         break (74, "wait_failed");
                     };
-                    break failure.unwrap_or_else(|| {
-                        (
-                            exit.code().unwrap_or(128 + exit.signal().unwrap_or(0)),
-                            "exited",
-                        )
-                    });
+                    let code = exit.code().unwrap_or(128 + exit.signal().unwrap_or(0));
+                    break failure.unwrap_or((code, "exited"));
                 }
                 sleep(Duration::from_millis(500).max(started.elapsed() * 4));
             },

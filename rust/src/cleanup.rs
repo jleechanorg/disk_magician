@@ -15,14 +15,10 @@ pub struct Sweep {
 
 fn check_holds(unit: &Path) -> Result<()> {
     let path = state().join("evidence-holds.json");
-    if path.try_exists()? {
-        let holds = read(&path)?;
-        for p in holds.as_object().context("invalid holds")?.keys() {
-            ensure!(
-                !unit.starts_with(p) && !Path::new(p).starts_with(unit),
-                "KEEP"
-            );
-        }
+    let holds = optional(&path, json!({}))?;
+    let entries = holds.as_object().context("invalid holds")?;
+    for p in entries.keys().map(Path::new) {
+        ensure!(!unit.starts_with(p) && !p.starts_with(unit), "KEEP");
     }
     Ok(())
 }
@@ -41,10 +37,7 @@ fn artifact(unit: &Path, claim: &Value) -> Result<File> {
         entry.file_name() == "artifact" && entries.next().is_none(),
         "mixed build"
     );
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(entry.path())?;
+    let f = open(&entry.path(), OFlags::RDONLY)?;
     let m = f.metadata()?;
     ensure!(
         m.is_file() && m.nlink() == 1 && m.dev() == unit.metadata()?.dev(),
@@ -78,9 +71,7 @@ fn hash(mut input: impl io::Read) -> Result<String> {
 }
 fn recover(f: &File, id: &str, manifest: &Value) -> Result<Value> {
     let config = read(&state().join("recovery.json"))?;
-    let name = config["bucket"]
-        .as_str()
-        .context("private bucket required")?;
+    let name = config["bucket"].as_str().context("missing bucket")?;
     ensure!(
         name.chars()
             .all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
@@ -89,26 +80,17 @@ fn recover(f: &File, id: &str, manifest: &Value) -> Result<Value> {
     );
     let bucket = format!("gs://{name}");
     let describe = |kind: &str, url: &str| -> Result<Value> {
-        let data = output(Command::new("gcloud").args([
-            "storage",
-            kind,
-            "describe",
-            url,
-            "--raw",
-            "--format=json",
-        ]))?;
+        let args = ["storage", kind, "describe", url, "--raw", "--format=json"];
+        let data = output(Command::new("gcloud").args(args))?;
         Ok(serde_json::from_str(&data)?)
     };
     let b = describe("buckets", &bucket)?;
     let policy = &b["retentionPolicy"];
+    let seconds = policy["retentionPeriod"].as_str().context("retention")?;
     ensure!(
         b["iamConfiguration"]["publicAccessPrevention"] == "enforced"
             && policy["isLocked"] == true
-            && policy["retentionPeriod"]
-                .as_str()
-                .context("retention")?
-                .parse::<u64>()?
-                >= 604800,
+            && seconds.parse::<u64>()? >= 604800,
         "private retention unavailable"
     );
     let url = format!("{bucket}/diskm/{id}");
@@ -121,10 +103,8 @@ fn recover(f: &File, id: &str, manifest: &Value) -> Result<Value> {
         ensure!(status.success(), "upload failed");
     }
     let meta = describe("objects", &url)?;
-    let generation = meta["generation"]
-        .as_str()
-        .context("generation")?
-        .parse::<u64>()?;
+    let g = meta["generation"].as_str().context("generation")?;
+    let generation = g.parse::<u64>()?;
     ensure!(
         manifest.is_null() || manifest["entries"][id]["generation"] == generation,
         "generation mismatch"
@@ -147,7 +127,7 @@ fn recover(f: &File, id: &str, manifest: &Value) -> Result<Value> {
 fn retire(unit: &Path, scratch: &Path, dir: &Path, manifest: &Value) -> Result<Value> {
     let pending = dir.join("pending.json");
     ensure!(
-        !pending.try_exists()? || read(&pending)?.is_null(),
+        optional(&pending, Value::Null)?.is_null(),
         "previous transaction unresolved"
     );
     let id = unit.file_name().unwrap().to_str().context("non-UTF8")?;
@@ -183,7 +163,6 @@ fn retire(unit: &Path, scratch: &Path, dir: &Path, manifest: &Value) -> Result<V
     renameat_with(&stage, "unit/artifact", &stage, "artifact", flag)?;
     stage.sync_all()?;
     let verify = || -> Result<()> {
-        use rustix::fs::{openat, Mode, OFlags};
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK;
         let staged = File::from(openat(&stage, "artifact", flags, Mode::empty())?);
         ensure!(
@@ -217,13 +196,7 @@ fn finish(mut tx: Value, dir: &Path, scratch: &Path) -> Result<Value> {
         ".local/state/disk-magician/deletions.log",
     );
     fs::create_dir_all(log.parent().context("log path")?)?;
-    let mut log = OpenOptions::new()
-        .read(true)
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(log)?;
+    let mut log = open(&log, OFlags::RDWR | OFlags::APPEND | OFlags::CREATE)?;
     tx["state"] = json!("removed");
     tx["after"] = json!(free(scratch)?);
     let unit = tx["unit"].as_str().context("unit")?;
@@ -260,27 +233,20 @@ impl Sweep {
             unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 15) } == 0,
             "priority"
         );
-        let pending = dir.join("pending.json");
-        if pending.try_exists()? {
-            let tx = read(&pending)?;
-            if !tx.is_null() {
-                finish(tx, &dir, &scratch)?;
-            }
+        let tx = optional(&dir.join("pending.json"), Value::Null)?;
+        if !tx.is_null() {
+            finish(tx, &dir, &scratch)?;
         }
-        let manifest = self
-            .manifest
-            .as_deref()
-            .map(read)
-            .transpose()?
-            .unwrap_or(Value::Null);
+        let manifest = match &self.manifest {
+            Some(p) => read(p)?,
+            None => Value::Null,
+        };
         let cursor = dir.join("cursor.json");
         let key = identity(&self.root)?;
+        let saved = optional(&cursor, Value::Null)?;
         let mut next = Value::Null;
-        if cursor.try_exists()? {
-            let saved = read(&cursor)?;
-            if saved["root"] == key {
-                next = saved["next"].clone()
-            }
+        if saved["root"] == key {
+            next = saved["next"].clone()
         }
         if let Some(p) = next.as_str() {
             if !Path::new(p).starts_with(&self.root) || !Path::new(p).try_exists()? {
