@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self,File,OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component,Path,PathBuf};
 use std::process::{Command,Stdio};
@@ -27,6 +27,65 @@ fn git_bytes(repo:&Path,args:&[&str],desc:&str) -> Result<Vec<u8>,String> {
 }
 fn text(bytes:Vec<u8>) -> Result<String,String> {
     String::from_utf8(bytes).map_err(|_|"non-UTF8 Git output".into())
+}
+// Git object lookup by name alone does not guarantee that stored bytes hash to
+// that OID. Recompute the typed object hash from the very bytes we will parse;
+// do not write objects or use replace refs, filters, lazy fetch, or a worktree.
+fn verified_object(repo:&Path,kind:&str,oid:&str)->Result<Vec<u8>,String>{
+    if !is_pin(oid){return Err("invalid Git object OID".into());}
+    let bytes=git_bytes(repo,&["cat-file",kind,oid],"read pinned Git object")?;
+    let mut child=git(repo).args(["hash-object","-t",kind,"--stdin"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn().map_err(|e|e.to_string())?;
+    let wrote=child.stdin.take().ok_or("missing Git hash input")?.write_all(&bytes);
+    let result=child.wait_with_output().map_err(|e|e.to_string())?;
+    wrote.map_err(|e|e.to_string())?;
+    if !result.status.success()||text(result.stdout)?.trim()!=oid {
+        return Err(format!("Git {kind} object content mismatch: {oid}"));
+    }
+    Ok(bytes)
+}
+
+// Parse the hash-verified commit and tree bytes themselves, rather than asking
+// ls-tree to reread mutable Git storage after verifying it. Raw SHA-1 tree rows
+// carry a mode, one path component, NUL, and the 20-byte child OID.
+fn exact_tree(repo:&Path,pin:&str)->Result<Vec<(PathBuf,String,String)>,String>{
+    let commit=verified_object(repo,"commit",pin)?;
+    let header=commit.split(|&b|b==b'\n').next().ok_or("missing Git commit header")?;
+    let root=std::str::from_utf8(header).map_err(|_|"invalid Git commit header")?
+        .strip_prefix("tree ").filter(|oid|is_pin(oid)).ok_or("invalid Git commit tree")?;
+    let mut pending=vec![(PathBuf::new(),root.to_owned())];
+    let mut visited_paths=BTreeSet::new();
+    let mut entries=Vec::new();
+    while let Some((parent,tree_oid))=pending.pop(){
+        if parent.components().count()>128{return Err("Git tree nesting exceeds restore bound".into());}
+        let tree=verified_object(repo,"tree",&tree_oid)?;
+        if tree.is_empty(){return Err("empty Git directory is unsupported".into());}
+        let mut rest=tree.as_slice();
+        while !rest.is_empty(){
+            let space=rest.iter().position(|&b|b==b' ').ok_or("invalid Git tree mode")?;
+            let mode=std::str::from_utf8(&rest[..space]).map_err(|_|"invalid Git tree mode")?;
+            let row=&rest[space+1..];
+            let nul=row.iter().position(|&b|b==0).ok_or("invalid Git tree name")?;
+            let name=std::str::from_utf8(&row[..nul]).map_err(|_|"non-UTF8 Git path")?;
+            let name_path=Path::new(name);
+            if name.contains('/')||name_path.components().count()!=1||!path_safe(name_path){
+                return Err("unsafe Git tree path component".into());
+            }
+            let rel=parent.join(name_path);
+            if !visited_paths.insert(rel.clone()){return Err("duplicate Git tree entry".into());}
+            let raw_oid=row.get(nul+1..nul+21).ok_or("truncated Git tree OID")?;
+            let oid:String=raw_oid.iter().map(|b|format!("{b:02x}")).collect();
+            rest=&row[nul+21..];
+            match mode{
+                "40000"=>pending.push((rel,oid)),
+                "100644"|"100755"=>entries.push((rel,mode.to_owned(),oid)),
+                _=>return Err("unsafe/non-regular Git entry".into()),
+            }
+        }
+    }
+    entries.sort_by(|a,b|a.0.cmp(&b.0));
+    Ok(entries)
 }
 // Existing symlinks resolve fully, including ancestors. Missing suffixes are
 // allowed only below an existing canonical parent and with ordinary names.
@@ -184,20 +243,8 @@ pub(super) fn verify(cache:&Path,pin:&str,repo:&Path,dest:&Path,lfs_root:Option<
     if fs::read_to_string(marker).map_err(|e|e.to_string())?!=format!("{pin}\n"){return Err("source marker does not match exact pin".into());}
     let commit=text(git_bytes(&repo,&["rev-parse","--verify",&format!("{pin}^{{commit}}")],"exact commit")?)?;
     if commit.trim()!=pin {return Err("Git commit mismatch".into());}
-    let tree=git_bytes(&repo,&["ls-tree","-r","-z","--full-tree",pin],"exact Git tree")?;
-    let mut entries=Vec::new();
-    let mut expected=BTreeSet::new();
-    for row in tree.split(|&b|b==0).filter(|r|!r.is_empty()) {
-        let record=std::str::from_utf8(row).map_err(|_|"non-UTF8 Git path")?;
-        let (head,name)=record.split_once('\t').ok_or("invalid Git tree row")?;
-        let fields:Vec<_>=head.split(' ').collect();
-        let rel=PathBuf::from(name);
-        if fields.len()!=3 || fields[1]!="blob" || !["100644","100755"].contains(&fields[0])
-            || !is_pin(fields[2]) || !path_safe(&rel) || !expected.insert(rel.clone()){
-            return Err("unsafe/duplicate/non-regular Git entry".into());
-        }
-        entries.push((rel,fields[0].to_owned(),fields[2].to_owned()));
-    }
+    let entries=exact_tree(&repo,pin)?;
+    let expected:BTreeSet<_>=entries.iter().map(|(path,_,_)|path.clone()).collect();
     // Git does not track empty directories; any unlisted directory is also a mismatch.
     let mut exact_paths=expected.clone();
     for path in &expected {
@@ -216,7 +263,11 @@ pub(super) fn verify(cache:&Path,pin:&str,repo:&Path,dest:&Path,lfs_root:Option<
         let m=regular(&from)?;
         if (m.mode()&0o111!=0)!=(mode=="100755"){return Err("source executable mode differs from Git".into());}
         let size:u64=text(git_bytes(&repo,&["cat-file","-s",&oid],"Git blob size")?)?.trim().parse().map_err(|_|"invalid Git size")?;
-        let lfs=if size<=1024 {pointer(&git_bytes(&repo,&["cat-file","blob",&oid],"Git pointer")?)?}else{None};
+        let lfs=if size<=1024 {
+            let blob=verified_object(&repo,"blob",&oid)?;
+            if blob.len() as u64!=size{return Err("Git pointer/blob size changed".into());}
+            pointer(&blob)?
+        }else{None};
         let parent=to.parent().ok_or("destination path")?;
         fs::create_dir_all(parent).map_err(|e|e.to_string())?;
         if parent.canonicalize().map_err(|e|e.to_string())? != parent {
