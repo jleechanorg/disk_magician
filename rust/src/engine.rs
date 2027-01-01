@@ -28,7 +28,6 @@ static SIGNAL: AtomicI32 = AtomicI32::new(0);
 extern "C" fn on_signal(signal: i32) {
     SIGNAL.store(signal, Ordering::Relaxed);
 }
-
 fn emit(out: &mut File, v: Value) -> io::Result<()> {
     writeln!(out, "{v}")
 }
@@ -38,7 +37,6 @@ fn now_ns() -> u128 {
         .map(|d| d.as_nanos())
         .unwrap_or(0)
 }
-
 fn home() -> io::Result<PathBuf> {
     std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
@@ -120,7 +118,6 @@ fn atomic_json(path: &Path, value: &Value) -> io::Result<()> {
     file.sync_all()?;
     fs::rename(&tmp, path)
 }
-
 fn stop_group(pgid: u32) {
     if pgid <= 1 {
         return;
