@@ -23,7 +23,7 @@ impl Fx {
             .as_nanos();
         let root = base.join(format!("rec-{name}-{}-{nonce}", std::process::id()));
         fs::create_dir_all(root.join("home")).unwrap();
-        fs::create_dir_all(root.join("scratch/unit")).unwrap();
+        fs::create_dir_all(root.join("scratch/runs/unit")).unwrap();
         let root = root.canonicalize().unwrap();
         let home = root.join("home");
         let state = home.join(".disk_magician_state");
@@ -43,7 +43,7 @@ impl Fx {
             state.join("volumes/registry.json"),
             serde_json::json!({
             "schema_version":1,"volumes":{"scratch":{"state":"active","mountpoint":scratch,
-            "quota_bytes":1073741824,"class":"scratch","name":"diskm-scratch"}}})
+            "volume_root":base.canonicalize().unwrap(),"quota_bytes":1073741824,"class":"scratch","name":"diskm-scratch"}}})
             .to_string(),
         )
         .unwrap();
@@ -56,7 +56,7 @@ impl Fx {
             root,
             home,
             state,
-            scratch,
+            scratch: scratch.join("runs"),
             log,
         }
     }
@@ -118,39 +118,80 @@ fn fresh_unit_is_held_without_deletion_or_log() {
     assert_eq!(r["credited_bytes"], 0);
 }
 
+fn declare(fx: &Fx, unit: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let dir = fx.state.join("builds");
+    fs::create_dir_all(&dir).unwrap();
+    let p = dir.join(unit.file_name().unwrap());
+    let m = unit.metadata().unwrap();
+    fs::write(&p,serde_json::json!({"disposable":true,"kind":"build","root":unit,"identity":[m.dev(),m.ino()]}).to_string()).unwrap();
+    fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap();
+}
 #[test]
-fn old_build_is_staged_removed_and_logged_once() {
-    let fx = Fx::new("old");
+fn mutable_build_is_preserved_even_with_a_declaration_and_open_writer() {
+    use std::io::Write;
+    let fx = Fx::new("late");
     let unit = fx.scratch.join("unit");
-    fs::write(unit.join("data"), "old build").unwrap();
-    age(&unit.join("data"), 49 * 3600);
-    let out = fx.cleanup(&[]);
+    let path = unit.join("artifact");
+    fs::write(&path, "old").unwrap();
+    age(&path, 49 * 3600);
+    declare(&fx, &unit);
+    let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    let r = report(&fx.cleanup(&[]));
     assert_eq!(
-        out.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+        r["reasons"][unit.to_str().unwrap()],
+        "no immutable write barrier"
     );
-    let r = report(&out);
+    writer.write_all(b" and new").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"old and new");
+    assert!(!fx.log.exists());
+}
+#[cfg(target_os = "linux")]
+fn seal(file: &Path) {
+    assert!(Command::new("fsverity")
+        .arg("enable")
+        .arg(file)
+        .status()
+        .unwrap()
+        .success());
+}
+#[test]
+#[cfg(target_os = "linux")]
+fn old_build_is_staged_physically_removed_and_logged_once() {
+    let fx = Fx::new("sealed");
+    let unit = fx.scratch.join("unit");
+    let path = unit.join("artifact");
+    fs::write(&path, vec![42; 4 << 20]).unwrap();
+    age(&path, 49 * 3600);
+    declare(&fx, &unit);
+    seal(&path);
+    assert!(fs::OpenOptions::new().append(true).open(&path).is_err());
+    let r = report(&fx.cleanup(&[]));
     assert_eq!(r["retired"].as_array().unwrap().len(), 1, "{r}");
-    assert_eq!(r["credited_bytes"], 0);
-    assert!(!unit.exists(), "unit moved out of live path");
-    assert!(fx.scratch.join(".diskm-retired").exists());
+    assert_eq!(r["physical_deletion"], true);
+    assert!(!unit.exists());
+    let tx = &r["retired"][0];
+    assert!(!Path::new(tx["staged"].as_str().unwrap()).exists());
+    assert!(tx["after"].as_u64().unwrap() > tx["before"].as_u64().unwrap());
     let logged = fs::read_to_string(&fx.log).unwrap();
     assert_eq!(logged.lines().count(), 1);
     assert!(logged.contains(unit.to_str().unwrap()));
-    let second = fx.cleanup(&[]);
-    assert_eq!(second.status.code(), Some(0));
-    assert_eq!(report(&second)["retired"].as_array().unwrap().len(), 0);
-    assert_eq!(fs::read_to_string(&fx.log).unwrap().lines().count(), 1);
+    assert_eq!(
+        report(&fx.cleanup(&[]))["retired"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(fs::read_to_string(&fx.log).unwrap(), logged);
 }
-
 #[test]
-fn two_to_48_hours_requires_matching_backup_manifest() {
+fn four_to_48_hours_requires_matching_backup_manifest() {
     let fx = Fx::new("backup");
     let unit = fx.scratch.join("unit");
-    fs::write(unit.join("data"), "backup me").unwrap();
-    age(&unit.join("data"), 10 * 3600);
+    fs::write(unit.join("artifact"), "backup me").unwrap();
+    declare(&fx, &unit);
+    age(&unit.join("artifact"), 10 * 3600);
     let out = fx.cleanup(&[]);
     assert_eq!(report(&out)["retired"].as_array().unwrap().len(), 0);
     assert!(unit.exists());
@@ -170,9 +211,10 @@ fn two_to_48_hours_requires_matching_backup_manifest() {
 fn protected_and_mixed_units_are_held() {
     let fx = Fx::new("mixed");
     let unit = fx.scratch.join("unit");
-    fs::write(unit.join("data"), "git data").unwrap();
+    fs::write(unit.join("artifact"), "git data").unwrap();
     fs::create_dir_all(unit.join(".git")).unwrap();
-    age(&unit.join("data"), 9 * 3600);
+    declare(&fx, &unit);
+    age(&unit.join("artifact"), 49 * 3600);
     let out = fx.cleanup(&[]);
     assert_eq!(report(&out)["retired"].as_array().unwrap().len(), 0);
     assert!(unit.exists());

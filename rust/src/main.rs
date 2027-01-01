@@ -18,8 +18,13 @@ fn main() -> ExitCode {
             print!("{}", include_str!("../../.agents/skills/diskm/SKILL.md"))
         }
         Some("run" | "cleanup") => {
-            let all: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
-            return engine::dispatch(&all).unwrap_or(ExitCode::from(2));
+            return match engine::dispatch() {
+                Ok(code) => ExitCode::from(code),
+                Err(e) => {
+                    eprintln!("diskm: {e:#}");
+                    ExitCode::FAILURE
+                }
+            };
         }
         Some(cmd) => {
             eprintln!("diskm: unknown command {cmd:?}\n{USAGE}");

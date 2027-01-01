@@ -44,7 +44,7 @@ impl Fixture {
             state.join("volumes/registry.json"),
             serde_json::json!({
             "schema_version":1,"volumes":{"scratch":{"state":"active","mountpoint":scratch,
-            "quota_bytes":1073741824,"class":"scratch","name":"diskm-scratch"}}})
+            "volume_root":base.canonicalize().unwrap(),"quota_bytes":1073741824,"class":"scratch","name":"diskm-scratch"}}})
             .to_string(),
         )
         .unwrap();
