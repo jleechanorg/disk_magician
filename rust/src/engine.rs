@@ -3,11 +3,11 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 mod ffi {
@@ -25,14 +25,12 @@ mod ffi {
         pub fn flock(fd: i32, op: i32) -> i32;
         pub fn kill(pid: i32, sig: i32) -> i32;
         pub fn signal(sig: i32, handler: usize) -> usize;
-        pub fn dup(fd: i32) -> i32;
         pub fn setpriority(which: i32, who: u32, prio: i32) -> i32;
     }
 }
 const RESERVE: u64 = 10 << 30;
 const FLOOR: i64 = 4 * 3600;
 const BACKUP: i64 = 48 * 3600;
-const READ_CAP: u64 = 16 << 20;
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
 extern "C" fn on_signal(s: i32) {
     SIGNAL.store(s, Ordering::Relaxed);
@@ -65,12 +63,13 @@ fn private_dir(path: &Path) -> io::Result<()> {
     if let Some(p) = path.parent() {
         fs::create_dir_all(p)?;
     }
-    match fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
-    }
-    let m = fs::symlink_metadata(path)?;
+    let m = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => {
+            fs::DirBuilder::new().mode(0o700).create(path)?;
+            fs::symlink_metadata(path)?
+        }
+    };
     if m.is_dir() && m.uid() == euid() && m.mode() & 0o077 == 0 {
         Ok(())
     } else {
@@ -78,9 +77,9 @@ fn private_dir(path: &Path) -> io::Result<()> {
     }
 }
 fn private_file(path: &Path, write: bool, create: bool) -> io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(write).create(create).mode(0o600);
-    let f = opts.custom_flags(ffi::O_NOFOLLOW).open(path)?;
+    let mut o = OpenOptions::new();
+    o.read(true).write(write).create(create).mode(0o600);
+    let f = o.custom_flags(ffi::O_NOFOLLOW).open(path)?;
     let m = f.metadata()?;
     if m.is_file() && m.uid() == euid() && m.mode() & 0o077 == 0 {
         Ok(f)
@@ -102,13 +101,10 @@ fn read_json(path: &Path) -> io::Result<Option<Value>> {
     }
 }
 fn atomic_json(path: &Path, value: &Value) -> io::Result<()> {
-    if let Some(p) = path.parent() {
-        fs::create_dir_all(p)?;
-    }
     let tmp = path.with_extension(format!("tmp-{}-{}", std::process::id(), now_ns()));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true).mode(0o600);
-    let mut f = opts.custom_flags(ffi::O_NOFOLLOW).open(&tmp)?;
+    let mut o = OpenOptions::new();
+    o.write(true).create_new(true).mode(0o600);
+    let mut f = o.custom_flags(ffi::O_NOFOLLOW).open(&tmp)?;
     f.write_all(&serde_json::to_vec(value).map_err(io::Error::other)?)?;
     f.sync_all()?;
     fs::rename(&tmp, path)
@@ -168,16 +164,12 @@ fn free_bytes(path: &Path) -> io::Result<u64> {
         return Err(io::Error::other("df failed"));
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let row = text
+    let kib: u64 = text
         .lines()
         .nth(1)
-        .ok_or_else(|| io::Error::other("df missing"))?;
-    let kib: u64 = row
-        .split_whitespace()
-        .nth(3)
-        .ok_or_else(|| io::Error::other("df short"))?
-        .parse()
-        .map_err(|_| io::Error::other("df invalid"))?;
+        .and_then(|r| r.split_whitespace().nth(3))
+        .and_then(|x| x.parse().ok())
+        .ok_or_else(|| io::Error::other("df output invalid"))?;
     Ok(kib.saturating_mul(1024))
 }
 fn process_start(pid: u32) -> Option<String> {
@@ -257,11 +249,9 @@ fn output_used(c: &Value) -> Option<u64> {
 fn defer(resource: &str, reason: &str, extra: Value) -> Value {
     let mut v =
         json!({"event":"deferred","limiting_resource":resource,"reason":reason,"workers":0});
-    if let Some(o) = v.as_object_mut() {
-        if let Some(p) = extra.as_object() {
-            for (k, x) in p {
-                o.insert(k.clone(), x.clone());
-            }
+    if let (Some(o), Some(p)) = (v.as_object_mut(), extra.as_object()) {
+        for (k, x) in p {
+            o.insert(k.clone(), x.clone());
         }
     }
     v
@@ -313,7 +303,7 @@ fn admit(
     let rname = repo.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
     let base = scratch
         .join("runs")
-        .join(format!("{}", (now_ns() / 1_000_000_000) as i64 / 86400))
+        .join(format!("{}", now_ns() / 86_400_000_000_000))
         .join(rname)
         .join(format!("{purpose}-{pid}-{nonce}"));
     let stem = base.file_name().unwrap().to_string_lossy();
@@ -330,10 +320,9 @@ fn admit(
     let granted = workers.max(1).min(1);
     let claim = json!({
         "id": format!("run-{pid}"), "generation": format!("{pid}-{nonce}"), "pid": pid,
-        "start": start, "uid": euid(), "root": root, "build_root": build_root,
-        "budget": budget, "kind": kind, "purpose": purpose, "heavy": kind != "scratch",
-        "suite": kind == "test", "workers": granted,
-        "root_dev": rm.dev(), "root_ino": rm.ino(),
+        "start": start, "uid": euid(), "root": root, "build_root": build_root, "budget": budget,
+        "kind": kind, "purpose": purpose, "heavy": kind != "scratch", "suite": kind == "test",
+        "workers": granted, "root_dev": rm.dev(), "root_ino": rm.ino(),
         "build_dev": bm.as_ref().map(|m| m.dev()), "build_ino": bm.as_ref().map(|m| m.ino()),
         "status": "active"
     });
@@ -370,16 +359,11 @@ fn run_cmd(args: &[OsString]) -> io::Result<u8> {
         return Err(bad("missing command"));
     }
     let mut f = HashMap::new();
-    for pair in args[..split].chunks(2) {
-        if pair.len() != 2 {
-            return Err(bad("bad option"));
-        }
+    let mut it = args[..split].iter();
+    while let (Some(k), Some(v)) = (it.next(), it.next()) {
         f.insert(
-            pair[0]
-                .to_str()
-                .ok_or_else(|| bad("bad option"))?
-                .to_owned(),
-            pair[1].clone(),
+            k.to_str().ok_or_else(|| bad("bad option"))?.to_owned(),
+            v.clone(),
         );
     }
     let val = |k: &str| f.get(k).and_then(|v| v.to_str());
@@ -394,27 +378,24 @@ fn run_cmd(args: &[OsString]) -> io::Result<u8> {
         return Err(io::Error::last_os_error());
     }
     let mut out = unsafe { File::from_raw_fd(copy) };
-    let Some(budget) = val("--budget-bytes")
+    let budget = val("--budget-bytes")
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|b| *b > 0)
-    else {
+        .unwrap_or(0);
+    if budget == 0 {
         writeln!(
             &mut out,
             "{}",
             json!({"event":"deferred","reason":"budget_required"})
         )?;
         return Ok(75);
-    };
+    }
     let kind = val("--kind").ok_or_else(|| bad("missing kind"))?;
     if !matches!(kind, "build" | "evidence" | "test" | "scratch") {
         return Err(bad("unsupported kind"));
     }
     let purpose = val("--purpose").ok_or_else(|| bad("missing purpose"))?;
-    let workers: u32 = val("--workers")
-        .and_then(|w| w.parse().ok())
-        .filter(|n: &u32| *n > 0)
-        .unwrap_or(1);
-    let (mem, suite) = (0u64, false);
+    let workers: u32 = 1;
     let repo = fs::canonicalize(f.get("--repo").ok_or_else(|| bad("missing repo"))?)?;
     if std::env::var_os("DISKM_MANAGED_RUN").is_some() {
         writeln!(
@@ -424,7 +405,7 @@ fn run_cmd(args: &[OsString]) -> io::Result<u8> {
         )?;
         return Ok(75);
     }
-    let (claim, granted) = match admit(&repo, budget, kind, purpose, workers, mem, suite)? {
+    let (claim, granted) = match admit(&repo, budget, kind, purpose, workers, 0, false)? {
         Ok(v) => v,
         Err(r) => {
             writeln!(&mut out, "{r}")?;
@@ -450,14 +431,12 @@ fn run_cmd(args: &[OsString]) -> io::Result<u8> {
         74 => "output_budget_exceeded",
         _ => "abandoned",
     };
-    let id = claim["id"].as_str().unwrap_or("");
-    let generation = claim["generation"].as_str().unwrap_or("");
+    let (id, generation) = (
+        claim["id"].as_str().unwrap_or(""),
+        claim["generation"].as_str().unwrap_or(""),
+    );
     let _ = atomic_json(
-        &{
-            let dir = state_dir()?.join("run-admission/receipts");
-            private_dir(&dir)?;
-            dir.join(format!("{id}.json"))
-        },
+        &receipt(id)?,
         &json!({"event": "terminal", "id": id, "generation": generation, "status": outcome, "child_status": code}),
     );
     unsafe {
@@ -474,6 +453,11 @@ fn run_cmd(args: &[OsString]) -> io::Result<u8> {
     atomic_json(&ledger_path, &json!({"claims": rows}))?;
     result
 }
+fn receipt(id: &str) -> io::Result<PathBuf> {
+    let dir = state_dir()?.join("run-admission/receipts");
+    private_dir(&dir)?;
+    Ok(dir.join(format!("{id}.json")))
+}
 fn supervise(
     argv: &[OsString],
     claim: &Value,
@@ -488,39 +472,22 @@ fn supervise(
         .unwrap_or_else(|| root.clone());
     let id = claim["id"].as_str().unwrap_or("");
     let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..])
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-    for (k, v) in [
-        ("OUTPUT_ROOT", root.into_os_string()),
-        ("DISKM_BUILD_ROOT", build.into_os_string()),
-        ("DISKM_BUDGET_BYTES", budget.to_string().into()),
-        ("DISKM_MANAGED_RUN", "1".into()),
-        ("DISKM_PARENT_PID", std::process::id().to_string().into()),
-        ("DISKM_WORKERS", granted.to_string().into()),
-        ("CARGO_BUILD_JOBS", granted.to_string().into()),
-        (
-            "DISKM_KIND",
-            claim["kind"].as_str().unwrap_or("").to_owned().into(),
-        ),
-        (
-            "DISKM_PURPOSE",
-            claim["purpose"].as_str().unwrap_or("").to_owned().into(),
-        ),
-    ] {
-        cmd.env(k, v);
-    }
+    cmd.args(&argv[1..]);
+    cmd.env("OUTPUT_ROOT", &root)
+        .env("DISKM_BUILD_ROOT", &build)
+        .env("DISKM_BUDGET_BYTES", budget)
+        .env("DISKM_MANAGED_RUN", "1")
+        .env("DISKM_PARENT_PID", std::process::id())
+        .env("DISKM_WORKERS", granted)
+        .env("CARGO_BUILD_JOBS", granted)
+        .env("DISKM_KIND", claim["kind"].as_str().unwrap_or(""))
+        .env("DISKM_PURPOSE", claim["purpose"].as_str().unwrap_or(""));
     cmd.process_group(0);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             let _ = atomic_json(
-                &{
-                    let dir = state_dir()?.join("run-admission/receipts");
-                    private_dir(&dir)?;
-                    dir.join(format!("{id}.json"))
-                },
+                &receipt(id)?,
                 &json!({"event":"terminal","id":id,"status":"spawn_failed"}),
             );
             return Err(e);
@@ -553,11 +520,7 @@ fn supervise(
             stop_group(pgid);
             let _ = child.wait();
             let _ = atomic_json(
-                &{
-                    let dir = state_dir()?.join("run-admission/receipts");
-                    private_dir(&dir)?;
-                    dir.join(format!("{id}.json"))
-                },
+                &receipt(id)?,
                 &json!({"event":"terminal","id":id,"status":"measurement_failed"}),
             );
             return Ok(74);
@@ -575,6 +538,51 @@ fn supervise(
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+fn tree_state(root: &Path) -> io::Result<(String, Option<i64>, bool, bool)> {
+    use std::hash::{Hash, Hasher};
+    let (mut files, mut stack, mut inc, mut mixed) =
+        (Vec::new(), vec![root.to_path_buf()], false, false);
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else {
+            inc = true;
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            mixed |= e.file_name() == ".git" || e.file_name() == ".diskm-ballast";
+            match fs::symlink_metadata(&p) {
+                Ok(m) if m.is_dir() && !m.file_type().is_symlink() => stack.push(p),
+                Ok(m) if m.file_type().is_symlink() || m.is_file() => files.push(p),
+                Err(_) => inc = true,
+                _ => {}
+            }
+        }
+    }
+    files.sort();
+    let (mut newest, mut h) = (
+        None::<i64>,
+        std::collections::hash_map::DefaultHasher::new(),
+    );
+    for p in &files {
+        p.strip_prefix(root)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .hash(&mut h);
+        let Ok(m) = fs::symlink_metadata(p) else {
+            inc = true;
+            continue;
+        };
+        newest = Some(newest.map_or(m.mtime(), |o| o.max(m.mtime())));
+        m.len().hash(&mut h);
+        if m.is_file() {
+            match fs::read(p) {
+                Ok(d) if d.len() <= 16 << 20 => d.hash(&mut h),
+                _ => inc = true,
+            }
+        }
+    }
+    Ok((format!("{:016x}", h.finish()), newest, inc, mixed))
+}
 fn stage_unit(unit: &Path, tx: &str, scratch: &Path, dev: u64, ino: u64) -> io::Result<Value> {
     let staging = scratch.join(".diskm-retired");
     private_dir(&staging)?;
@@ -591,7 +599,6 @@ fn stage_unit(unit: &Path, tx: &str, scratch: &Path, dev: u64, ino: u64) -> io::
     if moved.dev() != dev || moved.ino() != ino {
         return Err(io::Error::other("identity changed"));
     }
-    let absent = fs::symlink_metadata(unit).is_err();
     let line = format!(
         "{}\tdiskm\tretire_unit\t0\t{}\tstaged={} tx={tx}\n",
         (now_ns() / 1_000_000_000) as i64,
@@ -625,7 +632,7 @@ fn stage_unit(unit: &Path, tx: &str, scratch: &Path, dev: u64, ino: u64) -> io::
     )?;
     Ok(json!({
         "tx": tx, "result": "retired_pending", "credited_removal": false,
-        "original_absent": absent, "staged": dest, "recovery_retained": true
+        "staged": dest, "recovery_retained": true
     }))
 }
 fn cleanup(args: &[OsString]) -> io::Result<u8> {
@@ -639,7 +646,6 @@ fn cleanup(args: &[OsString]) -> io::Result<u8> {
                 .ok_or_else(|| bad("missing value"))
         };
         match a {
-            "--clean" => i += 1,
             "--root" => {
                 root = Some(PathBuf::from(next()?));
                 i += 2;
@@ -700,7 +706,7 @@ fn cleanup(args: &[OsString]) -> io::Result<u8> {
             held.push(unit);
             continue;
         };
-        let Ok((digest, newest, incomplete, mixed)) = tree_state(&unit) else {
+        let Ok((digest, newest, inc, mixed)) = tree_state(&unit) else {
             held.push(unit);
             continue;
         };
@@ -709,7 +715,7 @@ fn cleanup(args: &[OsString]) -> io::Result<u8> {
             .as_ref()
             .and_then(|d| d.get(unit.to_string_lossy().as_ref()).cloned())
             .is_some_and(|v| v["digest"] == digest);
-        if incomplete || mixed || age < FLOOR || (age <= BACKUP && !backup_ok) {
+        if inc || mixed || age < FLOOR || (age <= BACKUP && !backup_ok) {
             held.push(unit);
             continue;
         }
@@ -719,17 +725,13 @@ fn cleanup(args: &[OsString]) -> io::Result<u8> {
             Err(_) => held.push(unit),
         }
     }
-    let complete = index >= entries.len();
-    atomic_json(
-        &cp_path,
-        &json!({"index":index,"entries":entries,"total":entries.len()}),
-    )?;
+    atomic_json(&cp_path, &json!({"index":index,"total":entries.len()}))?;
     let report = json!({
         "schema_version": 1, "command": "cleanup", "clean": true, "workers": 1,
         "low_priority": true, "entries_this_slice": processed, "entries_total": entries.len(),
-        "result": if complete { "completed" } else { "partial" }, "retired": retired,
+        "result": if index >= entries.len() { "completed" } else { "partial" }, "retired": retired,
         "held": held, "credited_bytes": 0, "physical_deletion": false
     });
-    println!("{}", serde_json::to_string_pretty(&report)?);
-    Ok(if complete { 0 } else { 75 })
+    println!("{report}");
+    Ok(if index >= entries.len() { 0 } else { 75 })
 }
