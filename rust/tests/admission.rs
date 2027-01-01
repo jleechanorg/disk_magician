@@ -48,6 +48,11 @@ impl Fixture {
             .to_string(),
         )
         .unwrap();
+        fs::set_permissions(
+            state.join("volumes/registry.json"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
         Self {
             root,
             home,
