@@ -384,6 +384,7 @@ exec "$FIXTURE_GIT" "$@"
     assert!(out.status.success(),"stdout={} stderr={}",String::from_utf8_lossy(&out.stdout),String::from_utf8_lossy(&out.stderr));
     let value:Value=serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(value["fixture_decision"],"restored_fixture_candidate");
+    assert_eq!(value["archive_receipt_verified"],false);
     assert_eq!(value["live_release_allowed"],false);
     assert_eq!(value["restore_proof"]["verified"],true);
     assert_eq!(value["restore_proof"]["durable_private_remote_verified"],false);
@@ -403,6 +404,7 @@ exec "$FIXTURE_GIT" "$@"
     assert!(repeated.status.success(),"{}",String::from_utf8_lossy(&repeated.stderr));
     let value:Value=serde_json::from_slice(&repeated.stdout).unwrap();
     assert_eq!(value["fixture_decision"],"already_absent");
+    assert_eq!(value["archive_receipt_verified"],false);
     assert!(value["restore_proof"].is_null(),"absence does not establish archived recovery");
     assert_eq!(value["live_release_allowed"],false);
     assert_eq!(fs::read(archived.join("paint.png")).unwrap(),bytes);
