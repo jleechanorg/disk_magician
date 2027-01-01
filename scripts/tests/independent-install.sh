@@ -27,6 +27,22 @@ if [ "$os" = Darwin ]; then
   fi
   if [ -z "$identity" ]; then
     echo 'signed macOS package proof unverified: no Apple Development signing identity available in this runner'
+    digest=$(shasum -a 256 "$binary" | awk '{print $1}')
+    sha=$(git -C "$repo" rev-parse HEAD)
+    for bad in traversal revision; do
+      python3 - "$work/$bad.json" "$os_name" "$cpu" "$sha" "$digest" "$bad" <<'PY3'
+import json, sys
+path, os_name, cpu, sha, digest, bad = sys.argv[1:]
+doc = {"schema_version":1,"os":os_name,"architecture":cpu,"provenance":"clean-ci-independent-build",
+       "source_sha":"../" if bad == "revision" else sha,"binary":"../legacy/diskm" if bad == "traversal" else "diskm","binary_sha256":digest}
+open(path,"w").write(json.dumps(doc))
+PY3
+      bad_sha=$(shasum -a 256 "$work/$bad.json" | awk '{print $1}')
+      if HOME="$home" DISK_MAGICIAN_STATE_DIR="$state" "$repo/scripts/deploy_native.sh" \
+        --package "$package" --manifest "$work/$bad.json" --manifest-sha256 "$bad_sha" >/dev/null 2>&1; then
+        echo "invalid $bad manifest accepted" >&2; exit 1
+      fi
+    done
     # Keep the signing verification enforced: an unsigned package must be
     # rejected by the installer rather than silently accepted.
     python3 - "$work/unsigned.json" "$os_name" "$cpu" "$sha" "$digest" <<'PY2'
@@ -59,6 +75,21 @@ if identity: doc["codesign_identity"] = identity
 open(path, "w").write(json.dumps(doc, sort_keys=True))
 PY
 manifest_sha=$(shasum -a 256 "$work/manifest.json" | awk '{print $1}')
+for pair in 'traversal ../legacy/diskm' 'revision invalid'; do
+  set -- $pair
+  python3 - "$work/$1.json" "$os_name" "$cpu" "$sha" "$digest" "$1" <<'PY3'
+import json, sys
+path, os_name, cpu, sha, digest, bad = sys.argv[1:]
+doc = {"schema_version":1,"os":os_name,"architecture":cpu,"provenance":"clean-ci-independent-build",
+       "source_sha":"../" if bad == "revision" else sha,"binary":"../legacy/diskm" if bad == "traversal" else "diskm","binary_sha256":digest}
+open(path,"w").write(json.dumps(doc))
+PY3
+  bad_sha=$(shasum -a 256 "$work/$1.json" | awk '{print $1}')
+  if HOME="$home" DISK_MAGICIAN_STATE_DIR="$state" "$repo/scripts/deploy_native.sh" \
+    --package "$package" --manifest "$work/$1.json" --manifest-sha256 "$bad_sha" >/dev/null 2>&1; then
+    echo "invalid $1 manifest accepted" >&2; exit 1
+  fi
+done
 log="$work/legacy.log"
 cat > "$work/legacy/diskm" <<SH
 #!/bin/sh

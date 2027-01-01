@@ -17,8 +17,15 @@ case $(uname -s) in
   Darwin)
     hdiutil create -quiet -size 14g -type SPARSE -fs APFS -volname DiskmTest "$volume.sparseimage"
     hdiutil attach -quiet -nobrowse -mountpoint "$volume" "$volume.sparseimage"
-    trap 'hdiutil detach "$volume"' EXIT
+    detach_fixture() {
+      for delay in 1 2 4 8; do
+        sleep "$delay"
+        if hdiutil detach "$volume"; then return 0; fi
+      done
+      return 1
+    }
+    trap detach_fixture EXIT
     ;;
 esac
 export OUTPUT_ROOT="$(cd "$volume" && pwd -P)"
-cargo test --locked --no-fail-fast -- --test-threads=1
+cargo test --release --locked --no-fail-fast -- --test-threads=1

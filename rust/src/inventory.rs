@@ -1,6 +1,5 @@
 use serde_json::json;
 use std::collections::HashSet;
-use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
@@ -20,24 +19,24 @@ fn emit(v: serde_json::Value) -> io::Result<()> {
     serde_json::to_writer(&mut out, &v)?;
     out.write_all(b"\n")
 }
-fn max(slot: &mut Option<i64>, value: Option<i64>) {
-    if let Some(v) = value {
-        *slot = Some(slot.map_or(v, |o| o.max(v)));
-    }
-}
 fn error_row(path: &Path, e: &io::Error) -> io::Result<()> {
     emit(
         json!({"schema_version":1,"kind":"error","path":path.to_string_lossy(),"incomplete":true,"error":e.to_string()}),
     )
 }
 fn row(kind: &str, path: &Path, m: &fs::Metadata, f: &Facts) -> serde_json::Value {
-    json!({"schema_version":1,"kind":kind,"path":path.to_string_lossy(),"device":m.dev(),"inode":m.ino(),"hard_links":m.nlink(),"apparent_bytes":f.apparent,"allocated_bytes":f.allocated,"mtime_unix_seconds":m.mtime(),"newest_data_mtime_unix_seconds":f.data,"newest_git_admin_mtime_unix_seconds":f.git,"newest_directory_mtime_unix_seconds":f.directory,"git_marker":"none","incomplete":f.incomplete,"error":null})
+    json!({"schema_version":1,"kind":kind,"path":path.to_string_lossy(),
+        "device":m.dev(),"inode":m.ino(),"hard_links":m.nlink(),
+        "apparent_bytes":f.apparent,"allocated_bytes":f.allocated,
+        "mtime_unix_seconds":m.mtime(),"newest_data_mtime_unix_seconds":f.data,
+        "newest_git_admin_mtime_unix_seconds":f.git,
+        "newest_directory_mtime_unix_seconds":f.directory,
+        "git_marker":"none","incomplete":f.incomplete,"error":null})
 }
 fn walk(
     path: &Path,
-    device: u64,
+    device: Option<u64>,
     all: bool,
-    explicit: bool,
     links: &mut HashSet<(u64, u64)>,
 ) -> io::Result<Facts> {
     let meta = match fs::symlink_metadata(path) {
@@ -60,7 +59,7 @@ fn walk(
             ..Default::default()
         });
     }
-    if meta.dev() != device {
+    if device.is_some_and(|d| meta.dev() != d) {
         emit(
             json!({"schema_version":1,"kind":"mount_boundary","path":path.to_string_lossy(),"device":meta.dev(),"incomplete":true}),
         )?;
@@ -80,13 +79,13 @@ fn walk(
             f.allocated = meta.blocks().saturating_mul(512);
         }
         if admin {
-            max(&mut f.git, Some(meta.mtime()));
+            f.git = Some(meta.mtime());
         } else {
-            max(&mut f.data, Some(meta.mtime()));
+            f.data = Some(meta.mtime());
         }
         if link {
             emit(row("symlink", path, &meta, &f))?;
-        } else if explicit || all || meta.len() >= LARGE {
+        } else if device.is_none() || all || meta.len() >= LARGE {
             emit(row("file", path, &meta, &f))?;
         }
         return Ok(f);
@@ -114,25 +113,22 @@ fn walk(
             return Ok(f);
         }
     };
-    let mut kids: Vec<PathBuf> = Vec::new();
     for entry in entries {
-        match entry {
-            Ok(e) => kids.push(e.path()),
+        let kid = match entry {
+            Ok(e) => e.path(),
             Err(e) => {
                 error_row(path, &e)?;
                 f.incomplete = true;
+                continue;
             }
-        }
-    }
-    kids.sort();
-    for kid in kids {
-        let c = walk(&kid, device, all, false, links)?;
+        };
+        let c = walk(&kid, Some(meta.dev()), all, links)?;
         f.apparent = f.apparent.saturating_add(c.apparent);
         f.allocated = f.allocated.saturating_add(c.allocated);
         f.incomplete |= c.incomplete;
-        max(&mut f.directory, c.directory);
-        max(&mut f.data, c.data);
-        max(&mut f.git, c.git);
+        f.directory = f.directory.max(c.directory);
+        f.data = f.data.max(c.data);
+        f.git = f.git.max(c.git);
     }
     let mut value = row("directory", path, &meta, &f);
     value["git_marker"] = json!(match fs::symlink_metadata(path.join(".git")) {
@@ -143,35 +139,14 @@ fn walk(
     emit(value)?;
     Ok(f)
 }
-pub fn run(args: Vec<OsString>) -> Result<(), String> {
-    let (mut all, mut paths) = (false, Vec::new());
-    for arg in args {
-        if arg == "--files" {
-            all = true;
-        } else {
-            paths.push(PathBuf::from(arg));
-        }
-    }
-    if paths.is_empty() {
-        return Err("inventory requires at least one root".into());
-    }
+pub fn run(paths: Vec<PathBuf>, all: bool) -> anyhow::Result<u8> {
     let (mut links, mut incomplete) = (HashSet::new(), false);
     for path in paths {
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(e) => {
-                error_row(&path, &e).map_err(|x| x.to_string())?;
-                incomplete = true;
-                continue;
-            }
-        };
-        incomplete |= walk(&path, meta.dev(), all, meta.is_file(), &mut links)
-            .map_err(|e| e.to_string())?
-            .incomplete;
+        incomplete |= walk(&path, None, all, &mut links)?.incomplete;
     }
-    if incomplete {
-        Err("inventory incomplete; see error and mount_boundary rows".into())
-    } else {
-        Ok(())
-    }
+    anyhow::ensure!(
+        !incomplete,
+        "inventory incomplete; see error and mount_boundary rows"
+    );
+    Ok(0)
 }

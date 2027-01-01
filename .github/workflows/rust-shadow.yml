@@ -43,7 +43,7 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
       - name: Build and run the candidate executable
-        run: cargo run --locked -- --help
+        run: cargo run --release --locked -- --help
       - name: Unit tests
         run: bash ../scripts/tests/mounted-scratch.sh
       - name: Lint
@@ -52,13 +52,13 @@ jobs:
       - name: Independent install proof
         if: ${{ !cancelled() }}
         env:
-          DISKM_TEST_PACKAGE_BINARY: ${{ github.workspace }}/rust/target/debug/diskm
+          DISKM_TEST_PACKAGE_BINARY: ${{ github.workspace }}/rust/target/release/diskm
         run: bash scripts/tests/independent-install.sh
         working-directory: ${{ github.workspace }}
       - name: Preserve the tested preview executable
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: diskm-rust-${{ matrix.os }}
-          path: rust/target/debug/diskm
+          path: rust/target/release/diskm
           if-no-files-found: error
           retention-days: 3

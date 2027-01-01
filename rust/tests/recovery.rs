@@ -93,12 +93,7 @@ fn report(out: &std::process::Output) -> Value {
 fn age(path: &Path, secs: u64) {
     let t = SystemTime::now() - std::time::Duration::from_secs(secs);
     let st = std::fs::FileTimes::new().set_accessed(t).set_modified(t);
-    fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .unwrap()
-        .set_times(st)
-        .unwrap();
+    fs::File::open(path).unwrap().set_times(st).unwrap();
 }
 #[test]
 fn fresh_unit_is_held_without_deletion_or_log() {
@@ -162,9 +157,9 @@ fn old_build_is_staged_physically_removed_and_logged_once() {
     let unit = fx.scratch.join("unit");
     let path = unit.join("artifact");
     fs::write(&path, vec![42; 4 << 20]).unwrap();
+    seal(&path);
     age(&path, 49 * 3600);
     declare(&fx, &unit);
-    seal(&path);
     assert!(fs::OpenOptions::new().append(true).open(&path).is_err());
     let r = report(&fx.cleanup(&[]));
     assert_eq!(r["retired"].as_array().unwrap().len(), 1, "{r}");

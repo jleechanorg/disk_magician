@@ -15,12 +15,35 @@ mod cleanup;
 mod run;
 
 #[derive(Parser)]
+#[command(name = "diskm")]
 enum Action {
+    /// Stream filesystem facts as JSON Lines.
+    Inventory {
+        #[arg(required = true)]
+        roots: Vec<PathBuf>,
+        #[arg(long)]
+        files: bool,
+    },
+    /// Print the operator review skill.
+    Review,
+    /// Launch a job with a shared reservation and measured output budget.
     Run(run::Job),
+    /// Sweep declared single-artifact builds under Scratch/runs.
     Cleanup(cleanup::Sweep),
 }
 pub fn dispatch() -> Result<u8> {
-    match Action::parse() {
+    let action = Action::try_parse().unwrap_or_else(|e| {
+        if e.kind() == clap::error::ErrorKind::InvalidSubcommand {
+            eprintln!("unknown command");
+        }
+        e.exit()
+    });
+    match action {
+        Action::Inventory { roots, files } => crate::inventory::run(roots, files),
+        Action::Review => {
+            print!("{}", include_str!("../../.agents/skills/diskm/SKILL.md"));
+            Ok(0)
+        }
         Action::Run(job) => job.launch(),
         Action::Cleanup(sweep) => sweep.execute(),
     }
