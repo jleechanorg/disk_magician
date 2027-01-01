@@ -244,7 +244,7 @@ fn offline_storage(fx: &Fixture) {
     let client = fx.root.join("gcloud");
     fs::write(
         &client,
-        r#"#!/bin/sh
+        r##"#!/bin/sh
 set -eu
 printf '%s\n' "$*" >> "$HOME/requests"
 bucket=gs://private-ci-fixture
@@ -272,7 +272,7 @@ case "$*" in
     cat "$obj" ;;
   *) echo "unexpected or unpinned fixture request" >&2; exit 19 ;;
 esac
-"#,
+"##,
     )
     .unwrap();
     fs::set_permissions(&client, fs::Permissions::from_mode(0o700)).unwrap();
