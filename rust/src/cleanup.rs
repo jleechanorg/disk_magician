@@ -75,6 +75,7 @@ fn recover(f: &File, id: &str, manifest: &Value) -> Result<Value> {
     ensure!(
         name.chars()
             .all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
+            && !name.is_empty()
             && name != "wa-test-evidence",
         "invalid recovery bucket"
     );

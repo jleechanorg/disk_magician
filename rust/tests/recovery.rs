@@ -325,6 +325,7 @@ fn recovery_requires_private_retention_generation_and_matching_bytes() {
     let client = fx.root.join("gcloud");
     fs::write(&client,r##"#!/bin/sh
 set -eu
+test "$(readlink "/proc/$PPID/exe")" = /usr/bin/timeout
 uri=gs://private-ci-fixture/diskm/unit
 case "$*" in
   "storage buckets describe gs://private-ci-fixture --raw --format=json")

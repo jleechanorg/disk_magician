@@ -143,6 +143,12 @@ impl Job {
             jobs = jobs.saturating_add(row["workers"].as_u64().context("workers")? as usize);
             suite |= row["kind"] == "test";
         }
+        if !finished.is_empty() {
+            for done in finished {
+                rows.remove(&done);
+            }
+            save(&ledger, &claims)?;
+        }
         let _io = if self.io_heavy {
             let Ok(slot) = lock(&state().join("traversal.lock"), libc::LOCK_NB) else {
                 return defer("io_busy");
@@ -184,15 +190,12 @@ impl Job {
             "budget":budget,"workers":self.workers,"memory":self.memory_bytes,"idle":idle,
             "kind":self.kind,"purpose":self.purpose,"disposable":self.disposable,"hard_limit":false
         });
-        for done in finished {
-            rows.remove(&done);
-        }
         if self.disposable {
             let f = File::create_new(root.join("artifact"))?;
             claim["artifact"] = artifact_key(&f)?;
             save(&directory(&state().join("builds"))?.join(&id), &claim)?;
         }
-        rows.insert(id.clone(), claim.clone());
+        claims[&id] = claim.clone();
         save(&ledger, &claims)?;
         drop(guard);
         writeln!(out, "{claim}")?;

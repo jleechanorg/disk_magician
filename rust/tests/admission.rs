@@ -685,7 +685,10 @@ fn corrupt_terminal_receipt_keeps_only_its_own_commitment() {
     fs::write(dir.join(&id), b"{").unwrap();
     let second = fx.run_job("unrelated", "1048576", "exit 0");
     assert!(second.status.success(), "{second:?}");
+    let denied = fx.run_job("too-large", "18446744073709551615", "exit 1");
+    assert_eq!(rows(&denied)[0]["reason"], "insufficient_disk_capacity");
     let claims: Value =
         serde_json::from_slice(&fs::read(dir.join("claims.json")).unwrap()).unwrap();
+    assert_eq!(claims.as_object().unwrap().len(), 1);
     assert_eq!(claims[&id]["budget"], 1048576);
 }
