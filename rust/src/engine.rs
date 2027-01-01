@@ -190,32 +190,40 @@ fn free_bytes(path: &Path) -> io::Result<u64> {
     Ok(kib.saturating_mul(1024))
 }
 fn probe_idle() -> io::Result<f64> {
+    if cfg!(target_os = "macos") {
+        let out = Command::new("top")
+            .args(["-l", "2", "-n", "0", "-s", "1"])
+            .output()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let idle = text
+            .lines()
+            .filter_map(|l| {
+                let (a, _b) = l.split_once("idle")?;
+                a.split_whitespace()
+                    .last()?
+                    .strip_suffix('%')?
+                    .parse::<f64>()
+                    .ok()
+            })
+            .last()
+            .ok_or_else(|| io::Error::other("cpu probe unavailable"))?;
+        return Ok(idle);
+    }
     let read = || -> io::Result<(u64, u64)> {
-        let text = if cfg!(target_os = "macos") {
-            let out = Command::new("/usr/sbin/sysctl")
-                .args(["-n", "kern.cp_time"])
-                .output()?;
-            String::from_utf8_lossy(&out.stdout).into_owned()
-        } else {
-            fs::read_to_string("/proc/stat")?
-                .lines()
-                .find(|l| l.starts_with("cpu "))
-                .unwrap_or("")
-                .to_owned()
-        };
-        let v: Vec<u64> = text
+        let text = fs::read_to_string("/proc/stat")?;
+        let line = text.lines().find(|l| l.starts_with("cpu ")).unwrap_or("");
+        let v: Vec<u64> = line
             .split_whitespace()
+            .skip(1)
+            .take(8)
             .filter_map(|x| x.parse().ok())
             .collect();
         if v.len() < 4 {
             return Err(io::Error::other("cpu probe unavailable"));
         }
-        let idle = if cfg!(target_os = "macos") {
-            v[3]
-        } else {
-            v[3] + v.get(4).copied().unwrap_or(0)
-        };
-        Ok((v.iter().sum::<u64>() - idle, v.iter().sum::<u64>()))
+        let idle = v[3] + v.get(4).copied().unwrap_or(0);
+        let total: u64 = v.iter().sum();
+        Ok((total.saturating_sub(idle), total))
     };
     let (b1, t1) = read()?;
     std::thread::sleep(Duration::from_millis(100));
@@ -358,15 +366,8 @@ fn remaining(c: &Value) -> u64 {
         _ => budget,
     }
 }
-fn defer(resource: &str, reason: &str, extra: Value) -> Value {
-    let mut v =
-        json!({"event":"deferred","limiting_resource":resource,"reason":reason,"workers":0});
-    if let (Some(o), Some(p)) = (v.as_object_mut(), extra.as_object()) {
-        for (k, x) in p {
-            o.insert(k.clone(), x.clone());
-        }
-    }
-    v
+fn defer(resource: &str, reason: &str, _extra: Value) -> Value {
+    json!({"event":"deferred","limiting_resource":resource,"reason":reason,"workers":0})
 }
 fn admit(
     repo: &Path,

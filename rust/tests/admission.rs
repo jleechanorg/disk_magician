@@ -190,10 +190,10 @@ fn nested_run_requires_live_parent_claim_and_never_expands_budget() {
     );
     let r = rows(&out);
     assert_eq!(r[0]["event"], "deferred");
-    // Real parent shares budget with nested child.
+    // Lean build refuses nested dispatch rather than trusting env or expanding budget.
     let bin = env!("CARGO_BIN_EXE_diskm");
     let script = format!(
-        "\"{bin}\" run --repo \"$OUTPUT_ROOT\" --purpose nested --kind build --budget-bytes 1048576 -- /bin/sh -c 'printf %s \"$OUTPUT_ROOT\" > \"$OUTPUT_ROOT/nested\"' 2>\"$OUTPUT_ROOT/nested.log\"; echo $? > \"$OUTPUT_ROOT/nested.status\""
+        "\"{bin}\" run --repo \"$OUTPUT_ROOT\" --purpose nested --kind build --budget-bytes 1048576 -- /bin/sh -c 'touch \"$OUTPUT_ROOT/nested-child\"' 2>\"$OUTPUT_ROOT/nested.log\"; echo $? > \"$OUTPUT_ROOT/nested.status\""
     );
     let out = fx.run_job("parent", "20971520", &script);
     assert_eq!(
@@ -209,13 +209,13 @@ fn nested_run_requires_live_parent_claim_and_never_expands_budget() {
         fs::read_to_string(root.join("nested.status"))
             .unwrap()
             .trim(),
-        "0"
+        "75"
+    );
+    assert!(
+        !root.join("nested-child").exists(),
+        "nested refusal must not spawn"
     );
     let log = fs::read_to_string(root.join("nested.log")).unwrap();
     let nested: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
-    assert_eq!(nested["event"], "nested");
-    assert_eq!(
-        fs::read_to_string(root.join("nested")).unwrap(),
-        root.to_string_lossy()
-    );
+    assert_eq!(nested["reason"], "nested_parent_unverified");
 }
