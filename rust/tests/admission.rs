@@ -402,3 +402,72 @@ fn upgrade_preserves_the_existing_host_state_and_scratch_permissions() {
         assert_eq!(fs::read(dir.join("previous")).unwrap(), b"untouched");
     }
 }
+
+#[test]
+fn installed_callers_share_one_verified_scratch_resolver() {
+    let fx = Fixture::new("consumers");
+    for args in [vec!["volume", "path", "scratch"], vec!["scratch-dir"]] {
+        let out = fx.cmd(&args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, format!("{}\n", fx.scratch.display()).as_bytes());
+    }
+    let verify = |p: &std::path::Path| fx.cmd(&["volume", "verify-mount"]).arg(p).output().unwrap();
+    let good = verify(&fx.scratch);
+    assert!(good.status.success() && good.stdout.is_empty(), "{good:?}");
+    assert!(!verify(&fx.home).status.success());
+    let sub = fx.scratch.join("mirror-output/project/branch");
+    for _ in 0..2 {
+        let out = fx
+            .cmd(&["scratch-dir", "mirror-output/project/branch"])
+            .output()
+            .unwrap();
+        assert!(out.status.success() && sub.is_dir(), "{out:?}");
+        assert_eq!(out.stdout, format!("{}\n", sub.display()).as_bytes());
+    }
+    std::os::unix::fs::symlink(&fx.home, fx.scratch.join("outside")).unwrap();
+    for bad in [
+        "../escape",
+        "/absolute",
+        "outside/escape",
+        "nested/../../escape",
+        "",
+    ] {
+        let out = fx.cmd(&["scratch-dir", bad]).output().unwrap();
+        assert!(
+            !out.status.success() && out.stdout.is_empty(),
+            "{bad}: {out:?}"
+        );
+    }
+    assert!(!fx.home.join("escape").exists());
+    assert!(!fx.root.join("escape").exists());
+    fs::remove_file(fx.state.join("volumes/registry.json")).unwrap();
+    for args in [
+        vec!["volume", "path", "scratch"],
+        vec!["scratch-dir", "never"],
+    ] {
+        let out = fx.cmd(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(75), "{out:?}");
+        assert!(out.stdout.is_empty());
+    }
+    assert!(!fx.scratch.join("never").exists());
+}
+
+#[test]
+fn standalone_temp_files_are_unique_private_and_inside_scratch() {
+    let fx = Fixture::new("temp");
+    let make = |purpose: &str| {
+        fx.cmd(&["scratch-temp-file", fx.root.to_str().unwrap(), purpose])
+            .output()
+            .unwrap()
+    };
+    let mut names = std::collections::HashSet::new();
+    for _ in 0..2 {
+        let out = make("agent-note");
+        assert!(out.status.success(), "{out:?}");
+        let p = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim_end());
+        assert!(p.canonicalize().unwrap().starts_with(&fx.scratch));
+        assert_eq!(p.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(names.insert(p));
+    }
+    assert!(!make("../escape").status.success());
+}
