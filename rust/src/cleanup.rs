@@ -1,8 +1,10 @@
 use super::*;
 use rustix::fs::{renameat_with, unlinkat, AtFlags, RenameFlags, CWD};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Seek, SeekFrom};
 use std::process::Stdio;
-
+type Tree = BTreeMap<String, Value>;
 #[derive(clap::Args)]
 pub struct Sweep {
     #[arg(long)]
@@ -14,14 +16,75 @@ pub struct Sweep {
     #[arg(long)]
     max_entries: Option<usize>,
 }
-
 fn check_holds(unit: &Path) -> Result<()> {
-    let path = state().join("evidence-holds.json");
-    let holds = optional(&path, json!({}))?;
-    let entries = holds.as_object().context("invalid holds")?;
-    for p in entries.keys().map(Path::new) {
+    let h = optional(&state().join("evidence-holds.json"), json!({}))?;
+    for p in h.as_object().context("holds")?.keys().map(Path::new) {
         ensure!(!unit.starts_with(p) && !p.starts_with(unit), "KEEP");
     }
+    Ok(())
+}
+fn ok_bucket(s: &str) -> bool {
+    let ok = |b: u8| b.is_ascii_alphanumeric() || b"-._".contains(&b);
+    !s.is_empty() && s != "wa-test-evidence" && s.bytes().all(ok)
+}
+fn hex64(s: &str) -> bool {
+    let ok = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    s.len() == 64 && s.bytes().all(ok)
+}
+fn sealed(f: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut d = [0u16; 34];
+        d[1] = 64;
+        libc::ioctl(f.as_raw_fd(), 0xc0046686u64 as _, d.as_mut_ptr()) == 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = f;
+        false
+    }
+}
+fn hash(mut r: impl Read) -> Result<String> {
+    let mut h = Sha256::new();
+    io::copy(&mut r, &mut h)?;
+    Ok(format!("{:x}", h.finalize()))
+}
+fn stamp(f: &File) -> Result<Value> {
+    let m = f.metadata()?;
+    Ok(json!([artifact_key(f)?, m.len(), m.modified()?]))
+}
+fn stage(scratch: &Path, id: &str) -> Result<(PathBuf, File)> {
+    let s = directory(&scratch.join(".diskm-retired"))?.join(format!("{id}-{}", now()));
+    fs::DirBuilder::new().mode(0o700).create(&s)?;
+    let f = File::open(&s)?;
+    Ok((s, f))
+}
+fn no_writers(target: &Path) -> Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    anyhow::bail!("open_writers_unverifiable: {target:?}");
+    #[cfg(target_os = "linux")]
+    for e in fs::read_dir("/proc").context("open_writers_unverifiable")? {
+        let pid = e?.path();
+        if pid
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            if let Ok(c) = fs::read_link(pid.join("cwd")) {
+                ensure!(!c.starts_with(target), "open writer");
+            }
+            for fd in fs::read_dir(pid.join("fd")).into_iter().flatten().flatten() {
+                if let Ok(l) = fs::read_link(fd.path()) {
+                    let s = l.to_string_lossy();
+                    ensure!(
+                        !Path::new(s.strip_suffix(" (deleted)").unwrap_or(&s)).starts_with(target),
+                        "open writer"
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
     Ok(())
 }
 fn artifact(unit: &Path, claim: &Value) -> Result<File> {
@@ -33,187 +96,331 @@ fn artifact(unit: &Path, claim: &Value) -> Result<File> {
         "undeclared unit"
     );
     check_holds(unit)?;
-    let mut entries = fs::read_dir(unit)?;
-    let entry = entries.next().context("empty")??;
-    let single = entry.file_name() == "artifact" && entries.next().is_none();
-    ensure!(single, "mixed build");
-    let f = open(&entry.path(), OFlags::RDONLY)?;
+    let mut it = fs::read_dir(unit)?;
+    let e = it.next().context("empty")??;
+    ensure!(
+        e.file_name() == "artifact" && it.next().is_none(),
+        "mixed build"
+    );
+    let f = open(&e.path(), OFlags::RDONLY)?;
     let m = f.metadata()?;
     ensure!(
-        m.is_file() && m.nlink() == 1 && m.dev() == unit.metadata()?.dev(),
+        m.is_file()
+            && m.nlink() == 1
+            && m.dev() == unit.metadata()?.dev()
+            && artifact_key(&f)? == claim["artifact"],
         "invalid artifact"
     );
-    ensure!(artifact_key(&f)? == claim["artifact"], "artifact replaced");
     Ok(f)
 }
-fn stamp(f: &File) -> Result<Value> {
-    let m = f.metadata()?;
-    Ok(json!([artifact_key(f)?, m.len(), m.modified()?]))
-}
-fn sealed(f: &File) -> bool {
-    // FS_IOC_MEASURE_VERITY: a successful measurement requires an immutable verity inode.
-    #[cfg(target_os = "linux")]
-    unsafe {
-        let mut digest = [0u16; 34];
-        digest[1] = 64;
-        libc::ioctl(f.as_raw_fd(), 0xc0046686u64 as _, digest.as_mut_ptr()) == 0
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = f;
-        false
-    }
-}
-fn hash(mut input: impl io::Read) -> Result<String> {
-    let mut h = Sha256::new();
-    io::copy(&mut input, &mut h)?;
-    Ok(format!("{:x}", h.finalize()))
-}
 fn recover(f: &File, id: &str, manifest: &Value) -> Result<Value> {
-    let config = read(&state().join("recovery.json"))?;
-    let name = config["bucket"].as_str().context("missing bucket")?;
-    ensure!(
-        name.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
-            && !name.is_empty()
-            && name != "wa-test-evidence",
-        "invalid recovery bucket"
-    );
+    let cfg = read(&state().join("recovery.json"))?;
+    let name = cfg["bucket"].as_str().context("missing bucket")?;
+    ensure!(ok_bucket(name), "invalid recovery bucket");
     let bucket = format!("gs://{name}");
-    let cloud = || {
-        let mut cmd = Command::new("/usr/bin/timeout");
-        cmd.args(["-k", "5s", "120s", "gcloud"]);
-        cmd
+    let g = |args: &[&str]| {
+        let mut c = Command::new("/usr/bin/timeout");
+        c.args(["-k", "5s", "120s", "gcloud"]).args(args);
+        c
     };
-    let describe = |kind: &str, url: &str| -> Result<Value> {
-        let args = ["storage", kind, "describe", url, "--raw", "--format=json"];
-        let data = output(cloud().args(args))?;
-        Ok(serde_json::from_str(&data)?)
+    let desc = |k, u| -> Result<Value> {
+        Ok(serde_json::from_str(&output(&mut g(&[
+            "storage",
+            k,
+            "describe",
+            u,
+            "--raw",
+            "--format=json",
+        ]))?)?)
     };
-    let b = describe("buckets", &bucket)?;
-    let policy = &b["retentionPolicy"];
-    let seconds = policy["retentionPeriod"].as_str().context("retention")?;
+    let b = desc("buckets", &bucket)?;
+    let (iam, p) = (&b["iamConfiguration"], &b["retentionPolicy"]);
+    let sec: u64 = p["retentionPeriod"]
+        .as_str()
+        .context("retention")?
+        .parse()?;
     ensure!(
-        b["iamConfiguration"]["publicAccessPrevention"] == "enforced"
-            && b["iamConfiguration"]["uniformBucketLevelAccess"]["enabled"] == true
-            && policy["isLocked"] == true
-            && seconds.parse::<u64>()? >= 604800,
+        iam["publicAccessPrevention"] == "enforced"
+            && iam["uniformBucketLevelAccess"]["enabled"] == true
+            && p["isLocked"] == true
+            && sec >= 604800,
         "private retention unavailable"
     );
     let url = format!("{bucket}/diskm/{id}");
     if manifest.is_null() {
-        let status = cloud()
-            .args(["storage", "cp", "--no-clobber", "-", &url])
-            .stdin(f.try_clone()?)
-            .stdout(Stdio::null())
-            .status()?;
-        ensure!(status.success(), "upload failed");
+        ensure!(
+            g(&["storage", "cp", "--no-clobber", "-", &url])
+                .stdin(f.try_clone()?)
+                .stdout(Stdio::null())
+                .status()?
+                .success(),
+            "upload failed"
+        );
     }
-    let meta = describe("objects", &url)?;
-    let g = meta["generation"].as_str().context("generation")?;
-    let generation = g.parse::<u64>()?;
+    let gen: u64 = desc("objects", &url)?["generation"]
+        .as_str()
+        .context("gen")?
+        .parse()?;
     ensure!(
-        manifest.is_null() || manifest["entries"][id]["generation"] == generation,
-        "generation mismatch"
+        manifest.is_null() || manifest["entries"][id]["generation"] == gen,
+        "gen mismatch"
     );
-    let pinned = format!("{url}#{generation}");
-    let mut cat = cloud()
-        .args(["storage", "cat", &pinned])
+    let pinned = format!("{url}#{gen}");
+    let mut cat = g(&["storage", "cat", &pinned])
         .stdout(Stdio::piped())
         .spawn()?;
-    let remote = hash(cat.stdout.take().unwrap());
+    let remote = hash(cat.stdout.take().unwrap())?;
     ensure!(cat.wait()?.success(), "download failed");
-    use io::Seek;
     let mut local = f;
     local.rewind()?;
     let digest = hash(local)?;
-    ensure!(remote? == digest, "recovery mismatch");
-    Ok(json!({"uri":pinned,"sha256":digest,"retention":policy}))
+    ensure!(remote == digest, "recovery mismatch");
+    Ok(json!({"uri":pinned,"sha256":digest,"retention":p}))
 }
-
-fn retire(unit: &Path, scratch: &Path, dir: &Path, proof: Option<&Value>) -> Result<Value> {
-    let pending = dir.join("pending.json");
+fn parse_parts(entry: &Value, unit: &Path) -> Result<(Tree, Vec<Value>)> {
+    let parts = entry["parts"].as_array().context("parts")?;
+    let u = Some(unit);
+    ensure!(
+        entry["source"].as_str().map(Path::new) == u && !parts.is_empty(),
+        "source/parts"
+    );
+    let (mut exp, mut proofs) = (Tree::new(), vec![]);
+    for part in parts {
+        let pr = &part["proof"];
+        let (obj, g) = pr["uri"]
+            .as_str()
+            .context("uri")?
+            .split_once('#')
+            .context("gen")?;
+        let (bkt, k) = obj
+            .strip_prefix("gs://")
+            .context("gs")?
+            .split_once('/')
+            .context("key")?;
+        ensure!(
+            part["source"].as_str().map(Path::new) == u
+                && ok_bucket(bkt)
+                && !k.is_empty()
+                && g.parse::<u64>()? > 0
+                && pr["sha256"].as_str().is_some_and(hex64),
+            "bad proof"
+        );
+        let members = part["members"].as_object().context("members")?;
+        let (mut keys, mut bytes) = (BTreeSet::new(), 0u64);
+        for (rel, sp) in members {
+            ensure!(
+                !rel.is_empty()
+                    && !rel.contains('\0')
+                    && Path::new(rel)
+                        .components()
+                        .all(|c| matches!(c, Component::Normal(_))),
+                "bad path"
+            );
+            match sp["type"].as_str().context("type")? {
+                "file" => {
+                    ensure!(
+                        sp["sha256"].as_str().is_some_and(hex64) && sp["link"].is_null(),
+                        "bad file"
+                    );
+                    bytes = bytes.saturating_add(sp["stat"][2].as_u64().context("size")?);
+                }
+                "dir" => ensure!(sp["sha256"].is_null() && sp["link"].is_null(), "bad dir"),
+                "symlink" => ensure!(sp["sha256"].is_null() && sp["link"].is_string(), "bad link"),
+                _ => anyhow::bail!("unsupported type"),
+            }
+            ensure!(exp.insert(rel.clone(), sp.clone()).is_none(), "dup member");
+            keys.insert(rel.as_str());
+        }
+        ensure!(pr["size"].as_u64() == Some(bytes), "size mismatch");
+        match &pr["members"] {
+            Value::Number(n) => ensure!(n.as_u64() == Some(keys.len() as u64), "member count"),
+            Value::Array(a) => {
+                let got: BTreeSet<_> = a
+                    .iter()
+                    .map(|v| v.as_str().context("m"))
+                    .collect::<Result<_>>()?;
+                ensure!(got == keys && a.len() == keys.len(), "members mismatch");
+            }
+            _ => anyhow::bail!("missing proof members"),
+        }
+        proofs.push(pr.clone());
+    }
+    Ok((exp, proofs))
+}
+fn walk_exact(root: &Path, dir: &Path, dev: u64, age: u64, out: &mut Tree) -> Result<()> {
+    for e in fs::read_dir(dir)? {
+        let p = e?.path();
+        ensure!(p.file_name() != Some(".git".as_ref()), "git marker");
+        let m = fs::symlink_metadata(&p)?;
+        ensure!(
+            m.dev() == dev && m.modified()?.elapsed()?.as_secs() >= age,
+            "boundary/age"
+        );
+        let rel = p
+            .strip_prefix(root)?
+            .to_str()
+            .context("non-UTF8")?
+            .to_owned();
+        let (k, l, s) = if m.is_dir() {
+            ("dir", Value::Null, Value::Null)
+        } else if m.is_symlink() {
+            (
+                "symlink",
+                json!(fs::read_link(&p)?.to_str().context("utf8")?),
+                Value::Null,
+            )
+        } else if m.is_file() {
+            ensure!(m.nlink() == 1, "hardlink");
+            let f = open(&p, OFlags::RDONLY)?;
+            ensure!(sealed(&f), "no immutable write barrier");
+            ("file", Value::Null, json!(hash(f)?))
+        } else {
+            anyhow::bail!("unsupported type");
+        };
+        let st = [m.dev(), m.ino(), m.len(), m.mtime() as u64];
+        out.insert(
+            rel,
+            json!({"type":k,"mode":m.mode(),"stat":st,"link":l,"sha256":s}),
+        );
+        if m.is_dir() {
+            walk_exact(root, &p, dev, age, out)?;
+        }
+    }
+    Ok(())
+}
+fn rm_tree(d: &Path) -> Result<()> {
+    for e in fs::read_dir(d)? {
+        let p = e?.path();
+        if fs::symlink_metadata(&p)?.is_dir() {
+            rm_tree(&p)?;
+        } else {
+            fs::remove_file(&p)?;
+        }
+    }
+    Ok(fs::remove_dir(d)?)
+}
+fn verify_exact(p: &Path, entry: &Value, exp: &Tree, age: u64) -> Result<()> {
+    ensure!(identity(p)? == entry["identity"], "identity");
+    let m = fs::symlink_metadata(p)?;
+    ensure!(m.modified()?.elapsed()?.as_secs() >= age, "age");
+    no_writers(p)?;
+    let mut live = Tree::new();
+    walk_exact(p, p, m.dev(), age, &mut live)?;
+    ensure!(&live == exp, "tree mismatch");
+    Ok(())
+}
+fn retire_exact(unit: &Path, scratch: &Path, dir: &Path, entry: &Value) -> Result<Value> {
     let id = unit.file_name().unwrap().to_str().context("non-UTF8")?;
+    let age = entry["min_age_secs"].as_u64().unwrap_or(14400);
+    ensure!(age >= 14400, "age");
+    let (exp, proofs) = parse_parts(entry, unit)?;
+    let _holds = lock(&state().join("evidence-holds.lock"), 0)?;
+    check_holds(unit)?;
+    verify_exact(unit, entry, &exp, age)?;
+    let (staging, sf) = stage(scratch, id)?;
+    let moved = staging.join("unit");
+    let mut tx = json!({"id":id,"unit":unit,"staged":moved,"identity":entry["identity"],"recovery":proofs,"before":free(scratch)?,"state":"intent"});
+    let pending = dir.join("pending.json");
+    save(&pending, &tx)?;
+    renameat_with(CWD, unit, &sf, "unit", RenameFlags::NOREPLACE)?;
+    sf.sync_all()?;
+    verify_exact(&moved, entry, &exp, age)?;
+    tx["state"] = json!("committing");
+    save(&pending, &tx)?;
+    verify_exact(&moved, entry, &exp, age)?;
+    rm_tree(&moved)?;
+    sf.sync_all()?;
+    fs::remove_dir(staging)?;
+    finish(tx, dir, scratch)
+}
+fn retire(unit: &Path, scratch: &Path, dir: &Path, proof: Option<&Value>) -> Result<Value> {
+    let (pending, id) = (
+        dir.join("pending.json"),
+        unit.file_name().unwrap().to_str().context("non-UTF8")?,
+    );
     let claim = read(&state().join("builds").join(id)).context("undeclared")?;
     let f = artifact(unit, &claim)?;
     let age = f.metadata()?.modified()?.elapsed()?;
-    ensure!(age >= Duration::from_secs(14400), "under four hours");
-    let original = stamp(&f)?;
-    ensure!(sealed(&f), "no immutable write barrier");
+    ensure!(
+        age >= Duration::from_secs(14400) && sealed(&f),
+        "age or unsealed"
+    );
+    let orig = stamp(&f)?;
     let proof = if proof.is_some() || age <= Duration::from_secs(172800) {
         recover(&f, id, proof.unwrap_or(&Value::Null))?
     } else {
         json!("expired_disposable")
     };
     let _holds = lock(&state().join("evidence-holds.lock"), 0)?;
-    ensure!(stamp(&artifact(unit, &claim)?)? == original, "changed");
-    let staging = directory(&scratch.join(".diskm-retired"))?.join(format!("{id}-{}", now()));
-    fs::DirBuilder::new().mode(0o700).create(&staging)?;
-    let moved = staging.join("unit");
-    let dest = staging.join("artifact");
-    let before = free(scratch)?;
-    let mut tx = json!({"id":id,"unit":unit,"staged":dest,"identity":original,
-        "recovery":proof,"before":before,"state":"intent"});
+    ensure!(stamp(&artifact(unit, &claim)?)? == orig, "changed");
+    let (staging, sf) = stage(scratch, id)?;
+    let (moved, dest) = (staging.join("unit"), staging.join("artifact"));
+    let mut tx = json!({"id":id,"unit":unit,"staged":dest,"identity":orig,"recovery":proof,"before":free(scratch)?,"state":"intent"});
     save(&pending, &tx)?;
-    let stage = File::open(&staging)?;
-    renameat_with(CWD, unit, &stage, "unit", RenameFlags::NOREPLACE)?;
+    renameat_with(CWD, unit, &sf, "unit", RenameFlags::NOREPLACE)?;
     ensure!(
         identity(&moved)? == claim["identity"],
         "pending replacement"
     );
-    let flag = RenameFlags::NOREPLACE;
-    renameat_with(&stage, "unit/artifact", &stage, "artifact", flag)?;
-    stage.sync_all()?;
+    renameat_with(
+        &sf,
+        "unit/artifact",
+        &sf,
+        "artifact",
+        RenameFlags::NOREPLACE,
+    )?;
+    sf.sync_all()?;
     let verify = || -> Result<()> {
-        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-        let staged = File::from(openat(&stage, "artifact", flags, Mode::empty())?);
+        let s = File::from(openat(
+            &sf,
+            "artifact",
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?);
         ensure!(
-            stamp(&staged)? == original && staged.metadata()?.nlink() == 1 && sealed(&staged),
-            "pending changed unit"
+            stamp(&s)? == orig && s.metadata()?.nlink() == 1 && sealed(&s),
+            "changed"
         );
         Ok(())
     };
     verify()?;
-    unlinkat(&stage, "unit", AtFlags::REMOVEDIR)?;
-    stage.sync_all()?;
+    unlinkat(&sf, "unit", AtFlags::REMOVEDIR)?;
+    sf.sync_all()?;
     tx["state"] = json!("committing");
     save(&pending, &tx)?;
     verify()?;
-    unlinkat(&stage, "artifact", AtFlags::empty())?;
+    unlinkat(&sf, "artifact", AtFlags::empty())?;
     ensure!(f.metadata()?.nlink() == 0, "pending link");
     drop(f);
-    stage.sync_all()?;
+    sf.sync_all()?;
     fs::remove_dir(staging)?;
     finish(tx, dir, scratch)
 }
 fn finish(mut tx: Value, dir: &Path, scratch: &Path) -> Result<Value> {
-    let id = tx["id"].as_str().context("transaction id")?.to_owned();
+    let id = tx["id"].as_str().context("tx id")?.to_owned();
     let dest = PathBuf::from(tx["staged"].as_str().context("staging path")?);
     ensure!(
         fs::symlink_metadata(&dest).is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
-        "pending staged unit {dest:?}"
+        "pending staged {dest:?}"
     );
-    // Only fs-verity volumes have a supported commit path.
-    let log = setting(
+    let lp = setting(
         "DISK_MAGICIAN_DELETION_LOG",
         ".local/state/disk-magician/deletions.log",
     );
-    fs::create_dir_all(log.parent().context("log path")?)?;
-    let mut log = open(&log, OFlags::RDWR | OFlags::APPEND | OFlags::CREATE)?;
+    fs::create_dir_all(lp.parent().context("log path")?)?;
+    let mut log = open(&lp, OFlags::RDWR | OFlags::APPEND | OFlags::CREATE)?;
     tx["state"] = json!("removed");
     tx["after"] = json!(free(scratch)?);
-    let unit = tx["unit"].as_str().context("unit")?;
-    use std::io::{Read, Seek, SeekFrom};
     let mut tail = Vec::new();
     log.seek(SeekFrom::Start(log.metadata()?.len().saturating_sub(16384)))?;
     log.read_to_end(&mut tail)?;
-    let tail = String::from_utf8_lossy(&tail);
-    if !tail.lines().any(|l| l.ends_with(&format!("\ttx={id}"))) {
-        writeln!(
-            log,
-            "{}\tdiskm\tremove_unit\t0\t{unit}\t{tx}\ttx={id}",
-            now() / 1_000_000_000
-        )?;
+    let mark = format!("\ttx={id}");
+    if !String::from_utf8_lossy(&tail)
+        .lines()
+        .any(|l| l.ends_with(&mark))
+    {
+        let (ts, u) = (now() / 1_000_000_000, tx["unit"].as_str().context("unit")?);
+        writeln!(log, "{ts}\tdiskm\tremove_unit\t0\t{u}\t{tx}\ttx={id}")?;
     }
     log.sync_all()?;
     save(&dir.join(format!("tx-{id}")), &tx)?;
@@ -233,15 +440,22 @@ impl Sweep {
         ensure!(limit > 0, "empty slice");
         let dir = directory(&state().join("cleanup"))?;
         let _worker = lock(&state().join("traversal.lock"), libc::LOCK_NB)?;
-        let priority = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
-        ensure!(priority == 0, "priority");
+        ensure!(
+            unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) } == 0,
+            "priority"
+        );
         let pending = dir.join("pending.json");
         let mut tx = optional(&pending, Value::Null)?;
         if !tx.is_null() {
-            let staged = tx["staged"].as_str().context("staging path")?;
-            if tx["state"] != "committing" || fs::symlink_metadata(staged).is_ok() {
-                let record = dir.join(format!("unresolved-{}.json", now()));
-                renameat_with(CWD, &pending, CWD, record, RenameFlags::NOREPLACE)?;
+            let st = tx["staged"].as_str().context("staged")?;
+            if tx["state"] != "committing" || fs::symlink_metadata(st).is_ok() {
+                renameat_with(
+                    CWD,
+                    &pending,
+                    CWD,
+                    dir.join(format!("unresolved-{}.json", now())),
+                    RenameFlags::NOREPLACE,
+                )?;
                 File::open(&dir)?.sync_all()?;
             } else {
                 finish(tx.take(), &dir, &scratch)?;
@@ -249,23 +463,23 @@ impl Sweep {
         }
         let manifest = self.manifest.as_deref().map(read).transpose()?;
         ensure!(manifest != Some(Value::Null), "invalid manifest");
+        let exact = manifest
+            .as_ref()
+            .is_some_and(|m| m["schema"] == "exact-directory-v1");
         let proof = manifest
             .as_ref()
             .or(self.backup_first.then_some(&Value::Null));
-        let cursor = dir.join("cursor.json");
-        let key = identity(&self.root)?;
+        let (cursor, key) = (dir.join("cursor.json"), identity(&self.root)?);
         let saved = optional(&cursor, Value::Null)?;
         let next = saved["next"].as_str().filter(|_| saved["root"] == key);
-        let mut units = fs::read_dir(&self.root)?
-            .map(|entry| entry.map(|e| e.path()))
-            .collect::<io::Result<Vec<_>>>()?;
+        let mut units: Vec<_> = fs::read_dir(&self.root)?
+            .map(|e| Ok(e?.path()))
+            .collect::<io::Result<_>>()?;
         units.sort_unstable();
-        let total = units.len();
-        let (mut held, mut retired, mut reasons) = (Vec::new(), Vec::new(), json!({}));
-        let mut n = 0;
-        let mut partial = false;
+        let (total, mut held, mut retired, mut reasons) = (units.len(), vec![], vec![], json!({}));
+        let (mut n, mut partial) = (0, false);
         for unit in units {
-            if next.is_some_and(|start| unit.as_path() < Path::new(start)) {
+            if next.is_some_and(|s| unit.as_path() < Path::new(s)) {
                 continue;
             }
             if n > 0 && n % limit == 0 {
@@ -277,8 +491,17 @@ impl Sweep {
                 std::thread::sleep(Duration::from_millis(25));
             }
             n += 1;
-            match retire(&unit, &scratch, &dir, proof) {
-                Ok(tx) => retired.push(tx),
+            let res = if exact {
+                let k = unit.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                match manifest.as_ref().and_then(|m| m["entries"].get(k)) {
+                    Some(entry) => retire_exact(&unit, &scratch, &dir, entry),
+                    None => Err(anyhow::anyhow!("unsupported unit")),
+                }
+            } else {
+                retire(&unit, &scratch, &dir, proof)
+            };
+            match res {
+                Ok(done) => retired.push(done),
                 Err(e) => {
                     reasons[unit.to_str().context("non-UTF8")?] = json!(e.to_string());
                     let failed = optional(&pending, Value::Null)?;
@@ -292,14 +515,12 @@ impl Sweep {
             }
         }
         if !partial {
-            save(&cursor, &Value::Null)?
+            save(&cursor, &Value::Null)?;
         }
-        let result = if partial { "partial" } else { "completed" };
-        let report = json!({"result":result,"entries_this_slice":n,"entries_total":total,
-            "workers":1,"held":held,"reasons":reasons,"retired":retired,
-            "pending_recovery":tx,
-            "physical_deletion":!retired.is_empty(),"credited_bytes":0});
-        println!("{report}");
+        println!(
+            "{}",
+            json!({"result": if partial {"partial"} else {"completed"}, "entries_this_slice":n,"entries_total":total,"workers":1,"held":held,"reasons":reasons,"retired":retired,"pending_recovery":tx,"physical_deletion":!retired.is_empty(),"credited_bytes":0})
+        );
         Ok(if partial { 75 } else { 0 })
     }
 }

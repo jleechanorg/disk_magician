@@ -1,0 +1,352 @@
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+struct ExFx {
+    root: PathBuf,
+    home: PathBuf,
+    state: PathBuf,
+    runs: PathBuf,
+    log: PathBuf,
+}
+
+impl ExFx {
+    fn new(name: &str) -> Option<Self> {
+        let backing = std::env::var("TEST_BACKING_IMAGE").ok()?;
+        let base = PathBuf::from(std::env::var_os("OUTPUT_ROOT")?);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = base.join(format!("exact-{name}-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(root.join("home")).unwrap();
+        let scratch = root.join("scratch");
+        let runs = scratch.join("runs-v2");
+        fs::create_dir_all(&runs).unwrap();
+        fs::set_permissions(&runs, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = root.canonicalize().unwrap();
+        let home = root.join("home");
+        let state = home.join(".disk_magician_state");
+        let scratch = root.join("scratch");
+        let runs = scratch.join("runs-v2");
+        let log = root.join("deletions.log");
+        fs::create_dir_all(state.join("volumes")).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(state.join("volumes"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            root.join("config.json"),
+            json!({"volumes":{"classes":{"scratch":{"name":"diskm-scratch","mountpoint":scratch,"quota_gb":1}}}}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            state.join("volumes/registry.json"),
+            json!({"schema_version":1,"volumes":{"scratch":{"state":"active","mountpoint":scratch,
+                "volume_root":base.canonicalize().unwrap(),"image_path":backing,
+                "quota_bytes":1073741824,"class":"scratch","name":"diskm-scratch"}}})
+            .to_string(),
+        )
+        .unwrap();
+        fs::set_permissions(
+            state.join("volumes/registry.json"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        Some(Self {
+            root,
+            home,
+            state,
+            runs,
+            log,
+        })
+    }
+
+    fn write_manifest(&self, val: &Value) -> PathBuf {
+        let p = self.root.join("manifest.json");
+        fs::write(&p, val.to_string()).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        p
+    }
+
+    fn cleanup(&self, manifest: &Path) -> (i32, Value, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_diskm"))
+            .args([
+                "cleanup",
+                "--root",
+                self.runs.to_str().unwrap(),
+                "--manifest",
+                manifest.to_str().unwrap(),
+            ])
+            .env("HOME", &self.home)
+            .env("DISK_MAGICIAN_STATE_DIR", &self.state)
+            .env("DISK_MAGICIAN_CONFIG", self.root.join("config.json"))
+            .env("DISK_MAGICIAN_DELETION_LOG", &self.log)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let parsed = serde_json::from_str(stdout.trim()).unwrap_or(Value::Null);
+        (out.status.code().unwrap_or(-1), parsed, stderr)
+    }
+}
+
+impl Drop for ExFx {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn sha256_file(p: &Path) -> String {
+    let mut h = Sha256::new();
+    h.update(fs::read(p).unwrap());
+    format!("{:x}", h.finalize())
+}
+
+fn set_old(p: &Path) {
+    let st = Command::new("touch")
+        .args(["-d", "2 days ago"])
+        .arg(p)
+        .status()
+        .unwrap();
+    assert!(st.success(), "touch failed for {p:?}");
+}
+
+fn member_entry(p: &Path) -> Value {
+    let m = fs::symlink_metadata(p).unwrap();
+    let (kind, link, sha) = if m.is_dir() {
+        ("dir", Value::Null, Value::Null)
+    } else if m.is_symlink() {
+        (
+            "symlink",
+            json!(fs::read_link(p).unwrap().to_str().unwrap()),
+            Value::Null,
+        )
+    } else {
+        ("file", Value::Null, json!(sha256_file(p)))
+    };
+    json!({"type":kind,"mode":m.mode(),"stat":[m.dev(),m.ino(),m.len(),m.mtime() as u64],"link":link,"sha256":sha})
+}
+
+fn part_json(source: &Path, uri: &str, members: &[(&str, &Path)]) -> Value {
+    let mut map = serde_json::Map::new();
+    let mut names = Vec::new();
+    let mut size = 0u64;
+    for (rel, full) in members {
+        let entry = member_entry(full);
+        if entry["type"] == "file" {
+            size += entry["stat"][2].as_u64().unwrap();
+        }
+        names.push(json!(rel));
+        map.insert((*rel).to_owned(), entry);
+    }
+    json!({
+        "source": source,
+        "proof": {
+            "uri": uri,
+            "size": size,
+            "sha256": "a".repeat(64),
+            "members": names
+        },
+        "members": map
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn enable_verity(p: &Path) -> bool {
+    Command::new("fsverity")
+        .args(["enable"])
+        .arg(p)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn enable_verity(_p: &Path) -> bool {
+    false
+}
+
+fn build_fixture(fx: &ExFx, name: &str, seal: bool) -> (PathBuf, Value) {
+    let unit = fx.runs.join(name);
+    let sub = unit.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let f1 = unit.join("a.bin");
+    let f2 = sub.join("b.bin");
+    let lnk = unit.join("link");
+    fs::write(&f1, b"hello-part-0").unwrap();
+    fs::write(&f2, b"world-part-1").unwrap();
+    symlink("a.bin", &lnk).unwrap();
+    if seal {
+        assert!(
+            enable_verity(&f1) && enable_verity(&f2),
+            "fsverity required"
+        );
+    }
+    set_old(&f1);
+    set_old(&f2);
+    set_old(&sub);
+    set_old(&unit);
+    let um = fs::symlink_metadata(&unit).unwrap();
+    let p0 = part_json(
+        &unit,
+        "gs://private-backup/diskm/u/part0#101",
+        &[("a.bin", &f1), ("link", &lnk)],
+    );
+    let p1 = part_json(
+        &unit,
+        "gs://private-backup/diskm/u/part1#102",
+        &[("sub", &sub), ("sub/b.bin", &f2)],
+    );
+    let entry = json!({
+        "source": unit,
+        "identity": [um.dev(), um.ino()],
+        "min_age_secs": 14400,
+        "parts": [p0, p1]
+    });
+    (unit, entry)
+}
+
+#[test]
+fn rejects_missing_member_and_preserves_unsupported_unit() {
+    let Some(fx) = ExFx::new("completeness") else {
+        return;
+    };
+    let (unit, mut entry) = build_fixture(&fx, "u1", false);
+    let extra = fx.runs.join("unsupported");
+    fs::create_dir_all(&extra).unwrap();
+    entry["parts"][1]["members"]
+        .as_object_mut()
+        .unwrap()
+        .remove("sub/b.bin");
+    let mf = fx.write_manifest(&json!({"schema":"exact-directory-v1","entries":{"u1":entry}}));
+    let (code, rep, err) = fx.cleanup(&mf);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        unit.exists() && extra.exists(),
+        "units must be preserved: {rep}"
+    );
+    assert_eq!(rep["physical_deletion"], false);
+    assert!(rep["reasons"][extra.to_str().unwrap()]
+        .as_str()
+        .unwrap()
+        .contains("unsupported"));
+}
+
+#[test]
+fn rejects_bad_proof_uri_and_identity_mismatch() {
+    let Some(fx) = ExFx::new("proof-id") else {
+        return;
+    };
+    let (unit, mut entry) = build_fixture(&fx, "u1", false);
+    entry["parts"][0]["proof"]["uri"] = json!("gs://wa-test-evidence/diskm/u/part0#101");
+    let mf = fx.write_manifest(&json!({"schema":"exact-directory-v1","entries":{"u1":entry}}));
+    let (code, rep, _) = fx.cleanup(&mf);
+    assert_eq!(code, 0);
+    assert!(unit.exists() && rep["physical_deletion"] == false);
+
+    entry["parts"][0]["proof"]["uri"] = json!("gs://private-backup/diskm/u/part0#101");
+    entry["identity"] = json!([999999, 999999]);
+    let mf = fx.write_manifest(&json!({"schema":"exact-directory-v1","entries":{"u1":entry}}));
+    let (code, rep, _) = fx.cleanup(&mf);
+    assert_eq!(code, 0);
+    assert!(unit.exists() && rep["physical_deletion"] == false);
+}
+
+#[test]
+fn rejects_hold_open_writer_git_marker_and_unsealed_files() {
+    let Some(fx) = ExFx::new("guards") else {
+        return;
+    };
+    let (unit, entry) = build_fixture(&fx, "u1", false);
+    let mf = fx.write_manifest(&json!({"schema":"exact-directory-v1","entries":{"u1":entry}}));
+
+    // Unsealed regular file must fail closed.
+    let (code, rep, _) = fx.cleanup(&mf);
+    assert_eq!(code, 0);
+    assert!(unit.exists(), "unsealed must be preserved: {rep}");
+
+    // Hold check.
+    fs::write(
+        fx.state.join("evidence-holds.json"),
+        json!({unit.to_str().unwrap(): "KEEP"}).to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(
+        fx.state.join("evidence-holds.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let (code, rep, _) = fx.cleanup(&mf);
+    assert_eq!(code, 0);
+    assert!(unit.exists() && rep["reasons"][unit.to_str().unwrap()] == "KEEP");
+    fs::remove_file(fx.state.join("evidence-holds.json")).unwrap();
+
+    // Open writer check.
+    let _open = File::open(unit.join("a.bin")).unwrap();
+    let (code, rep, _) = fx.cleanup(&mf);
+    assert_eq!(code, 0);
+    assert!(unit.exists() && rep["physical_deletion"] == false);
+    drop(_open);
+
+    // .git marker dependency check.
+    fs::create_dir(unit.join(".git")).unwrap();
+    let (code, rep, _) = fx.cleanup(&mf);
+    assert_eq!(code, 0);
+    assert!(unit.exists() && rep["physical_deletion"] == false);
+}
+
+#[test]
+fn quarantines_interrupted_pending_intent_without_deletion() {
+    let Some(fx) = ExFx::new("interrupted") else {
+        return;
+    };
+    let (unit, entry) = build_fixture(&fx, "u1", false);
+    fs::create_dir_all(fx.state.join("cleanup")).unwrap();
+    fs::set_permissions(fx.state.join("cleanup"), fs::Permissions::from_mode(0o700)).unwrap();
+    let pending = fx.state.join("cleanup/pending.json");
+    fs::write(
+        &pending,
+        json!({"id":"u1","staged":unit,"state":"intent"}).to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&pending, fs::Permissions::from_mode(0o600)).unwrap();
+    let mf = fx.write_manifest(&json!({"schema":"exact-directory-v1","entries":{"u1":entry}}));
+    let (code, _, _) = fx.cleanup(&mf);
+    assert_eq!(code, 0);
+    assert!(unit.exists());
+    let unresolved = fs::read_dir(fx.state.join("cleanup"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_name().to_string_lossy().starts_with("unresolved-"));
+    assert!(unresolved, "interrupted pending.json must be quarantined");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn retires_sealed_multipart_directory_and_logs_exactly_once() {
+    let Some(fx) = ExFx::new("retire-ok") else {
+        return;
+    };
+    let (unit, entry) = build_fixture(&fx, "u1", true);
+    let mf = fx.write_manifest(&json!({"schema":"exact-directory-v1","entries":{"u1":entry}}));
+    let (code, rep, err) = fx.cleanup(&mf);
+    assert_eq!(code, 0, "{err}");
+    assert!(!unit.exists(), "sealed verified unit should retire: {rep}");
+    assert_eq!(rep["physical_deletion"], true);
+    let log = fs::read_to_string(&fx.log).unwrap();
+    let lines: Vec<_> = log.lines().filter(|l| l.ends_with("\ttx=u1")).collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "canonical deletion log must record tx=u1 exactly once"
+    );
+
+    // Re-running cleanup must not double-log.
+    let (code2, rep2, _) = fx.cleanup(&mf);
+    assert_eq!(code2, 0);
+    assert_eq!(rep2["physical_deletion"], false);
+    let log2 = fs::read_to_string(&fx.log).unwrap();
+    assert_eq!(log2.lines().filter(|l| l.ends_with("\ttx=u1")).count(), 1);
+}
