@@ -48,3 +48,44 @@ pub(super) fn names(cache:&Path)->Result<Vec<String>,String>{
     if status.success() && paths.is_empty(){return Err("lsof returned no path fields".into());}
     Ok(paths)
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::classify_output;
+
+    #[test]
+    fn nonzero_probe_keeps_positive_paths_without_claiming_complete_coverage() {
+        let result=classify_output(Some(1),b"p12\0\nf3\0n/fixture/cache/open\0\n",b"");
+        assert_eq!(result.paths,vec!["/fixture/cache/open"]);
+        assert!(!result.complete);
+        let missing=classify_output(Some(2),b"",b"");
+        assert!(missing.paths.is_empty());
+        assert!(!missing.complete);
+        let no_names=classify_output(Some(1),b"p12\0\n",b"");
+        assert!(no_names.paths.is_empty());
+        assert!(!no_names.complete);
+    }
+
+    #[test]
+    fn partial_stderr_and_truncated_names_keep_only_valid_positive_evidence() {
+        let result=classify_output(Some(0),b"p12\0\nf3\0n/fixture/cache/open\0\nf4\0n/partial",b"permission denied");
+        assert_eq!(result.paths,vec!["/fixture/cache/open"]);
+        assert!(!result.complete);
+        let invalid=classify_output(Some(0),b"p12\0\nf3\0n/fixture/cache/open\0\nf4\0n\xff\0\n",b"");
+        assert_eq!(invalid.paths,vec!["/fixture/cache/open"]);
+        assert!(!invalid.complete);
+    }
+
+    #[test]
+    fn complete_success_and_documented_empty_no_match_remain_distinct_from_errors() {
+        let result=classify_output(Some(0),b"p12\0\nf3\0n/fixture/cache/open\0\n",b"");
+        assert_eq!(result.paths,vec!["/fixture/cache/open"]);
+        assert!(result.complete);
+        let no_match=classify_output(Some(1),b"",b"");
+        assert!(no_match.paths.is_empty());
+        assert!(no_match.complete);
+        assert!(!classify_output(Some(0),b"",b"").complete);
+        assert!(!classify_output(None,b"",b"").complete);
+    }
+}
