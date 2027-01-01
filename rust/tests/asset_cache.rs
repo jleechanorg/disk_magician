@@ -246,6 +246,15 @@ fn restore_rejects_corrupt_commit_and_tree_objects_at_expected_oid() {
         let sha=git(&repo,&["rev-parse","HEAD"]);
         let selector=match kind {"commit"=>"HEAD","root_tree"=>"HEAD^{tree}",_=>"HEAD:art"};
         let original=git(&repo,&["rev-parse",selector]);
+        // The genuine nested tree must first restore successfully; corrupting
+        // an otherwise unsupported/rejected fixture would prove nothing.
+        let cache=f.0.join("cache");fs::create_dir(&cache).unwrap();
+        let source=pin(&cache,&sha);fs::create_dir(source.join("art")).unwrap();
+        fs::write(source.join("art/paint.png"),"old").unwrap();
+        let good=f.0.join("good");fs::create_dir(&good).unwrap();
+        let out=cli(&[&cache,Path::new(&sha),&repo.join(".git"),&good],"asset-cache-restore-check");
+        assert!(out.status.success(),"{kind}: genuine nested tree rejected: {}",String::from_utf8_lossy(&out.stderr));
+        assert_eq!(fs::read(good.join("art/paint.png")).unwrap(),b"old");
         fs::write(repo.join("art/paint.png"),"new").unwrap();
         git(&repo,&["add","."]);git(&repo,&["commit","-qm","alternate"]);
         let alternate=git(&repo,&["rev-parse",selector]);
@@ -255,8 +264,6 @@ fn restore_rejects_corrupt_commit_and_tree_objects_at_expected_oid() {
         let bad=loose_object(&repo,&original);
         fs::set_permissions(&bad,std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
         fs::copy(loose_object(&repo,&alternate),&bad).unwrap();
-        let cache=f.0.join("cache");fs::create_dir(&cache).unwrap();
-        let source=pin(&cache,&sha);fs::create_dir(source.join("art")).unwrap();
         fs::write(source.join("art/paint.png"),"new").unwrap();
         let dest=f.0.join("restore");fs::create_dir(&dest).unwrap();
         let out=cli(&[&cache,Path::new(&sha),&repo.join(".git"),&dest],"asset-cache-restore-check");
