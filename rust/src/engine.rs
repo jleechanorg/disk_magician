@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,7 @@ mod ffi {
         pub fn flock(fd: i32, op: i32) -> i32;
         pub fn kill(pid: i32, sig: i32) -> i32;
         pub fn signal(sig: i32, handler: usize) -> usize;
+        pub fn dup(fd: i32) -> i32;
         pub fn setpriority(which: i32, who: u32, prio: i32) -> i32;
     }
 }
@@ -479,7 +480,7 @@ fn supervise(
         .env("DISKM_MANAGED_RUN", "1")
         .env("DISKM_PARENT_PID", std::process::id())
         .env("DISKM_WORKERS", granted)
-        .env("CARGO_BUILD_JOBS", granted)
+        .env("CARGO_BUILD_JOBS", granted.to_string())
         .env("DISKM_KIND", claim["kind"].as_str().unwrap_or(""))
         .env("DISKM_PURPOSE", claim["purpose"].as_str().unwrap_or(""));
     cmd.process_group(0);
