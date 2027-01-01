@@ -41,10 +41,8 @@ Use report totals, timeouts and coverage gaps. The 500-entry limit applies only 
   leaves. Name any unfinished path and mark coverage incomplete. Never infer
   that there are zero candidates from parent mtime or aggregate size.
 - The accepted four-hour minimum does not authorize early deletion or prove
-  runtime support. `CONTENT_FLOOR_HOURS` in
-  `archive/rust/src/time_windows.rs` holds the shared runtime default. Keep those values
-  there, use canonical worktree recency helpers, and report any implementation
-  gap against the accepted minimum. Check exact scope and holds before action.
+  runtime support. See the [independent cleanup path](../rust/src/cleanup.rs)
+  and report any implementation gap against the accepted minimum. Check exact scope and holds before action.
 
 ## Protections
 
