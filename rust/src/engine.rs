@@ -262,7 +262,6 @@ fn admit(
     budget: u64,
     kind: &str,
     purpose: &str,
-    workers: u32,
     _mem: u64,
     _suite: bool,
 ) -> io::Result<Result<Value, Value>> {
