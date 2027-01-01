@@ -380,3 +380,25 @@ fn actual_traversal_lock_and_memory_measurement_prevent_spawn() {
         assert_eq!(rows(&output)[0]["reason"], reason);
     }
 }
+
+#[test]
+fn upgrade_preserves_the_existing_host_state_and_scratch_permissions() {
+    let fx = Fixture::new("upgrade");
+    let old = [fx.state.join("admission"), fx.scratch.join("runs")];
+    for dir in &old {
+        fs::create_dir(dir).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o775)).unwrap();
+        fs::write(dir.join("previous"), "untouched").unwrap();
+    }
+    let out = fx.run_job("upgrade", "1048576", "printf ok > \"$OUTPUT_ROOT/result\"");
+    assert!(out.status.success(), "{out:?}");
+    let receipt = rows(&out);
+    let path = std::path::Path::new(receipt[0]["root"].as_str().unwrap());
+    assert!(path.starts_with(&fx.scratch));
+    assert_eq!(fs::read(path.join("result")).unwrap(), b"ok");
+    for dir in old {
+        assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o775);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(fs::read(dir.join("previous")).unwrap(), b"untouched");
+    }
+}
