@@ -674,3 +674,18 @@ fn record_and_browser_paths_are_isolated_siblings_under_one_budget() {
         "output_budget_exceeded"
     );
 }
+
+#[test]
+fn corrupt_terminal_receipt_keeps_only_its_own_commitment() {
+    let fx = Fixture::new("damaged-terminal");
+    let first = fx.run_job("first", "1048576", "exit 0");
+    assert!(first.status.success(), "{first:?}");
+    let dir = fx.state.join("admission-v2");
+    let id = rows(&first)[0]["id"].as_str().unwrap().to_owned();
+    fs::write(dir.join(&id), b"{").unwrap();
+    let second = fx.run_job("unrelated", "1048576", "exit 0");
+    assert!(second.status.success(), "{second:?}");
+    let claims: Value =
+        serde_json::from_slice(&fs::read(dir.join("claims.json")).unwrap()).unwrap();
+    assert_eq!(claims[&id]["budget"], 1048576);
+}

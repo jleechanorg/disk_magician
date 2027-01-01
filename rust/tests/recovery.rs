@@ -170,7 +170,12 @@ fn old_build_is_staged_physically_removed_and_logged_once() {
     assert_eq!(r["physical_deletion"], true);
     assert!(!unit.exists());
     let tx = &r["retired"][0];
-    assert!(!Path::new(tx["staged"].as_str().unwrap()).exists());
+    let staged = Path::new(tx["staged"].as_str().unwrap());
+    assert!(!staged.exists());
+    assert!(
+        !staged.parent().unwrap().exists(),
+        "leaked staging directory"
+    );
     assert!(tx["after"].as_u64().unwrap() > tx["before"].as_u64().unwrap());
     let logged = fs::read_to_string(&fx.log).unwrap();
     assert_eq!(logged.lines().count(), 1);
@@ -323,7 +328,9 @@ set -eu
 uri=gs://private-ci-fixture/diskm/unit
 case "$*" in
   "storage buckets describe gs://private-ci-fixture --raw --format=json")
-    printf '{"iamConfiguration":{"publicAccessPrevention":"%s"},"retentionPolicy":{"isLocked":true,"retentionPeriod":"%s"}}' "$PAP" "$AGE" ;;
+    uniform=true
+    if [ "$CORRUPT" = acl ]; then uniform=false; fi
+    printf '{"iamConfiguration":{"uniformBucketLevelAccess":{"enabled":%s},"publicAccessPrevention":"%s"},"retentionPolicy":{"isLocked":true,"retentionPeriod":"%s"}}' "$uniform" "$PAP" "$AGE" ;;
   "storage cp --if-generation-match=0 - $uri")
     test ! -e "$HOME/remote" || exit 1
     cat > "$HOME/remote" ;;
@@ -355,6 +362,7 @@ esac
     for (pap, days, corrupt) in [
         ("inherited", "604800", "no"),
         ("enforced", "604799", "no"),
+        ("enforced", "604800", "acl"),
         ("enforced", "604800", "yes"),
     ] {
         let r = run(pap, days, corrupt, &[]);
@@ -601,4 +609,45 @@ fn log_tail_starting_inside_a_multibyte_path_does_not_break_commit() {
     let log = fs::read_to_string(&fx.log).unwrap();
     assert!(log.starts_with(&prefix));
     assert_eq!(log.lines().count(), 2);
+}
+
+#[test]
+fn churn_before_the_frontier_does_not_starve_later_names() {
+    let fx = Fx::new("churn");
+    for name in ["z", "d", "c", "b", "a"] {
+        fs::create_dir(fx.scratch.join(name)).unwrap();
+    }
+    let first = report(&fx.cleanup(&["--max-entries", "2"]));
+    assert_eq!(first["entries_total"], 6);
+    assert_eq!(
+        first["held"],
+        serde_json::json!([fx.scratch.join("a"), fx.scratch.join("b")])
+    );
+    fs::rename(fx.scratch.join("c"), fx.scratch.join("aa")).unwrap();
+    let second = report(&fx.cleanup(&["--max-entries", "2"]));
+    assert_eq!(
+        second["held"],
+        serde_json::json!([fx.scratch.join("d"), fx.scratch.join("unit")])
+    );
+    assert_eq!(
+        report(&fx.cleanup(&[]))["held"],
+        serde_json::json!([fx.scratch.join("z")])
+    );
+    let fresh = report(&fx.cleanup(&[]));
+    assert_eq!(fresh["held"].as_array().unwrap().len(), 6);
+}
+
+#[test]
+fn inherited_low_priority_does_not_abort_the_worker() {
+    let fx = Fx::new("nice");
+    let out = Command::new("nice")
+        .args(["-n", "19", env!("CARGO_BIN_EXE_diskm"), "cleanup", "--root"])
+        .arg(&fx.scratch)
+        .env("HOME", &fx.home)
+        .env("DISK_MAGICIAN_STATE_DIR", &fx.state)
+        .env("DISK_MAGICIAN_CONFIG", fx.root.join("config.json"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(report(&out)["entries_total"], 1);
 }
