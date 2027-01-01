@@ -8,14 +8,14 @@ argument-hint: "[host and exact path or paths]"
 
 Use the [two rules](../../../AGENTS.md#two-layers-for-operator-directed-cleanup) and
 [effective settings](../../../docs/operator-playbook.md#cleanup-age-settings) on the owning host.
-Run `diskm time-windows`. At the floor through the backup limit inclusive (default 4–48 hours),
+Read the host settings. At the floor through the backup limit inclusive (default 4–48 hours),
 verify recovery of every nonempty unit before cleanup. Beyond that, only known disposable
 material can expire directly. When in doubt, back it up. Keep younger work intact.
 An explicit backup request can preserve work at any age.
 
 1. Resolve the exact physical path and check its contents, newest meaningful change,
-   holds, open use and dependencies. Treat the outer repository, worktree or build
-   as one unit. Only independent files stand alone. Coordinate overlapping work
+   holds, open use and dependencies. Apply AGENTS.md to nested builds and caches.
+   Back up the entire qualified unit, including captures. Coordinate overlapping work
    to avoid duplicate transfers. No owner sign-off is required.
 2. Inventory what must survive, including ignored or untracked source and evidence.
    Match existing backups against current paths and content hashes first. Use both
@@ -29,13 +29,7 @@ An explicit backup request can preserve work at any age.
 
 Confirm the intended GitHub remote, visibility and outgoing content. Check HEAD,
 staged and unstaged changes, local refs, LFS objects, submodules and ignored files.
-For an eligible linked worktree, use the existing snapshot workflow.
-
-```sh
-diskm worktree-archive --root "${worktree:?}" --push-only
-```
-
-Inspect the returned status and ref. For a separate repository or missing commit,
+Use native Git for worktrees and standalone repositories. For a missing commit,
 push a reviewed commit to a new unused backup branch without switching branches.
 
 ```sh

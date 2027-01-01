@@ -5,13 +5,16 @@ Measure the result. A target grants no deletion authority.
 
 ## Two layers for operator-directed cleanup
 
-1. **Identify the whole unit first.** A repository or worktree includes its builds and caches.
-   A build includes its captures. Remove the whole unit or leave it intact.
-   Independent loose files use their own mtime. Resolve unclear membership before acting.
+1. **Identify the unit.** An independently reproducible build or cache can be its
+   own unit inside a repository or worktree. Verify the generator, check Git and
+   inspect every descendant. Keep tracked files, unique inputs, active work,
+   required evidence and holds intact. If uncertain, keep it with the parent.
+   Remove a qualified build as a whole. Independent loose files use their own mtime.
 2. **Use the newest meaningful content change.** Ignore metadata-only activity.
    Keep anything younger than four hours, even under pressure. At four hours, recover
    and reclaim. Through 48 hours inclusive verify private GCS or GitHub recovery for
    nonempty units. After 48 hours only disposable material can expire directly.
+   A backup-first request requires verified recovery even after 48 hours.
    Preserve code and needed evidence at any age. Recheck changes before removal.
 
 Never wait for owner identity, release, approval files, leases, producer exit or completion

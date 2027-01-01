@@ -6,7 +6,7 @@
 
 | Unit | Action |
 |---|---|
-| Whole build or cache | Apply the backup window, then remove whole. Keep nested caches with their worktree. |
+| Whole build or cache | Apply the backup window, then remove whole. Apply the independent build and cache test in AGENTS.md even inside worktrees. Honor backup-first requests at every age. |
 | Repository or worktree | Push required work to GitHub, creating an archive branch as needed. Verify complete recovery before removing the tree. |
 | Independent evidence or media | Use each file’s own mtime. Copy needed files to private GCS for seven days from upload, verify and then remove locally. |
 | Mixed unit | Preserve both code and evidence as applicable, then remove the entire unit atomically. |
