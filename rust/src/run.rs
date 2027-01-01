@@ -87,9 +87,11 @@ fn capacity(idle: f64, cores: usize, jobs: usize, suite: bool) -> bool {
     idle >= 10. && jobs <= cores && (idle >= 25. || (jobs <= 2 && !suite))
 }
 
-fn usage(unit: &Path, root: &Path, key: &Value) -> Result<u64> {
+fn usage(unit: &Path, roots: &[(&Path, Value)]) -> Result<u64> {
     let du = output(Command::new("du").arg("-skx").arg(unit))?;
-    ensure!(identity(root)? == *key, "output replaced");
+    for (path, key) in roots {
+        ensure!(identity(path)? == *key, "output replaced");
+    }
     Ok(field(&du, 0)?.parse::<u64>()? * 1024)
 }
 impl Job {
@@ -173,10 +175,13 @@ impl Job {
                 (path.clone(), path)
             }
         };
-        let key = identity(&root)?;
+        let mut roots = vec![(root.as_path(), identity(&root)?)];
+        if build != root {
+            roots.push((build.as_path(), identity(&build)?));
+        }
         let workers = self.workers.to_string();
         let mut claim = json!({
-            "event":"admitted","id":id,"root":root,"identity":key,"build_root":build,
+            "event":"admitted","id":id,"root":root,"identity":roots[0].1,"build_root":build,
             "budget":budget,"workers":self.workers,"memory":self.memory_bytes,"idle":idle,
             "kind":self.kind,"purpose":self.purpose,"disposable":self.disposable,"hard_limit":false
         });
@@ -230,7 +235,7 @@ impl Job {
                     stop();
                 }
                 let sig = SIGNAL.load(Ordering::Relaxed);
-                let failure = match usage(&unit, &root, &key) {
+                let failure = match usage(&unit, &roots) {
                     _ if status.is_err() => Some((74, "wait_failed")),
                     Err(_) => Some((74, "measurement_failed")),
                     Ok(n) if n > budget => Some((74, "output_budget_exceeded")),
