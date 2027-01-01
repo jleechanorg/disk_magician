@@ -15,6 +15,7 @@ mod ffi {
     pub const O_NOFOLLOW: i32 = 0x100;
     pub const SIGINT: i32 = 2;
     pub const SIGTERM: i32 = 15;
+    pub const SIGKILL: i32 = 9;
     extern "C" {
         pub fn geteuid() -> u32;
         pub fn flock(fd: i32, op: i32) -> i32;
@@ -415,14 +416,12 @@ fn admit(
     if heavy && pressure == "critical" {
         return Ok(Err(defer("memory", "memory_pressure_critical", json!({}))));
     }
-    if heavy && mem > 0 {
-        if let Some(avail) = mem_avail {
-            if mem.saturating_add(mem * claims.len() as u64) > avail {
-                return Ok(Err(
-                    json!({"event":"deferred","limiting_resource":"memory","reason":"memory_commitment_exceeds_available","workers":0}),
-                ));
-            }
-        }
+    if heavy && mem > 0 && mem.saturating_add(mem * claims.len() as u64) > mem_avail {
+        return Ok(Err(defer(
+            "memory",
+            "memory_commitment_exceeds_available",
+            json!({}),
+        )));
     }
     let free = free_bytes(&scratch)?;
     let committed: u64 = claims
@@ -586,7 +585,7 @@ fn run_cmd(args: &[OsString]) -> io::Result<u8> {
     let (claim, granted) = match admit(&repo, budget, kind, purpose, workers, mem, suite)? {
         Ok(v) => v,
         Err(r) => {
-            writeln!(out, "{r}")?;
+            emit(out, r)?;
             return Ok(75);
         }
     };
@@ -690,28 +689,24 @@ fn supervise(
             )?;
             return Ok(code);
         }
-        match output_used(claim) {
-            Ok(used) => {
-                peak = peak.max(used);
-                if used > budget {
-                    stop_group(pgid);
-                    let _ = child.wait();
-                    emit(
-                        out,
-                        json!({"event":"finished","id":id,"child_status":74,"peak_bytes":peak,"reason":"output_budget_exceeded"}),
-                    )?;
-                    return Ok(74);
-                }
-            }
-            Err(error) => {
-                stop_group(pgid);
-                let _ = child.wait();
-                let _ = atomic_json(
-                    &receipt_path(id)?,
-                    &json!({"event":"terminal","id":id,"status":"measurement_failed","error":error.to_string()}),
-                );
-                return Ok(74);
-            }
+        let Some(used) = output_used(claim) else {
+            stop_group(pgid);
+            let _ = child.wait();
+            let _ = atomic_json(
+                &receipt_path(id)?,
+                &json!({"event":"terminal","id":id,"status":"measurement_failed"}),
+            );
+            return Ok(74);
+        };
+        peak = peak.max(used);
+        if used > budget {
+            stop_group(pgid);
+            let _ = child.wait();
+            emit(
+                out,
+                json!({"event":"finished","id":id,"child_status":74,"peak_bytes":peak,"reason":"output_budget_exceeded"}),
+            )?;
+            return Ok(74);
         }
         let delay = if peak >= budget.saturating_sub(budget / 10) {
             50
