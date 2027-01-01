@@ -422,3 +422,66 @@ exec "$FIXTURE_GIT" "$@"
     fs::set_permissions(&archived,fs::Permissions::from_mode(0o755)).unwrap();
     fs::set_permissions(&live,fs::Permissions::from_mode(0o755)).unwrap();
 }
+
+#[cfg(target_os="linux")]
+#[test]
+fn report_holds_committed_pin_when_checkout_has_no_working_asset_markers() {
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+    let f = Fixture::new();
+    let game = f.0.join("game"); init(&game);
+    let cache = game.join(".git/worldai-assets"); fs::create_dir(&cache).unwrap();
+    fs::write(cache.join("setup.lock"), "").unwrap();
+    let live = pin(&cache, A);
+    let historical = pin(&cache, B);
+    // B is an otherwise eligible, old, sealed candidate.
+    let old = SystemTime::now() - Duration::from_secs(5 * 60 * 60);
+    for entry in fs::read_dir(&historical).unwrap() {
+        let path = entry.unwrap().path();
+        fs::File::open(&path).unwrap().set_times(fs::FileTimes::new().set_modified(old)).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    fs::set_permissions(&historical, fs::Permissions::from_mode(0o555)).unwrap();
+    for suffix in [".index", ".lfs"] { fs::write(cache.join(format!("{B}{suffix}")), "").unwrap(); }
+    fs::write(game.join("worldai-assets.lock"), format!("{A}\n")).unwrap();
+    fs::create_dir(game.join(".assets")).unwrap();
+    std::os::unix::fs::symlink(&live, game.join(".assets").join(A)).unwrap();
+    std::os::unix::fs::symlink(format!(".assets/{A}"), game.join(".worldai-assets")).unwrap();
+    git(&game, &["add", "worldai-assets.lock", ".worldai-assets"]);
+    git(&game, &["commit", "-qm", "main"]);
+    git(&game, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    // An ordinary, unrelated Git checkout must not become a Battler consumer.
+    let unrelated = f.0.join("unrelated"); init(&unrelated);
+    fs::write(unrelated.join("README"), "ordinary repo").unwrap();
+    git(&unrelated, &["add", "README"]); git(&unrelated, &["commit", "-qm", "unrelated"]);
+    let evidence = f.0.join("consumers.json");
+    fs::write(&evidence, json!({"schema":"asset-consumer-evidence/v1","checked_at_unix_seconds":now(),
+        "ci":{"complete":true,"pins":[]},"rollback":{"complete":true,"pins":[]},"open_use":{"complete":true,"pins":[]}}).to_string()).unwrap();
+    let holds = f.0.join("holds.json"); fs::write(&holds, "{}").unwrap();
+    let report = || cli(&[&cache, &game, &evidence, &holds, &f.0], "asset-cache-report");
+    let before = report();
+    assert!(before.status.success(), "{}", String::from_utf8_lossy(&before.stdout));
+    let before: Value = serde_json::from_slice(&before.stdout).unwrap();
+    assert_eq!(before["incomplete"], false);
+    let row = before["versions"].as_array().unwrap().iter().find(|r| r["pin"] == B).unwrap();
+    assert_eq!(row["decision"], "candidate_needs_recovery", "{row}");
+
+    // Standalone clone with committed pin, but no working lock or link layers.
+    let standalone = f.0.join("standalone"); init(&standalone);
+    fs::write(standalone.join("worldai-assets.lock"), format!("{B}\n")).unwrap();
+    git(&standalone, &["add", "worldai-assets.lock"]);
+    git(&standalone, &["commit", "-qm", "pinned"]);
+    git(&standalone, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    fs::remove_file(standalone.join("worldai-assets.lock")).unwrap();
+    assert!(!standalone.join(".worldai-assets").exists());
+    assert!(!standalone.join(".assets").exists());
+    let out = report();
+    assert!(!out.status.success(), "missing working layers in committed Battler checkout were ignored");
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["incomplete"], true);
+    assert!(value["discovered_checkouts"].as_array().unwrap().iter().any(|p| p == standalone.to_str().unwrap()));
+    let row = value["versions"].as_array().unwrap().iter().find(|r| r["pin"] == B).unwrap();
+    assert_eq!(row["decision"], "hold");
+    assert!(row["references"].as_array().unwrap().iter().any(|r| r["kind"] == "checked_out_commit"
+        && r["source"].as_str().unwrap().contains("standalone")), "{row}");
+    assert!(row["reasons"].as_array().unwrap().iter().any(|r| r == "incomplete_scan"));
+}
