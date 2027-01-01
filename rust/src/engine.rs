@@ -494,16 +494,6 @@ fn finish_claim(ledger_path: &Path, id: &str, generation: &str, status: &str) ->
     }
     atomic_json(ledger_path, &json!({"claims": rows}))
 }
-fn channel(fd: i32) -> io::Result<File> {
-    if fd < 1 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad fd"));
-    }
-    let copy = unsafe { ffi::dup(fd) };
-    if copy < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { File::from_raw_fd(copy) })
-}
 pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
     if args.first()?.to_str()? != "run" {
         return None;
@@ -542,11 +532,17 @@ fn run_cmd(args: &[OsString]) -> io::Result<u8> {
         }
     }
     let val = |k: &str| flags.get(k).and_then(|v| v.to_str());
-    let mut out = channel(
-        val("--receipt-fd")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(2),
-    )?;
+    let fd: i32 = val("--receipt-fd")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2);
+    if fd < 1 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad fd"));
+    }
+    let copy = unsafe { ffi::dup(fd) };
+    if copy < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut out = unsafe { File::from_raw_fd(copy) };
     let Some(budget) = val("--budget-bytes")
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|b| *b > 0)
