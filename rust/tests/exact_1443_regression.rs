@@ -626,7 +626,10 @@ fn interrupted_intent_preserves_staged_exact_members_and_no_credit() {
     assert!(fs::read_dir(fx.pending().parent().unwrap())
         .unwrap()
         .flatten()
-        .any(|entry| entry.file_name().to_string_lossy().starts_with("unresolved-")
+        .any(|entry| entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("unresolved-")
             && read_json(&entry.path()) == tx));
 }
 
