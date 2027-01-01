@@ -913,8 +913,12 @@ Keep machine-specific findings private and separate from code changes.
 
 ## Git temporary packs
 
-The independent CLI has no Git pack removal command. Keep published packs,
-indexes, refs and working files intact. For a suspected stale temporary pack,
+The independent rewrite candidate has no Git pack removal command. The
+compatibility launcher on main forwards host operations to a separately
+installed release. See the [previous pack and recovery procedure](https://github.com/jleechanorg/disk_magician/blob/e2b6263a91701193fa4ab14ae60a74a902dc0d71/docs/operator-playbook.md#git-temporary-packs)
+for interpreting existing receipts. Do not invoke that release from the rewrite.
+
+Keep published packs, indexes, refs and working files intact. For a suspected stale temporary pack,
 check the owning repository, Git classification, open handles, age and backup
 coverage. Keep uncertain files and inspect any pending staging records before
 taking further action. Measure free space separately from reported allocation.
