@@ -10,7 +10,7 @@ Use the [two rules](../../../AGENTS.md#two-layers-for-operator-directed-cleanup)
 [effective settings](../../../docs/operator-playbook.md#cleanup-age-settings) on the owning host.
 Read the host settings. At the floor through the backup limit inclusive (default 4–48 hours),
 verify recovery of every nonempty unit before cleanup. Beyond that, only known disposable
-material can expire directly. When in doubt, back it up. Keep younger work intact.
+material can expire directly. A backup-first request requires verified recovery at any age. Keep younger work intact.
 An explicit backup request can preserve work at any age.
 
 1. Resolve the exact physical path and check its contents, newest meaningful change,
