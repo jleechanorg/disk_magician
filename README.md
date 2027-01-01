@@ -66,10 +66,7 @@ inventory and review. The [archived release](https://github.com/jleechanorg/disk
 source. The new crate never imports or compiles it.
 
 Before installing a replacement, run the [release preflight](docs/operating-details.md#production-code-budget).
-The current installer is blocked for the independent rewrite. It preserves the verified, immutable native operations binary recorded in
-deployed.json. The new CLI passes existing commands directly to that binary with
-their original arguments and exit status. Keep that release while the dependency
-exists. Existing jobs stay configured. Linux units may point directly to their
-installed release. A fresh host needs those operations provisioned separately.
-Neither scheduled model execution nor independent reimplementation of every
-host command is included in this release.
+Deployment is blocked on both hosts while `rust/src/main.rs` can forward
+commands to a previous executable and `scripts/deploy_native.sh` depends on
+the installed launcher. Do not invoke either route for the rewrite. Leave
+existing jobs unchanged. Verify each host separately after independent cutover.
