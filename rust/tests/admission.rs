@@ -70,6 +70,9 @@ impl Fixture {
         c
     }
     fn run_job(&self, purpose: &str, budget: &str, child: &str) -> Output {
+        self.run_job_kind(purpose, budget, "build", child)
+    }
+    fn run_job_kind(&self, purpose: &str, budget: &str, kind: &str, child: &str) -> Output {
         let mut command = self.cmd(&[
             "run",
             "--repo",
@@ -77,7 +80,7 @@ impl Fixture {
             "--purpose",
             purpose,
             "--kind",
-            "build",
+            kind,
             "--budget-bytes",
             budget,
             "--",
@@ -132,6 +135,56 @@ fn zero_budget_and_missing_mount_refuse_without_spawn() {
     assert_eq!(out.status.code(), Some(75));
     assert!(!marker.exists());
     assert_eq!(rows(&out)[0]["reason"], "measurement_failed");
+}
+
+#[test]
+fn evidence_roots_are_both_measured_and_build_root_replacement_is_unreconciled() {
+    let fx = Fixture::new("evidence-roots");
+    let intact = fx.run_job_kind(
+        "evidence-intact",
+        "20971520",
+        "evidence",
+        "printf output > \"$OUTPUT_ROOT/file\"; printf build > \"$DISKM_BUILD_ROOT/file\"",
+    );
+    assert_eq!(
+        intact.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&intact.stderr)
+    );
+    let intact_rows = rows(&intact);
+    let intact_claim = intact_rows
+        .iter()
+        .find(|row| row["event"] == "admitted")
+        .unwrap();
+    let output_root = PathBuf::from(intact_claim["root"].as_str().unwrap());
+    let build_root = PathBuf::from(intact_claim["build_root"].as_str().unwrap());
+    assert_ne!(output_root, build_root);
+    assert_eq!(fs::read(output_root.join("file")).unwrap(), b"output");
+    assert_eq!(fs::read(build_root.join("file")).unwrap(), b"build");
+
+    let replaced = fx.run_job_kind(
+        "evidence-replaced-build",
+        "20971520",
+        "evidence",
+        "mv \"$DISKM_BUILD_ROOT\" \"$DISKM_BUILD_ROOT.moved\"; mkdir \"$DISKM_BUILD_ROOT\"",
+    );
+    assert_eq!(
+        replaced.status.code(),
+        Some(74),
+        "{}",
+        String::from_utf8_lossy(&replaced.stderr)
+    );
+    let replaced_rows = rows(&replaced);
+    let finished = replaced_rows
+        .iter()
+        .find(|row| row["event"] == "finished")
+        .unwrap();
+    assert_eq!(finished["reason"], "measurement_failed");
+    assert_eq!(finished["reconciled"], false);
+    let claim = &finished["claim"];
+    assert!(PathBuf::from(claim["build_root"].as_str().unwrap()).is_dir());
+    assert!(PathBuf::from(claim["root"].as_str().unwrap()).is_dir());
 }
 
 #[test]
