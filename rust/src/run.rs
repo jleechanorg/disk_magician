@@ -132,9 +132,7 @@ impl Job {
             (budget, self.memory_bytes, self.workers, false);
         let mut finished = Vec::new();
         for (id, row) in rows.iter() {
-            let receipt = dir.join(id);
-            if receipt.try_exists()?
-                && read(&receipt)?["reconciled"] == true
+            if read(&dir.join(id)).is_ok_and(|r| r["reconciled"] == true && r["claim"] == *row)
                 && lock(&dir.join(format!("{id}.lock")), libc::LOCK_NB).is_ok()
             {
                 finished.push(id.clone());

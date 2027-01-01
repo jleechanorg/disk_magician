@@ -13,7 +13,10 @@ fn unknown_commands_return_usage_error_without_forwarding() {
     let out = run(&["not-a-command"]);
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("unknown command"), "{stderr}");
+    assert!(
+        stderr.contains("unrecognized subcommand 'not-a-command'"),
+        "{stderr}"
+    );
     assert!(!stderr.contains("host operations"), "{stderr}");
 }
 

@@ -50,7 +50,11 @@ checks age, identity, holds and immutable content again before removing it.
 
 The default sweep continues across 128-entry batches. For an explicit single
 slice use `--max-entries N`. A partial result exits 75 and the next call resumes
-at the recorded entry. Unknown siblings remain visible in the report. The
+at the recorded name or its next lexical successor. New names behind the
+cursor wait for the next cycle. Each call sorts the immediate names in the
+managed root. The limit bounds unit checks, not the directory listing.
+`entries_total` counts names seen at listing time. `entries_this_slice`
+counts units examined. Unknown siblings remain visible in the report. The
 private state under `cleanup/` records staging locations and interrupted commits.
 If a move was interrupted before commit or the staged artifact still exists at restart, the sweep preserves it, moves
 the pending journal to `cleanup/unresolved-<timestamp>.json` and reports
@@ -70,7 +74,10 @@ so use it only when the authorization covers that scope.
 
 From four through 48 hours, and whenever recovery is required, the state directory must contain a private
 `recovery.json` naming a `bucket`. The bucket must enforce public access
-prevention and locked retention of at least seven days. The cleaner creates
+prevention, uniform bucket-level access and locked retention of at least
+seven days. On Linux each storage command runs under GNU timeout with a
+two-minute deadline and a five-second kill grace period. If a command
+fails the local artifact stays in place. The cleaner creates
 `diskm/<run-id>` without overwriting another generation. A retry can reuse
 an existing object only after checking policy, generation and downloaded bytes. An optional private
 manifest can identify an existing object through `entries[run-id].generation`

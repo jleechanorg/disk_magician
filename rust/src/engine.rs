@@ -38,13 +38,7 @@ enum Action {
     Cleanup(cleanup::Sweep),
 }
 pub fn dispatch() -> Result<u8> {
-    let action = Action::try_parse().unwrap_or_else(|e| {
-        if e.kind() == clap::error::ErrorKind::InvalidSubcommand {
-            eprintln!("unknown command");
-        }
-        e.exit()
-    });
-    match action {
+    match Action::parse() {
         Action::Inventory { roots, files } => crate::inventory::run(roots, files),
         Action::Review => {
             print!("{}", include_str!("../../.agents/skills/diskm/SKILL.md"));

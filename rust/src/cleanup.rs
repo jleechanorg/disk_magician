@@ -79,9 +79,14 @@ fn recover(f: &File, id: &str, manifest: &Value) -> Result<Value> {
         "invalid recovery bucket"
     );
     let bucket = format!("gs://{name}");
+    let cloud = || {
+        let mut cmd = Command::new("/usr/bin/timeout");
+        cmd.args(["-k", "5s", "120s", "gcloud"]);
+        cmd
+    };
     let describe = |kind: &str, url: &str| -> Result<Value> {
         let args = ["storage", kind, "describe", url, "--raw", "--format=json"];
-        let data = output(Command::new("gcloud").args(args))?;
+        let data = output(cloud().args(args))?;
         Ok(serde_json::from_str(&data)?)
     };
     let b = describe("buckets", &bucket)?;
@@ -89,13 +94,14 @@ fn recover(f: &File, id: &str, manifest: &Value) -> Result<Value> {
     let seconds = policy["retentionPeriod"].as_str().context("retention")?;
     ensure!(
         b["iamConfiguration"]["publicAccessPrevention"] == "enforced"
+            && b["iamConfiguration"]["uniformBucketLevelAccess"]["enabled"] == true
             && policy["isLocked"] == true
             && seconds.parse::<u64>()? >= 604800,
         "private retention unavailable"
     );
     let url = format!("{bucket}/diskm/{id}");
     if manifest.is_null() {
-        let status = Command::new("gcloud")
+        let status = cloud()
             .args(["storage", "cp", "--no-clobber", "-", &url])
             .stdin(f.try_clone()?)
             .stdout(Stdio::null())
@@ -110,7 +116,7 @@ fn recover(f: &File, id: &str, manifest: &Value) -> Result<Value> {
         "generation mismatch"
     );
     let pinned = format!("{url}#{generation}");
-    let mut cat = Command::new("gcloud")
+    let mut cat = cloud()
         .args(["storage", "cat", &pinned])
         .stdout(Stdio::piped())
         .spawn()?;
@@ -176,6 +182,7 @@ fn retire(unit: &Path, scratch: &Path, dir: &Path, proof: Option<&Value>) -> Res
     ensure!(f.metadata()?.nlink() == 0, "pending link");
     drop(f);
     stage.sync_all()?;
+    fs::remove_dir(staging)?;
     finish(tx, dir, scratch)
 }
 fn finish(mut tx: Value, dir: &Path, scratch: &Path) -> Result<Value> {
@@ -225,7 +232,7 @@ impl Sweep {
         ensure!(limit > 0, "empty slice");
         let dir = directory(&state().join("cleanup"))?;
         let _worker = lock(&state().join("traversal.lock"), libc::LOCK_NB)?;
-        let priority = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 15) };
+        let priority = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
         ensure!(priority == 0, "priority");
         let pending = dir.join("pending.json");
         let mut tx = optional(&pending, Value::Null)?;
@@ -247,24 +254,19 @@ impl Sweep {
         let cursor = dir.join("cursor.json");
         let key = identity(&self.root)?;
         let saved = optional(&cursor, Value::Null)?;
-        let mut next = saved["next"].clone();
-        if let Some(p) = next.as_str() {
-            if saved["root"] != key
-                || Path::new(p).parent() != Some(self.root.as_path())
-                || !Path::new(p).try_exists()?
-            {
-                next = Value::Null;
-            }
-        }
+        let next = saved["next"].as_str().filter(|_| saved["root"] == key);
+        let mut units = fs::read_dir(&self.root)?
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<io::Result<Vec<_>>>()?;
+        units.sort_unstable();
+        let total = units.len();
         let (mut held, mut retired, mut reasons) = (Vec::new(), Vec::new(), json!({}));
         let mut n = 0;
         let mut partial = false;
-        for entry in fs::read_dir(&self.root)? {
-            let unit = entry?.path();
-            if !next.is_null() && next != json!(unit) {
+        for unit in units {
+            if next.is_some_and(|start| unit.as_path() < Path::new(start)) {
                 continue;
             }
-            next = Value::Null;
             if n > 0 && n % limit == 0 {
                 save(&cursor, &json!({"root":key,"next":unit}))?;
                 if self.max_entries.is_some() {
@@ -291,9 +293,8 @@ impl Sweep {
         if !partial {
             save(&cursor, &Value::Null)?
         }
-        ensure!(next.is_null(), "frontier changed; restart required");
         let result = if partial { "partial" } else { "completed" };
-        let report = json!({"result":result,"entries_this_slice":n,"entries_total":n,
+        let report = json!({"result":result,"entries_this_slice":n,"entries_total":total,
             "workers":1,"held":held,"reasons":reasons,"retired":retired,
             "pending_recovery":tx,
             "physical_deletion":!retired.is_empty(),"credited_bytes":0});
