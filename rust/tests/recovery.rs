@@ -324,7 +324,11 @@ uri=gs://private-ci-fixture/diskm/unit
 case "$*" in
   "storage buckets describe gs://private-ci-fixture --raw --format=json")
     printf '{"iamConfiguration":{"publicAccessPrevention":"%s"},"retentionPolicy":{"isLocked":true,"retentionPeriod":"%s"}}' "$PAP" "$AGE" ;;
-  "storage cp --if-generation-match=0 - $uri") cat > "$HOME/remote" ;;
+  "storage cp --if-generation-match=0 - $uri")
+    test ! -e "$HOME/remote" || exit 1
+    cat > "$HOME/remote" ;;
+  "storage cp --no-clobber - $uri")
+    test -e "$HOME/remote" || cat > "$HOME/remote" ;;
   "storage objects describe $uri --raw --format=json") echo '{"generation":"1234"}' ;;
   "storage cat $uri#1234") if [ "$CORRUPT" = yes ]; then echo wrong; else cat "$HOME/remote"; fi ;;
   *) echo "unexpected request: $*" >&2; exit 19 ;;
@@ -358,6 +362,19 @@ esac
         assert!(path.exists());
         assert!(!fx.log.exists());
     }
+    // The first upload succeeded, but its readback failed. Reuse that generation.
+    assert_eq!(fs::read(fx.home.join("remote")).unwrap(), b"private bytes");
+    let other = fx.root.join("unrelated.json");
+    fs::write(&other, r#"{"entries":{"unit":{"generation":1235}}}"#).unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
+    let r = run(
+        "enforced",
+        "604800",
+        "no",
+        &["--manifest", other.to_str().unwrap()],
+    );
+    assert_eq!(r["physical_deletion"], false);
+    assert!(path.exists());
     age(&path, 49 * 3600);
     let r = run("enforced", "604800", "no", &["--backup-first"]);
     assert_eq!(
@@ -379,7 +396,17 @@ fn restart_repairs_missing_log_once_after_unlink() {
     age(&path, 49 * 3600);
     declare(&fx, &unit);
     fs::create_dir(&fx.log).unwrap();
-    let interrupted = report(&fx.cleanup(&[]));
+    let failure = fx.cleanup(&[]);
+    let interrupted = report(&failure);
+    assert_eq!(failure.status.code(), Some(75), "{interrupted}");
+    assert_eq!(interrupted["result"], "partial");
+    assert_eq!(
+        interrupted["pending_recovery"]["unit"],
+        serde_json::json!(unit)
+    );
+    assert_eq!(interrupted["pending_recovery"]["state"], "committing");
+    assert!(interrupted["pending_recovery"]["staged"].is_string());
+    assert!(interrupted["held"].as_array().unwrap().is_empty());
     assert_eq!(interrupted["credited_bytes"], 0);
     assert!(!unit.exists());
     let pending = fx.state.join("cleanup/pending.json");
