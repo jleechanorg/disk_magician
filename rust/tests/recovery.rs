@@ -160,6 +160,7 @@ fn two_to_48_hours_requires_matching_backup_manifest() {
         serde_json::json!({"schema_version":1,"entries":{}}).to_string(),
     )
     .unwrap();
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
     let out = fx.cleanup(&["--manifest", manifest.to_str().unwrap()]);
     assert_eq!(report(&out)["retired"].as_array().unwrap().len(), 0);
     assert!(unit.exists());
