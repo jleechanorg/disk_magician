@@ -164,7 +164,26 @@ fn whole_version_decision_rechecks_every_hold_and_never_releases_live_store(){
         let fresh=f.report();
         assert_eq!(fixture_decision(&before,&fresh,&proof,&f.pin),"restored_fixture_candidate","{fresh}");
         let archived=f.root.join("archived-fixture");
-        fs::rename(f.cache.join(&f.pin),&archived).unwrap();
+        let generated=f.cache.join(&f.pin);
+        // This is test-only setup for the next report, not an archive actuator:
+        // Linux updates a moved directory's '..' across parents, which needs
+        // write permission on the generated sealed directory for a non-root user.
+        // Preserve the completed read-only decision, exact bytes and sealed mode.
+        let original_mode=fs::metadata(&generated).unwrap().permissions().mode()&0o7777;
+        assert_eq!(original_mode,0o555);
+        let original_files:Vec<_>=[".verified","layout.json","paint"].into_iter().map(|name|
+            (name,fs::read(generated.join(name)).unwrap(),fs::metadata(generated.join(name)).unwrap().permissions().mode())
+        ).collect();
+        fs::set_permissions(&generated,fs::Permissions::from_mode(original_mode|0o200)).unwrap();
+        fs::rename(&generated,&archived).unwrap();
+        fs::set_permissions(&archived,fs::Permissions::from_mode(original_mode)).unwrap();
+        assert_eq!(fs::metadata(&archived).unwrap().permissions().mode()&0o7777,original_mode);
+        assert!(!generated.exists());
+        assert_eq!(fs::read_dir(&archived).unwrap().count(),original_files.len());
+        for (name,bytes,mode) in original_files {
+            assert_eq!(fs::read(archived.join(name)).unwrap(),bytes);
+            assert_eq!(fs::metadata(archived.join(name)).unwrap().permissions().mode(),mode);
+        }
         assert_eq!(fs::read(archived.join("paint")).unwrap(),fs::read(f.root.join("restore/paint")).unwrap());
         assert!(f.cache.join(format!("{}.index",f.pin)).is_file());
         assert!(f.cache.join(format!("{}.lfs",f.pin)).is_file());
