@@ -568,17 +568,18 @@ pub(super) fn recheck(args:Vec<OsString>)->Result<(),String>{
     let pin=paths[5].to_str().ok_or("invalid pin")?;
     let prior:Value=serde_json::from_slice(&read_small(&paths[4]).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
     // Check absence before attempting reconstruction, so repeat reviews are idempotent.
+    // Absence is not an archival receipt; this command never performs an archive.
     let first=make_report(&paths[0],&paths[1],&paths[2],&paths[3],&paths[8..],now())?;
     let initial=fixture_decision(&prior,&first,&Value::Null,pin);
     if initial!="hold_recovery_unverified" {
-        println!("{}",json!({"fixture_decision":initial,"fresh_report":first,"live_release_allowed":false}));
+        println!("{}",json!({"fixture_decision":initial,"fresh_report":first,"archive_receipt_verified":false,"live_release_allowed":false}));
         return if initial=="already_absent" {Ok(())} else {Err("candidate recheck held".into())};
     }
     let proof=restore::verify(&paths[0],pin,&paths[6],&paths[7],None)?;
     let fresh=make_report(&paths[0],&paths[1],&paths[2],&paths[3],&paths[8..],now())?;
     let result=fixture_decision(&prior,&fresh,&proof,pin);
     println!("{}",serde_json::to_string_pretty(&json!({"fixture_decision":result,
-        "fresh_report":fresh,"restore_proof":proof,"live_release_allowed":false})).map_err(|e|e.to_string())?);
+        "fresh_report":fresh,"restore_proof":proof,"archive_receipt_verified":false,"live_release_allowed":false})).map_err(|e|e.to_string())?);
     if result=="restored_fixture_candidate" || result=="already_absent" {Ok(())}
     else {Err("candidate recheck held".into())}
 }
