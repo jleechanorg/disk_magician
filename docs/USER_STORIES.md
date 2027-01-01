@@ -51,7 +51,9 @@ If a move was interrupted before commit or the staged artifact still exists at r
 the pending journal to `cleanup/unresolved-<timestamp>.json` and reports
 `pending_recovery`. Inspect that record and the original path before any
 manual recovery. Independent siblings can continue. When a removal finishes
-before the log write, the next sweep still repairs the log.
+before the log write, the next sweep repairs the log. A failure with a pending
+journal stops the current slice with status 75. Its report identifies the
+original and staged paths. Check both locations before retrying.
 Only the measured before and after values in the transaction describe volume
 free space. Concurrent changes affect these values.
 
@@ -64,7 +66,8 @@ so use it only when the authorization covers that scope.
 From four through 48 hours, and whenever recovery is required, the state directory must contain a private
 `recovery.json` naming a `bucket`. The bucket must enforce public access
 prevention and locked retention of at least seven days. The cleaner creates
-`diskm/<run-id>` without overwriting another generation. An optional private
+`diskm/<run-id>` without overwriting another generation. A retry can reuse
+an existing object only after checking policy, generation and downloaded bytes. An optional private
 manifest can identify an existing object through `entries[run-id].generation`
 as a number. Both routes require a byte comparison against the pinned download.
 Missing proof leaves the file in place. See [recovery tests](../rust/tests/recovery.rs).

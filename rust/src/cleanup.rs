@@ -96,7 +96,7 @@ fn recover(f: &File, id: &str, manifest: &Value) -> Result<Value> {
     let url = format!("{bucket}/diskm/{id}");
     if manifest.is_null() {
         let status = Command::new("gcloud")
-            .args(["storage", "cp", "--if-generation-match=0", "-", &url])
+            .args(["storage", "cp", "--no-clobber", "-", &url])
             .stdin(f.try_clone()?)
             .stdout(Stdio::null())
             .status()?;
@@ -126,10 +126,6 @@ fn recover(f: &File, id: &str, manifest: &Value) -> Result<Value> {
 
 fn retire(unit: &Path, scratch: &Path, dir: &Path, proof: Option<&Value>) -> Result<Value> {
     let pending = dir.join("pending.json");
-    ensure!(
-        optional(&pending, Value::Null)?.is_null(),
-        "previous transaction unresolved"
-    );
     let id = unit.file_name().unwrap().to_str().context("non-UTF8")?;
     let claim = read(&state().join("builds").join(id)).context("undeclared")?;
     let f = artifact(unit, &claim)?;
@@ -237,7 +233,7 @@ impl Sweep {
             let staged = tx["staged"].as_str().context("staging path")?;
             if tx["state"] != "committing" || fs::symlink_metadata(staged).is_ok() {
                 let record = dir.join(format!("unresolved-{}.json", now()));
-                renameat_with(CWD, pending, CWD, record, RenameFlags::NOREPLACE)?;
+                renameat_with(CWD, &pending, CWD, record, RenameFlags::NOREPLACE)?;
                 File::open(&dir)?.sync_all()?;
             } else {
                 finish(tx.take(), &dir, &scratch)?;
@@ -277,14 +273,20 @@ impl Sweep {
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
+            n += 1;
             match retire(&unit, &scratch, &dir, proof) {
                 Ok(tx) => retired.push(tx),
                 Err(e) => {
                     reasons[unit.to_str().context("non-UTF8")?] = json!(e.to_string());
+                    let failed = optional(&pending, Value::Null)?;
+                    if !failed.is_null() {
+                        tx = failed;
+                        partial = true;
+                        break;
+                    }
                     held.push(unit);
                 }
             }
-            n += 1;
         }
         if !partial {
             save(&cursor, &Value::Null)?
