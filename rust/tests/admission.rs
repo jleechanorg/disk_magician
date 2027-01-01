@@ -219,3 +219,56 @@ fn nested_run_requires_live_parent_claim_and_never_expands_budget() {
     let nested: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
     assert_eq!(nested["reason"], "nested_parent_unverified");
 }
+
+#[test]
+fn fast_overrun_and_missing_output_are_distinct_failures() {
+    let fx = Fixture::new("exit");
+    for (script, expected) in [
+        (
+            r#"head -c 1048576 /dev/urandom > "$OUTPUT_ROOT/big""#,
+            "output_budget_exceeded",
+        ),
+        (
+            r#"mv "$OUTPUT_ROOT" "$OUTPUT_ROOT.gone""#,
+            "measurement_failed",
+        ),
+    ] {
+        let out = fx.run_job("fast", "65536", script);
+        assert_eq!(out.status.code(), Some(74), "{out:?}");
+        let events = rows(&out);
+        assert_eq!(events.last().unwrap()["reason"], expected, "{events:?}");
+    }
+}
+
+#[test]
+fn unsafe_purpose_and_unsupported_limits_never_spawn() {
+    let fx = Fixture::new("hard");
+    let marker = fx.root.join("started");
+    for (extra, purpose) in [
+        (vec!["--require-hard-boundary"], "hard"),
+        (vec!["--memory-bytes", "18446744073709551615"], "memory"),
+        (vec!["--bogus"], "unknown"),
+        (vec![], "../escape"),
+        (vec!["--kind", "build"], "duplicate"),
+    ] {
+        let out = fx
+            .cmd(&[
+                "run",
+                "--repo",
+                fx.root.to_str().unwrap(),
+                "--purpose",
+                purpose,
+                "--kind",
+                "build",
+                "--budget-bytes",
+                "1048576",
+            ])
+            .args(&extra)
+            .args(["--", "/usr/bin/touch"])
+            .arg(&marker)
+            .output()
+            .unwrap();
+        assert!(!marker.exists(), "{extra:?} {purpose}: {out:?}");
+        assert!(!out.status.success());
+    }
+}

@@ -177,3 +177,44 @@ fn protected_and_mixed_units_are_held() {
     assert_eq!(report(&out)["retired"].as_array().unwrap().len(), 0);
     assert!(unit.exists());
 }
+
+#[test]
+fn old_unknown_units_and_protected_descendants_remain_live() {
+    let fx = Fx::new("unknown");
+    for name in [
+        "unknown",
+        "nested/data.db",
+        "nested/.git/config",
+        "nested/KEEP",
+    ] {
+        let file = fx.scratch.join("unit").join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "do not move").unwrap();
+        age(&file, 50 * 3600);
+        let out = fx.cleanup(&[]);
+        assert!(file.exists(), "{file:?}: {out:?}");
+        assert!(report(&out)["retired"].as_array().unwrap().is_empty());
+        assert!(!fx.log.exists());
+    }
+}
+
+#[test]
+fn slices_cover_all_units_once_and_a_new_cycle_observes_changes() {
+    let fx = Fx::new("slices");
+    for i in 1..300 {
+        fs::create_dir(fx.scratch.join(format!("item-{i}"))).unwrap();
+    }
+    let mut seen = std::collections::HashSet::new();
+    for expected in [128, 128, 44] {
+        let out = fx.cleanup(&["--max-entries", "128"]);
+        let r = report(&out);
+        assert_eq!(r["entries_this_slice"], expected);
+        assert_eq!(out.status.code(), Some(if expected == 44 { 0 } else { 75 }));
+        for path in r["held"].as_array().unwrap() {
+            assert!(seen.insert(path.clone()), "{path} repeated");
+        }
+    }
+    assert_eq!(seen.len(), 300);
+    fs::create_dir(fx.scratch.join("another")).unwrap();
+    assert_eq!(report(&fx.cleanup(&[]))["entries_total"], 301);
+}
