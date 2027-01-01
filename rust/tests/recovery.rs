@@ -1,6 +1,6 @@
 use serde_json::Value;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -457,7 +457,11 @@ fn staged_recovery_preserves_the_original_and_does_not_block_siblings() {
         .parent()
         .unwrap()
         .join(".diskm-retired/previous-1");
-    fs::create_dir_all(&stage).unwrap();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&stage)
+        .unwrap();
     let retained = stage.join("artifact");
     fs::write(&retained, "recover me").unwrap();
     let live = fx.scratch.join("previous");
@@ -483,7 +487,7 @@ fn staged_recovery_preserves_the_original_and_does_not_block_siblings() {
     assert_eq!(fs::read(&retained).unwrap(), b"recover me");
     assert_eq!(fs::read(live.join("artifact")).unwrap(), b"replacement");
     assert_eq!(r["entries_total"], 2);
-    assert_eq!(sibling.exists(), !cfg!(target_os = "linux"));
+    assert_eq!(sibling.exists(), !cfg!(target_os = "linux"), "{r}");
     let second = report(&fx.cleanup(&[]));
     assert_eq!(second["physical_deletion"], false);
     let log = fs::read_to_string(&fx.log).unwrap_or_default();
