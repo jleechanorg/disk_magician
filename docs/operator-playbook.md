@@ -1,6 +1,6 @@
 # Disk Magician operator playbook
 
-> **December 31 migration.** See the [current CLI](../README.md). This reference includes historical host operations. The independent CLI never forwards commands to an installed predecessor. Use `diskm inventory` for discovery. The [previous sources](https://github.com/jleechanorg/disk_magician/tree/e2b6263a91701193fa4ab14ae60a74a902dc0d71/archive) remain available for historical review only.
+> **December 31 migration.** See the [current CLI](../README.md). This reference includes historical host operations. The [independent candidate](https://github.com/jleechanorg/disk_magician/tree/d26472f49241d5bce9f85efd77e1fa1808c8908d) is under verification. The compatibility launcher still depends on an installed predecessor and must stay out of the rewrite. Use `diskm inventory` for discovery. The [previous sources](https://github.com/jleechanorg/disk_magician/tree/e2b6263a91701193fa4ab14ae60a74a902dc0d71/archive) remain available for historical review only.
 
 Start with the [repository instructions](../AGENTS.md). Use this playbook for the operating procedure and historical context. See [Find a Scratch creator](#find-a-scratch-creator) for attribution.
 
@@ -913,8 +913,12 @@ Keep machine-specific findings private and separate from code changes.
 
 ## Git temporary packs
 
-The independent CLI has no Git pack removal command. Keep published packs,
-indexes, refs and working files intact. For a suspected stale temporary pack,
+The independent rewrite candidate has no Git pack removal command. The
+compatibility launcher on main forwards host operations to a separately
+installed release. See the [previous pack and recovery procedure](https://github.com/jleechanorg/disk_magician/blob/e2b6263a91701193fa4ab14ae60a74a902dc0d71/docs/operator-playbook.md#git-temporary-packs)
+for interpreting existing receipts. Do not invoke that release from the rewrite.
+
+Keep published packs, indexes, refs and working files intact. For a suspected stale temporary pack,
 check the owning repository, Git classification, open handles, age and backup
 coverage. Keep uncertain files and inspect any pending staging records before
 taking further action. Measure free space separately from reported allocation.

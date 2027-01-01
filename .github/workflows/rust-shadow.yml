@@ -42,6 +42,9 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Check that release sources are independent of the retired implementation
+        working-directory: ${{ github.workspace }}
+        run: node .github/scripts/check_loc_budget.js HEAD HEAD --release
       - name: Install the minimum supported Rust toolchain
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
       - name: Check formatting
