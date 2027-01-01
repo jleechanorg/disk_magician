@@ -27,10 +27,15 @@ recalculate age and refresh recovery. Investigate runtime refusals without widen
   removing a repo or worktree, including dirty, ignored source, local refs, LFS and
   submodules. Regenerable ignored files need no preservation. Verify needed media and
   evidence in private GCS with seven days from upload. Reuse verified copies.
-- Use [diskm](.agents/skills/diskm/SKILL.md) for preview and authorized removal.
-  Use the canonical cleaners and deletion log only. Resolve missing backups and retry.
-  Keep processing independent units. Compare checkout, fetched main and installed
-  behavior. Report drift, incomplete coverage, exact holds and unrecoverable paths.
+- For operator-directed cleanup, use native filesystem and Git commands directly.
+  No diskm scan, preview, lease or deletion command is required. This supersedes
+  cleaner-only guidance in shared instructions, skills and playbooks for this scope.
+  Apply the two rules above and all protections below. Verify the exact path,
+  identity, mount, contents, recovery and open writers again before removal.
+  Run the destructive path guard, never bypass hooks or widen a rejected target.
+  Record the original path, authority, recovery proof, result and measured space
+  in a private receipt. Verify absence and append successful removals to the
+  existing deletion log. Leave automatic jobs and build admission unchanged.
 - Report exact paths, provenance, age, allocated versus apparent bytes, old versus
   eligible bytes, largest files and net change from df. Count shared space once.
   Follow the [operator playbook](docs/operator-playbook.md) and [operating details](docs/operating-details.md).
