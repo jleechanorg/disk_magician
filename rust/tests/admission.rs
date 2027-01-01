@@ -325,3 +325,58 @@ fn failed_measurement_retains_the_reservation() {
     assert_eq!(out.status.code(), Some(75), "{out:?}");
     assert_eq!(rows(&out)[0]["reason"], "insufficient_disk_capacity");
 }
+
+#[test]
+fn concurrent_requests_cannot_both_spend_the_last_capacity() {
+    let fx = Fixture::new("race");
+    let barrier = std::sync::Barrier::new(2);
+    let launch = || {
+        barrier.wait();
+        fx.run_job("race", "2415919104", "sleep 4")
+    };
+    let (a, b) = std::thread::scope(|s| {
+        let other = s.spawn(launch);
+        (launch(), other.join().unwrap())
+    });
+    let (yes, no) = if a.status.success() { (a, b) } else { (b, a) };
+    assert!(yes.status.success(), "{yes:?}");
+    assert_eq!(no.status.code(), Some(75), "{no:?}");
+    assert_eq!(rows(&no)[0]["reason"], "insufficient_disk_capacity");
+}
+
+#[test]
+fn actual_traversal_lock_and_memory_measurement_prevent_spawn() {
+    use std::os::fd::AsRawFd;
+    let fx = Fixture::new("resources");
+    let file = fs::File::create_new(fx.state.join("traversal.lock")).unwrap();
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .unwrap();
+    assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+    for (args, reason) in [
+        (vec!["--io-heavy"], "io_busy"),
+        (
+            vec!["--memory-bytes", "18446744073709551615"],
+            "memory_pressure",
+        ),
+        (vec!["--require-hard-boundary"], "hard_boundary_unavailable"),
+    ] {
+        let output = fx
+            .cmd(&[
+                "run",
+                "--repo",
+                fx.root.to_str().unwrap(),
+                "--purpose",
+                "busy",
+                "--kind",
+                "build",
+                "--budget-bytes",
+                "1048576",
+            ])
+            .args(args)
+            .args(["--", "/bin/false"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(75), "{output:?}");
+        assert_eq!(rows(&output)[0]["reason"], reason);
+    }
+}

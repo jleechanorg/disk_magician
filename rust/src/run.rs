@@ -244,6 +244,11 @@ impl Job {
             Ok(mut child) => loop {
                 let started = std::time::Instant::now();
                 let status = child.try_wait();
+                let running = matches!(status, Ok(None));
+                let stop = || unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                if !running {
+                    stop();
+                }
                 let sig = SIGNAL.load(Ordering::Relaxed);
                 let failure = match usage(&root, &key) {
                     _ if status.is_err() => Some((74, "wait_failed")),
@@ -252,8 +257,10 @@ impl Job {
                     _ if sig != 0 => Some((128 + sig, "interrupted")),
                     _ => None,
                 };
-                if failure.is_some() || matches!(status, Ok(Some(_))) {
-                    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                if failure.is_some() || !running {
+                    if running {
+                        stop();
+                    }
                     let Ok(exit) = child.wait() else {
                         break (74, "wait_failed");
                     };

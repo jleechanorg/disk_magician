@@ -1,4 +1,5 @@
 use super::*;
+use rustix::fs::{renameat_with, unlinkat, AtFlags, RenameFlags, CWD};
 use sha2::{Digest, Sha256};
 use std::process::Stdio;
 
@@ -54,13 +55,7 @@ fn artifact(unit: &Path, claim: &Value) -> Result<File> {
 }
 fn stamp(f: &File) -> Result<Value> {
     let m = f.metadata()?;
-    Ok(json!([
-        m.dev(),
-        m.ino(),
-        m.len(),
-        m.mtime(),
-        m.mtime_nsec()
-    ]))
+    Ok(json!([artifact_key(f)?, m.len(), m.modified()?]))
 }
 fn sealed(f: &File) -> bool {
     // FS_IOC_MEASURE_VERITY: a successful measurement requires an immutable verity inode.
@@ -178,36 +173,35 @@ fn retire(unit: &Path, scratch: &Path, dir: &Path, manifest: &Value) -> Result<V
     let mut tx = json!({"id":id,"unit":unit,"staged":dest,"identity":original,
         "recovery":proof,"before":before,"state":"intent"});
     save(&journal, &tx)?;
-    fs::rename(unit, &moved)?;
+    let stage = File::open(&staging)?;
+    renameat_with(CWD, unit, &stage, "unit", RenameFlags::NOREPLACE)?;
     ensure!(
         identity(&moved)? == claim["identity"],
         "pending replacement"
     );
-    fs::rename(moved.join("artifact"), &dest)?;
-    File::open(&staging)?.sync_all()?;
-    let staged = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&dest)?;
-    ensure!(
-        stamp(&staged)? == original
-            && staged.metadata()?.nlink() == 1
-            && sealed(&staged)
-            && identity(&moved)? == claim["identity"],
-        "pending changed unit"
-    );
-    fs::remove_dir(moved)?;
-    File::open(&staging)?.sync_all()?;
+    let flag = RenameFlags::NOREPLACE;
+    renameat_with(&stage, "unit/artifact", &stage, "artifact", flag)?;
+    stage.sync_all()?;
+    let verify = || -> Result<()> {
+        use rustix::fs::{openat, Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let staged = File::from(openat(&stage, "artifact", flags, Mode::empty())?);
+        ensure!(
+            stamp(&staged)? == original && staged.metadata()?.nlink() == 1 && sealed(&staged),
+            "pending changed unit"
+        );
+        Ok(())
+    };
+    verify()?;
+    unlinkat(&stage, "unit", AtFlags::REMOVEDIR)?;
+    stage.sync_all()?;
     tx["state"] = json!("committing");
     save(&pending, &tx)?;
-    ensure!(
-        stamp(&File::open(&dest)?)? == original && staged.metadata()?.nlink() == 1,
-        "pending replacement"
-    );
-    fs::remove_file(&dest)?;
+    verify()?;
+    unlinkat(&stage, "artifact", AtFlags::empty())?;
     ensure!(f.metadata()?.nlink() == 0, "pending link");
-    drop((f, staged));
-    File::open(staging)?.sync_all()?;
+    drop(f);
+    stage.sync_all()?;
     finish(tx, dir, scratch)
 }
 fn finish(mut tx: Value, dir: &Path, scratch: &Path) -> Result<Value> {

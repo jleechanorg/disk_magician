@@ -8,7 +8,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 #[path = "cleanup.rs"]
 mod cleanup;
 #[path = "run.rs"]
@@ -49,10 +49,7 @@ pub fn dispatch() -> Result<u8> {
     }
 }
 fn now() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos()
+    UNIX_EPOCH.elapsed().unwrap().as_nanos()
 }
 fn setting(key: &str, suffix: &str) -> PathBuf {
     env::var_os(key)
@@ -176,8 +173,8 @@ fn field(row: &str, n: usize) -> Result<&str> {
         .context("invalid probe output")
 }
 fn free(p: &Path) -> Result<u64> {
-    let df = output(Command::new("df").arg("-kP").arg(p))?;
-    Ok(field(df.lines().nth(1).context("df failed")?, 3)?.parse::<u64>()? * 1024)
+    let stat = rustix::fs::statvfs(p)?;
+    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 fn identity(path: &Path) -> Result<Value> {
     let m = fs::symlink_metadata(path)?;
