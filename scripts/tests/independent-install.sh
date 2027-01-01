@@ -82,6 +82,15 @@ if HOME="$home" DISK_MAGICIAN_STATE_DIR="$state" "$repo/scripts/deploy_native.sh
   --package "$package" --manifest "$work/bad.json" --manifest-sha256 "$bad_sha" >/dev/null 2>&1; then
   echo 'corrupted digest accepted' >&2; exit 1
 fi
+# Dry-run mode: verify package and manifest, then change no host state.
+before_aliases=$(readlink "$bin/diskm" && readlink "$bin/disk-magician")
+HOME="$home" PATH="$work/legacy:$PATH" DISK_MAGICIAN_STATE_DIR="$state" \
+  "$repo/scripts/deploy_native.sh" --package "$package" --manifest "$work/manifest.json" \
+  --manifest-sha256 "$manifest_sha" --check >/dev/null
+[ "$(readlink "$bin/diskm")" = "$(readlink "$bin/disk-magician")" ]
+[ "$before_aliases" = "$(readlink "$bin/diskm" && readlink "$bin/disk-magician")" ]
+[ ! -e "$home/.local/libexec/diskm-releases" ]
+[ ! -e "$state/deployed.json" ]
 # Install from clean fixture state with legacy failure stubs on PATH and aliases.
 HOME="$home" PATH="$work/legacy:$PATH" DISK_MAGICIAN_STATE_DIR="$state" \
   "$repo/scripts/deploy_native.sh" --package "$package" --manifest "$work/manifest.json" \
