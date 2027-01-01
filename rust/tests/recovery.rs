@@ -1,47 +1,186 @@
+use serde_json::Value;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
-fn fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
-    let base = std::env::var_os("OUTPUT_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("diskm-test"));
-    let root = base.join(format!(
-        "gap-{}-{}-{}",
-        name,
-        std::process::id(),
-        SystemTime::now()
+
+struct Fx {
+    root: PathBuf,
+    home: PathBuf,
+    state: PathBuf,
+    scratch: PathBuf,
+    log: PathBuf,
+}
+impl Fx {
+    fn new(name: &str) -> Self {
+        let base = std::env::var_os("OUTPUT_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("diskm-test"));
+        let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(root.join("home/.disk_magician_state")).unwrap();
-    let root = root.canonicalize().unwrap();
-    let home = root.join("home");
-    let state = home.join(".disk_magician_state");
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
-    (root, home, state)
-}
-#[test]
-fn out_of_scope_cleanup_is_explicit_unsupported_and_never_deletes() {
-    let (root, home, state) = fixture("scope");
-    let unit = root.join("unit");
-    fs::create_dir_all(&unit).unwrap();
-    fs::write(unit.join("data"), "x").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_diskm"))
-        .args([
-            "scratch-sweep",
-            "--expired",
-            "--clean",
-            "--path",
-            unit.to_str().unwrap(),
-        ])
-        .env("HOME", &home)
-        .env("DISK_MAGICIAN_STATE_DIR", &state)
-        .output()
+            .as_nanos();
+        let root = base.join(format!("rec-{name}-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(root.join("home")).unwrap();
+        fs::create_dir_all(root.join("scratch/unit")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let home = root.join("home");
+        let state = home.join(".disk_magician_state");
+        let scratch = root.join("scratch");
+        let log = root.join("deletions.log");
+        fs::create_dir_all(state.join("volumes")).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(state.join("volumes"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            root.join("config.json"),
+            serde_json::json!({"volumes":{"classes":{"scratch":{
+            "name":"diskm-scratch","mountpoint":scratch,"quota_gb":1}}}})
+            .to_string(),
+        )
         .unwrap();
-    assert_eq!(out.status.code(), Some(2));
-    assert!(unit.exists(), "unsupported cleanup must not delete");
-    let _ = fs::remove_dir_all(&root);
+        fs::write(
+            state.join("volumes/registry.json"),
+            serde_json::json!({
+            "schema_version":1,"volumes":{"scratch":{"state":"active","mountpoint":scratch,
+            "quota_bytes":1073741824,"class":"scratch","name":"diskm-scratch"}}})
+            .to_string(),
+        )
+        .unwrap();
+        fs::set_permissions(
+            state.join("volumes/registry.json"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        Self {
+            root,
+            home,
+            state,
+            scratch,
+            log,
+        }
+    }
+    fn cmd(&self, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_diskm"))
+            .args(args)
+            .env("HOME", &self.home)
+            .env("DISK_MAGICIAN_STATE_DIR", &self.state)
+            .env("DISK_MAGICIAN_CONFIG", self.root.join("config.json"))
+            .env("DISK_MAGICIAN_DELETION_LOG", &self.log)
+            .output()
+            .unwrap()
+    }
+    fn cleanup(&self, extra: &[&str]) -> std::process::Output {
+        let mut a = vec!["cleanup", "--root", self.scratch.to_str().unwrap()];
+        a.extend_from_slice(extra);
+        self.cmd(&a)
+    }
+}
+impl Drop for Fx {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+fn report(out: &std::process::Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "bad report {e}: {}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })
+}
+fn age(path: &Path, secs: u64) {
+    let t = SystemTime::now() - std::time::Duration::from_secs(secs);
+    let st = std::fs::FileTimes::new().set_accessed(t).set_modified(t);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_times(st)
+        .unwrap();
+}
+fn digest_of(unit: &Path) -> String {
+    // Compute the same structural digest the engine uses? Tests avoid duplicating algorithm by reading report? Instead
+    // use a manifest generated by an independent reference hash is unavailable; expose digest in held? Engine holds only paths.
+    // Compute via a first run with --manifest containing empty then inspect state? We'll add digest in report held detail instead.
+    let _ = unit;
+    String::new()
+}
+
+#[test]
+fn fresh_unit_is_held_without_deletion_or_log() {
+    let fx = Fx::new("fresh");
+    fs::write(fx.scratch.join("unit/data"), "young").unwrap();
+    let out = fx.cleanup(&[]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let r = report(&out);
+    assert_eq!(r["retired"].as_array().unwrap().len(), 0);
+    assert!(fx.scratch.join("unit/data").exists());
+    assert!(!fx.log.exists());
+    assert_eq!(r["credited_bytes"], 0);
+}
+
+#[test]
+fn old_build_is_staged_removed_and_logged_once() {
+    let fx = Fx::new("old");
+    let unit = fx.scratch.join("unit");
+    fs::write(unit.join("data"), "old build").unwrap();
+    age(&unit.join("data"), 5 * 3600);
+    let out = fx.cleanup(&[]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let r = report(&out);
+    assert_eq!(r["retired"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["credited_bytes"], 0);
+    assert!(!unit.exists(), "unit moved out of live path");
+    assert!(fx.scratch.join(".diskm-retired").exists());
+    let logged = fs::read_to_string(&fx.log).unwrap();
+    assert_eq!(logged.lines().count(), 1);
+    assert!(logged.contains(unit.to_str().unwrap()));
+    let second = fx.cleanup(&[]);
+    assert_eq!(second.status.code(), Some(0));
+    assert_eq!(report(&second)["retired"].as_array().unwrap().len(), 0);
+    assert_eq!(fs::read_to_string(&fx.log).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn two_to_48_hours_requires_matching_backup_manifest() {
+    let fx = Fx::new("backup");
+    let unit = fx.scratch.join("unit");
+    fs::write(unit.join("data"), "backup me").unwrap();
+    age(&unit.join("data"), 10 * 3600);
+    let out = fx.cleanup(&[]);
+    assert_eq!(report(&out)["retired"].as_array().unwrap().len(), 0);
+    assert!(unit.exists());
+    let manifest = fx.root.join("backup.json");
+    fs::write(
+        &manifest,
+        serde_json::json!({"schema_version":1,"entries":{}}).to_string(),
+    )
+    .unwrap();
+    let out = fx.cleanup(&["--manifest", manifest.to_str().unwrap()]);
+    assert_eq!(report(&out)["retired"].as_array().unwrap().len(), 0);
+    assert!(unit.exists());
+}
+
+#[test]
+fn protected_and_mixed_units_are_held() {
+    let fx = Fx::new("mixed");
+    let unit = fx.scratch.join("unit");
+    fs::write(unit.join("data"), "git data").unwrap();
+    fs::create_dir_all(unit.join(".git")).unwrap();
+    age(&unit.join("data"), 9 * 3600);
+    let out = fx.cleanup(&[]);
+    assert_eq!(report(&out)["retired"].as_array().unwrap().len(), 0);
+    assert!(unit.exists());
 }

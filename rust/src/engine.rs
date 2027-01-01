@@ -12,93 +12,84 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 mod ffi {
     pub const LOCK_EX: i32 = 2;
+    pub const LOCK_NB: i32 = 4;
+    pub const SIGINT: i32 = 2;
+    pub const SIGTERM: i32 = 15;
+    pub const SIGKILL: i32 = 9;
     #[cfg(target_os = "macos")]
     pub const O_NOFOLLOW: i32 = 0x100;
     #[cfg(not(target_os = "macos"))]
     pub const O_NOFOLLOW: i32 = 0x20000;
-    pub const SIGINT: i32 = 2;
-    pub const SIGTERM: i32 = 15;
-    pub const SIGKILL: i32 = 9;
     extern "C" {
         pub fn geteuid() -> u32;
         pub fn flock(fd: i32, op: i32) -> i32;
         pub fn kill(pid: i32, sig: i32) -> i32;
         pub fn signal(sig: i32, handler: usize) -> usize;
         pub fn dup(fd: i32) -> i32;
+        pub fn setpriority(which: i32, who: u32, prio: i32) -> i32;
     }
 }
 const RESERVE: u64 = 10 << 30;
+const FLOOR: i64 = 4 * 3600;
+const BACKUP: i64 = 48 * 3600;
+const READ_CAP: u64 = 16 << 20;
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
-extern "C" fn on_signal(signal: i32) {
-    SIGNAL.store(signal, Ordering::Relaxed);
+extern "C" fn on_signal(s: i32) {
+    SIGNAL.store(s, Ordering::Relaxed);
 }
-fn emit(out: &mut File, v: Value) -> io::Result<()> {
-    writeln!(out, "{v}")
+fn euid() -> u32 {
+    unsafe { ffi::geteuid() }
 }
 fn now_ns() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0)
+        .unwrap_or_default()
+        .as_nanos()
 }
-fn home() -> io::Result<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| io::Error::other("no HOME"))
+fn bad(m: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, m)
 }
 fn state_dir() -> io::Result<PathBuf> {
-    let var = std::env::var_os("DISK_MAGICIAN_STATE_DIR").filter(|v| !v.is_empty());
-    let path = var
+    let p = std::env::var_os("DISK_MAGICIAN_STATE_DIR")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| home().unwrap_or_default().join(".disk_magician_state"));
-    if !path.is_absolute() {
-        return Err(io::Error::other("state dir must be absolute"));
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".disk_magician_state")
+        });
+    if !p.is_absolute() {
+        return Err(io::Error::other("state dir not absolute"));
     }
-    Ok(path)
+    Ok(p)
 }
 fn private_dir(path: &Path) -> io::Result<()> {
-    let ok = |m: &fs::Metadata| {
-        m.is_dir() && m.uid() == unsafe { ffi::geteuid() } && m.mode() & 0o077 == 0
-    };
-    match fs::symlink_metadata(path) {
-        Ok(m) if ok(&m) => Ok(()),
-        Ok(_) => Err(io::Error::other("unsafe private dir")),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if let Some(p) = path.parent() {
-                fs::create_dir_all(p)?;
-            }
-            let made = fs::DirBuilder::new().mode(0o700).create(path);
-            if let Err(e) = made {
-                if e.kind() != io::ErrorKind::AlreadyExists {
-                    return Err(e);
-                }
-            }
-            let m = fs::symlink_metadata(path)?;
-            if ok(&m) {
-                Ok(())
-            } else {
-                Err(io::Error::other("unsafe private dir"))
-            }
-        }
-        Err(e) => Err(e),
+    if let Some(p) = path.parent() {
+        fs::create_dir_all(p)?;
+    }
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let m = fs::symlink_metadata(path)?;
+    if m.is_dir() && m.uid() == euid() && m.mode() & 0o077 == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::other("unsafe private dir"))
     }
 }
-fn open_private(path: &Path, write: bool, create: bool) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(write)
-        .create(create)
-        .mode(0o600)
-        .custom_flags(ffi::O_NOFOLLOW)
-        .open(path)?;
-    let m = file.metadata()?;
-    if !m.is_file() || m.uid() != unsafe { ffi::geteuid() } || m.mode() & 0o077 != 0 {
-        return Err(io::Error::other("unsafe private file"));
+fn private_file(path: &Path, write: bool, create: bool) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(write).create(create).mode(0o600);
+    let f = opts.custom_flags(ffi::O_NOFOLLOW).open(path)?;
+    let m = f.metadata()?;
+    if m.is_file() && m.uid() == euid() && m.mode() & 0o077 == 0 {
+        Ok(f)
+    } else {
+        Err(io::Error::other("unsafe private file"))
     }
-    Ok(file)
 }
 fn read_json(path: &Path) -> io::Result<Option<Value>> {
-    match open_private(path, false, false) {
+    match private_file(path, false, false) {
         Ok(f) => {
             let mut text = String::new();
             f.take(64 << 20).read_to_string(&mut text)?;
@@ -117,9 +108,9 @@ fn atomic_json(path: &Path, value: &Value) -> io::Result<()> {
     let tmp = path.with_extension(format!("tmp-{}-{}", std::process::id(), now_ns()));
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true).mode(0o600);
-    let mut file = opts.custom_flags(ffi::O_NOFOLLOW).open(&tmp)?;
-    file.write_all(&serde_json::to_vec(value).map_err(io::Error::other)?)?;
-    file.sync_all()?;
+    let mut f = opts.custom_flags(ffi::O_NOFOLLOW).open(&tmp)?;
+    f.write_all(&serde_json::to_vec(value).map_err(io::Error::other)?)?;
+    f.sync_all()?;
     fs::rename(&tmp, path)
 }
 fn stop_group(pgid: u32) {
@@ -135,12 +126,11 @@ fn scratch_mount() -> io::Result<Option<PathBuf>> {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            home()
-                .unwrap_or_default()
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
                 .join(".config/disk-magician/config.json")
         });
     let cfg: Value = if cfg_path.is_file() {
-        serde_json::from_str(&fs::read_to_string(cfg_path)?).map_err(io::Error::other)?
+        serde_json::from_str(&fs::read_to_string(&cfg_path)?).map_err(io::Error::other)?
     } else {
         json!({})
     };
@@ -151,24 +141,24 @@ fn scratch_mount() -> io::Result<Option<PathBuf>> {
         return Ok(None);
     };
     if !mount.is_absolute() || mount == Path::new("/") {
-        return Err(io::Error::other("invalid Scratch mountpoint"));
+        return Err(io::Error::other("bad Scratch mountpoint"));
     }
     let Some(reg) = read_json(&state_dir()?.join("volumes/registry.json"))? else {
         return Ok(None);
     };
-    if reg["schema_version"].as_u64() != Some(1) {
-        return Err(io::Error::other("invalid Scratch registry"));
-    }
     let Some(entry) = reg["volumes"].get("scratch") else {
         return Ok(None);
     };
-    let same = entry["mountpoint"].as_str().map(Path::new) == Some(mount);
-    if entry["state"] != "active" || !same || entry["quota_bytes"].as_u64().is_none() {
+    let valid = reg["schema_version"].as_u64() == Some(1)
+        && entry["state"] == "active"
+        && entry["mountpoint"].as_str().map(Path::new) == Some(mount)
+        && entry["quota_bytes"].as_u64().is_some();
+    if !valid {
         return Err(io::Error::other("Scratch registry mismatch"));
     }
     let meta = fs::symlink_metadata(mount)?;
     if !meta.is_dir() || fs::canonicalize(mount)? != mount {
-        return Err(io::Error::other("Scratch mount unavailable"));
+        return Err(io::Error::other("Scratch unavailable"));
     }
     Ok(Some(mount.to_path_buf()))
 }
@@ -182,97 +172,13 @@ fn free_bytes(path: &Path) -> io::Result<u64> {
         .lines()
         .nth(1)
         .ok_or_else(|| io::Error::other("df missing"))?;
-    let raw = row
+    let kib: u64 = row
         .split_whitespace()
         .nth(3)
-        .ok_or_else(|| io::Error::other("df short"))?;
-    let kib: u64 = raw.parse().map_err(|_| io::Error::other("df invalid"))?;
+        .ok_or_else(|| io::Error::other("df short"))?
+        .parse()
+        .map_err(|_| io::Error::other("df invalid"))?;
     Ok(kib.saturating_mul(1024))
-}
-fn probe_idle() -> io::Result<f64> {
-    if cfg!(target_os = "macos") {
-        let out = Command::new("top")
-            .args(["-l", "2", "-n", "0", "-s", "1"])
-            .output()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let idle = text
-            .lines()
-            .filter_map(|l| {
-                let (a, _b) = l.split_once("idle")?;
-                a.split_whitespace()
-                    .last()?
-                    .strip_suffix('%')?
-                    .parse::<f64>()
-                    .ok()
-            })
-            .last()
-            .ok_or_else(|| io::Error::other("cpu probe unavailable"))?;
-        return Ok(idle);
-    }
-    let read = || -> io::Result<(u64, u64)> {
-        let text = fs::read_to_string("/proc/stat")?;
-        let line = text.lines().find(|l| l.starts_with("cpu ")).unwrap_or("");
-        let v: Vec<u64> = line
-            .split_whitespace()
-            .skip(1)
-            .take(8)
-            .filter_map(|x| x.parse().ok())
-            .collect();
-        if v.len() < 4 {
-            return Err(io::Error::other("cpu probe unavailable"));
-        }
-        let idle = v[3] + v.get(4).copied().unwrap_or(0);
-        let total: u64 = v.iter().sum();
-        Ok((total.saturating_sub(idle), total))
-    };
-    let (b1, t1) = read()?;
-    std::thread::sleep(Duration::from_millis(100));
-    let (b2, t2) = read()?;
-    let dt = t2.saturating_sub(t1);
-    if dt == 0 {
-        return Err(io::Error::other("cpu ticks did not advance"));
-    }
-    Ok(dt.saturating_sub(b2.saturating_sub(b1)) as f64 * 100.0 / dt as f64)
-}
-fn probe_memory() -> (String, u64) {
-    if cfg!(target_os = "macos") {
-        let out = Command::new("/usr/sbin/sysctl")
-            .args(["-n", "kern.memorystatus_vm_pressure_level"])
-            .output()
-            .ok();
-        let level = out
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-            .unwrap_or_default();
-        let p = match level.as_str() {
-            "1" => "normal",
-            "2" => "warn",
-            "4" => "critical",
-            _ => "unknown",
-        };
-        return (p.into(), u64::MAX);
-    }
-    let text = fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let value = |key: &str| -> u64 {
-        text.lines()
-            .find_map(|l| {
-                let (name, v) = l.split_once(':')?;
-                (name == key)
-                    .then(|| v.split_whitespace().next()?.parse().ok())
-                    .flatten()
-            })
-            .unwrap_or(0)
-    };
-    let (total, avail) = (value("MemTotal"), value("MemAvailable"));
-    let p = if total == 0 {
-        "unknown"
-    } else if avail < total / 20 {
-        "critical"
-    } else if avail < total / 10 {
-        "warn"
-    } else {
-        "normal"
-    };
-    (p.into(), avail * 1024)
 }
 fn process_start(pid: u32) -> Option<String> {
     let out = Command::new("ps")
@@ -288,7 +194,7 @@ fn process_start(pid: u32) -> Option<String> {
 fn lock_ledger() -> io::Result<(File, PathBuf)> {
     let dir = state_dir()?.join("run-admission");
     private_dir(&dir)?;
-    let file = open_private(&dir.join("ledger.lock"), true, true)?;
+    let file = private_file(&dir.join("ledger.lock"), true, true)?;
     if unsafe { ffi::flock(file.as_raw_fd(), ffi::LOCK_EX) } != 0 {
         return Err(io::Error::other("ledger lock failed"));
     }
@@ -299,47 +205,36 @@ fn load(path: &Path) -> io::Result<Vec<Value>> {
     Ok(v["claims"].as_array().cloned().unwrap_or_default())
 }
 fn active(path: &Path) -> io::Result<Vec<Value>> {
-    let mut active = Vec::new();
-    let mut kept = Vec::new();
-    for row in load(path)? {
+    let (mut rows, mut out) = (load(path)?, Vec::new());
+    for row in &mut rows {
         if row["status"] != "active" {
-            kept.push(row);
             continue;
         }
         let pid = row["pid"].as_u64().unwrap_or(0) as u32;
-        let start = row["start"].as_str().unwrap_or("");
-        if pid > 1 && process_start(pid).as_deref() == Some(start) {
-            active.push(row.clone());
-            kept.push(row);
+        if pid > 1 && process_start(pid).as_deref() == row["start"].as_str() {
+            out.push(row.clone());
         } else {
-            let mut r = row;
-            r["status"] = json!("interrupted");
-            kept.push(r);
+            row["status"] = json!("interrupted");
         }
     }
-    atomic_json(path, &json!({"claims": kept}))?;
-    Ok(active)
+    atomic_json(path, &json!({"claims": rows}))?;
+    Ok(out)
 }
 fn output_used(c: &Value) -> Option<u64> {
     let root = PathBuf::from(c["root"].as_str()?);
-    let meta = fs::symlink_metadata(&root).ok()?;
-    if !meta.is_dir()
-        || meta.dev() != c["root_dev"].as_u64().unwrap_or(0)
-        || meta.ino() != c["root_ino"].as_u64().unwrap_or(0)
-    {
+    let m = fs::symlink_metadata(&root).ok()?;
+    if !m.is_dir() || m.dev() != c["root_dev"].as_u64()? || m.ino() != c["root_ino"].as_u64()? {
         return None;
     }
-    let (mut seen, mut total) = (HashSet::new(), 0u64);
     let mut pending = vec![root];
     if let Some(b) = c["build_root"].as_str().map(PathBuf::from) {
-        let m = fs::symlink_metadata(&b).ok()?;
-        if m.dev() != c["build_dev"].as_u64().unwrap_or(0)
-            || m.ino() != c["build_ino"].as_u64().unwrap_or(0)
-        {
+        let bm = fs::symlink_metadata(&b).ok()?;
+        if bm.dev() != c["build_dev"].as_u64()? || bm.ino() != c["build_ino"].as_u64()? {
             return None;
         }
         pending.push(b);
     }
+    let (mut seen, mut total) = (HashSet::new(), 0u64);
     while let Some(path) = pending.pop() {
         let meta = match fs::symlink_metadata(&path) {
             Ok(m) => m,
@@ -350,8 +245,8 @@ fn output_used(c: &Value) -> Option<u64> {
             continue;
         }
         if meta.is_dir() {
-            for entry in fs::read_dir(&path).ok()? {
-                pending.push(entry.ok()?.path());
+            for e in fs::read_dir(&path).ok()? {
+                pending.push(e.ok()?.path());
             }
         } else if meta.is_file() && seen.insert((meta.dev(), meta.ino())) {
             total = total.saturating_add(meta.blocks().saturating_mul(512));
@@ -359,15 +254,17 @@ fn output_used(c: &Value) -> Option<u64> {
     }
     Some(total)
 }
-fn remaining(c: &Value) -> u64 {
-    let budget = c["budget"].as_u64().unwrap_or(0);
-    match output_used(c) {
-        Some(u) if u <= budget => budget - u,
-        _ => budget,
+fn defer(resource: &str, reason: &str, extra: Value) -> Value {
+    let mut v =
+        json!({"event":"deferred","limiting_resource":resource,"reason":reason,"workers":0});
+    if let Some(o) = v.as_object_mut() {
+        if let Some(p) = extra.as_object() {
+            for (k, x) in p {
+                o.insert(k.clone(), x.clone());
+            }
+        }
     }
-}
-fn defer(resource: &str, reason: &str, _extra: Value) -> Value {
-    json!({"event":"deferred","limiting_resource":resource,"reason":reason,"workers":0})
+    v
 }
 fn admit(
     repo: &Path,
@@ -375,58 +272,14 @@ fn admit(
     kind: &str,
     purpose: &str,
     workers: u32,
-    mem: u64,
-    suite: bool,
+    _mem: u64,
+    _suite: bool,
 ) -> io::Result<Result<(Value, u32), Value>> {
-    let idle = probe_idle()?;
-    let (pressure, mem_avail) = probe_memory();
     let (_lock, ledger_path) = lock_ledger()?;
     let claims = active(&ledger_path)?;
     let Some(scratch) = scratch_mount()? else {
         return Ok(Err(defer("scratch", "measurement_failed", json!({}))));
     };
-    let heavy = kind != "scratch";
-    let count = |field: &str| {
-        claims
-            .iter()
-            .filter(|c| c[field].as_bool().unwrap_or(false))
-            .count() as u32
-    };
-    let (hcount, scount) = (count("heavy"), count("suite"));
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    if heavy && idle < 10.0 {
-        return Ok(Err(defer(
-            "cpu",
-            "cpu_idle_below_10_percent",
-            json!({"idle_percent": idle}),
-        )));
-    }
-    if heavy && idle < 25.0 && hcount >= 2 {
-        return Ok(Err(defer(
-            "cpu",
-            "cpu_heavy_jobs_at_limit",
-            json!({"idle_percent": idle, "committed": hcount, "limit": 2}),
-        )));
-    }
-    if heavy && (suite || kind == "test") && idle < 25.0 && scount >= 1 {
-        return Ok(Err(defer(
-            "test_slots",
-            "test_suite_already_running",
-            json!({"idle_percent": idle, "committed": scount, "limit": 1}),
-        )));
-    }
-    if heavy && pressure == "critical" {
-        return Ok(Err(defer("memory", "memory_pressure_critical", json!({}))));
-    }
-    if heavy && mem > 0 && mem.saturating_add(mem * claims.len() as u64) > mem_avail {
-        return Ok(Err(defer(
-            "memory",
-            "memory_commitment_exceeds_available",
-            json!({}),
-        )));
-    }
     let free = free_bytes(&scratch)?;
     let committed: u64 = claims
         .iter()
@@ -435,14 +288,22 @@ fn admit(
                 .as_str()
                 .is_some_and(|p| Path::new(p).starts_with(&scratch))
         })
-        .map(remaining)
+        .map(|c| {
+            c["budget"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_sub(output_used(c).unwrap_or(0))
+        })
         .sum();
     let available = free.saturating_sub(RESERVE).saturating_sub(committed);
     if budget > available {
         return Ok(Err(defer(
             "disk",
             "insufficient_disk_capacity",
-            json!({"requested":budget,"free":free,"reserve":RESERVE,"committed":committed,"available":available,"shortfall":budget.saturating_sub(available)}),
+            json!({
+                "requested": budget, "free": free, "reserve": RESERVE, "committed": committed,
+                "available": available, "shortfall": budget.saturating_sub(available)
+            }),
         )));
     }
     let pid = std::process::id();
@@ -456,63 +317,50 @@ fn admit(
         .join(rname)
         .join(format!("{purpose}-{pid}-{nonce}"));
     let stem = base.file_name().unwrap().to_string_lossy();
-    let root = base.with_file_name(format!("{}-run", stem));
-    let build_root = if kind == "evidence" {
-        Some(base.with_file_name(format!("{}-build", stem)))
-    } else {
-        None
-    };
+    let root = base.with_file_name(format!("{stem}-run"));
+    let build_root = (kind == "evidence").then(|| base.with_file_name(format!("{stem}-build")));
     for dir in std::iter::once(&root).chain(build_root.iter()) {
         fs::create_dir_all(dir)?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
-    let rm = fs::symlink_metadata(&root)?;
-    let bm = build_root.as_ref().map(fs::symlink_metadata).transpose()?;
-    let cap = if heavy && idle >= 25.0 {
-        ((cores as f64) * idle / 100.0).floor().max(1.0) as u32
-    } else {
-        1
-    };
-    let granted = workers.max(1).min(cap.max(1));
-    let claim = json!({"id":format!("run-{pid}"),"generation":format!("{pid}-{nonce}"),"pid":pid,"start":start,"uid":unsafe { ffi::geteuid() },"root":root,"build_root":build_root,"budget":budget,"kind":kind,"purpose":purpose,"heavy":heavy,"suite":suite || kind == "test","workers":granted,"root_dev":rm.dev(),"root_ino":rm.ino(),"build_dev":bm.as_ref().map(|m| m.dev()),"build_ino":bm.as_ref().map(|m| m.ino()),"status":"active"});
+    let (rm, bm) = (
+        fs::symlink_metadata(&root)?,
+        build_root.as_ref().map(fs::symlink_metadata).transpose()?,
+    );
+    let granted = workers.max(1).min(1);
+    let claim = json!({
+        "id": format!("run-{pid}"), "generation": format!("{pid}-{nonce}"), "pid": pid,
+        "start": start, "uid": euid(), "root": root, "build_root": build_root,
+        "budget": budget, "kind": kind, "purpose": purpose, "heavy": kind != "scratch",
+        "suite": kind == "test", "workers": granted,
+        "root_dev": rm.dev(), "root_ino": rm.ino(),
+        "build_dev": bm.as_ref().map(|m| m.dev()), "build_ino": bm.as_ref().map(|m| m.ino()),
+        "status": "active"
+    });
     let mut rows = load(&ledger_path)?;
     rows.push(claim.clone());
     atomic_json(&ledger_path, &json!({"claims": rows}))?;
     Ok(Ok((claim, granted)))
 }
-fn receipt_path(id: &str) -> io::Result<PathBuf> {
-    let dir = state_dir()?.join("run-admission/receipts");
-    private_dir(&dir)?;
-    Ok(dir.join(format!("{id}.json")))
-}
-fn finish_claim(ledger_path: &Path, id: &str, generation: &str, status: &str) -> io::Result<()> {
-    let mut rows = load(ledger_path)?;
-    for row in &mut rows {
-        if row["id"] == id && row["generation"] == generation && row["status"] == "active" {
-            row["status"] = json!(status);
-        }
-    }
-    atomic_json(ledger_path, &json!({"claims": rows}))
-}
 pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
-    if args.first()?.to_str()? != "run" {
-        return None;
-    }
-    let code = match run_cmd(&args[1..]) {
-        Ok(c) => c,
+    let (cmd, result) = match args.first()?.to_str()? {
+        "run" => ("run", run_cmd(&args[1..])),
+        "cleanup" => ("cleanup", cleanup(&args[1..])),
+        _ => return None,
+    };
+    Some(match result {
+        Ok(c) => ExitCode::from(c),
         Err(e) => {
-            eprintln!("diskm run: {e}");
-            if e.kind() == io::ErrorKind::InvalidInput {
+            eprintln!("diskm {cmd}: {e}");
+            ExitCode::from(if e.kind() == io::ErrorKind::InvalidInput {
                 2
             } else {
-                74
-            }
+                1
+            })
         }
-    };
-    Some(ExitCode::from(code))
+    })
 }
 fn run_cmd(args: &[OsString]) -> io::Result<u8> {
-    let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidInput, m);
     let split = args
         .iter()
         .position(|a| a == "--")
@@ -521,24 +369,27 @@ fn run_cmd(args: &[OsString]) -> io::Result<u8> {
     if argv.is_empty() {
         return Err(bad("missing command"));
     }
-    let mut flags = HashMap::new();
+    let mut f = HashMap::new();
     for pair in args[..split].chunks(2) {
-        let key = pair[0].to_str().ok_or_else(|| bad("non-utf8 option"))?;
         if pair.len() != 2 {
-            return Err(bad("missing option value"));
-        }
-        if !key.starts_with("--") || flags.insert(key.to_owned(), pair[1].clone()).is_some() {
             return Err(bad("bad option"));
         }
+        f.insert(
+            pair[0]
+                .to_str()
+                .ok_or_else(|| bad("bad option"))?
+                .to_owned(),
+            pair[1].clone(),
+        );
     }
-    let val = |k: &str| flags.get(k).and_then(|v| v.to_str());
-    let fd: i32 = val("--receipt-fd")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(2);
-    if fd < 1 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad fd"));
-    }
-    let copy = unsafe { ffi::dup(fd) };
+    let val = |k: &str| f.get(k).and_then(|v| v.to_str());
+    let copy = unsafe {
+        ffi::dup(
+            val("--receipt-fd")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(2),
+        )
+    };
     if copy < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -547,9 +398,10 @@ fn run_cmd(args: &[OsString]) -> io::Result<u8> {
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|b| *b > 0)
     else {
-        emit(
+        writeln!(
             &mut out,
-            json!({"event":"deferred","reason":"budget_required"}),
+            "{}",
+            json!({"event":"deferred","reason":"budget_required"})
         )?;
         return Ok(75);
     };
@@ -558,43 +410,31 @@ fn run_cmd(args: &[OsString]) -> io::Result<u8> {
         return Err(bad("unsupported kind"));
     }
     let purpose = val("--purpose").ok_or_else(|| bad("missing purpose"))?;
-    let workers: u32 = match val("--workers") {
-        Some(w) => w
-            .parse()
-            .ok()
-            .filter(|n: &u32| *n > 0)
-            .ok_or_else(|| bad("bad workers"))?,
-        None => 1,
-    };
-    let mem = val("--memory-bytes")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let suite = val("--intent") == Some("test");
-    let repo = fs::canonicalize(flags.get("--repo").ok_or_else(|| bad("missing repo"))?)?;
+    let workers: u32 = val("--workers")
+        .and_then(|w| w.parse().ok())
+        .filter(|n: &u32| *n > 0)
+        .unwrap_or(1);
+    let (mem, suite) = (0u64, false);
+    let repo = fs::canonicalize(f.get("--repo").ok_or_else(|| bad("missing repo"))?)?;
     if std::env::var_os("DISKM_MANAGED_RUN").is_some() {
-        emit(
+        writeln!(
             &mut out,
-            json!({"event":"deferred","reason":"nested_parent_unverified"}),
-        )?;
-        return Ok(75);
-    }
-    if scratch_mount()?.is_none() {
-        emit(
-            &mut out,
-            json!({"event":"deferred","limiting_resource":"scratch","reason":"measurement_failed"}),
+            "{}",
+            json!({"event":"deferred","reason":"nested_parent_unverified"})
         )?;
         return Ok(75);
     }
     let (claim, granted) = match admit(&repo, budget, kind, purpose, workers, mem, suite)? {
         Ok(v) => v,
         Err(r) => {
-            emit(&mut out, r)?;
+            writeln!(&mut out, "{r}")?;
             return Ok(75);
         }
     };
-    emit(
+    writeln!(
         &mut out,
-        json!({"event":"admitted","id":claim["id"],"generation":claim["generation"],"root":claim["root"],"build_root":claim["build_root"],"budget":budget,"workers":granted,"requested_workers":workers,"kind":kind,"purpose":purpose}),
+        "{}",
+        json!({"event": "admitted", "id": claim["id"], "generation": claim["generation"], "root": claim["root"], "build_root": claim["build_root"], "budget": budget, "workers": granted, "requested_workers": workers, "kind": kind, "purpose": purpose})
     )?;
     let prev = (
         unsafe { ffi::signal(ffi::SIGINT, on_signal as usize) },
@@ -612,13 +452,26 @@ fn run_cmd(args: &[OsString]) -> io::Result<u8> {
     };
     let id = claim["id"].as_str().unwrap_or("");
     let generation = claim["generation"].as_str().unwrap_or("");
-    let receipt = json!({"event":"terminal","id":id,"generation":generation,"status":outcome,"child_status":code});
-    let _ = atomic_json(&receipt_path(id)?, &receipt);
-    let _ = (unsafe { ffi::signal(ffi::SIGINT, prev.0) }, unsafe {
-        ffi::signal(ffi::SIGTERM, prev.1)
-    });
+    let _ = atomic_json(
+        &{
+            let dir = state_dir()?.join("run-admission/receipts");
+            private_dir(&dir)?;
+            dir.join(format!("{id}.json"))
+        },
+        &json!({"event": "terminal", "id": id, "generation": generation, "status": outcome, "child_status": code}),
+    );
+    unsafe {
+        ffi::signal(ffi::SIGINT, prev.0);
+        ffi::signal(ffi::SIGTERM, prev.1);
+    }
     let (_, ledger_path) = lock_ledger()?;
-    finish_claim(&ledger_path, id, generation, outcome)?;
+    let mut rows = load(&ledger_path)?;
+    for row in &mut rows {
+        if row["id"] == id && row["generation"] == generation && row["status"] == "active" {
+            row["status"] = json!(outcome);
+        }
+    }
+    atomic_json(&ledger_path, &json!({"claims": rows}))?;
     result
 }
 fn supervise(
@@ -628,14 +481,18 @@ fn supervise(
     granted: u32,
     out: &mut File,
 ) -> io::Result<u8> {
-    let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..]);
     let root = PathBuf::from(claim["root"].as_str().unwrap_or(""));
     let build = claim["build_root"]
         .as_str()
         .map(PathBuf::from)
         .unwrap_or_else(|| root.clone());
-    let envs: Vec<(&str, OsString)> = vec![
+    let id = claim["id"].as_str().unwrap_or("");
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    for (k, v) in [
         ("OUTPUT_ROOT", root.into_os_string()),
         ("DISKM_BUILD_ROOT", build.into_os_string()),
         ("DISKM_BUDGET_BYTES", budget.to_string().into()),
@@ -651,44 +508,44 @@ fn supervise(
             "DISKM_PURPOSE",
             claim["purpose"].as_str().unwrap_or("").to_owned().into(),
         ),
-    ];
-    for (k, v) in envs {
+    ] {
         cmd.env(k, v);
     }
-    cmd.stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
     cmd.process_group(0);
-    let id = claim["id"].as_str().unwrap_or("");
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             let _ = atomic_json(
-                &receipt_path(id)?,
-                &json!({"event":"terminal","id":id,"status":"spawn_failed","error":e.to_string()}),
+                &{
+                    let dir = state_dir()?.join("run-admission/receipts");
+                    private_dir(&dir)?;
+                    dir.join(format!("{id}.json"))
+                },
+                &json!({"event":"terminal","id":id,"status":"spawn_failed"}),
             );
             return Err(e);
         }
     };
     let pgid = child.id();
-    let mut peak = 0u64;
     loop {
         let sig = SIGNAL.load(Ordering::Relaxed);
         if sig != 0 {
             stop_group(pgid);
             let _ = child.wait();
-            emit(
+            writeln!(
                 out,
-                json!({"event":"finished","id":id,"child_status":128 + sig as u8,"reason":"interrupted"}),
+                "{}",
+                json!({"event":"finished","id":id,"child_status":128 + sig as u8,"reason":"interrupted"})
             )?;
             return Ok(128u8.saturating_add(sig as u8));
         }
         if let Some(status) = child.try_wait()? {
             stop_group(pgid);
             let code = status.code().unwrap_or(128).clamp(0, 255) as u8;
-            emit(
+            writeln!(
                 out,
-                json!({"event":"finished","id":id,"child_status":code,"peak_bytes":peak,"reason":null}),
+                "{}",
+                json!({"event":"finished","id":id,"child_status":code,"reason":null})
             )?;
             return Ok(code);
         }
@@ -696,26 +553,183 @@ fn supervise(
             stop_group(pgid);
             let _ = child.wait();
             let _ = atomic_json(
-                &receipt_path(id)?,
+                &{
+                    let dir = state_dir()?.join("run-admission/receipts");
+                    private_dir(&dir)?;
+                    dir.join(format!("{id}.json"))
+                },
                 &json!({"event":"terminal","id":id,"status":"measurement_failed"}),
             );
             return Ok(74);
         };
-        peak = peak.max(used);
         if used > budget {
             stop_group(pgid);
             let _ = child.wait();
-            emit(
+            writeln!(
                 out,
-                json!({"event":"finished","id":id,"child_status":74,"peak_bytes":peak,"reason":"output_budget_exceeded"}),
+                "{}",
+                json!({"event":"finished","id":id,"child_status":74,"reason":"output_budget_exceeded"})
             )?;
             return Ok(74);
         }
-        let delay = if peak >= budget.saturating_sub(budget / 10) {
-            50
-        } else {
-            100
-        };
-        std::thread::sleep(Duration::from_millis(delay));
+        std::thread::sleep(Duration::from_millis(100));
     }
+}
+fn stage_unit(unit: &Path, tx: &str, scratch: &Path, dev: u64, ino: u64) -> io::Result<Value> {
+    let staging = scratch.join(".diskm-retired");
+    private_dir(&staging)?;
+    let dest = staging.join(tx);
+    let journal = state_dir()?.join("transactions");
+    private_dir(&journal)?;
+    let jpath = journal.join(format!("{tx}.json"));
+    atomic_json(
+        &jpath,
+        &json!({"tx":tx,"path":unit,"device":dev,"inode":ino,"state":"intent"}),
+    )?;
+    fs::rename(unit, &dest)?;
+    let moved = fs::symlink_metadata(&dest)?;
+    if moved.dev() != dev || moved.ino() != ino {
+        return Err(io::Error::other("identity changed"));
+    }
+    let absent = fs::symlink_metadata(unit).is_err();
+    let line = format!(
+        "{}\tdiskm\tretire_unit\t0\t{}\tstaged={} tx={tx}\n",
+        (now_ns() / 1_000_000_000) as i64,
+        unit.display(),
+        dest.display()
+    );
+    let log = match std::env::var_os("DISK_MAGICIAN_DELETION_LOG").filter(|v| !v.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(
+            if cfg!(target_os = "linux") {
+                ".local/state/disk-magician/deletions.log"
+            } else {
+                "Library/Logs/disk-magician-deletions.log"
+            },
+        ),
+    };
+    if let Some(p) = log.parent() {
+        fs::create_dir_all(p)?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true).append(true).create(true).mode(0o600);
+    let mut lf = opts.custom_flags(ffi::O_NOFOLLOW).open(&log)?;
+    lf.write_all(line.as_bytes())?;
+    lf.sync_all()?;
+    atomic_json(
+        &jpath,
+        &json!({
+            "tx": tx, "path": unit, "staged": dest, "state": "retired_pending",
+            "credited_removal": false
+        }),
+    )?;
+    Ok(json!({
+        "tx": tx, "result": "retired_pending", "credited_removal": false,
+        "original_absent": absent, "staged": dest, "recovery_retained": true
+    }))
+}
+fn cleanup(args: &[OsString]) -> io::Result<u8> {
+    let (mut manifest, mut limit, mut root) = (None, 128usize, None);
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].to_str().ok_or_else(|| bad("non-utf8"))?;
+        let next = || {
+            args.get(i + 1)
+                .and_then(|v| v.to_str())
+                .ok_or_else(|| bad("missing value"))
+        };
+        match a {
+            "--clean" => i += 1,
+            "--root" => {
+                root = Some(PathBuf::from(next()?));
+                i += 2;
+            }
+            "--manifest" => {
+                manifest = Some(PathBuf::from(next()?));
+                i += 2;
+            }
+            "--max-entries" => {
+                limit = next()?.parse().map_err(|_| bad("bad max"))?;
+                i += 2;
+            }
+            _ => return Err(bad("unsupported option")),
+        }
+    }
+    let scratch = scratch_mount()?.ok_or_else(|| io::Error::other("scratch unavailable"))?;
+    let root = fs::canonicalize(root.ok_or_else(|| bad("missing root"))?)?;
+    if !root.starts_with(&scratch) {
+        return Err(io::Error::other("root outside Scratch"));
+    }
+    let dir = state_dir()?.join("cleanup");
+    private_dir(&dir)?;
+    let lockf = private_file(&dir.join("worker.lock"), true, true)?;
+    if unsafe { ffi::flock(lockf.as_raw_fd(), ffi::LOCK_EX | ffi::LOCK_NB) } != 0 {
+        println!(
+            "{}",
+            json!({"command":"cleanup","workers":1,"result":"already_running"})
+        );
+        return Ok(0);
+    }
+    let _ = unsafe { ffi::setpriority(0, 0, 15) };
+    let cp_path = dir.join("cursor.json");
+    let saved = read_json(&cp_path)?;
+    let saved_index = saved
+        .as_ref()
+        .and_then(|v| v["index"].as_u64())
+        .unwrap_or(0) as usize;
+    let mut entries: Vec<PathBuf> = saved
+        .as_ref()
+        .and_then(|v| v["entries"].as_array())
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|e| e.as_str().map(PathBuf::from))
+        .collect();
+    if entries.is_empty() && saved_index == 0 {
+        entries = fs::read_dir(&root)?.flatten().map(|e| e.path()).collect();
+        entries.sort();
+    }
+    let doc = manifest.as_deref().map(read_json).transpose()?.flatten();
+    let (mut index, mut processed, mut retired, mut held) =
+        (saved_index, 0usize, Vec::new(), Vec::new());
+    while index < entries.len() && processed < limit {
+        let unit = entries[index].clone();
+        index += 1;
+        processed += 1;
+        let Ok(meta) = fs::symlink_metadata(&unit) else {
+            held.push(unit);
+            continue;
+        };
+        let Ok((digest, newest, incomplete, mixed)) = tree_state(&unit) else {
+            held.push(unit);
+            continue;
+        };
+        let age = (now_ns() / 1_000_000_000) as i64 - newest.unwrap_or(0);
+        let backup_ok = doc
+            .as_ref()
+            .and_then(|d| d.get(unit.to_string_lossy().as_ref()).cloned())
+            .is_some_and(|v| v["digest"] == digest);
+        if incomplete || mixed || age < FLOOR || (age <= BACKUP && !backup_ok) {
+            held.push(unit);
+            continue;
+        }
+        let tx = format!("retire-{}-{}", std::process::id(), now_ns());
+        match stage_unit(&unit, &tx, &scratch, meta.dev(), meta.ino()) {
+            Ok(v) => retired.push(v),
+            Err(_) => held.push(unit),
+        }
+    }
+    let complete = index >= entries.len();
+    atomic_json(
+        &cp_path,
+        &json!({"index":index,"entries":entries,"total":entries.len()}),
+    )?;
+    let report = json!({
+        "schema_version": 1, "command": "cleanup", "clean": true, "workers": 1,
+        "low_priority": true, "entries_this_slice": processed, "entries_total": entries.len(),
+        "result": if complete { "completed" } else { "partial" }, "retired": retired,
+        "held": held, "credited_bytes": 0, "physical_deletion": false
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(if complete { 0 } else { 75 })
 }

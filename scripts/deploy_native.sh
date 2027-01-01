@@ -18,48 +18,37 @@ done
 [ "$(shasum -a 256 "$manifest" | awk '{print $1}')" = "$digest" ] || { echo 'manifest digest mismatch' >&2; exit 1; }
 state=${state_dir:-${DISK_MAGICIAN_STATE_DIR:-$HOME/.disk_magician_state}}
 python3 - "$package" "$manifest" "$check" "$state" "$(uname -s)" "$(uname -m)" <<'PY'
-import datetime, hashlib, json, os, pathlib, shutil, subprocess, sys
-package, manifest, check, state, system, machine = sys.argv[1:]
-doc = json.loads(pathlib.Path(manifest).read_text())
-os_name = {"Darwin":"darwin","Linux":"linux"}.get(system, system)
+import datetime, hashlib, json, os, pathlib as pl, shutil, subprocess, sys
+P = pl.Path; pkg, mf, check, state, system, machine = sys.argv[1:]
+doc = json.loads(P(mf).read_text())
+osn = {"Darwin":"darwin","Linux":"linux"}.get(system, system)
 arch = {"arm64":"arm64","aarch64":"arm64","x86_64":"x86_64"}.get(machine, machine)
-if doc.get("schema_version") != 1 or doc.get("os") != os_name or doc.get("architecture") != arch:
-    sys.exit("manifest platform or architecture mismatch")
-if doc.get("provenance") != "clean-ci-independent-build":
-    sys.exit("manifest provenance is not an independent clean CI build")
-digest, revision = doc.get("binary_sha256", ""), doc.get("source_sha", "")
-if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest) or len(revision) != 40:
-    sys.exit("manifest digest or revision invalid")
-candidate = pathlib.Path(package) / doc.get("binary", "diskm")
-if not candidate.is_file() or hashlib.sha256(candidate.read_bytes()).hexdigest() != digest:
-    sys.exit("package binary missing or digest mismatch")
-home = pathlib.Path(os.environ["HOME"])
-release = home / ".local/libexec/diskm-releases" / revision / ("diskm-" + digest if os_name == "darwin" else "diskm")
-if os_name == "darwin":
-    identity = doc.get("codesign_identity", "")
-    if not identity: sys.exit("macOS signing identity required")
-    if subprocess.run(["codesign","--verify","--strict",str(candidate)], capture_output=True).returncode:
-        sys.exit("macOS signature verification failed")
-    req = subprocess.run(["codesign","-d","-r-",str(candidate)], capture_output=True, text=True)
-    if identity not in req.stderr + req.stdout: sys.exit("macOS signing identity mismatch")
-if check == "1":
-    print(json.dumps({"verified":True,"revision":revision,"binary_sha256":digest})); raise SystemExit(0)
-release.parent.mkdir(parents=True, exist_ok=True)
-if not release.is_file() or hashlib.sha256(release.read_bytes()).hexdigest() != digest:
-    tmp = release.with_name("." + release.name + ".next." + str(os.getpid()))
-    shutil.copyfile(candidate, tmp); tmp.chmod(0o755); os.replace(tmp, release)
-if hashlib.sha256(release.read_bytes()).hexdigest() != digest: sys.exit("installed release digest mismatch")
+if doc.get("schema_version") != 1 or doc.get("os") != osn or doc.get("architecture") != arch: sys.exit("manifest platform or architecture mismatch")
+if doc.get("provenance") != "clean-ci-independent-build": sys.exit("manifest provenance is not an independent clean CI build")
+dig, rev = doc.get("binary_sha256",""), doc.get("source_sha","")
+if len(dig) != 64 or any(c not in "0123456789abcdef" for c in dig) or len(rev) != 40: sys.exit("manifest digest or revision invalid")
+cand = P(pkg) / doc.get("binary","diskm")
+if not cand.is_file() or hashlib.sha256(cand.read_bytes()).hexdigest() != dig: sys.exit("package binary missing or digest mismatch")
+home = P(os.environ["HOME"]); rel = home / ".local/libexec/diskm-releases" / rev / ("diskm-" + dig if osn == "darwin" else "diskm")
+if osn == "darwin":
+    ident = doc.get("codesign_identity", "")
+    if not ident: sys.exit("macOS signing identity required")
+    if subprocess.run(["codesign","--verify","--strict",str(cand)], capture_output=True).returncode: sys.exit("macOS signature verification failed")
+    req = subprocess.run(["codesign","-d","-r-",str(cand)], capture_output=True, text=True)
+    if ident not in req.stderr + req.stdout: sys.exit("macOS signing identity mismatch")
+if check == "1": print(json.dumps({"verified":True,"revision":rev,"binary_sha256":dig})); raise SystemExit(0)
+rel.parent.mkdir(parents=True, exist_ok=True)
+if not rel.is_file() or hashlib.sha256(rel.read_bytes()).hexdigest() != dig:
+    tmp = rel.with_name("." + rel.name + ".next." + str(os.getpid())); shutil.copyfile(cand, tmp); tmp.chmod(0o755); os.replace(tmp, rel)
+if hashlib.sha256(rel.read_bytes()).hexdigest() != dig: sys.exit("installed release digest mismatch")
 bindir = home / ".local/bin"; bindir.mkdir(parents=True, exist_ok=True)
 for alias in ("diskm","disk-magician"):
     tmp = bindir / ("." + alias + ".next." + str(os.getpid()))
     try: tmp.unlink()
     except FileNotFoundError: pass
-    tmp.symlink_to(release); os.replace(tmp, bindir / alias)
-statedir = pathlib.Path(state); statedir.mkdir(parents=True, exist_ok=True)
-receipt = statedir / "deployed.json"
-value = {"binary_path":str(bindir / "diskm"),"binary_sha256":digest,"source_sha":revision,
-         "installed_version":doc.get("version","0.3.0"),"deployed_at":datetime.datetime.now(datetime.timezone.utc).isoformat()}
-tmp = receipt.with_name(receipt.name + ".next." + str(os.getpid()))
-tmp.write_text(json.dumps(value, sort_keys=True) + "\n"); os.replace(tmp, receipt)
-print(json.dumps({"installed":True,"revision":revision,"binary_sha256":digest}))
+    tmp.symlink_to(rel); os.replace(tmp, bindir / alias)
+statedir = P(state); statedir.mkdir(parents=True, exist_ok=True); receipt = statedir / "deployed.json"
+value = {"binary_path":str(bindir/"diskm"),"binary_sha256":dig,"source_sha":rev,"installed_version":doc.get("version","0.3.0"),"deployed_at":datetime.datetime.now(datetime.timezone.utc).isoformat()}
+tmp = receipt.with_name(receipt.name + ".next." + str(os.getpid())); tmp.write_text(json.dumps(value, sort_keys=True) + "\n"); os.replace(tmp, receipt)
+print(json.dumps({"installed":True,"revision":rev,"binary_sha256":dig}))
 PY
