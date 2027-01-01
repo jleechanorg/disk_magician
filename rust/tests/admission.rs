@@ -471,3 +471,62 @@ fn standalone_temp_files_are_unique_private_and_inside_scratch() {
     }
     assert!(!make("../escape").status.success());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_volume_lookup_works_with_minimal_agent_path_and_binds_uuid() {
+    let fx = Fixture::new("minimal-path");
+    let reg = fx.state.join("volumes/registry.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&reg).unwrap()).unwrap();
+    let entry = &mut doc["volumes"]["scratch"];
+    let mount = entry["volume_root"].as_str().unwrap();
+    let info = Command::new("/usr/sbin/diskutil")
+        .args(["info", mount])
+        .output()
+        .unwrap();
+    assert!(info.status.success());
+    let uuid = String::from_utf8(info.stdout)
+        .unwrap()
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Volume UUID:"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    assert!(!uuid.is_empty());
+    entry.as_object_mut().unwrap().remove("image_path");
+    for (id, expected) in [(&*uuid, 0), ("incorrect-volume-uuid", 75)] {
+        doc["volumes"]["scratch"]["uuid"] = serde_json::json!(id);
+        fs::write(&reg, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let out = fx
+            .cmd(&["volume", "path", "scratch"])
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(expected), "{out:?}");
+    }
+}
+
+#[test]
+fn record_and_browser_paths_are_isolated_siblings_under_one_budget() {
+    let fx = Fixture::new("channels");
+    let out = fx.run_job(
+        "channels",
+        "1048576",
+        r#"
+        set -eu
+        test "$(dirname "$OUTPUT_ROOT")" = "$(dirname "$DISKM_RECORD_FILE")"
+        test "$(dirname "$OUTPUT_ROOT")" = "$(dirname "$DISKM_BROWSER_PROFILE_DIR")"
+        test "$DISKM_BROWSER_PROFILE_DIR" != "$OUTPUT_ROOT"
+        test "$CARGO_TARGET_DIR" = "$DISKM_BUILD_ROOT"
+        mkdir -p "$DISKM_BROWSER_PROFILE_DIR"
+        printf '{}\n' >> "$DISKM_RECORD_FILE"
+        head -c 600000 /dev/urandom > "$OUTPUT_ROOT/output"
+        head -c 600000 /dev/urandom > "$DISKM_BROWSER_PROFILE_DIR/cache"
+    "#,
+    );
+    assert_eq!(out.status.code(), Some(74), "{out:?}");
+    assert_eq!(
+        rows(&out).last().unwrap()["reason"],
+        "output_budget_exceeded"
+    );
+}

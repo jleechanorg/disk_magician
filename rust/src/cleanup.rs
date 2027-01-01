@@ -33,10 +33,8 @@ fn artifact(unit: &Path, claim: &Value) -> Result<File> {
     check_holds(unit)?;
     let mut entries = fs::read_dir(unit)?;
     let entry = entries.next().context("empty")??;
-    ensure!(
-        entry.file_name() == "artifact" && entries.next().is_none(),
-        "mixed build"
-    );
+    let single = entry.file_name() == "artifact" && entries.next().is_none();
+    ensure!(single, "mixed build");
     let f = open(&entry.path(), OFlags::RDONLY)?;
     let m = f.metadata()?;
     ensure!(

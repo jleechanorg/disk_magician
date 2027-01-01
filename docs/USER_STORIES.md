@@ -24,7 +24,11 @@ When output is outside the leased run, the operator inspects the producer's outp
 
 A caller passes a repository, purpose, kind, positive byte budget and command
 to `run`. The worker receives `OUTPUT_ROOT`, `DISKM_BUILD_ROOT`,
-`CARGO_TARGET_DIR` and `CARGO_BUILD_JOBS`. Use `--workers` and `--memory-bytes`
+`CARGO_TARGET_DIR` and `CARGO_BUILD_JOBS`. Ordinary jobs also receive
+`DISKM_RECORD_FILE` and `DISKM_BROWSER_PROFILE_DIR` alongside `OUTPUT_ROOT`.
+A producer can create the profile when needed and append to the record.
+A declared single-artifact job that uses either extra channel stays local
+as a mixed unit. Use `--workers` and `--memory-bytes`
 for expected concurrency and memory. Mark large traversals with `--io-heavy`
 to share a slot with cleanup. The admission event says what was granted.
 An exit of 75 with a deferred event means the worker did not start.

@@ -77,7 +77,8 @@ fn resources() -> Result<(f64, u64)> {
         .last()
         .context("top")?
         .parse()?;
-    let level = output(Command::new("sysctl").args(["-n", "kern.memorystatus_vm_pressure_level"]))?;
+    let pressure = ["-n", "kern.memorystatus_vm_pressure_level"];
+    let level = output(Command::new("/usr/sbin/sysctl").args(pressure))?;
     let vm = output(&mut Command::new("vm_stat"))?;
     let pages = |key| -> Result<u64> {
         Ok(vm
@@ -96,8 +97,8 @@ fn capacity(idle: f64, cores: usize, jobs: usize, suite: bool) -> bool {
     idle >= 10. && jobs <= cores && (idle >= 25. || (jobs <= 2 && !suite))
 }
 
-fn usage(root: &Path, key: &Value) -> Result<u64> {
-    let du = output(Command::new("du").arg("-skx").arg(root))?;
+fn usage(unit: &Path, root: &Path, key: &Value) -> Result<u64> {
+    let du = output(Command::new("du").arg("-skx").arg(unit))?;
     ensure!(identity(root)? == *key, "output replaced");
     Ok(field(&du, 0)?.parse::<u64>()? * 1024)
 }
@@ -172,13 +173,17 @@ impl Job {
         }
         let id = format!("run-{}-{}", std::process::id(), now());
         let lease = lock(&dir.join(format!("{id}.lock")), libc::LOCK_NB)?;
-        let root = directory(&directory(&scratch.join("runs-v2"))?.join(&id))?;
-        let key = identity(&root)?;
-        let build = if self.kind == "evidence" {
-            directory(&root.join("build"))?
-        } else {
-            root.clone()
+        let unit = directory(&directory(&scratch.join("runs-v2"))?.join(&id))?;
+        let output = || directory(&unit.join("output"));
+        let (root, build) = match self.kind.as_str() {
+            "evidence" => (output()?, directory(&unit.join("build"))?),
+            _ if self.disposable => (unit.clone(), unit.clone()),
+            _ => {
+                let path = output()?;
+                (path.clone(), path)
+            }
         };
+        let key = identity(&root)?;
         let workers = self.workers.to_string();
         let mut claim = json!({
             "event":"admitted","id":id,"root":root,"identity":key,"build_root":build,
@@ -201,6 +206,8 @@ impl Job {
         cmd.args(&self.argv[1..])
             .process_group(0)
             .env("OUTPUT_ROOT", &root)
+            .env("DISKM_RECORD_FILE", unit.join("record.jsonl"))
+            .env("DISKM_BROWSER_PROFILE_DIR", unit.join("profile"))
             .env("DISKM_BUILD_ROOT", &build)
             .env("CARGO_TARGET_DIR", &build)
             .env("DISKM_BUDGET_BYTES", budget.to_string())
@@ -233,7 +240,7 @@ impl Job {
                     stop();
                 }
                 let sig = SIGNAL.load(Ordering::Relaxed);
-                let failure = match usage(&root, &key) {
+                let failure = match usage(&unit, &root, &key) {
                     _ if status.is_err() => Some((74, "wait_failed")),
                     Err(_) => Some((74, "measurement_failed")),
                     Ok(n) if n > budget => Some((74, "output_budget_exceeded")),

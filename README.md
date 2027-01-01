@@ -40,6 +40,20 @@ verified recovery. The [playbook](docs/operator-playbook.md) records the install
 operations and limits. A standalone repository may be visible but unsupported by
 the installed worktree cleaner. Record the gap and continue other units.
 
+## Home-directory compatibility
+
+The independent CLI resolves `volume path scratch`, `volume verify-mount PATH`,
+`scratch-dir [SUBPATH]` and `scratch-temp-file REPO PURPOSE` using the same registered
+mount as `run`. A missing or mismatched mount defers resolution. A subdirectory
+request rejects absolute paths, parent traversal and symbolic links. Use `run`
+for managed work, including the browser and record paths it supplies.
+
+Existing host schedules still call `scratch-sweep`, `snapshot`, `state-commit`,
+`session-prune`, `evidence-holds`, `worktree-archive`, `rotate-logs` and Git pack
+maintenance. These operations have no equivalent in this build. Existing worktree
+creation and standalone lease workflows also need migration. Keep both installed
+aliases and their schedulers unchanged until those journeys have replacements.
+
 ## Launch and recover
 
 Use the verified candidate by its absolute path in an isolated environment. The
@@ -56,8 +70,9 @@ These directories keep the prior layout intact. Its workers do not share the
 old reservation ledger. Drain previous workers before any service switch.
 
 Admission reserves the entire budget against the smaller of Scratch and backing
-free space, after a 10 GiB reserve. Each job has one output tree. Evidence builds
-use a subdirectory of it. A failed measurement keeps the claim. The supervisor
+free space, after a 10 GiB reserve. Each job has one measured directory. Ordinary jobs receive separate paths
+for output, record and browser profile. Evidence builds use a separate build
+directory inside the same budget. A failed measurement keeps the claim. The supervisor
 measures allocated output periodically and at exit. This can detect overruns after
 they happen. A request for a hard quota defers. Writes outside the output tree and
 descendants that close inherited descriptors require additional isolation.

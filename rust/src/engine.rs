@@ -7,7 +7,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
 #[path = "cleanup.rs"]
@@ -16,7 +16,6 @@ mod cleanup;
 mod run;
 
 #[derive(Parser)]
-#[command(name = "diskm")]
 enum Action {
     /// Stream filesystem facts as JSON Lines.
     Inventory {
@@ -69,14 +68,11 @@ fn resolve(request: Action) -> Result<u8> {
             ensure!(valid, "unknown volume");
         }
         Action::ScratchDir { subpath } => {
-            let path = subpath.unwrap_or_else(|| PathBuf::from("."));
+            let path = subpath.as_deref().unwrap_or(Path::new("."));
             ensure!(!path.as_os_str().is_empty(), "empty path");
             let mut fd = File::open(&root)?;
-            for part in path
-                .components()
-                .filter(|p| *p != std::path::Component::CurDir)
-            {
-                let std::path::Component::Normal(name) = part else {
+            for part in path.components().filter(|p| *p != Component::CurDir) {
+                let Component::Normal(name) = part else {
                     anyhow::bail!("invalid path")
                 };
                 match mkdirat(&fd, name, Mode::RWXU) {
@@ -212,7 +208,7 @@ fn scratch() -> Result<(PathBuf, PathBuf)> {
     let backing = match s["image_path"].as_str() {
         Some(image) => PathBuf::from(image),
         None => {
-            let info = output(Command::new("diskutil").arg("info").arg(volume))?;
+            let info = output(Command::new("/usr/sbin/diskutil").arg("info").arg(volume))?;
             let uuid = s["uuid"].as_str().context("APFS uuid")?;
             ensure!(
                 info.lines()
