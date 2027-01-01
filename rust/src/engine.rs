@@ -120,7 +120,7 @@ fn output(cmd: &mut Command) -> Result<String> {
     ensure!(out.status.success(), "probe failed: {cmd:?}");
     Ok(String::from_utf8(out.stdout)?)
 }
-fn scratch() -> Result<PathBuf> {
+fn scratch() -> Result<(PathBuf, PathBuf)> {
     let cfg = setting("DISK_MAGICIAN_CONFIG", ".config/disk-magician/config.json");
     let config: Value = serde_json::from_reader(File::open(cfg)?)?;
     let reg = read(&state().join("volumes/registry.json"))?;
@@ -142,7 +142,8 @@ fn scratch() -> Result<PathBuf> {
             && volume.parent().context("invalid mount")?.metadata()?.dev() != p.metadata()?.dev(),
         "Scratch unmounted"
     );
-    Ok(p.into())
+    let backing = Path::new(s["image_path"].as_str().context("missing backing store")?);
+    Ok((p.into(), backing.canonicalize()?))
 }
 fn free(p: &Path) -> Result<u64> {
     let df = output(Command::new("df").arg("-kP").arg(p))?;

@@ -24,6 +24,8 @@ pub struct Job {
     require_hard_boundary: bool,
     #[arg(long)]
     disposable: bool,
+    #[arg(long)]
+    io_heavy: bool,
     #[arg(last = true, required = true)]
     argv: Vec<OsString>,
 }
@@ -153,7 +155,7 @@ impl Job {
             !self.disposable || self.kind == "build",
             "only disposable builds"
         );
-        let (Ok(scratch), Ok((idle, mem))) = (scratch(), resources()) else {
+        let (Ok((scratch, backing)), Ok((idle, mem))) = (scratch(), resources()) else {
             return defer("measurement_failed");
         };
         let dir = directory(&state().join("admission"))?;
@@ -182,7 +184,15 @@ impl Job {
             jobs = jobs.saturating_add(row["workers"].as_u64().context("workers")? as usize);
             suite |= row["kind"] == "test";
         }
-        if disk > free(&scratch)?.saturating_sub(RESERVE) {
+        let _io = if self.io_heavy {
+            let Ok(slot) = lock(&state().join("traversal.lock"), libc::LOCK_NB) else {
+                return defer("io_busy");
+            };
+            Some(slot)
+        } else {
+            None
+        };
+        if disk > free(&scratch)?.min(free(&backing)?).saturating_sub(RESERVE) {
             return defer("insufficient_disk_capacity");
         }
         if ram > mem {
@@ -249,17 +259,20 @@ impl Job {
         }
         let (code, reason) = match cmd.spawn() {
             Ok(mut child) => loop {
-                let status = child.try_wait()?;
+                let status = child.try_wait();
                 let sig = SIGNAL.load(Ordering::Relaxed);
                 let failure = match usage(&root, &key) {
+                    _ if status.is_err() => Some((74, "wait_failed")),
                     Err(_) => Some((74, "measurement_failed")),
                     Ok(n) if n > budget => Some((74, "output_budget_exceeded")),
                     _ if sig != 0 => Some((128 + sig, "interrupted")),
                     _ => None,
                 };
-                if failure.is_some() || status.is_some() {
+                if failure.is_some() || matches!(status, Ok(Some(_))) {
                     unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-                    let exit = child.wait()?;
+                    let Ok(exit) = child.wait() else {
+                        break (74, "wait_failed");
+                    };
                     break failure.unwrap_or_else(|| {
                         (
                             exit.code().unwrap_or(128 + exit.signal().unwrap_or(0)),
@@ -272,9 +285,13 @@ impl Job {
             Err(_) => (74, "spawn_failed"),
         };
         let receipt = json!({"event":"finished","id":id,"reason":reason,"child_status":code,
-            "reconciled":reason!="measurement_failed","claim":claim});
+            "reconciled":!matches!(reason,"measurement_failed"|"wait_failed"),"claim":claim});
         save(&dir.join(&id), &receipt)?;
         writeln!(out, "{receipt}")?;
         Ok(code as u8)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/capacity.rs"]
+mod tests;

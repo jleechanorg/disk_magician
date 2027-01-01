@@ -43,7 +43,7 @@ impl Fx {
             state.join("volumes/registry.json"),
             serde_json::json!({
             "schema_version":1,"volumes":{"scratch":{"state":"active","mountpoint":scratch,
-            "volume_root":base.canonicalize().unwrap(),"quota_bytes":1073741824,"class":"scratch","name":"diskm-scratch"}}})
+            "volume_root":base.canonicalize().unwrap(),"image_path":std::env::var("TEST_BACKING_IMAGE").unwrap(),"quota_bytes":1073741824,"class":"scratch","name":"diskm-scratch"}}})
             .to_string(),
         )
         .unwrap();
@@ -254,4 +254,135 @@ fn slices_cover_all_units_once_and_a_new_cycle_observes_changes() {
     assert_eq!(seen.len(), 300);
     fs::create_dir(fx.scratch.join("another")).unwrap();
     assert_eq!(report(&fx.cleanup(&[]))["entries_total"], 301);
+}
+
+#[test]
+fn vanished_frontier_restarts_and_protected_siblings_stay_visible() {
+    let fx = Fx::new("changed");
+    for i in 0..5 {
+        fs::create_dir(fx.scratch.join(i.to_string())).unwrap();
+    }
+    assert_eq!(fx.cleanup(&["--max-entries", "2"]).status.code(), Some(75));
+    let cp: Value =
+        serde_json::from_slice(&fs::read(fx.state.join("cleanup/cursor.json")).unwrap()).unwrap();
+    let path = Path::new(cp["next"].as_str().unwrap());
+    assert_eq!(path.parent().unwrap(), fx.scratch);
+    fs::rename(path, fx.scratch.join("renamed")).unwrap();
+    let r = report(&fx.cleanup(&[]));
+    assert_eq!(r["entries_total"], 6, "{r}");
+}
+
+#[test]
+fn hardlinks_symlinks_and_manual_holds_are_preserved() {
+    let fx = Fx::new("holds");
+    let unit = fx.scratch.join("unit");
+    let path = unit.join("artifact");
+    let outside = fx.root.join("separate");
+    fs::write(&outside, b"keep").unwrap();
+    age(&outside, 49 * 3600);
+    fs::hard_link(&outside, &path).unwrap();
+    declare(&fx, &unit);
+    let why = |r: Value| r["reasons"][unit.to_str().unwrap()].clone();
+    assert_eq!(why(report(&fx.cleanup(&[]))), "invalid artifact");
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&outside, &path).unwrap();
+    assert_eq!(report(&fx.cleanup(&[]))["physical_deletion"], false);
+    assert!(path.is_symlink());
+    let holds = fx.state.join("evidence-holds.json");
+    fs::write(
+        &holds,
+        serde_json::json!({path.to_str().unwrap():"manual: keep"}).to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(holds, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(why(report(&fx.cleanup(&[]))), "KEEP");
+    assert_eq!(fs::read(outside).unwrap(), b"keep");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recovery_requires_private_retention_generation_and_matching_bytes() {
+    let fx = Fx::new("proof");
+    let unit = fx.scratch.join("unit");
+    let path = unit.join("artifact");
+    fs::write(&path, b"private bytes").unwrap();
+    seal(&path);
+    age(&path, 10 * 3600);
+    declare(&fx, &unit);
+    let cfg = fx.state.join("recovery.json");
+    fs::write(&cfg, r#"{"bucket":"private-ci-fixture"}"#).unwrap();
+    fs::set_permissions(cfg, fs::Permissions::from_mode(0o600)).unwrap();
+    // This external storage fixture checks the actual CLI arguments, upload stream and readback.
+    let client = fx.root.join("gcloud");
+    fs::write(&client,r##"#!/bin/sh
+set -eu
+uri=gs://private-ci-fixture/diskm/unit
+case "$*" in
+  "storage buckets describe gs://private-ci-fixture --raw --format=json")
+    printf '{"iamConfiguration":{"publicAccessPrevention":"%s"},"retentionPolicy":{"isLocked":true,"retentionPeriod":"%s"}}' "$PAP" "$AGE" ;;
+  "storage cp --if-generation-match=0 - $uri") cat > "$HOME/remote" ;;
+  "storage objects describe $uri --raw --format=json") echo '{"generation":"1234"}' ;;
+  "storage cat $uri#1234") if [ "$CORRUPT" = yes ]; then echo wrong; else cat "$HOME/remote"; fi ;;
+  *) echo "unexpected request: $*" >&2; exit 19 ;;
+esac
+"##).unwrap();
+    fs::set_permissions(client, fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |pap: &str, age: &str, corrupt: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_diskm"))
+            .args(["cleanup", "--root"])
+            .arg(&fx.scratch)
+            .env("HOME", &fx.home)
+            .env("DISK_MAGICIAN_STATE_DIR", &fx.state)
+            .env("DISK_MAGICIAN_CONFIG", fx.root.join("config.json"))
+            .env("DISK_MAGICIAN_DELETION_LOG", &fx.log)
+            .env("PATH", format!("{}:/usr/bin:/bin", fx.root.display()))
+            .env("PAP", pap)
+            .env("AGE", age)
+            .env("CORRUPT", corrupt)
+            .output()
+            .unwrap();
+        report(&out)
+    };
+    for (pap, days, corrupt) in [
+        ("inherited", "604800", "no"),
+        ("enforced", "604799", "no"),
+        ("enforced", "604800", "yes"),
+    ] {
+        let r = run(pap, days, corrupt);
+        assert_eq!(r["physical_deletion"], false, "{r}");
+        assert!(path.exists());
+        assert!(!fx.log.exists());
+    }
+    let r = run("enforced", "604800", "no");
+    assert_eq!(
+        r["retired"][0]["recovery"]["uri"], "gs://private-ci-fixture/diskm/unit#1234",
+        "{r}"
+    );
+    assert_eq!(fs::read(fx.home.join("remote")).unwrap(), b"private bytes");
+    assert!(!path.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn restart_repairs_missing_log_once_after_unlink() {
+    let fx = Fx::new("log");
+    let unit = fx.scratch.join("unit");
+    let path = unit.join("artifact");
+    fs::write(&path, b"restart").unwrap();
+    seal(&path);
+    age(&path, 49 * 3600);
+    declare(&fx, &unit);
+    fs::create_dir(&fx.log).unwrap();
+    let interrupted = report(&fx.cleanup(&[]));
+    assert_eq!(interrupted["credited_bytes"], 0);
+    assert!(!unit.exists());
+    let pending = fx.state.join("cleanup/pending.json");
+    let before = fs::read(&pending).unwrap();
+    fs::remove_dir(&fx.log).unwrap();
+    assert!(fx.cleanup(&[]).status.success());
+    assert_eq!(fs::read_to_string(&fx.log).unwrap().lines().count(), 1);
+    // Crash after log sync but before acknowledging the journal.
+    fs::write(pending, before).unwrap();
+    assert!(fx.cleanup(&[]).status.success());
+    assert_eq!(fs::read_to_string(&fx.log).unwrap().lines().count(), 1);
 }

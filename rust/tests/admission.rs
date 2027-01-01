@@ -44,7 +44,7 @@ impl Fixture {
             state.join("volumes/registry.json"),
             serde_json::json!({
             "schema_version":1,"volumes":{"scratch":{"state":"active","mountpoint":scratch,
-            "volume_root":base.canonicalize().unwrap(),"quota_bytes":1073741824,"class":"scratch","name":"diskm-scratch"}}})
+            "volume_root":base.canonicalize().unwrap(),"image_path":std::env::var("TEST_BACKING_IMAGE").unwrap(),"quota_bytes":1073741824,"class":"scratch","name":"diskm-scratch"}}})
             .to_string(),
         )
         .unwrap();
@@ -271,4 +271,45 @@ fn unsafe_purpose_and_unsupported_limits_never_spawn() {
         assert!(!marker.exists(), "{extra:?} {purpose}: {out:?}");
         assert!(!out.status.success());
     }
+}
+
+#[test]
+fn reservations_survive_detached_writers_and_release_when_they_close() {
+    let fx = Fixture::new("descendant");
+    let program = r#"import os,time
+if os.fork()==0:
+    os.setsid()
+    for fd in (0,1,2): os.close(fd)
+    for _ in range(120):
+        if os.path.exists(os.environ['OUTPUT_ROOT']+'/stop'): break
+        time.sleep(.1)
+    os._exit(0)
+time.sleep(.3)"#;
+    let first = fx.run_job(
+        "detached",
+        "2415919104",
+        &format!("exec python3 -c \"{program}\""),
+    );
+    assert!(first.status.success(), "{first:?}");
+    let root = PathBuf::from(rows(&first)[0]["root"].as_str().unwrap());
+    let second = fx.run_job("competing", "2415919104", "exit 1");
+    fs::write(root.join("stop"), "").unwrap();
+    assert_eq!(second.status.code(), Some(75), "{second:?}");
+    assert_eq!(rows(&second)[0]["reason"], "insufficient_disk_capacity");
+    let third = fx.run_job("after", "2415919104", "exit 0");
+    assert!(third.status.success(), "{third:?}");
+}
+
+#[test]
+fn failed_measurement_retains_the_reservation() {
+    let fx = Fixture::new("failed-probe");
+    let out = fx.run_job(
+        "lost",
+        "2415919104",
+        r#"mv "$OUTPUT_ROOT" "$OUTPUT_ROOT.moved""#,
+    );
+    assert_eq!(out.status.code(), Some(74), "{out:?}");
+    let out = fx.run_job("second", "2415919104", "exit 1");
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    assert_eq!(rows(&out)[0]["reason"], "insufficient_disk_capacity");
 }

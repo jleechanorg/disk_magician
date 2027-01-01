@@ -149,6 +149,11 @@ fn recover(f: &File, id: &str, manifest: &Value) -> Result<Value> {
 }
 
 fn retire(unit: &Path, scratch: &Path, dir: &Path, manifest: &Value) -> Result<Value> {
+    let pending = dir.join("pending.json");
+    ensure!(
+        !pending.try_exists()? || read(&pending)?.is_null(),
+        "previous transaction unresolved"
+    );
     let id = unit.file_name().unwrap().to_str().context("non-UTF8")?;
     let claim = read(&state().join("builds").join(id)).context("undeclared")?;
     let f = artifact(unit, &claim)?;
@@ -163,65 +168,89 @@ fn retire(unit: &Path, scratch: &Path, dir: &Path, manifest: &Value) -> Result<V
     };
     let _holds = lock(&state().join("evidence-holds.lock"), 0)?;
     ensure!(stamp(&artifact(unit, &claim)?)? == original, "changed");
-    let staging = directory(&scratch.join(".diskm-retired"))?;
-    let dest = staging.join(id);
-    ensure!(
-        fs::symlink_metadata(&dest).is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
-        "pending"
-    );
+    let staging = directory(&scratch.join(".diskm-retired"))?.join(format!("{id}-{}", now()));
+    fs::DirBuilder::new().mode(0o700).create(&staging)?;
+    let moved = staging.join("unit");
+    let dest = staging.join("artifact");
     let before = free(scratch)?;
     let journal = dir.join(format!("tx-{id}"));
     let mut tx = json!({"id":id,"unit":unit,"staged":dest,"identity":original,
         "recovery":proof,"before":before,"state":"intent"});
     save(&journal, &tx)?;
-    fs::rename(unit.join("artifact"), &dest)?;
+    fs::rename(unit, &moved)?;
+    ensure!(
+        identity(&moved)? == claim["identity"],
+        "pending replacement"
+    );
+    fs::rename(moved.join("artifact"), &dest)?;
     File::open(&staging)?.sync_all()?;
-    let staged = OpenOptions::new()
+    let staged = File::options()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&dest)?;
     ensure!(
         stamp(&staged)? == original
             && staged.metadata()?.nlink() == 1
             && sealed(&staged)
-            && identity(unit)? == claim["identity"]
-            && fs::read_dir(unit)?.next().is_none(),
+            && identity(&moved)? == claim["identity"],
         "pending changed unit"
     );
+    fs::remove_dir(moved)?;
+    File::open(&staging)?.sync_all()?;
+    tx["state"] = json!("committing");
+    save(&pending, &tx)?;
+    ensure!(
+        stamp(&File::open(&dest)?)? == original && staged.metadata()?.nlink() == 1,
+        "pending replacement"
+    );
+    fs::remove_file(&dest)?;
+    ensure!(f.metadata()?.nlink() == 0, "pending link");
+    drop((f, staged));
+    File::open(staging)?.sync_all()?;
+    finish(tx, dir, scratch)
+}
+fn finish(mut tx: Value, dir: &Path, scratch: &Path) -> Result<Value> {
+    let id = tx["id"].as_str().context("transaction id")?.to_owned();
+    let dest = PathBuf::from(tx["staged"].as_str().context("staging path")?);
+    ensure!(
+        fs::symlink_metadata(&dest).is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
+        "pending staged unit {dest:?}"
+    );
+    // Only fs-verity volumes have a supported commit path.
     let log = setting(
         "DISK_MAGICIAN_DELETION_LOG",
-        if cfg!(target_os = "macos") {
-            "Library/Logs/disk-magician-deletions.log"
-        } else {
-            ".local/state/disk-magician/deletions.log"
-        },
+        ".local/state/disk-magician/deletions.log",
     );
     fs::create_dir_all(log.parent().context("log path")?)?;
     let mut log = OpenOptions::new()
+        .read(true)
         .create(true)
         .append(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(log)?;
-    fs::remove_dir(unit)?;
-    fs::remove_file(&dest)?;
-    drop((f, staged));
-    ensure!(!dest.try_exists()?, "pending verification");
     tx["state"] = json!("removed");
     tx["after"] = json!(free(scratch)?);
-    writeln!(
-        log,
-        "{}\tdiskm\tremove_unit\t0\t{}\t{tx}",
-        now() / 1_000_000_000,
-        unit.display()
-    )?;
+    let unit = tx["unit"].as_str().context("unit")?;
+    use std::io::{Read, Seek, SeekFrom};
+    let mut tail = String::new();
+    log.seek(SeekFrom::Start(log.metadata()?.len().saturating_sub(16384)))?;
+    log.read_to_string(&mut tail)?;
+    if !tail.lines().any(|l| l.ends_with(&format!("\ttx={id}"))) {
+        writeln!(
+            log,
+            "{}\tdiskm\tremove_unit\t0\t{unit}\t{tx}\ttx={id}",
+            now() / 1_000_000_000
+        )?;
+    }
     log.sync_all()?;
-    save(&journal, &tx)?;
+    save(&dir.join(format!("tx-{id}")), &tx)?;
+    save(&dir.join("pending.json"), &Value::Null)?;
     Ok(tx)
 }
 impl Sweep {
     pub fn execute(&self) -> Result<u8> {
-        let scratch = scratch()?;
+        let (scratch, _) = scratch()?;
         ensure!(
             self.root == scratch.join("runs") && self.root.canonicalize()? == self.root,
             "expected Scratch/runs"
@@ -229,11 +258,18 @@ impl Sweep {
         let limit = self.max_entries.unwrap_or(128);
         ensure!(limit > 0, "empty slice");
         let dir = directory(&state().join("cleanup"))?;
-        let _worker = lock(&dir.join("worker.lock"), libc::LOCK_NB)?;
+        let _worker = lock(&state().join("traversal.lock"), libc::LOCK_NB)?;
         ensure!(
             unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 15) } == 0,
             "priority"
         );
+        let pending = dir.join("pending.json");
+        if pending.try_exists()? {
+            let tx = read(&pending)?;
+            if !tx.is_null() {
+                finish(tx, &dir, &scratch)?;
+            }
+        }
         let manifest = self
             .manifest
             .as_deref()
@@ -247,6 +283,11 @@ impl Sweep {
             let saved = read(&cursor)?;
             if saved["root"] == key {
                 next = saved["next"].clone()
+            }
+        }
+        if let Some(p) = next.as_str() {
+            if !Path::new(p).starts_with(&self.root) || !Path::new(p).try_exists()? {
+                next = Value::Null;
             }
         }
         let (mut held, mut retired, mut reasons) = (Vec::new(), Vec::new(), json!({}));

@@ -15,6 +15,7 @@ case $(uname -s) in
     sudo chown "$(id -u):$(id -g)" "$volume"
     ;;
   Darwin)
+    image="$volume.sparseimage"
     hdiutil create -quiet -size 14g -type SPARSE -fs APFS -volname DiskmTest "$volume.sparseimage"
     hdiutil attach -quiet -nobrowse -mountpoint "$volume" "$volume.sparseimage"
     detach_fixture() {
@@ -27,5 +28,6 @@ case $(uname -s) in
     trap detach_fixture EXIT
     ;;
 esac
+export TEST_BACKING_IMAGE="$image"
 export OUTPUT_ROOT="$(cd "$volume" && pwd -P)"
 cargo test --release --locked --no-fail-fast -- --test-threads=1
