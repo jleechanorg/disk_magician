@@ -265,7 +265,7 @@ fn admit(
     workers: u32,
     _mem: u64,
     _suite: bool,
-) -> io::Result<Result<(Value, u32), Value>> {
+) -> io::Result<Result<Value, Value>> {
     let (_lock, ledger_path) = lock_ledger()?;
     let claims = active(&ledger_path)?;
     let Some(scratch) = scratch_mount()? else {
@@ -318,19 +318,18 @@ fn admit(
         fs::symlink_metadata(&root)?,
         build_root.as_ref().map(fs::symlink_metadata).transpose()?,
     );
-    let granted = workers.max(1).min(1);
     let claim = json!({
         "id": format!("run-{pid}"), "generation": format!("{pid}-{nonce}"), "pid": pid,
         "start": start, "uid": euid(), "root": root, "build_root": build_root, "budget": budget,
         "kind": kind, "purpose": purpose, "heavy": kind != "scratch", "suite": kind == "test",
-        "workers": granted, "root_dev": rm.dev(), "root_ino": rm.ino(),
+        "workers": 1, "root_dev": rm.dev(), "root_ino": rm.ino(),
         "build_dev": bm.as_ref().map(|m| m.dev()), "build_ino": bm.as_ref().map(|m| m.ino()),
         "status": "active"
     });
     let mut rows = load(&ledger_path)?;
     rows.push(claim.clone());
     atomic_json(&ledger_path, &json!({"claims": rows}))?;
-    Ok(Ok((claim, granted)))
+    Ok(Ok(claim))
 }
 pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
     let (cmd, result) = match args.first()?.to_str()? {
@@ -396,7 +395,6 @@ fn run_cmd(args: &[OsString]) -> io::Result<u8> {
         return Err(bad("unsupported kind"));
     }
     let purpose = val("--purpose").ok_or_else(|| bad("missing purpose"))?;
-    let workers: u32 = 1;
     let repo = fs::canonicalize(f.get("--repo").ok_or_else(|| bad("missing repo"))?)?;
     if std::env::var_os("DISKM_MANAGED_RUN").is_some() {
         writeln!(
@@ -406,7 +404,7 @@ fn run_cmd(args: &[OsString]) -> io::Result<u8> {
         )?;
         return Ok(75);
     }
-    let (claim, granted) = match admit(&repo, budget, kind, purpose, workers, 0, false)? {
+    let claim = match admit(&repo, budget, kind, purpose, 0, false)? {
         Ok(v) => v,
         Err(r) => {
             writeln!(&mut out, "{r}")?;
@@ -416,13 +414,13 @@ fn run_cmd(args: &[OsString]) -> io::Result<u8> {
     writeln!(
         &mut out,
         "{}",
-        json!({"event": "admitted", "id": claim["id"], "generation": claim["generation"], "root": claim["root"], "build_root": claim["build_root"], "budget": budget, "workers": granted, "requested_workers": workers, "kind": kind, "purpose": purpose})
+        json!({"event": "admitted", "id": claim["id"], "generation": claim["generation"], "root": claim["root"], "build_root": claim["build_root"], "budget": budget, "workers": 1, "requested_workers": 1, "kind": kind, "purpose": purpose})
     )?;
     let prev = (
         unsafe { ffi::signal(ffi::SIGINT, on_signal as usize) },
         unsafe { ffi::signal(ffi::SIGTERM, on_signal as usize) },
     );
-    let result = supervise(argv, &claim, budget, granted, &mut out);
+    let result = supervise(argv, &claim, budget, &mut out);
     let code = match &result {
         Ok(c) => *c,
         Err(_) => 74,
@@ -459,13 +457,7 @@ fn receipt(id: &str) -> io::Result<PathBuf> {
     private_dir(&dir)?;
     Ok(dir.join(format!("{id}.json")))
 }
-fn supervise(
-    argv: &[OsString],
-    claim: &Value,
-    budget: u64,
-    granted: u32,
-    out: &mut File,
-) -> io::Result<u8> {
+fn supervise(argv: &[OsString], claim: &Value, budget: u64, out: &mut File) -> io::Result<u8> {
     let root = PathBuf::from(claim["root"].as_str().unwrap_or(""));
     let build = claim["build_root"]
         .as_str()
@@ -479,8 +471,8 @@ fn supervise(
         .env("DISKM_BUDGET_BYTES", budget.to_string())
         .env("DISKM_MANAGED_RUN", "1")
         .env("DISKM_PARENT_PID", std::process::id().to_string())
-        .env("DISKM_WORKERS", granted.to_string())
-        .env("CARGO_BUILD_JOBS", granted.to_string())
+        .env("DISKM_WORKERS", "1")
+        .env("CARGO_BUILD_JOBS", "1")
         .env("DISKM_KIND", claim["kind"].as_str().unwrap_or(""))
         .env("DISKM_PURPOSE", claim["purpose"].as_str().unwrap_or(""));
     cmd.process_group(0);
@@ -509,7 +501,7 @@ fn supervise(
         }
         if let Some(status) = child.try_wait()? {
             stop_group(pgid);
-            let code = status.code().unwrap_or(128).clamp(0, 255) as u8;
+            let code = status.code().unwrap_or(128) as u8;
             writeln!(
                 out,
                 "{}",
