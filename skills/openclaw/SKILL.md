@@ -1,14 +1,13 @@
 ---
 name: disk-magician-openclaw
-description: Openclaw disk diagnostic, growth regression tracker, and automated cleanup tool.
+description: Route OpenClaw disk diagnosis and authorized cleanup to Disk Magician.
 metadata:
   type: skill
   runtime: openclaw
 ---
 
-# Disk Magician for Openclaw
+# Disk Magician for OpenClaw
 
-Start with [live attribution](../disk-root-cause/SKILL.md), including the
-host ledger and capacity history. Follow the [native checklist](../../.agents/skills/diskm/SKILL.md)
-for previews, [operator rules](../../AGENTS.md) for authorization and
-[managed Scratch](../../.agents/skills/scratch-space/SKILL.md) for disposable jobs.
+Use [attribution](../disk-root-cause/SKILL.md) for read-only diagnosis,
+[the cleanup checklist](../../.agents/skills/diskm/SKILL.md) for authorized
+reclamation and [Scratch](../../.agents/skills/scratch-space/SKILL.md) for jobs.

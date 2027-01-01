@@ -11,13 +11,30 @@ whole cleanup units and arranges recovery under the [two rules](AGENTS.md).
 Start with the [steering audit](docs/research/diskm-steering-audit-2026-12-31.md)
 for the observed failures and evidence behind this rewrite.
 
+## Command support
+
+Check the resolved executable, its digest and the deployed source on **each host**
+before invocation. A path or version string alone cannot identify a wrapper.
+
+- [This checkout](rust/src/main.rs) handles help, inventory and review directly.
+  Other commands, including operations-help, may execute a predecessor. Never
+  use those routes. Without a verified build, use [native inspection](skills/disk-root-cause/SKILL.md).
+- The [independent candidate](https://github.com/jleechanorg/disk_magician/blob/ac355c61651ff6ad714bcf1f34cfbf86665c5cae/rust/src/engine.rs)
+  also defines volume, scratch-dir, scratch-temp-file, run and cleanup. That
+  source does not establish installation. Check the verified release's help
+  before using a command. Its cleanup handles declared, single-artifact
+  disposable builds under runs-v2. It cannot clean general directories or worktrees.
+- If a command is unavailable, continue read-only diagnosis and recovery.
+  Stop launches without admission and leave unsupported cleanup units intact.
+
 ## Inspect a host
+
+With a verified inventory implementation, run these commands on the target host.
 
 ```sh
 diskm inventory "$HOME/.worktrees"
 diskm inventory --files /absolute/path/to/one/mixed-unit
 diskm review
-diskm operations-help
 ```
 
 Use disjoint roots. The inventory streams JSON Lines for every directory, symlinks,

@@ -14,7 +14,7 @@ material can expire directly. A backup-first request requires verified recovery 
 An explicit backup request can preserve work at any age.
 
 1. Resolve the exact physical path and check its contents, newest meaningful change,
-   holds, open use and dependencies. Apply AGENTS.md to nested builds and caches.
+   holds, open use and dependencies. Keep nested builds and caches with the worktree.
    Back up the entire qualified unit, including captures. Coordinate overlapping work
    to avoid duplicate transfers. No owner sign-off is required.
 2. Inventory what must survive, including ignored or untracked source and evidence.

@@ -5,63 +5,61 @@ description: Explain current disk pressure, direct directory and file use, growt
 
 # Disk root cause
 
-Start from the live filesystem. Do not make a stale ledger or `diskm` a
-prerequisite for answering where current bytes reside. Read-only system tools
-are valid for inventory. Use `diskm` for cleaner qualification and any removal.
-State observations, historical context, and inferences separately.
+Start with live measurements on every requested host. This procedure is read-only.
+Continue if the CLI or history is unavailable.
 
-## Read-only inventory
+## Measure the whole host
 
-On each host, record timestamp, hostname, mount and filesystem, total, used
-and available bytes with `df -kP` and `mount`/`findmnt`. Use bounded `du`,
-`find`, and `lsof` to inventory requested roots and identify large files and
-open users. Read existing ledger and snapshot files from the state repository
-through Git history or the supported `diskm reclaim-ledger --read-existing`
-reader. Use GitHub/GCS only for verified recovery checks. Do not invoke retired
-native scan, status, history, frontier or preview commands. A timeout or
-permission failure is partial coverage, never zero use. Preserve APFS shared
-volume distinctions and Linux loop backing; do not sum overlapping roots.
+1. Save host, timestamp, raw `df -kP` and `mount` output before and after the walk.
+   Record device, mountpoint, total, used and available KiB. Divide KiB by
+   1,048,576 for GiB. Use `diskutil apfs list` on Mac and `findmnt` and
+   `losetup -l` on Linux to identify shared storage.
+2. Walk disjoint local mounts including Data, home, temporary storage, Scratch,
+   worktrees, hidden and unregistered paths. Use [verified inventory](../../README.md#command-support)
+   or bounded native walks. Start with `du -kx -d 1 "$root"` and inspect individual
+   entries with `find "$root" -xdev` and lstat. Treat pathnames as data.
+   Expand every real directory ≥100 MiB, including equality. Include direct
+   files and smaller siblings in totals. Keep symlinks as leaves. Use
+   `inventory --files` for a full file listing when supported.
+3. Record path, device, inode, link count, type, apparent bytes, allocated
+   blocks and mtime. Count allocated bytes once per device and inode across
+   the walk. Keep the same accounting across resumed slices. Shared APFS
+   extents can inflate totals. Report private bytes as unknown unless measured.
+   Never add shared free space twice, a loop volume to its backing image,
+   a mounted image to its source, or a parent to its children.
+4. Preserve errors, exit status and unfinished paths. Queue mount boundaries
+   separately. If one subtree stalls, continue its siblings and retry that
+   subtree within the available budget. Mark coverage partial for gaps, timeouts,
+   samples or caps. Distinguish rows displayed from rows inspected. Report
+   omitted classes and deferred verdicts. Never assign zero to a missing row.
+5. Reconcile disjoint allocations to used space on each mount. Show the signed
+   residual, including negative values. Explain known sharing, open deleted
+   files, snapshots and concurrent writes only where supported by evidence.
+   A residual is not reclaimable space.
 
-## Measure entities correctly
+## Compare seven days
 
-Report apparent bytes and allocated bytes separately. Count hard-linked file
-inodes once per filesystem for reclaimable allocation. Identify shared hardlinks
-because deleting one pathname may free zero bytes. Directories summarize
-contents and must not be added again to their descendants. Show at least the
-largest leaves under large directories until the cause is clear.
+Read the owning host's [state repository](../../docs/operator-playbook.md#machine-specific-state-repo--where-the-ledger-lives-read-this-first-in-any-disk-investigation).
+Inspect Git history for `snapshots/disk_snapshot.json` plus the live sample.
+Filter by capture time within the last seven days, host, filesystem identity,
+mountpoint and compatible capacity. Deduplicate repeated captures. Exclude
+system-root readings from Mac Data even if total capacity matches.
 
-Loose media and evidence can be aged by each regular file's own mtime. A recent
-neighbor does not refresh a loose file. Builds and worktrees are atomic entities:
-their required files work together. Do not propose splitting one into old and
-young files. For a build report the lease, finish state and owner. For a
-worktree report dirtiness, current users and remote verification. Unknown use is
-not inactivity. Respect open files, working directories, explicit KEEP, secrets,
-session stores and evidence holds. A backup does not clear a hold.
+Report sample count, actual time span, gaps and timestamps of both minima.
+Use the lowest observed used KiB as the usage floor. Subtract that value
+from current used KiB. Separately report minimum available KiB, current
+available GiB and the gap to the requested target. Label sparse windows and
+missing history. Never infer a floor from a directory inventory.
 
-Use the [two-layer policy](../../AGENTS.md#two-layers-for-operator-directed-cleanup) and the configured content floor. Under
-pressure, a completed unused disposable build may be reclaimed whole after its
-minimum age and lease checks. A clean worktree requires verified GitHub HEAD
-ancestry before removal. Sanitized, authorized loose evidence may be copied
-individually to approved GCS with create-only semantics and verified exact
-generation, size and SHA-256. At the cutoff, ordinary eligible loose files may
-expire by their own mtime. Builds and worktrees remain atomic. Report when the
-installed cleaner cannot safely qualify a class. This analysis alone removes
-nothing.
+For directory changes compare only matching paths, boundaries and accounting
+methods at two known times. Use recent file changes, open handles (`lsof`),
+scheduler receipts and producer logs to test likely causes. Separate measured
+growth from inferred attribution. Current size alone cannot explain a change.
 
-## Historical attribution
+## Report and hand off
 
-Compare existing snapshots only when host, mount, coverage boundary and
-allocation measure match. Distinguish current measurements from historical
-inference. Missing or incomplete history cannot establish growth. Keep a
-residual when measured leaves do not reconcile with `df`; it is unexplained
-space, not reclaimable data.
-
-## Answer
-
-Lead with current free space and the largest verified consumers. Give exact
-paths, sizes, newest content times, likely producers, holds and open users.
-Compare 7- and 30-day floors only when valid compatible history exists. Name
-the next independently verified candidate and the exact cleaner preview needed.
-Do not call age alone proof of safety. Never mutate files with `du`, `find`,
-`rm`, `mv` or an ad-hoc cleaner. Any approved removal goes through `diskm` and
-must be remeasured with `df` and reconciled with its deletion receipt.
+Give the largest files and directories, exact paths, age, provenance, writers,
+holds and unverified areas. Separate older bytes within a unit from whole units
+eligible under [AGENTS.md](../../AGENTS.md). For authorized cleanup follow
+[the cleanup checklist](../../.agents/skills/diskm/SKILL.md). Report net change
+from fresh capacity readings separately from logged deletion sizes.

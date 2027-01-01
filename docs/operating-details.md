@@ -6,7 +6,7 @@
 
 | Unit | Action |
 |---|---|
-| Whole build or cache | Apply the backup window, then remove whole. Apply the independent build and cache test in AGENTS.md even inside worktrees. Honor backup-first requests at every age. |
+| Whole build or cache | Apply the backup window, then remove whole. Keep nested builds and caches with their enclosing worktree. Honor backup-first requests at every age. |
 | Repository or worktree | Push required work to GitHub, creating an archive branch as needed. Verify complete recovery before removing the tree. |
 | Independent evidence or media | Use each file’s own mtime. Copy needed files to private GCS for seven days from upload, verify and then remove locally. |
 | Mixed unit | Preserve both code and evidence as applicable, then remove the entire unit atomically. |
@@ -48,7 +48,7 @@ Use report totals, timeouts and coverage gaps. The 500-entry limit applies only 
 
 - Preserve secrets and unmeasurable paths. Back up dirty and unpushed work
   to GitHub before removing any repository or worktree. Prefer
-  `diskm worktree-archive --push-only` or a verified remote push. Honor
+  a verified remote push. Honor
   machine safety rules, mount identity, and preservation checks. Scoped
   amendments (2026-11-22, 2026-12-03, 2026-12-24) are below. Never delete
   `~/.codex/state*.sqlite`, `~/.codex/log`,
@@ -60,7 +60,7 @@ Use report totals, timeouts and coverage gaps. The 500-entry limit applies only 
   objects with incidental `.db` hashes only in whole
   builds at least four hours old. Real databases remain protected.
 - Standing session-store retention (operator decisions 2026-12-03 and 2026-12-24; scheduled on
-  the `SESSION_PRUNE_INTERVAL` cadence, `diskm session-prune --clean`):
+  the `SESSION_PRUNE_INTERVAL` cadence on historical installations):
   normally removes only regular files strictly older than `SESSION_STORE_FLOOR_DAYS`
   inside `.codex/sessions`, `.codex/sessions_archive`, `.claude/projects`,
   `.gemini/antigravity-cli/brain`, `.hermes/sessions`, and `.pi/agent/sessions`,
@@ -97,7 +97,7 @@ Use report totals, timeouts and coverage gaps. The 500-entry limit applies only 
 Keep `AGENTS.md` <= 200 lines and < 24,000 bytes (extract overflow detail into repo-local `.claude/skills/<name>/SKILL.md`), and keep `CLAUDE.md` and `GEMINI.md` directly symlinked to `AGENTS.md`. Edit `AGENTS.md` only; never replace either symlink with a copy.
 
 - Use [Scratch space](../.agents/skills/scratch-space/SKILL.md) for all disposable work.
-  Allocate worktrees with `diskm worktree-new`. Launch disposable writers through
+  Use the supported worktree allocator when available. Launch disposable writers through
   `diskm run` with one positive budget covering all workers and retries. Write
   only under the assigned `OUTPUT_ROOT`. Stop on refusal. Follow the linked
   evidence handoff before exit. Preserve `.diskm-ballast`. A usage target

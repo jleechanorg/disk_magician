@@ -1,5 +1,5 @@
 ---
-description: Diagnose disk growth or preview a scoped cleanup with native diskm.
+description: Diagnose disk growth or review an authorized cleanup scope.
 type: utility
 execution_mode: immediate
 ---

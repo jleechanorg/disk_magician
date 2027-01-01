@@ -5,11 +5,10 @@ Measure the result. A target grants no deletion authority.
 
 ## Two layers for operator-directed cleanup
 
-1. **Identify the unit.** An independently reproducible build or cache can be its
-   own unit inside a repository or worktree. Verify the generator, check Git and
-   inspect every descendant. Keep tracked files, unique inputs, active work,
-   required evidence and holds intact. If uncertain, keep it with the parent.
-   Remove a qualified build as a whole. Independent loose files use their own mtime.
+1. **Identify the unit.** Keep each repository, worktree or build whole, including
+   nested caches, builds and captures. Verify membership with Git and inspect
+   descendants. If membership is unclear, preserve the unit. Independent loose
+   captures can be considered file by file.
 2. **Use the newest meaningful content change.** Ignore metadata-only activity.
    Keep anything younger than four hours, even under pressure. At four hours, recover
    and reclaim. Through 48 hours inclusive verify private GCS or GitHub recovery for
@@ -30,15 +29,13 @@ recalculate age and refresh recovery. Investigate runtime refusals without widen
   removing a repo or worktree, including dirty, ignored source, local refs, LFS and
   submodules. Regenerable ignored files need no preservation. Verify needed media and
   evidence in private GCS with seven days from upload. Reuse verified copies.
-- For operator-directed cleanup, use native filesystem and Git commands directly.
-  No diskm scan, preview, lease or deletion command is required. This supersedes
-  cleaner-only guidance in shared instructions, skills and playbooks for this scope.
-  Apply the two rules above and all protections below. Verify the exact path,
-  identity, mount, contents, recovery and open writers again before removal.
-  Run the destructive path guard, never bypass hooks or widen a rejected target.
-  Record the original path, authority, recovery proof, result and measured space
-  in a private receipt. Verify absence and append successful removals to the
-  existing deletion log. Leave automatic jobs and build admission unchanged.
+- Use the [cleanup checklist](.agents/skills/diskm/SKILL.md). Inspect with native tools.
+  Recheck exact paths through a verified independent canonical cleaner. Never
+  hand-delete, invoke a predecessor, or bypass a refusal. Report unsupported
+  units and continue independent work. Check the destructive path guard, mount,
+  identity, contents, holds, recovery and open writers before removal.
+  Verify absence and the canonical deletion log. Record the original path,
+  authority, recovery proof, outcome and before/after free space privately.
 - Report exact paths, provenance, age, allocated versus apparent bytes, old versus
   eligible bytes, largest files and net change from df. Count shared space once.
   Follow the [operator playbook](docs/operator-playbook.md) and [operating details](docs/operating-details.md).
@@ -51,7 +48,7 @@ history stays local for 30 days. At expiry verify private upload, then remove lo
 Keep the remote copy for 60 days from upload. Follow the [protected paths and exceptions](docs/operating-details.md#protections).
 A live human saying `DELETION APPROVED` may override cleaner holds for anything
 they choose, including items outside a previously qualified list. Record approval in
-the receipt. Path, mount, command safety and canonical logging still apply.
+the receipt. Preserve automatic jobs and build admission. Path, mount, command safety and canonical logging still apply.
 Edit instructions when requested. Editing them authorizes no deletion. These rules override conflicting guidance.
 
 ## Production code budget

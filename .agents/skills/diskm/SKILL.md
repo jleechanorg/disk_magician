@@ -11,7 +11,7 @@ Use the current agent session. No additional model provider or paid request is n
 
 1. Measure each requested host with `df -kP`. Identify every relevant mount and scan
    disjoint roots using native tools or the verified independent inventory. Include unregistered storage.
-   Stream JSON Lines locally. Keep totals and error rows even if the command exits
+   Keep private, machine-readable records. Keep totals and error rows even if the command exits
    nonzero. Inspect mount boundaries separately. Inspect individual files in mixed trees.
    Consult the [attribution skill](../../../skills/disk-root-cause/SKILL.md) for writers,
    historical growth, shared extents and open handles. Never add parents to children.
@@ -24,19 +24,21 @@ Use the current agent session. No additional model provider or paid request is n
    old. Renames and removals can be meaningful. Metadata-only changes never reset
    age. A missing timestamp or incomplete walk requires investigation.
 3. Apply the [two rules](../../../AGENTS.md#two-layers-for-operator-directed-cleanup).
-   A build includes its captures. Apply the independent build test inside worktrees. Loose files
-   can stand alone. Keep fresh units. At four through 48 hours inclusive verify
+   Keep nested builds and caches with their worktree and captures with their build.
+   Only independent loose files stand alone. Keep fresh units. At four through 48 hours inclusive verify
    private recovery for nonempty units. Beyond it only disposable data expires
    directly unless backup first was requested. Respect KEEP, protected stores and separate retention schedules.
 4. Prepare missing recovery with [diskm-backup](../../../.claude/skills/diskm-backup/SKILL.md).
    Verify GitHub coverage of source and private GCS readback for evidence. A backup
    request is work to perform. Continue independent paths while resolving gaps.
-5. For operator-directed cleanup, preview the exact unit with native filesystem
-   and Git tools. Verify backup-first requests at any age. Never invoke a predecessor.
-6. Follow AGENTS.md for direct removal. Run the destructive path guard and recheck
-   identity, mount, age, recovery, writers, holds and contents. Stop on changes.
-   Record a private receipt and append successful removals to the deletion log.
-   This does not change automatic jobs, admission control or operator overrides.
+5. Inspect the exact path with native tools. Verify the installed executable against
+   its release source before using it. See [command support](../../../README.md#command-support).
+   Compare the checkout, fetched main and installed revision. Report drift.
+   Never invoke a predecessor, including through a compatibility wrapper.
+6. Use only a supported canonical cleaner for the authorized unit. Check the
+   destructive path guard and recheck identity, mount, age, recovery, writers,
+   holds and contents. Stop on changes. Never hand-delete or widen a refusal.
+   If unsupported, preserve the unit and continue elsewhere. Record a private receipt.
 7. Verify absence, the matching deletion record and new free space independently.
    Report old bytes versus whole-unit eligible bytes, remaining deficit, incomplete
    coverage and concurrent growth. Continue until the requested outcome is met or
