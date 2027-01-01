@@ -38,24 +38,10 @@ extern "C" fn signal(s: i32) {
 #[cfg(target_os = "linux")]
 fn resources() -> Result<(f64, u64)> {
     let vm = output(Command::new("vmstat").args(["1", "2"]))?;
-    let idle = vm
-        .lines()
-        .last()
-        .context("vmstat")?
-        .split_whitespace()
-        .nth(14)
-        .context("idle")?
-        .parse()?;
+    let idle = field(vm.lines().last().context("vmstat")?, 14)?.parse()?;
     let info = fs::read_to_string("/proc/meminfo")?;
-    let mut mem = info
-        .split_once("MemAvailable:")
-        .context("memory")?
-        .1
-        .split_whitespace()
-        .next()
-        .context("kib")?
-        .parse::<u64>()?
-        * 1024;
+    let (_, available) = info.split_once("MemAvailable:").context("memory")?;
+    let mut mem = field(available, 0)?.parse::<u64>()? * 1024;
     let cgroup = fs::read_to_string("/proc/self/cgroup")?;
     if let Some(group) = cgroup.lines().find_map(|l| l.strip_prefix("0::/")) {
         let base = Path::new("/sys/fs/cgroup");
@@ -113,16 +99,11 @@ fn capacity(idle: f64, cores: usize, jobs: usize, suite: bool) -> bool {
 fn usage(root: &Path, key: &Value) -> Result<u64> {
     let du = output(Command::new("du").arg("-skx").arg(root))?;
     ensure!(identity(root)? == *key, "output replaced");
-    Ok(du
-        .split_whitespace()
-        .next()
-        .context("du invalid")?
-        .parse::<u64>()?
-        * 1024)
+    Ok(field(&du, 0)?.parse::<u64>()? * 1024)
 }
 impl Job {
     pub fn launch(&self) -> Result<u8> {
-        let fd = unsafe { libc::dup(self.receipt_fd) };
+        let fd = unsafe { libc::fcntl(self.receipt_fd, libc::F_DUPFD_CLOEXEC, 3) };
         ensure!(fd >= 0, "invalid receipt fd");
         let mut out = unsafe { File::from_raw_fd(fd) };
         let budget = self.budget_bytes;
@@ -216,7 +197,7 @@ impl Job {
             root.clone()
         };
         let workers = self.workers.to_string();
-        let claim = json!({
+        let mut claim = json!({
             "event":"admitted","id":id,"root":root,"identity":key,"build_root":build,
             "budget":budget,"workers":self.workers,"memory":self.memory_bytes,"idle":idle,
             "kind":self.kind,"purpose":self.purpose,"disposable":self.disposable,"hard_limit":false
@@ -225,6 +206,8 @@ impl Job {
             rows.remove(&done);
         }
         if self.disposable {
+            let f = File::create_new(root.join("artifact"))?;
+            claim["artifact"] = artifact_key(&f)?;
             save(&directory(&state().join("builds"))?.join(&id), &claim)?;
         }
         rows.insert(id.clone(), claim.clone());
@@ -259,6 +242,7 @@ impl Job {
         }
         let (code, reason) = match cmd.spawn() {
             Ok(mut child) => loop {
+                let started = std::time::Instant::now();
                 let status = child.try_wait();
                 let sig = SIGNAL.load(Ordering::Relaxed);
                 let failure = match usage(&root, &key) {
@@ -280,7 +264,7 @@ impl Job {
                         )
                     });
                 }
-                sleep(Duration::from_millis(500));
+                sleep(Duration::from_millis(500).max(started.elapsed() * 4));
             },
             Err(_) => (74, "spawn_failed"),
         };

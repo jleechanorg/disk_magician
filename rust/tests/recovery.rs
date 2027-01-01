@@ -119,7 +119,10 @@ fn declare(fx: &Fx, unit: &Path) {
     fs::create_dir_all(&dir).unwrap();
     let p = dir.join(unit.file_name().unwrap());
     let m = unit.metadata().unwrap();
-    fs::write(&p,serde_json::json!({"disposable":true,"kind":"build","root":unit,"identity":[m.dev(),m.ino()]}).to_string()).unwrap();
+    let f = unit.join("artifact").metadata().unwrap();
+    let claim = serde_json::json!({"disposable":true,"kind":"build","root":unit,
+        "identity":[m.dev(),m.ino()],"artifact":[f.dev(),f.ino(),f.created().unwrap()]});
+    fs::write(&p, claim.to_string()).unwrap();
     fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap();
 }
 #[test]
@@ -385,4 +388,62 @@ fn restart_repairs_missing_log_once_after_unlink() {
     fs::write(pending, before).unwrap();
     assert!(fx.cleanup(&[]).status.success());
     assert_eq!(fs::read_to_string(&fx.log).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn replacing_a_declared_artifact_does_not_transfer_disposal_rights() {
+    let fx = Fx::new("replacement");
+    let unit = fx.scratch.join("unit");
+    let path = unit.join("artifact");
+    fs::write(&path, "original").unwrap();
+    declare(&fx, &unit);
+    fs::rename(&path, fx.root.join("original")).unwrap();
+    fs::write(&path, "replacement").unwrap();
+    age(&path, 50 * 3600);
+    let r = report(&fx.cleanup(&[]));
+    assert_eq!(
+        r["reasons"][unit.to_str().unwrap()],
+        "artifact replaced",
+        "{r}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"replacement");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn launcher_declaration_drives_an_offline_cleanup_cycle() {
+    let fx = Fx::new("offline");
+    let out = fx.cmd(&[
+        "run",
+        "--repo",
+        fx.root.to_str().unwrap(),
+        "--budget-bytes",
+        "1048576",
+        "--purpose",
+        "offline",
+        "--kind",
+        "build",
+        "--disposable",
+        "--",
+        "/bin/sh",
+        "-c",
+        r#"printf generated > "$OUTPUT_ROOT/artifact" && fsverity enable "$OUTPUT_ROOT/artifact""#,
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let claim: Value =
+        serde_json::from_slice(out.stderr.split(|b| *b == b'\n').next().unwrap()).unwrap();
+    let unit = Path::new(claim["root"].as_str().unwrap());
+    let path = unit.join("artifact");
+    assert!(path.exists());
+    let early = report(&fx.cleanup(&[]));
+    assert_eq!(
+        early["reasons"][unit.to_str().unwrap()],
+        "under four hours",
+        "{early}"
+    );
+    age(&path, 49 * 3600);
+    let r = report(&fx.cleanup(&[]));
+    assert_eq!(r["retired"][0]["unit"], claim["root"], "{r}");
+    assert!(!unit.exists());
+    assert!(fx.scratch.join("unit").exists());
 }

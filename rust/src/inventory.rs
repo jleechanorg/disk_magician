@@ -39,70 +39,54 @@ fn walk(
     all: bool,
     links: &mut HashSet<(u64, u64)>,
 ) -> io::Result<Facts> {
+    let mut f = Facts::default();
     let meta = match fs::symlink_metadata(path) {
+        Ok(m) if path.to_str().is_none() || device.is_some_and(|dev| dev != m.dev()) => {
+            let kind = if path.to_str().is_none() {
+                "error"
+            } else {
+                "mount_boundary"
+            };
+            f.incomplete = true;
+            let mut value = row(kind, path, &m, &f);
+            value["error"] = json!(if kind == "error" {
+                "non-UTF-8 path"
+            } else {
+                "different device"
+            });
+            emit(value)?;
+            return Ok(f);
+        }
         Ok(m) => m,
         Err(e) => {
             error_row(path, &e)?;
-            return Ok(Facts {
-                incomplete: true,
-                ..Default::default()
-            });
+            f.incomplete = true;
+            return Ok(f);
         }
     };
-    if path.to_str().is_none() {
-        error_row(
-            path,
-            &io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 path, display only"),
-        )?;
-        return Ok(Facts {
-            incomplete: true,
-            ..Default::default()
-        });
+    f.apparent = meta.len();
+    if meta.is_dir() || meta.nlink() <= 1 || links.insert((meta.dev(), meta.ino())) {
+        f.allocated = meta.blocks().saturating_mul(512);
     }
-    if device.is_some_and(|d| meta.dev() != d) {
-        emit(
-            json!({"schema_version":1,"kind":"mount_boundary","path":path.to_string_lossy(),"device":meta.dev(),"incomplete":true}),
-        )?;
-        return Ok(Facts {
-            incomplete: true,
-            ..Default::default()
-        });
-    }
-    let link = meta.file_type().is_symlink();
-    if meta.is_file() || link {
-        let admin = path.components().any(|p| p.as_os_str() == ".git");
-        let mut f = Facts {
-            apparent: meta.len(),
-            ..Default::default()
-        };
-        if meta.nlink() <= 1 || links.insert((meta.dev(), meta.ino())) {
-            f.allocated = meta.blocks().saturating_mul(512);
-        }
-        if admin {
-            f.git = Some(meta.mtime());
-        } else {
-            f.data = Some(meta.mtime());
-        }
-        if link {
-            emit(row("symlink", path, &meta, &f))?;
-        } else if device.is_none() || all || meta.len() >= LARGE {
-            emit(row("file", path, &meta, &f))?;
-        }
-        return Ok(f);
-    }
-    if !meta.is_dir() {
-        emit(row("other", path, &meta, &Facts::default()))?;
-        return Ok(Facts::default());
-    }
-    let mut f = Facts {
-        apparent: meta.len(),
-        allocated: meta.blocks().saturating_mul(512),
-        ..Default::default()
-    };
     if path.components().any(|p| p.as_os_str() == ".git") {
         f.git = Some(meta.mtime());
-    } else {
+    } else if meta.is_dir() {
         f.directory = Some(meta.mtime());
+    } else {
+        f.data = Some(meta.mtime());
+    }
+    if !meta.is_dir() {
+        let kind = if meta.is_symlink() {
+            "symlink"
+        } else if meta.is_file() {
+            "file"
+        } else {
+            "other"
+        };
+        if kind != "file" || device.is_none() || all || meta.len() >= LARGE {
+            emit(row(kind, path, &meta, &f))?
+        }
+        return Ok(f);
     }
     let entries = match fs::read_dir(path) {
         Ok(e) => e,

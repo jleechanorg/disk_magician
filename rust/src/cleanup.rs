@@ -49,6 +49,7 @@ fn artifact(unit: &Path, claim: &Value) -> Result<File> {
         m.is_file() && m.nlink() == 1 && m.dev() == unit.metadata()?.dev(),
         "invalid artifact"
     );
+    ensure!(artifact_key(&f)? == claim["artifact"], "artifact replaced");
     Ok(f)
 }
 fn stamp(f: &File) -> Result<Value> {

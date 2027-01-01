@@ -70,7 +70,7 @@ impl Fixture {
         c
     }
     fn run_job(&self, purpose: &str, budget: &str, child: &str) -> Output {
-        self.cmd(&[
+        let mut command = self.cmd(&[
             "run",
             "--repo",
             self.root.join("scratch").to_str().unwrap(),
@@ -84,9 +84,21 @@ impl Fixture {
             "/bin/sh",
             "-c",
             child,
-        ])
-        .output()
-        .unwrap()
+        ]);
+        // Respect real host contention. Retry only when the supervisor started no child.
+        for _ in 0..10 {
+            let out = command.output().unwrap();
+            let r = rows(&out);
+            if out.status.code() != Some(75)
+                || r.len() != 1
+                || r[0]["event"] != "deferred"
+                || r[0]["reason"] != "cpu_pressure"
+            {
+                return out;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        panic!("runner never had sufficient CPU idle");
     }
 }
 impl Drop for Fixture {

@@ -142,21 +142,50 @@ fn scratch() -> Result<(PathBuf, PathBuf)> {
             && volume.parent().context("invalid mount")?.metadata()?.dev() != p.metadata()?.dev(),
         "Scratch unmounted"
     );
-    let backing = Path::new(s["image_path"].as_str().context("missing backing store")?);
+    #[cfg(target_os = "linux")]
+    let backing = {
+        let dev = p.metadata()?.dev();
+        let sys = format!(
+            "/sys/dev/block/{}:{}/loop/backing_file",
+            libc::major(dev),
+            libc::minor(dev)
+        );
+        let actual = PathBuf::from(fs::read_to_string(sys)?.trim_end());
+        ensure!(s["image_path"] == json!(actual), "wrong loop image");
+        actual
+    };
+    #[cfg(target_os = "macos")]
+    let backing = match s["image_path"].as_str() {
+        Some(image) => PathBuf::from(image),
+        None => {
+            let info = output(Command::new("diskutil").arg("info").arg(volume))?;
+            let uuid = s["uuid"].as_str().context("APFS uuid")?;
+            ensure!(
+                info.lines()
+                    .any(|l| l.trim().starts_with("Volume UUID:") && l.ends_with(uuid)),
+                "APFS mismatch"
+            );
+            PathBuf::from("/System/Volumes/Data")
+        }
+    };
     Ok((p.into(), backing.canonicalize()?))
+}
+fn field(row: &str, n: usize) -> Result<&str> {
+    row.split_whitespace()
+        .nth(n)
+        .context("invalid probe output")
 }
 fn free(p: &Path) -> Result<u64> {
     let df = output(Command::new("df").arg("-kP").arg(p))?;
-    let row = df.lines().nth(1).context("df failed")?;
-    Ok(row
-        .split_whitespace()
-        .nth(3)
-        .context("df invalid")?
-        .parse::<u64>()?
-        * 1024)
+    Ok(field(df.lines().nth(1).context("df failed")?, 3)?.parse::<u64>()? * 1024)
 }
 fn identity(path: &Path) -> Result<Value> {
     let m = fs::symlink_metadata(path)?;
     ensure!(m.is_dir() && path.canonicalize()? == path, "invalid unit");
     Ok(json!([m.dev(), m.ino()]))
+}
+
+fn artifact_key(f: &File) -> Result<Value> {
+    let m = f.metadata()?;
+    Ok(json!([m.dev(), m.ino(), m.created()?]))
 }
