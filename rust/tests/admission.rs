@@ -160,6 +160,15 @@ fn evidence_roots_are_both_measured_and_build_root_replacement_is_unreconciled()
     let output_root = PathBuf::from(intact_claim["root"].as_str().unwrap());
     let build_root = PathBuf::from(intact_claim["build_root"].as_str().unwrap());
     assert_ne!(output_root, build_root);
+    let identity = |path: &std::path::Path| {
+        use std::os::unix::fs::MetadataExt;
+        let m = path.symlink_metadata().unwrap();
+        serde_json::json!([m.dev(), m.ino()])
+    };
+    assert_eq!(intact_claim["identity"], identity(&output_root));
+    assert_eq!(intact_claim["build_identity"], identity(&build_root));
+    let terminal = &intact_rows.last().unwrap()["claim"];
+    assert_eq!(terminal["build_identity"], intact_claim["build_identity"]);
     assert_eq!(fs::read(output_root.join("file")).unwrap(), b"output");
     assert_eq!(fs::read(build_root.join("file")).unwrap(), b"build");
 
@@ -183,7 +192,13 @@ fn evidence_roots_are_both_measured_and_build_root_replacement_is_unreconciled()
     assert_eq!(finished["reason"], "measurement_failed");
     assert_eq!(finished["reconciled"], false);
     let claim = &finished["claim"];
-    assert!(PathBuf::from(claim["build_root"].as_str().unwrap()).is_dir());
+    let replaced_root = PathBuf::from(claim["build_root"].as_str().unwrap());
+    assert!(replaced_root.is_dir());
+    assert_ne!(claim["build_identity"], identity(&replaced_root));
+    assert_eq!(
+        claim["build_identity"],
+        identity(&replaced_root.with_extension("moved"))
+    );
     assert!(PathBuf::from(claim["root"].as_str().unwrap()).is_dir());
 }
 
@@ -200,6 +215,7 @@ fn run_admits_writes_to_scratch_and_supervises_overflow() {
     let r = rows(&out);
     let admitted = r.iter().find(|x| x["event"] == "admitted").unwrap();
     let root = PathBuf::from(admitted["root"].as_str().unwrap());
+    assert_eq!(admitted["build_identity"], admitted["identity"]);
     assert!(root.starts_with(fx.scratch.join("runs-v2")));
     assert_eq!(fs::read_to_string(root.join("result")).unwrap(), "ok");
     assert_eq!(fs::read_to_string(root.join("budget")).unwrap(), "20971520");
