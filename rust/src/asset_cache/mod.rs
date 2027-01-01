@@ -183,9 +183,11 @@ impl Scan {
         };
         let mut paths = Vec::new();
         let mut candidate = false;
+        let mut git_marker = false;
         for entry in entries {
             let Ok(entry) = entry else { self.gap("unreadable_scan_entry",root); continue };
             let name = entry.file_name();
+            git_marker |= name == ".git";
             candidate |= name == "worldai-assets.lock" || name == ".worldai-assets";
             if name == ".assets" {
                 // An orphaned second link layer can hold a version even without a lock.
@@ -203,6 +205,20 @@ impl Scan {
                 }
             }
             paths.push(entry.path());
+        }
+        // A sparse/deleted working tree can hide every Battler marker while
+        // its committed HEAD still consumes a cache version. Probe the tree
+        // offline; an unrelated readable Git tree with no lock is not a consumer.
+        if !candidate && git_marker {
+            match fs::symlink_metadata(root.join(".git")) {
+                Ok(m) if !m.file_type().is_symlink() && (m.is_file() || m.is_dir()) => {
+                    match git(root, &["ls-tree", "-z", "--name-only", "HEAD", "--", "worldai-assets.lock"]) {
+                        Some(entries) => candidate = !entries.is_empty(),
+                        None => self.gap("git_tree_inventory_unresolved",root),
+                    }
+                }
+                _ => self.gap("unsafe_git_marker",root),
+            }
         }
         if candidate { self.checkouts.insert(root.to_path_buf()); }
         paths.sort();
