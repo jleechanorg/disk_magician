@@ -331,10 +331,11 @@ case "$*" in
 esac
 "##).unwrap();
     fs::set_permissions(client, fs::Permissions::from_mode(0o700)).unwrap();
-    let run = |pap: &str, age: &str, corrupt: &str| {
+    let run = |pap: &str, age: &str, corrupt: &str, extra: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_diskm"))
             .args(["cleanup", "--root"])
             .arg(&fx.scratch)
+            .args(extra)
             .env("HOME", &fx.home)
             .env("DISK_MAGICIAN_STATE_DIR", &fx.state)
             .env("DISK_MAGICIAN_CONFIG", fx.root.join("config.json"))
@@ -352,12 +353,13 @@ esac
         ("enforced", "604799", "no"),
         ("enforced", "604800", "yes"),
     ] {
-        let r = run(pap, days, corrupt);
+        let r = run(pap, days, corrupt, &[]);
         assert_eq!(r["physical_deletion"], false, "{r}");
         assert!(path.exists());
         assert!(!fx.log.exists());
     }
-    let r = run("enforced", "604800", "no");
+    age(&path, 49 * 3600);
+    let r = run("enforced", "604800", "no", &["--backup-first"]);
     assert_eq!(
         r["retired"][0]["recovery"]["uri"], "gs://private-ci-fixture/diskm/unit#1234",
         "{r}"
@@ -513,6 +515,11 @@ fn requested_recovery_is_required_even_past_the_backup_window() {
     seal(&path);
     age(&path, 51 * 3600);
     declare(&fx, &unit);
+    let out = fx.cleanup(&["--backup-first"]);
+    let r = report(&out);
+    assert_eq!(r["physical_deletion"], false, "{r}");
+    assert!(path.exists());
+    assert!(!fx.log.exists());
     for contents in ["null", r#"{"entries":{}}"#] {
         let manifest = fx.root.join("backup.json");
         fs::write(&manifest, contents).unwrap();

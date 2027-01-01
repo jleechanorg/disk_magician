@@ -1,6 +1,6 @@
 # Disk Magician operator playbook
 
-> **December 31 migration.** Check [command support](../README.md#command-support) before using any example below. Historical host commands are reference material only. Never probe by executing a compatibility wrapper. The [independent candidate](https://github.com/jleechanorg/disk_magician/tree/d26472f49241d5bce9f85efd77e1fa1808c8908d) is under verification. The compatibility launcher still depends on an installed predecessor and must stay out of the rewrite. Start with [live attribution](../skills/disk-root-cause/SKILL.md). The [previous sources](https://github.com/jleechanorg/disk_magician/tree/e2b6263a91701193fa4ab14ae60a74a902dc0d71/archive) remain available for historical review only.
+> Check [command support](../README.md#command-support) against the verified release on each host. The sections below also document historical jobs. Never run historical commands to probe availability. See [deployment status](../README.md#verification-and-deployment-status) before changing either host.
 
 Start with the [repository instructions](../AGENTS.md). Use this playbook for the operating procedure and historical context. See [Find a Scratch creator](#find-a-scratch-creator) for attribution.
 

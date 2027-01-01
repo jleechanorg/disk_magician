@@ -339,6 +339,72 @@ fn unsafe_purpose_and_unsupported_limits_never_spawn() {
 }
 
 #[test]
+fn actual_scratch_capacity_keeps_the_ten_gib_reserve() {
+    let fx = Fixture::new("reserve");
+    let backing = PathBuf::from(std::env::var("TEST_BACKING_IMAGE").unwrap());
+    let free = |path: &std::path::Path| {
+        let stat = rustix::fs::statvfs(path).unwrap();
+        stat.f_bavail.saturating_mul(stat.f_frsize)
+    };
+    let available = free(&fx.scratch).min(free(&backing));
+    let requested = available.saturating_sub(10_u64 << 30).saturating_add(1);
+    let marker = fx.root.join("must-not-start");
+    let out = fx.run_job(
+        "reserve-boundary",
+        &requested.to_string(),
+        &format!("touch '{}'", marker.display()),
+    );
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    assert_eq!(rows(&out)[0]["reason"], "insufficient_disk_capacity");
+    assert!(!marker.exists(), "request beyond reserve must not spawn");
+}
+
+#[test]
+fn hard_boundary_refuses_before_a_fast_child_can_start() {
+    let fx = Fixture::new("hard-fast");
+    let marker = fx.root.join("must-not-start");
+    let out = fx
+        .cmd(&[
+            "run",
+            "--repo",
+            fx.root.to_str().unwrap(),
+            "--purpose",
+            "hard-fast",
+            "--kind",
+            "build",
+            "--budget-bytes",
+            "1048576",
+            "--require-hard-boundary",
+            "--",
+            "/bin/sh",
+            "-c",
+        ])
+        .arg(format!("touch '{}'", marker.display()))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    assert_eq!(rows(&out)[0]["reason"], "hard_boundary_unavailable");
+    assert!(!marker.exists(), "hard-boundary refusal must precede spawn");
+}
+
+#[test]
+fn evidence_budget_counts_output_and_build_together() {
+    let fx = Fixture::new("evidence-total");
+    let out = fx.run_job_kind(
+        "evidence-total",
+        "65536",
+        "evidence",
+        "head -c 40960 /dev/zero > \"$OUTPUT_ROOT/output\"; head -c 40960 /dev/zero > \"$DISKM_BUILD_ROOT/build\"",
+    );
+    assert_eq!(out.status.code(), Some(74), "{out:?}");
+    let finished = rows(&out)
+        .into_iter()
+        .find(|row| row["event"] == "finished")
+        .unwrap();
+    assert_eq!(finished["reason"], "output_budget_exceeded");
+}
+
+#[test]
 fn reservations_survive_detached_writers_and_release_when_they_close() {
     let fx = Fixture::new("descendant");
     let program = r#"import os,time

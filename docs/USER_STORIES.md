@@ -47,7 +47,7 @@ The default sweep continues across 128-entry batches. For an explicit single
 slice use `--max-entries N`. A partial result exits 75 and the next call resumes
 at the recorded entry. Unknown siblings remain visible in the report. The
 private state under `cleanup/` records staging locations and interrupted commits.
-If the staged artifact still exists at restart, the sweep preserves it, moves
+If a move was interrupted before commit or the staged artifact still exists at restart, the sweep preserves it, moves
 the pending journal to `cleanup/unresolved-<timestamp>.json` and reports
 `pending_recovery`. Inspect that record and the original path before any
 manual recovery. Independent siblings can continue. When a removal finishes
@@ -55,7 +55,13 @@ before the log write, the next sweep still repairs the log.
 Only the measured before and after values in the transaction describe volume
 free space. Concurrent changes affect these values.
 
-From four through 48 hours, the state directory must contain a private
+When the operator requests backup first, use `cleanup --backup-first` even
+for disposable units older than 48 hours. A supplied `--manifest` also
+requires recovery at any age. Never run an unqualified sweep under a
+backup-first instruction. The root selects the entire runs-v2 population,
+so use it only when the authorization covers that scope.
+
+From four through 48 hours, and whenever recovery is required, the state directory must contain a private
 `recovery.json` naming a `bucket`. The bucket must enforce public access
 prevention and locked retention of at least seven days. The cleaner creates
 `diskm/<run-id>` without overwriting another generation. An optional private

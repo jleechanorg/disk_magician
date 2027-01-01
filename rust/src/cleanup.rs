@@ -10,6 +10,8 @@ pub struct Sweep {
     #[arg(long)]
     manifest: Option<PathBuf>,
     #[arg(long)]
+    backup_first: bool,
+    #[arg(long)]
     max_entries: Option<usize>,
 }
 
@@ -122,7 +124,7 @@ fn recover(f: &File, id: &str, manifest: &Value) -> Result<Value> {
     Ok(json!({"uri":pinned,"sha256":digest,"retention":policy}))
 }
 
-fn retire(unit: &Path, scratch: &Path, dir: &Path, manifest: &Value) -> Result<Value> {
+fn retire(unit: &Path, scratch: &Path, dir: &Path, proof: Option<&Value>) -> Result<Value> {
     let pending = dir.join("pending.json");
     ensure!(
         optional(&pending, Value::Null)?.is_null(),
@@ -135,8 +137,8 @@ fn retire(unit: &Path, scratch: &Path, dir: &Path, manifest: &Value) -> Result<V
     ensure!(age >= Duration::from_secs(14400), "under four hours");
     let original = stamp(&f)?;
     ensure!(sealed(&f), "no immutable write barrier");
-    let proof = if age <= Duration::from_secs(172800) {
-        recover(&f, id, manifest)?
+    let proof = if proof.is_some() || age <= Duration::from_secs(172800) {
+        recover(&f, id, proof.unwrap_or(&Value::Null))?
     } else {
         json!("expired_disposable")
     };
@@ -147,10 +149,9 @@ fn retire(unit: &Path, scratch: &Path, dir: &Path, manifest: &Value) -> Result<V
     let moved = staging.join("unit");
     let dest = staging.join("artifact");
     let before = free(scratch)?;
-    let journal = dir.join(format!("tx-{id}"));
     let mut tx = json!({"id":id,"unit":unit,"staged":dest,"identity":original,
         "recovery":proof,"before":before,"state":"intent"});
-    save(&journal, &tx)?;
+    save(&pending, &tx)?;
     let stage = File::open(&staging)?;
     renameat_with(CWD, unit, &stage, "unit", RenameFlags::NOREPLACE)?;
     ensure!(
@@ -199,9 +200,10 @@ fn finish(mut tx: Value, dir: &Path, scratch: &Path) -> Result<Value> {
     tx["after"] = json!(free(scratch)?);
     let unit = tx["unit"].as_str().context("unit")?;
     use std::io::{Read, Seek, SeekFrom};
-    let mut tail = String::new();
+    let mut tail = Vec::new();
     log.seek(SeekFrom::Start(log.metadata()?.len().saturating_sub(16384)))?;
-    log.read_to_string(&mut tail)?;
+    log.read_to_end(&mut tail)?;
+    let tail = String::from_utf8_lossy(&tail);
     if !tail.lines().any(|l| l.ends_with(&format!("\ttx={id}"))) {
         writeln!(
             log,
@@ -233,7 +235,7 @@ impl Sweep {
         let mut tx = optional(&pending, Value::Null)?;
         if !tx.is_null() {
             let staged = tx["staged"].as_str().context("staging path")?;
-            if fs::symlink_metadata(staged).is_ok() {
+            if tx["state"] != "committing" || fs::symlink_metadata(staged).is_ok() {
                 let record = dir.join(format!("unresolved-{}.json", now()));
                 renameat_with(CWD, pending, CWD, record, RenameFlags::NOREPLACE)?;
                 File::open(&dir)?.sync_all()?;
@@ -241,19 +243,20 @@ impl Sweep {
                 finish(tx.take(), &dir, &scratch)?;
             }
         }
-        let manifest = match &self.manifest {
-            Some(p) => read(p)?,
-            None => Value::Null,
-        };
+        let manifest = self.manifest.as_deref().map(read).transpose()?;
+        ensure!(manifest != Some(Value::Null), "invalid manifest");
+        let proof = manifest
+            .as_ref()
+            .or(self.backup_first.then_some(&Value::Null));
         let cursor = dir.join("cursor.json");
         let key = identity(&self.root)?;
         let saved = optional(&cursor, Value::Null)?;
-        let mut next = Value::Null;
-        if saved["root"] == key {
-            next = saved["next"].clone()
-        }
+        let mut next = saved["next"].clone();
         if let Some(p) = next.as_str() {
-            if !Path::new(p).starts_with(&self.root) || !Path::new(p).try_exists()? {
+            if saved["root"] != key
+                || Path::new(p).parent() != Some(self.root.as_path())
+                || !Path::new(p).try_exists()?
+            {
                 next = Value::Null;
             }
         }
@@ -274,7 +277,7 @@ impl Sweep {
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
-            match retire(&unit, &scratch, &dir, &manifest) {
+            match retire(&unit, &scratch, &dir, proof) {
                 Ok(tx) => retired.push(tx),
                 Err(e) => {
                     reasons[unit.to_str().context("non-UTF8")?] = json!(e.to_string());

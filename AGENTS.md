@@ -70,9 +70,11 @@ Jeffrey authorized direct landing on December 28, 2026. Fetch origin/main, test 
 exact diff and get two independent approvals. Recheck the head and fast-forward main
 normally. If it moved, refresh, retest and renew review. Never force push or open a PR.
 For each main advance, check the [release preflight](docs/operating-details.md#production-code-budget)
-before invoking any installer. The compatibility launcher at `4f95b7fea` still needs
-the old binary. Never invoke that path for the rewrite. While it remains, report
-deployment blocked on both hosts. Immediately deploy verified independent revisions
-on Mac and jeff-ubuntu with
-`scripts/deploy_native.sh --budget-bytes BYTES`. Verify installed binaries and scheduled
-jobs. Report each blocked host separately.
+before invoking any installer. A passing size check alone does not qualify
+a release. Require [host acceptance](docs/sq-diskm-independent-plan-2026-12-31.md#review-and-cutover)
+including signed packages, safe rollback, migrated callers and scheduler proofs.
+Report blocked hosts separately and leave their existing services unchanged.
+For eligible releases, deploy immediately on Mac and jeff-ubuntu with
+`scripts/deploy_native.sh --package DIR --manifest FILE --manifest-sha256 HEX`.
+Use the trusted digest from the release channel. Verify each installed binary,
+both aliases and scheduled jobs. Never invoke a predecessor.
