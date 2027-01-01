@@ -182,6 +182,7 @@ impl Job {
         let workers = self.workers.to_string();
         let mut claim = json!({
             "event":"admitted","id":id,"root":root,"identity":roots[0].1,"build_root":build,
+            "build_identity":roots.last().context("missing build root")?.1,
             "budget":budget,"workers":self.workers,"memory":self.memory_bytes,"idle":idle,
             "kind":self.kind,"purpose":self.purpose,"disposable":self.disposable,"hard_limit":false
         });

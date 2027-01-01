@@ -25,6 +25,22 @@ An explicit backup request can preserve work at any age.
    refresh the affected backup and reassess the unit. Resolve failures per unit
    and continue with the others.
 
+## Managed producer handoff
+
+Group pending producer receipts by run ID. A single reservation can contain
+multiple commands and different exit codes. Check the host's
+`admission-v2/<run-id>` terminal record against the producer records and live
+filesystem. Match the registered mount, exact output and build paths, device
+and inode pairs, and budget. For evidence jobs the two paths differ.
+Verify the producer revision separately. Never infer recovery from an exit
+code, a reconciled reservation or a producer's pending record.
+
+If a receipt is missing or an identity changed, investigate the whole unit
+from live data. Preserve failed-run evidence too. Back up the verified unit
+once. Keep the recovery proof outside it. Multi-file trees remain unsupported
+by the independent single-artifact cleaner. Report their locations and holds
+to the cleanup owner without repackaging them to bypass that restriction.
+
 ## Code on GitHub
 
 Confirm the intended GitHub remote, visibility and outgoing content. Check HEAD,

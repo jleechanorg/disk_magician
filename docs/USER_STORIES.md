@@ -30,7 +30,12 @@ A producer can create the profile when needed and append to the record.
 A declared single-artifact job that uses either extra channel stays local
 as a mixed unit. Use `--workers` and `--memory-bytes`
 for expected concurrency and memory. Mark large traversals with `--io-heavy`
-to share a slot with cleanup. The admission event says what was granted.
+to share a slot with cleanup. The admission event records
+the grant, `root` and `identity` for output and `build_root` and
+`build_identity` for build files. Each identity is the original device and
+inode pair. Both remain in the terminal claim even if a directory is
+replaced. Follow the [producer handoff](../.claude/skills/diskm-backup/SKILL.md#managed-producer-handoff)
+before relying on any producer receipt.
 An exit of 75 with a deferred event means the worker did not start.
 An output failure produces a terminal event with the reason and code 74.
 See [admission tests](../rust/tests/admission.rs).
