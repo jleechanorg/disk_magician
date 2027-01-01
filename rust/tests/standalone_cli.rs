@@ -29,25 +29,30 @@ fn help_lists_independent_commands_only() {
 
 #[test]
 fn source_has_no_legacy_dependency() {
-    for path in ["src/main.rs", "../scripts/deploy_native.sh"] {
-        let text = std::fs::read_to_string(std::path::Path::new("rust").join(path))
-            .or_else(|_| {
-                std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path))
-            })
-            .unwrap();
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo = manifest.parent().unwrap();
+    assert!(
+        !repo.join("archive").try_exists().unwrap(),
+        "retired tree present"
+    );
+    let deploy = repo.join("scripts/deploy_native.sh");
+    let mut paths = vec![deploy.clone(), manifest.join("Cargo.toml")];
+    for entry in std::fs::read_dir(manifest.join("src")).unwrap() {
+        paths.push(entry.unwrap().path());
+    }
+    for path in paths {
+        let text = std::fs::read_to_string(&path).unwrap();
         for token in [
             "DISKM_HOST_OPERATIONS",
             "operations_revision",
             "operations_sha256",
             "archive/rust",
+            "archive/scripts",
         ] {
-            assert!(!text.contains(token), "{path} retains {token}");
+            assert!(!text.contains(token), "{path:?} retains {token}");
         }
     }
-    let deploy = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/deploy_native.sh"),
-    )
-    .unwrap();
+    let deploy = std::fs::read_to_string(deploy).unwrap();
     assert!(!deploy.contains("cargo build"));
     assert!(deploy.contains("manifest digest mismatch"));
     assert!(deploy.contains("clean-ci-independent-build"));
