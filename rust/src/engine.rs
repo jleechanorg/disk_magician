@@ -28,7 +28,7 @@ enum Action {
     Review,
     /// Launch a job with a shared reservation and measured output budget.
     Run(run::Job),
-    /// Sweep declared single-artifact builds under Scratch/runs.
+    /// Sweep declared single-artifact builds under Scratch/runs-v2.
     Cleanup(cleanup::Sweep),
 }
 pub fn dispatch() -> Result<u8> {

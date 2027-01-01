@@ -247,10 +247,10 @@ impl Sweep {
     pub fn execute(&self) -> Result<u8> {
         let (scratch, _) = scratch()?;
         ensure!(
-            self.root == scratch.join("runs")
+            self.root == scratch.join("runs-v2")
                 && self.root.canonicalize()? == self.root
                 && private(&self.root.metadata()?),
-            "expected Scratch/runs"
+            "expected Scratch/runs-v2"
         );
         let limit = self.max_entries.unwrap_or(128);
         ensure!(limit > 0, "empty slice");

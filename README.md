@@ -51,6 +51,10 @@ describe the supported commands and limitations. All examples assume the candida
 "$candidate" cleanup --help
 ```
 
+The candidate uses private `runs-v2` on Scratch and `admission-v2` under the state directory.
+These directories keep the prior layout intact. Its workers do not share the
+old reservation ledger. Drain previous workers before any service switch.
+
 Admission reserves the entire budget against the smaller of Scratch and backing
 free space, after a 10 GiB reserve. Each job has one output tree. Evidence builds
 use a subdirectory of it. A failed measurement keeps the claim. The supervisor

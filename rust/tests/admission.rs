@@ -147,7 +147,7 @@ fn run_admits_writes_to_scratch_and_supervises_overflow() {
     let r = rows(&out);
     let admitted = r.iter().find(|x| x["event"] == "admitted").unwrap();
     let root = PathBuf::from(admitted["root"].as_str().unwrap());
-    assert!(root.starts_with(fx.scratch.join("runs")));
+    assert!(root.starts_with(fx.scratch.join("runs-v2")));
     assert_eq!(fs::read_to_string(root.join("result")).unwrap(), "ok");
     assert_eq!(fs::read_to_string(root.join("budget")).unwrap(), "20971520");
     assert!(r

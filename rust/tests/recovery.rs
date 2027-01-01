@@ -23,12 +23,12 @@ impl Fx {
             .as_nanos();
         let root = base.join(format!("rec-{name}-{}-{nonce}", std::process::id()));
         fs::create_dir_all(root.join("home")).unwrap();
-        fs::create_dir_all(root.join("scratch/runs/unit")).unwrap();
+        fs::create_dir_all(root.join("scratch/runs-v2/unit")).unwrap();
         let root = root.canonicalize().unwrap();
         let home = root.join("home");
         let state = home.join(".disk_magician_state");
         let scratch = root.join("scratch");
-        fs::set_permissions(scratch.join("runs"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(scratch.join("runs-v2"), fs::Permissions::from_mode(0o700)).unwrap();
         let log = root.join("deletions.log");
         fs::create_dir_all(state.join("volumes")).unwrap();
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
@@ -57,7 +57,7 @@ impl Fx {
             root,
             home,
             state,
-            scratch: scratch.join("runs"),
+            scratch: scratch.join("runs-v2"),
             log,
         }
     }

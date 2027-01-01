@@ -139,7 +139,7 @@ impl Job {
         let (Ok((scratch, backing)), Ok((idle, mem))) = (scratch(), resources()) else {
             return defer("measurement_failed");
         };
-        let dir = directory(&state().join("admission"))?;
+        let dir = directory(&state().join("admission-v2"))?;
         let ledger = dir.join("claims.json");
         let guard = lock(&dir.join("lock"), 0)?;
         let mut claims = if ledger.try_exists()? {
@@ -189,7 +189,7 @@ impl Job {
         }
         let id = format!("run-{}-{}", std::process::id(), now());
         let lease = lock(&dir.join(format!("{id}.lock")), libc::LOCK_NB)?;
-        let root = directory(&directory(&scratch.join("runs"))?.join(&id))?;
+        let root = directory(&directory(&scratch.join("runs-v2"))?.join(&id))?;
         let key = identity(&root)?;
         let build = if self.kind == "evidence" {
             directory(&root.join("build"))?

@@ -32,7 +32,7 @@ Use the current agent session. No additional model provider or paid request is n
    Verify GitHub coverage of source and private GCS readback for evidence. A backup
    request is work to perform. Continue independent paths while resolving gaps.
 5. Use the independent release only. For routine handling, `cleanup --root`
-   accepts the exact `runs` directory on registered Scratch. It is an **apply**
+   accepts the exact `runs-v2` directory on registered Scratch. It is an **apply**
    command. Review inventory first. Only a producer that explicitly selected
    `run --kind build --disposable` declares its precreated `artifact` disposable.
    The unit must still contain that file alone. The file must already be immutable
