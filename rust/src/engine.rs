@@ -12,7 +12,10 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 mod ffi {
     pub const LOCK_EX: i32 = 2;
+    #[cfg(target_os = "macos")]
     pub const O_NOFOLLOW: i32 = 0x100;
+    #[cfg(not(target_os = "macos"))]
+    pub const O_NOFOLLOW: i32 = 0x20000;
     pub const SIGINT: i32 = 2;
     pub const SIGTERM: i32 = 15;
     pub const SIGKILL: i32 = 9;
@@ -21,7 +24,7 @@ mod ffi {
         pub fn flock(fd: i32, op: i32) -> i32;
         pub fn kill(pid: i32, sig: i32) -> i32;
         pub fn signal(sig: i32, handler: usize) -> usize;
-        pub fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+        pub fn dup(fd: i32) -> i32;
     }
 }
 const RESERVE: u64 = 10 << 30;
@@ -40,9 +43,8 @@ fn now_ns() -> u128 {
 }
 fn home() -> io::Result<PathBuf> {
     std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .ok_or_else(|| io::Error::other("HOME unavailable"))
+        .ok_or_else(|| io::Error::other("no HOME"))
 }
 fn state_dir() -> io::Result<PathBuf> {
     let var = std::env::var_os("DISK_MAGICIAN_STATE_DIR").filter(|v| !v.is_empty());
@@ -495,7 +497,7 @@ fn channel(fd: i32) -> io::Result<File> {
     if fd < 1 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad fd"));
     }
-    let copy = unsafe { ffi::fcntl(fd, 0, 3) };
+    let copy = unsafe { ffi::dup(fd) };
     if copy < 0 {
         return Err(io::Error::last_os_error());
     }
