@@ -1,9 +1,0 @@
-[Unit]
-Description=Hourly retention cleanup of aged agent session stores
-
-[Timer]
-OnBootSec=@SERVICE_SHUTDOWN_GRACE_SECONDS@s
-OnUnitActiveSec=@SESSION_PRUNE_INTERVAL_SECONDS@s
-
-[Install]
-WantedBy=timers.target

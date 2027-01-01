@@ -3,11 +3,13 @@ name: Rust shadow
 on:
   pull_request:
     paths:
+      - archive/**
       - rust/**
       - .github/workflows/rust-shadow.yml
   push:
     branches: [main, "verify/**"]
     paths:
+      - archive/**
       - rust/**
       - .github/workflows/rust-shadow.yml
 
