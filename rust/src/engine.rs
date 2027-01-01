@@ -69,12 +69,12 @@ fn resolve(request: Action) -> Result<u8> {
         }
         Action::ScratchDir { subpath } => {
             let path = subpath.as_deref().unwrap_or(Path::new("."));
-            ensure!(!path.as_os_str().is_empty(), "empty path");
+            let valid = !path.as_os_str().is_empty() && path.is_relative();
+            let parts = path.components().filter(|p| *p != Component::CurDir);
+            let escapes = parts.clone().any(|c| c == Component::ParentDir);
+            ensure!(valid && !escapes, "invalid path");
             let mut fd = File::open(&root)?;
-            for part in path.components().filter(|p| *p != Component::CurDir) {
-                let Component::Normal(name) = part else {
-                    anyhow::bail!("invalid path")
-                };
+            for name in parts.map(|part| part.as_os_str()) {
                 match mkdirat(&fd, name, Mode::RWXU) {
                     Ok(()) | Err(rustix::io::Errno::EXIST) => (),
                     Err(e) => return Err(e.into()),
@@ -210,15 +210,17 @@ fn scratch() -> Result<(PathBuf, PathBuf)> {
         None => {
             let info = output(Command::new("/usr/sbin/diskutil").arg("info").arg(volume))?;
             let uuid = s["uuid"].as_str().context("APFS uuid")?;
-            ensure!(
-                info.lines()
-                    .any(|l| l.trim().starts_with("Volume UUID:") && l.ends_with(uuid)),
-                "APFS mismatch"
-            );
+            let actual = labeled(&info, "Volume UUID:")?;
+            ensure!(!uuid.is_empty() && actual == uuid, "APFS mismatch");
             PathBuf::from("/System/Volumes/Data")
         }
     };
     Ok((p.into(), backing.canonicalize()?))
+}
+#[cfg(target_os = "macos")]
+fn labeled<'a>(text: &'a str, key: &str) -> Result<&'a str> {
+    let value = text.lines().find_map(|l| l.trim().strip_prefix(key));
+    Ok(value.context("missing probe field")?.trim())
 }
 fn field(row: &str, n: usize) -> Result<&str> {
     row.split_whitespace()

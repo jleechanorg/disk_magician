@@ -69,26 +69,16 @@ fn resources() -> Result<(f64, u64)> {
 #[cfg(target_os = "macos")]
 fn resources() -> Result<(f64, u64)> {
     let top = output(Command::new("top").args(["-l", "2", "-n", "0"]))?;
-    let idle = top
-        .rsplit_once("% idle")
-        .context("idle")?
-        .0
+    let (sample, _) = top.rsplit_once("% idle").context("idle")?;
+    let idle = sample
         .split_whitespace()
-        .last()
+        .next_back()
         .context("top")?
         .parse()?;
     let pressure = ["-n", "kern.memorystatus_vm_pressure_level"];
     let level = output(Command::new("/usr/sbin/sysctl").args(pressure))?;
     let vm = output(&mut Command::new("vm_stat"))?;
-    let pages = |key| -> Result<u64> {
-        Ok(vm
-            .lines()
-            .find_map(|l| l.strip_prefix(key))
-            .context("vm_stat")?
-            .trim()
-            .trim_end_matches('.')
-            .parse()?)
-    };
+    let pages = |key| -> Result<u64> { Ok(labeled(&vm, key)?.trim_end_matches('.').parse()?) };
     let bytes = (pages("Pages free:")? + pages("Pages inactive:")?)
         * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
     Ok((idle, if level.trim() == "1" { bytes } else { 0 }))

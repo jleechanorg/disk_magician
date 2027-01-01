@@ -227,13 +227,19 @@ impl Sweep {
         ensure!(limit > 0, "empty slice");
         let dir = directory(&state().join("cleanup"))?;
         let _worker = lock(&state().join("traversal.lock"), libc::LOCK_NB)?;
-        ensure!(
-            unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 15) } == 0,
-            "priority"
-        );
-        let tx = optional(&dir.join("pending.json"), Value::Null)?;
+        let priority = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 15) };
+        ensure!(priority == 0, "priority");
+        let pending = dir.join("pending.json");
+        let mut tx = optional(&pending, Value::Null)?;
         if !tx.is_null() {
-            finish(tx, &dir, &scratch)?;
+            let staged = tx["staged"].as_str().context("staging path")?;
+            if fs::symlink_metadata(staged).is_ok() {
+                let record = dir.join(format!("unresolved-{}.json", now()));
+                renameat_with(CWD, pending, CWD, record, RenameFlags::NOREPLACE)?;
+                File::open(&dir)?.sync_all()?;
+            } else {
+                finish(tx.take(), &dir, &scratch)?;
+            }
         }
         let manifest = match &self.manifest {
             Some(p) => read(p)?,
@@ -284,6 +290,7 @@ impl Sweep {
         let result = if partial { "partial" } else { "completed" };
         let report = json!({"result":result,"entries_this_slice":n,"entries_total":n,
             "workers":1,"held":held,"reasons":reasons,"retired":retired,
+            "pending_recovery":tx,
             "physical_deletion":!retired.is_empty(),"credited_bytes":0});
         println!("{report}");
         Ok(if partial { 75 } else { 0 })

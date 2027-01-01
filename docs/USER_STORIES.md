@@ -47,6 +47,11 @@ The default sweep continues across 128-entry batches. For an explicit single
 slice use `--max-entries N`. A partial result exits 75 and the next call resumes
 at the recorded entry. Unknown siblings remain visible in the report. The
 private state under `cleanup/` records staging locations and interrupted commits.
+If the staged artifact still exists at restart, the sweep preserves it, moves
+the pending journal to `cleanup/unresolved-<timestamp>.json` and reports
+`pending_recovery`. Inspect that record and the original path before any
+manual recovery. Independent siblings can continue. When a removal finishes
+before the log write, the next sweep still repairs the log.
 Only the measured before and after values in the transaction describe volume
 free space. Concurrent changes affect these values.
 

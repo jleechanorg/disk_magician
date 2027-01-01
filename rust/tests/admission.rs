@@ -498,7 +498,12 @@ fn mac_volume_lookup_works_with_minimal_agent_path_and_binds_uuid() {
         .to_owned();
     assert!(!uuid.is_empty());
     entry.as_object_mut().unwrap().remove("image_path");
-    for (id, expected) in [(&*uuid, 0), ("incorrect-volume-uuid", 75)] {
+    for (id, expected) in [
+        (&*uuid, 0),
+        (&uuid[1..], 75),
+        ("", 75),
+        ("incorrect-volume-uuid", 75),
+    ] {
         doc["volumes"]["scratch"]["uuid"] = serde_json::json!(id);
         fs::write(&reg, serde_json::to_vec(&doc).unwrap()).unwrap();
         let out = fx
