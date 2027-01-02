@@ -118,6 +118,35 @@ fn set_old(p: &Path) {
         .unwrap();
 }
 
+fn set_old_link(p: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c = CString::new(p.as_os_str().as_bytes()).unwrap();
+    let secs = (SystemTime::now() - Duration::from_secs(48 * 3600))
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as libc::time_t;
+    let ts = [
+        libc::timespec {
+            tv_sec: secs,
+            tv_nsec: 0,
+        },
+        libc::timespec {
+            tv_sec: secs,
+            tv_nsec: 0,
+        },
+    ];
+    let rc = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            ts.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    assert_eq!(rc, 0, "utimensat failed for {p:?}");
+}
+
 fn member_entry(p: &Path) -> Value {
     let m = fs::symlink_metadata(p).unwrap();
     let (kind, link, sha) = if m.is_dir() {
@@ -232,6 +261,7 @@ fn build_fixture(fx: &ExFx, name: &str, seal: bool) -> (PathBuf, Value) {
             "fsverity required"
         );
     }
+    set_old_link(&lnk);
     set_old(&f1);
     set_old(&f2);
     set_old(&sub);
