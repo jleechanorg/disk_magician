@@ -1,0 +1,593 @@
+diff --git a/.agents/skills/scratch-space/SKILL.md b/.agents/skills/scratch-space/SKILL.md
+index 6a3466d07..459a8b1bb 100644
+--- a/.agents/skills/scratch-space/SKILL.md
++++ b/.agents/skills/scratch-space/SKILL.md
+@@ -6,70 +6,45 @@ description: Single source of truth for agent scratch, temporary files, disposab
+ # Scratch Space (`/scratch-space`) — Single Source of Truth
+ 
+-## Purpose (Ponytail / DRY / ZFC Invariant)
+-
+-Do **not** hardcode `/tmp/...`, `/private/tmp/...`, `/Volumes/diskm-scratch`, or `/home/jleechan/Scratch` across individual skills, prompts, or agent instruction files.
+-
+-All temporary, disposable build, test scratch, and evidence paths resolve dynamically through **one canonical interface** backed by `diskm` (`~/.config/disk-magician/config.json`) and exported by default in all shell/agent environments via `$DISKM_SCRATCH` and `$CLAUDE_CODE_TMPDIR`:
+-
+-0. **Default Environment Variables (Pre-exported in `~/.zshenv`, `~/.bashrc`, `~/.profile`, and `~/.claude/settings.json`)**
+-   - `DISKM_SCRATCH`: Pre-set to the host's active Scratch volume (`/Volumes/diskm-scratch` on macOS, `/home/jleechan/Scratch` on Linux).
+-   - `CLAUDE_CODE_TMPDIR`: Pre-set to `${DISKM_SCRATCH}/tmp` so Claude Code task scratchpads (`claude-*`) use the Scratch volume automatically by default.
+-
+-1. **Repo-Scoped Build, Test & Evidence Directories (Managed Lease + Admission)**
+-   Allocate one run per lifetime. A fresh status file or a held receipt can keep an entire run, including stale frames and checkouts. Give rebuildable intermediates and delivery evidence separate runs. Keep scheduled executables, configuration and persistent state in stable locations outside Scratch.
+-
+-   In a producer script that needs both runs, allocate both before writing output.
+-
+-   ```bash
+-   OUT_DIR="$(diskm scratch-new "$PWD" render --kind build)" || exit 1
+-   if ! EVIDENCE_DIR="$(diskm scratch-new "$PWD" delivery --kind evidence)"; then
+-     echo "Evidence allocation failed. Unused build run is $OUT_DIR" >&2
+-     diskm scratch-finish "$OUT_DIR" abandoned || echo "Could not finish $OUT_DIR" >&2
+-     exit 1
+-   fi
+-   # Write intermediates to "$OUT_DIR" and selected proof to "$EVIDENCE_DIR".
+-   # After the last build writer exits and all required outputs are copied:
+-   diskm scratch-finish "$OUT_DIR" completed || exit 1
+-   # After publishing required evidence or verifying its hold:
+-   diskm scratch-finish "$EVIDENCE_DIR" completed || exit 1
+-   ```
+-
+-   - Any process of the same user can finish a run. Finish each independently when its writers are done. Use `abandoned` for unused runs.
+-   - The directory-expiry pass judges each candidate as a unit. The `--outputs` pass judges recognized generated media, compiled objects, caches and logs by each file's content age and allocated size. A fresh sibling does not renew a stale file. Parent holds cover their subtrees, while a hold on one sibling leaves other files eligible.
+-   - Even unfinished evidence can expire after the content floor if the owner has exited and no hold applies. Preserve required material in durable storage with appropriate access controls or verify an active evidence hold before releasing ownership. Never publish private delivery records to a public destination.
+-   - Confirm a scheduled job runs independently of Scratch before retiring its original dependencies.
+-   - Pass `--owner-pid <PID>` (a process of the same user) to bind the run to a long-lived producer; the run is then kept while that process lives.
+-   - `diskm scratch-new --kind build|evidence` places new leased runs at `<Scratch>/runs/YYYYMMDD/<repo>/<purpose>-<owner pid>-<creation time in nanoseconds>/`. The lease records its kind and producer owner. Detached Git worktrees created with `--detach` stay under `~/.worktrees/<repo>/`. The ordinary cleanup floor is `CONTENT_FLOOR_HOURS` in `rust/src/time_windows.rs`. See the [operator playbook](../../../docs/operator-playbook.md#disposable-content-uses-the-default-content-floor) for cleanup policy and scoped overrides.
+-
+-2. **Ad-Hoc Helper Files, PR Bodies, Frame Dumps, Server Logs & Ephemeral Scripts**
+-   ```bash
+-   # Resolve the host's active Scratch root (or create/return a subdirectory inside it)
+-   SCRATCH_ROOT="$(~/.claude/skills/scratch-space/scripts/scratch-dir.sh)"
+-   SCRATCH_TMP="$(~/.claude/skills/scratch-space/scripts/scratch-dir.sh tmp)"
+-   ```
+-   - Example (`gh` PR/issue body file):
+-     ```bash
+-     BODY_FILE="$(~/.claude/skills/scratch-space/scripts/scratch-dir.sh gh)/pr_body_$$.md"
+-     ```
+-   - Example (ephemeral `mktemp` directory for video frames, clones, or probes):
+-     ```bash
+-     WORK_DIR="$(mktemp -d "$(~/.claude/skills/scratch-space/scripts/scratch-dir.sh tmp)/work.XXXXXX")"
+-     ```
+-   - Example (dev/test server logs):
+-     ```bash
+-     LOG_DIR="$(~/.claude/skills/scratch-space/scripts/scratch-dir.sh "logs/${REPO_NAME}/${BRANCH_NAME}")"
+-     ```
+-
+-## What NOT to Put in Scratch
+-
+-- **Git worktrees**: Always use `~/.worktrees/<repo>/<name>` via `diskm worktree-new <repo-path> <branch>`. Never put git worktrees in Scratch or `/tmp`.
+-- **Durable reports & roadmaps**: Keep in `~/roadmap/`.
+-- **Mutable agent state, credentials & transcripts**: Keep in `$HOME` (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.config`).
+-- **Global `TMPDIR`**: Never remap global `TMPDIR` or replace `/tmp`.
+-
+-## Host Provisioning Reference
+-
+-Operators provision or inspect the quota-bounded Scratch volume via `diskm`:
+-- Provision (optional, recommended 200 GiB): `diskm setup --scratch [--quota-gb 200]`
+-- Query active mountpoint: `diskm volume path scratch`
+-- Check volume status: `diskm volume status scratch`
++## Managed disposable work
++
++Verify the registered Scratch mount before estimating peak allocation.
++
++```sh
++scratch=$(diskm volume path scratch) || exit 1
++diskm volume verify-mount "$scratch" || exit 1
++df -kP "$scratch"
++```
++
++Set `purpose` and one positive byte budget for all workers and retries. Pass the
++real command as positional arguments. Expand output paths inside the child.
++
++```sh
++diskm run --repo "$PWD" --purpose "${purpose:?}" --kind build --budget-bytes "${bytes:?}" -- "$@"
++```
++
++Use `--kind evidence` for retained proof. Pass `OUTPUT_ROOT` explicitly to each
++writer. Stop on refusal. Never double-allocate or fall back to checkout, home
++caches, unmounted roots or system temp. Stop helpers, wait for children and
++complete handoff before exit. The supervisor finishes its own lease. On a host
++without run support only, follow the leased procedure in
++`~/.claude/SHARED-operations.md` § Workspace. A failed admission never qualifies.
++
++## Evidence handoff
++
++For aggregate temporary evidence of 10 MB or more, stream sanitized content to
++`gs://wa-test-evidence/agent-evidence-7d/<repo>/<unique-run>/`. Stream frames
++directly to FFmpeg. Keep credentials, secrets and private sessions out. Verify
++privacy independently and confirm a seven-day Delete rule for the exact prefix
++with `gcloud storage buckets describe gs://wa-test-evidence --format='json(lifecycle_config)'`.
++Soft deletion and link expiry do not prove lifetime. Never change access or retention.
++Verify generation-pinned readback against the reviewed immutable bytes and checksum.
++Save the receipt before release. If unavailable, preserve required evidence and
++report the gap or use an approved alternative with its retention limits.
++
++## Placement
++
++Use `diskm scratch-temp-file "$PWD" "$purpose"` for a small standalone file,
++`diskm scratch-dir` for ad hoc paths and `diskm worktree-new` for worktrees
++under `~/.worktrees/<repo>/<name>`. Leave TMPDIR unchanged. Keep persistent
++state, profiles, credentials and scheduled executables outside Scratch.
++Publish durable reports to `~/roadmap`.
+diff --git a/AGENTS.md b/AGENTS.md
+index 71a1d93b3..aa2d7846e 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -58,5 +58,5 @@ For held files, authorized sanitized backup is possible without local removal.
+ Open use, uncertain ownership, explicit KEEP, protected data and open reviews
+ preserve local material under both layers. Verify all needed worktree content,
+-including ignored source, local refs and submodules. A push alone is
++including LFS, ignored source, local refs and submodules. A push alone is
+ insufficient. Ignored files that tools recreate do not keep a clean worktree,
+ and its LFS objects stay in the shared `.git`. See the [emergency procedure](.claude/skills/diskm-emergency/SKILL.md)
+@@ -125,33 +125,10 @@ for the exact-file protocol, recovery and limits of the installed implementation
+   files or treat absence of a process alone as permission to delete.
+ 
+-- Allocate worktrees via `diskm worktree-new`. Launch disposable builds, tests,
+-  renders and agent workers through `diskm run --repo "$PWD" --purpose
+-  "$purpose" --kind build --budget-bytes "$bytes" -- COMMAND ...` when the
+-  installed dispatcher supports it. Give workers and retries one explicit
+-  positive shared budget, use the assigned `OUTPUT_ROOT` in every output flag,
+-  and stop the launch if allocation fails. Until `diskm run` is installed,
+-  check available space and retain a `diskm scratch-new <repo> <purpose>
+-  --kind build` producer lease for each independent job. Verify the lease has
+-  a live producer and resolves to the registered Scratch mount. Export
+-  `OUTPUT_ROOT` and install an exit trap before starting. Stop owned helpers,
+-  await child exit and evidence handoff, then finish the lease as completed or
+-  abandoned on failure. Publish
+-  evidence that must survive cleanup through the durable evidence route. Pass
+-  each leased output path explicitly to workers and tools. Do not let them
+-  fall back to home-directory or OS temporary paths. For temporary evidence,
+-  especially files over 10 MB, prefer authorized GCS storage. Verify privacy separately from lifecycle. Verify that a
+-  Delete rule with age 7 applies to the object prefix using
+-  `gcloud storage buckets describe gs://BUCKET --format='json(lifecycle_config)'`. Soft-delete
+-  duration and link expiry do not establish the object lifetime. Leave bucket
+-  policy unchanged and exclude secrets.
+-  Upload the exact reviewed immutable bytes and verify a generation-pinned readback.
+-  Verify the uploaded object's checksum and save its receipt or link
+-  before finishing the Scratch lease with `diskm scratch-finish`. If no
+-  qualifying destination is available, use the approved evidence route
+-   and report its retention limits.
+-  Use `diskm scratch-dir` for ad hoc scratch paths. Keep writes on the
+-  registered volume and preserve `.diskm-ballast`. Follow the playbook's
+-  pressure and LRU rules only for the requested scope. A usage target supplies
+-  neither approval nor an exception to the applicable safety checks.
++- Use [Scratch space](.agents/skills/scratch-space/SKILL.md) for all disposable work.
++  Allocate worktrees with `diskm worktree-new`. Launch disposable writers through
++  `diskm run` with one positive budget covering all workers and retries. Write
++  only under the assigned `OUTPUT_ROOT`. Stop on refusal. Follow the linked
++  evidence handoff before exit. Preserve `.diskm-ballast`. A usage target
++  supplies no deletion authority or exception to safety checks.
+ 
+ ## Before operating or changing Disk Magician
+@@ -165,5 +142,5 @@ for the exact-file protocol, recovery and limits of the installed implementation
+ - Read the applicable sections of the [operator playbook](docs/operator-playbook.md)
+   for machine-local safety checks, state and ledger paths, approvals, and the
+-  lightweight PR, package-sync, and deploy requirements. Check the installed
++  lightweight PR and native deploy requirements. Check the installed
+   entry point and scheduler receipts before claiming a job works. Disk-maintenance
+   work may cross repositories under the standing authorization in the playbook.
+diff --git a/docs/operator-playbook.md b/docs/operator-playbook.md
+index ab59c23c7..380b8d43a 100644
+--- a/docs/operator-playbook.md
++++ b/docs/operator-playbook.md
+@@ -27,68 +27,17 @@ If no bytes qualify, report the actual holds, unsupported paths, gaps and
+ producer growth. A zero exit alone cannot establish successful reclamation.
+ 
+-## Agent Scratch placement (Mac and Linux) — optional quota-bounded Scratch volume
+-
+-Single source of truth: `.agents/skills/scratch-space/SKILL.md` (`~/.claude/skills/scratch-space/SKILL.md`).
+-For disposable build output, test fixtures, ad-hoc helper files, and evidence on both macOS and Linux, resolve paths through `diskm` and standard scratch environment variables:
+-- **Repo build & evidence directories**: Allocate via `diskm scratch-new <repo-path> <purpose> --kind build` (or `--kind evidence`).
+-- **Ad-hoc helper files, logs & ephemeral scripts**: Resolve via `diskm scratch-dir [subpath]` (or `~/.claude/skills/scratch-space/scripts/scratch-dir.sh [subpath]`).
+-- **Default environment variables**: Pre-exported in shells and agent environments: `DISKM_SCRATCH` (host Scratch volume root), `CLAUDE_CODE_TMPDIR` (`${DISKM_SCRATCH}/tmp`), `PYTEST_DEBUG_TEMPROOT`, and `BASH_ENV`.
+-- **Dedicated Scratch volumes**:
+-  - **macOS**: `/Volumes/diskm-scratch` (APFS quota-bounded volume, default/recommended 200 GiB).
+-  - **Linux**: `~/Scratch` / `/home/<user>/Scratch` (sparse `ext4` quota-bounded volume mounted via `fuse2fs` or `native` loop mount, default/recommended 200 GiB).
+-
+-Before allocation, `diskm` checks `diskm volume path scratch` (using `~/.config/disk-magician/config.json`
+-by default or `DISK_MAGICIAN_CONFIG`), falling back to `/tmp/<repo>/...` when no
+-Scratch volume is provisioned. Let `scratch-new` perform admission and register
+-the producer lease; add `--owner-pid PID` for the actual long-lived producer when
+-needed. Consumers and detached children must retain their own existing producer
+-leases.
+-
+-Users and operators setting up a workstation or CI host are encouraged to
+-optionally partition/provision a dedicated Scratch volume via
+-`diskm setup --scratch [--quota-gb 200]` (or interactively during `diskm setup`).
+-On a fresh Linux host, run `sudo scripts/install_linux_scratch.sh` to create the
+-sparse `ext4` image, register it for native `diskm`, and install the `/etc/fstab`
+-entry with `discard` enabled so deleted Scratch blocks return to host `/`
+-automatically without manual `sudo fstrim`.
+-This isolates disposable agent and CI artifacts so they cannot exhaust host free
+-space. The automatic Scratch quota defaults trigger at 70% usage and aim for
+-50%. Conservative cleanup and safety holds can leave usage above the target.
+-Automatic pruning preserves the 64 MiB `.diskm-ballast` emergency reserve,
+-default content-floor recency, live-PID, and active-lease protections.
+-
+-Use the returned artifact directory rather than inventing paths under
+-`/Volumes/diskm-scratch` or `~/Scratch`. A registered but unavailable, full or
+-mismatched volume refuses new work; report that result without writing beneath an
+-unmounted mountpoint or silently routing the same request to host temp. This opt-in
+-is the exception to the general `/tmp` scratch-location rule, not an exception to
+-admission, lease, identity or deletion safety.
+-
+-Git worktrees still use `~/.worktrees` through `diskm worktree-new`; tool profiles,
+-transcripts, credentials and mutable state stay in their existing homes. Durable
+-human-readable reports stay in `~/roadmap`; publish evidence that must survive
+-reclaim through the established evidence path. Do not remap global `TMPDIR`,
+-replace `/tmp`, move existing user data or treat Scratch as durable storage.
++## Agent Scratch placement
+ 
+-### Find a Scratch creator
+-
+-Use `diskm scratch-lease PATH` to look up the original allocation after a
+-terminal closes. For example, in a repository on a host with registered Scratch,
+-run these commands from a long-lived shell.
++Use the [Scratch procedure](../.agents/skills/scratch-space/SKILL.md) for mount
++verification, managed runs and evidence handoff. Quotas limit Scratch usage.
++The backing filesystem can still fill through other writers. Preserve the
++emergency reserve and verify both the quota and physical free space.
+ 
+-```bash
+-run=$(DISKM_CREATOR=build-worker diskm scratch-new "$PWD" compile --kind build --owner-pid "$$")
+-diskm scratch-lease "$run"
+-shared=$(DISKM_CREATOR=review-worker diskm scratch-dir "review-$$/notes")
+-diskm scratch-lease "$shared"
+-```
++### Find a Scratch creator
+ 
+-The first lookup shows `lease.creator`. The owner PID still governs lease
+-liveness. The second shows `creator`, `attribution: unverified` and `lease: null`.
+-A swap between creating and opening a directory can associate the caller
+-with a replacement. Check that field before
+-assuming a successful lookup means the directory has a lease. Reopening a
+-shared directory keeps the original creator. Direct `mkdir` bypasses this
+-recording. Older leases can lack a creator.
++Use `diskm scratch-lease PATH` with the exact root from an admission receipt.
++Check the recorded producer and current liveness independently. Shared paths
++can have creator hints with no lease. A directory swap can invalidate attribution.
++Older leases may lack creator data.
+ 
+ Use a short descriptive `DISKM_CREATOR` label. The default comes from the
+@@ -411,5 +360,5 @@ signals a recorder or releases a hold on the strength of this diagnostic.
+ For legacy Wyrm QA outputs on the Data volume, the optional `home_godot_cache_candidates` array in the active Disk Magician config enrolls exact import directories. Each entry has a `path` ending in the project's `.godot/imported` under `~/scratch/wyrm-*` and a `source_head` containing the full reviewed Git commit. An absent array enrolls no caches. Keep nested `.godot/.godot/imported`, checkout roots, historical replay evidence, recordings, and loose media outside the registry.
+ 
+-Use `diskm home-godot-cache` for a preview. The Mac job calls `diskm home-godot-cache --clean` at `EXPIRED_SWEEP_INTERVAL`. It applies the configured content floor, verifies source and generated files and checks process use before removal. A missing cache may simply mean that the checkout has not been imported again. New disposable QA runs should allocate their output using `diskm scratch-new` on the execution host.
++Use `diskm home-godot-cache` for a preview. The Mac job calls `diskm home-godot-cache --clean` at `EXPIRED_SWEEP_INTERVAL`. It applies the configured content floor, verifies source and generated files and checks process use before removal. A missing cache may simply mean that the checkout has not been imported again. New disposable QA runs should use `diskm run` on the execution host and write only under its assigned `OUTPUT_ROOT`.
+ 
+ ## Reading cleanup health
+@@ -504,5 +453,5 @@ the work is disk-maintenance scoped (fixing a sweeper that lives elsewhere,
+ committing snapshot history, installing/repairing launchd jobs). All other
+ global safety rules still apply unchanged: never-delete list, force-push
+-approval, merge gates, `WORKTREE_APPROVED` for young worktrees.
++approval, merge gates and worktree approvals.
+ 
+ ## Never-delete list (hard)
+@@ -529,5 +478,5 @@ occur only when a second tool later writes through the alias.
+ ## Strict ban on ad-hoc cleanup scripts (hard)
+ 
+-Agents MUST NEVER write, execute, or substitute ad-hoc or temporary cleanup scripts (e.g. inline bash in /tmp or python one-liners) to prune worktrees, caches, or user data. ALL worktree cleanup operations MUST use established canonical scripts (`scripts/cleanup_worktrees.sh` or `scripts/worktree_hygiene.sh`) that strictly enforce the default content-floor recency gate. Writing ad-hoc scripts bypasses safety gates and is strictly banned.
++Do not write or run ad-hoc cleanup scripts. Use the canonical `diskm` cleaner so its ownership, content-age, preservation and deletion-log checks apply.
+ 
+ ## Content age and worktree activity
+@@ -548,6 +497,6 @@ only place the per-host ledger, snapshots and config copy exist.
+ | | |
+ |---|---|
+-| Find it | `./disk_magician.sh state status` → prints path, commit count, remote |
+-| For scripts | `python3 scripts/resolve_state_repo_path.py` (prints the winning path) |
++| Find it | `diskm history --state-dir DIR --days 7 --capacity --json` reads capacity history |
++| State selection | Resolve the host state directory from its installed configuration and verify the directory before querying it |
+ | Linux (XDG default) | `$XDG_STATE_HOME/disk-magician` → `~/.local/state/disk-magician` |
+ | Mac (grandfathered) | `~/.disk_magician_backup` |
+@@ -618,45 +567,13 @@ that are missing from it.
+    frontier collector exists because a legacy template mentions it.
+ 
+-Historical Python packaging only, not the native deployment procedure:
+-
+-After changing root scripts: run `scripts/sync_package_tree.sh` (use
+-`--check` in review), **bump the version in pyproject.toml** (uv caches
+-wheels by version), then run `tools/deploy_uv_tool.sh` from a clean checkout
+-exactly matching `origin/main`. The guard checks both CLI names and package
+-hashes before atomically publishing `~/.disk_magician_state/deployed.json`.
+-Verify the deployed tree and scheduled receipts before claiming production behavior
+-(stale-deploy incident 2026-07-11: v2 code was committed for hours while
+-production ran v1).
+-
+-## Reclaim eligibility is per-file, never per-directory (hard)
+-
+-**A directory's "newest content mtime" is an AGGREGATE, and using it as the
+-staleness test silently shelters stale data.** Measured 2026-11-03 on Jeff-Ubuntu:
+-`Scratch/worldai_frontend/build` held **23.7 GiB of 39-41 h old Android build
+-dirs** (`isolated-b506`, `isolated-cbdcd704`, `isolated-c68b06d`) plus a 6.9 GiB
+-39 h-old `android-sdk` -- and the entire 35 GiB tree read as **"0 h old"** because
+-one sibling (`isolated-02ea`) had been written minutes earlier. Consequence: a
+-35 GiB build root was never eligible no matter which floor or trigger was set,
+-and the operator's first instinct ("aren't there older files in there?") was
+-right while the tool said no.
+-
+-Rules that follow, and that any new reclaim code must obey:
+-
+-- Evaluate eligibility **per child**, not on a parent aggregate. Enumerate
+-  artifact-shaped descendants (`scratch_budget_artifact_children`, depth-bounded)
+-  and judge each on **its own** newest-file age.
+-- Cleanup candidate discovery may be name-scoped to build outputs, preserve Git
+-  worktrees, and refuse symlink targets. Those are deletion protections only.
+-  They do not permit measurement to stop early: read-only measurement must
+-  descend real Git/source/session directories under the rule below.
+-- Size reporting must sum **file sizes**, not stop at directory entries: `du` on a
+-  parent cannot tell you that 23.7 of 35 GiB is stale while 7 GiB is live. The
+-  measurement rule below is how this is applied and checked.
+-- Do not special-case directory names in a hardcoded list to reach nested
+-  content. The previous code had exactly that (`evidence|worldai_frontend|…` plus
+-  a fixed extra depth) and it still could not reach `build/android-native-*/isolated-*`.
+-- Tests live in `tests/test_scratch_budget_artifact_children.sh`: stale sibling
+-  discovered beside a fresh one, `.git` tree not descended, symlink not followed,
+-  ordinary directory ignored, depth bound respected.
++The current native deployment entry point is `scripts/deploy_native.sh`. Verify the deployed binary and scheduled receipts before claiming production behavior.
++
++## Identify the owning unit before considering age
++
++Follow the [atomic cleanup policy](../AGENTS.md#two-layers-for-operator-directed-cleanup).
++Measure every relevant child, including stale content in a live build. Only
++independent loose outputs expire individually. Qualify entire builds and
++worktrees using their newest meaningful content. A held child keeps the unit.
++See the [attribution procedure](../skills/disk-root-cause/SKILL.md) for coverage.
+ 
+ ### Expired Scratch content: directory and file rules
+@@ -840,10 +757,8 @@ contradicted it. Check them in this order before proposing a reclaim change:
+   `/home/jleechan/.local/bin/diskm`; deploys were invisible to it for days. If a
+   merged fix "does nothing", compare `systemctl --user cat <unit>` against
+-  `~/.disk_magician_state/deployed.json` before re-debugging the code.
+-- **`deploy_uv_tool.sh` cannot run while `sync_package_tree.sh --check` fails.**
++  the installed binary and deployment receipt before re-debugging the code.
++- **The retired Python deployer required synchronized package files.**
+   It requires a clean tree, `HEAD == origin/main`, *and* zero package-tree drift.
+-  When root scripts are changed and merged without syncing `src/disk_magician`,
+-  main itself is undeployable: fix is `scripts/sync_package_tree.sh` committed in
+-  its own PR, then deploy.
++  This packaging flow is retired. Use the native deployment entry point.
+ - **The Evidence Gate validator only reads text on the same line as the label.**
+   `**Commands and results:**` followed by a fenced block on the next lines counts
+diff --git a/skills/claude/SKILL.md b/skills/claude/SKILL.md
+index 255de1358..bcdcd8370 100644
+--- a/skills/claude/SKILL.md
++++ b/skills/claude/SKILL.md
+@@ -4,39 +4,8 @@ description: Use when diagnosing disk capacity or growth and when previewing rep
+ ---
+ 
+-# Disk Magician — Claude Skill
+-
+-This skill teaches Claude how to use `disk_magician` to audit disk space, identify growth regressions, and perform cleanups.
+-
+-## Skill Integration & Commands
+-
+-* **Default diagnosis (Phase 0)**: Run the concurrent top-down 5 GiB accounting, coverage-validated snapshot deltas, and safe quick-win report before drilling down. Follow `../disk-root-cause/SKILL.md` for the full forensic procedure. Residual is not backup size or reclaimable without evidence.
+-  ```bash
+-  disk-magician audit
+-  ```
+-* **Safe cleanup preview (Phase 1)**: Preview cache and temp cleanup through the repository gates:
+-  ```bash
+-  ./disk_magician.sh clean
+-  ```
+-* **Destructive cleanup (Phase 2)**: Interactively clear Docker VM disk images, Colima VMs, and old agent session folders:
+-  ```bash
+-  ./disk_magician.sh clean-all
+-  ```
+-* **Worktree Hygiene Sweep (deep pass)**: For a dedicated triage-and-delete pass across all monitored project roots (not just the current repo), run `scripts/worktree_hygiene.sh` instead of `clean`. Dry-run by default; apply mode requires both `--execute` and `WORKTREE_APPROVED=1`:
+-  ```bash
+-  ./scripts/worktree_hygiene.sh
+-  ```
+-* **Agent Scratch allocation & setup**: Allocate disposable build outputs, downloads, test scratch, and evidence on the dedicated quota-bounded Scratch volume (`/Volumes/diskm-scratch` on macOS, `~/Scratch` on Linux):
+-  ```bash
+-  diskm scratch-new <repo-path> <purpose> --kind build   # or --kind evidence
+-  ```
+-  Optionally provision and configure the dedicated Scratch volume on macOS or Linux:
+-  ```bash
+-  diskm setup --scratch [--quota-gb 200]
+-  ```
+-
+-## Safety Constraints & Guardrails
+-- **Worktree 7-day rule (single source of truth):** the repo `CLAUDE.md` section "Worktree 7-day rule" — a worktree touched within 7 days is protected; recency is measured by `scripts/lib/worktree_recency.sh` and never re-derived from `stat <wt>/.git` or `stat <wt>` (both measure creation, not use); unmeasurable fails closed to protected. Agent sessions follow the same 7-day floor and need explicit `WORKTREE_APPROVED=1` from the user.
+-- **Worktree Removal Forensics:** Before concluding that a missing worktree was removed via `git worktree remove`, check `ls -la $(git rev-parse --git-dir)/worktrees/<name>/` and `.git/worktrees/<name>/gitdir`. Admin directory presence proves manual `rm -rf`, not clean `git worktree remove`.
+-- **Multi-Agent History Search:** Searches across `/history` must search Antigravity (`~/.gemini`), Cursor (`~/.cursor`), Hermes (`~/.hermes`), Claude (`~/.claude`), and Codex (`~/.codex`) in parallel (see `~/.claude/skills/history-search/SKILL.md`).
+-- **Never-delete list:** Do not delete `~/.codex/sessions`, `~/.codex/sessions_archive/`, `~/.codex/state*.sqlite`, `~/.codex/log`, or `~/.claude/projects` directly. Always run cleanups through `disk_magician.sh` to ensure safety filters are respected.
++# Disk Magician for Claude
+ 
++Start with [live attribution](../disk-root-cause/SKILL.md), including the
++host ledger and capacity history. Follow the [native checklist](../../.agents/skills/diskm/SKILL.md)
++for previews, [operator rules](../../AGENTS.md) for authorization and
++[managed Scratch](../../.agents/skills/scratch-space/SKILL.md) for disposable jobs.
+diff --git a/skills/claude/commands/disk_magician.md b/skills/claude/commands/disk_magician.md
+deleted file mode 100644
+index 137813eab..000000000
+--- a/skills/claude/commands/disk_magician.md
++++ /dev/null
+@@ -1,43 +0,0 @@
+----
+-description: /disk_magician - Run disk diagnostics, audit space, identify regressions, and perform safe cleanups using disk_magician
+-type: utility
+-execution_mode: immediate
+----
+-# /disk_magician - Disk Magician Utility
+-
+-**Usage**: `/disk_magician <command> [options]`
+-
+-## Purpose
+-
+-Analyze disk usage, scan for blind spots, and run safe cleanups using the `disk-magician` tool.
+-
+-## Skill Reference
+-
+-Full integration guide and guidelines:
+-- `~/.claude/skills/disk_magician/SKILL.md`
+-
+-## Ledger-first diagnosis
+-
+-Follow fleet check -> `diskm reclaim-ledger --read-existing` -> existing
+-floor/buckets -> bounded `diskm audit`, respecting current CPU/RAM/I/O resource
+-gates. The existing state resolver selects this host's report; do not regenerate
+-history to read it. Missing/unreadable/stale is unknown, not no growth. Audit
+-prints fleet health and the report before any deeper scanner. Defer heavy scans
+-on a saturated host; no cleanup is implied by diagnosis.
+-
+-## Quick Commands:
+-- **Audit**: `disk-magician audit`
+-- **Discover**: `disk-magician discover`
+-- **Clean (Safe)**: `disk-magician clean`
+-- **Clean All (Aggressive)**: `disk-magician clean-all`
+-- **History**: `disk-magician history`
+-- **Snapshot**: `disk-magician snapshot`
+-
+-## Safety Constraints & Guardrails
+-- **Worktree 7-day rule (single source of truth):** the repo `CLAUDE.md` section "Worktree 7-day rule" — a worktree touched within 7 days is protected; recency is measured by `scripts/lib/worktree_recency.sh` and never re-derived from `stat <wt>/.git` or `stat <wt>` (both measure creation, not use); unmeasurable fails closed to protected. Agent sessions follow the same 7-day floor and need explicit `WORKTREE_APPROVED=1` from the user.
+-- **Never-delete list:** Do not delete `~/.codex/sessions`, `~/.codex/sessions_archive/`, `~/.codex/state*.sqlite`, `~/.codex/log`, or `~/.claude/projects` directly.
+-- **Dry-run First:** Always run with `--dry-run` or preview the action before running destructive cleanups.
+-
+-## Execution
+-
+-When invoked with `$ARGUMENTS`, read `~/.claude/skills/disk_magician/SKILL.md` and execute the appropriate `disk-magician` commands.
+diff --git a/skills/codex/SKILL.md b/skills/codex/SKILL.md
+index f0e9ffbef..28ac73804 100644
+--- a/skills/codex/SKILL.md
++++ b/skills/codex/SKILL.md
+@@ -4,40 +4,8 @@ description: Use when a Codex agent needs disk usage diagnosis, growth history,
+ ---
+ 
+-# Disk Magician — Codex Agent Skill
+-
+-This skill teaches Codex how to integrate with `disk_magician` to perform automated node maintenance, monitor filesystem regressions, and safely delete orphaned resources.
+-
+-## Usage Guide for Codex
+-
+-1. **Run the default diagnosis first**:
+-   Launch top-down 5 GiB accounting, coverage-validated deltas, and safe quick wins concurrently:
+-   ```bash
+-   disk-magician audit
+-   ```
+-   Follow the full forensic procedure in `../disk-root-cause/SKILL.md` when deeper attribution is needed. Residual is not backup size or reclaimable without evidence.
+-2. **Retrieve Growth Regression Log**:
+-   Query the Git snapshot database to review recent space regressions:
+-   ```bash
+-   ./disk_magician.sh history
+-   ```
+-3. **Preview maintenance**:
+-   Keep cleanup behind the repository safety gates:
+-   ```bash
+-   ./disk_magician.sh clean
+-   ```
+-4. **Agent Scratch allocation & setup**:
+-   Allocate disposable build outputs, downloads, test scratch, and evidence on the dedicated quota-bounded Scratch volume (`/Volumes/diskm-scratch` on macOS, `~/Scratch` on Linux):
+-   ```bash
+-   diskm scratch-new <repo-path> <purpose> --kind build   # or --kind evidence
+-   ```
+-   Optionally provision and configure the dedicated Scratch volume on macOS or Linux:
+-   ```bash
+-   diskm setup --scratch [--quota-gb 200]
+-   ```
+-
+-## Codex Safety Policies
+-- Codex agent session files inside `~/.codex/sessions` are protected under the global AGENTS policy and must never be deleted unless explicitly requested.
+-- Respect the worktree 7-day rule — single source of truth is the repo `CLAUDE.md` section "Worktree 7-day rule". A worktree touched within 7 days is protected and needs explicit `WORKTREE_APPROVED=1` user authorization. Recency comes from `scripts/lib/worktree_recency.sh`; never re-derive it from `stat <wt>/.git` or `stat <wt>` (both measure worktree creation, not use), and treat unmeasurable as protected.
+-- **Worktree Removal Forensics:** Never infer `git worktree remove` solely from `git worktree list` absence. Always inspect `ls -la $(git rev-parse --git-dir)/worktrees/<name>/` and `.git/worktrees/<name>/gitdir`. Admin directory presence confirms manual `rm -rf` rather than clean `git worktree remove`.
+-- **Multi-Agent History Search:** History sweeps must cover Antigravity (`~/.gemini`), Cursor (`~/.cursor`), Hermes (`~/.hermes`), Claude (`~/.claude`), and Codex (`~/.codex`) in parallel (see `~/.claude/skills/history-search/SKILL.md`).
++# Disk Magician for Codex
+ 
++Start with [live attribution](../disk-root-cause/SKILL.md), including the
++host ledger and capacity history. Follow the [native checklist](../../.agents/skills/diskm/SKILL.md)
++for previews, [operator rules](../../AGENTS.md) for authorization and
++[managed Scratch](../../.agents/skills/scratch-space/SKILL.md) for disposable jobs.
+diff --git a/skills/hermes/SKILL.md b/skills/hermes/SKILL.md
+index 93494515e..89d624151 100644
+--- a/skills/hermes/SKILL.md
++++ b/skills/hermes/SKILL.md
+@@ -7,38 +7,8 @@ metadata:
+ ---
+ 
+-# Disk Magician — Hermes Skill
+-
+-This skill teaches the Hermes agent how to manage disk usage, diagnose growth regressions, and execute cleanup tasks.
+-
+-## Commands for Hermes
+-
+-* **Validate System Health**:
+-  ```bash
+-  ./disk_magician.sh alert
+-  ```
+-* **Audit candidates for cleanup**:
+-  ```bash
+-  ./disk_magician.sh audit
+-  ```
+-* **Perform safe caches and temporary files deletion**:
+-  ```bash
+-  ./disk_magician.sh clean
+-  ```
+-* **Review history and regressions**:
+-  ```bash
+-  ./disk_magician.sh history
+-  ```
+-
+-## Hermes Guardrails & Diagnostic Recipes
+-- Ensure you perform a dry-run check before executing any deletions.
+-- If deleting directories modified within the last 7 days, verify that user approval is in context or prompt the user for confirmation.
+-- **Worktree 7-day rule (single source of truth):** see repo `CLAUDE.md` section "Worktree 7-day rule". Recency comes from `scripts/lib/worktree_recency.sh`; never re-derive it from `stat <wt>/.git` or `stat <wt>` (both measure worktree creation, not use), and treat unmeasurable as protected.
+-- **Worktree Removal Forensics:** Before concluding that a missing worktree was cleanly removed with `git worktree remove`, inspect `ls -la $(git rev-parse --git-dir)/worktrees/<name>/` and `.git/worktrees/<name>/gitdir`. Admin directory presence proves the working tree was deleted manually via `rm -rf`, not clean `git worktree remove`.
+-- **Multi-Agent History Search:** When searching `/history` or investigating agent actions, search across Antigravity (`~/.gemini`), Cursor (`~/.cursor`), Hermes (`~/.hermes`), Claude (`~/.claude`), and Codex (`~/.codex`) in parallel (see `~/.claude/skills/history-search/SKILL.md`).
+-- **mem0 & Qdrant Diagnosis Recipe (Launcher vs API Key):**
+-  When `mem0 unavailable` or Qdrant connection errors occur, do NOT assume an embedder API key is missing (mem0 uses local FastEmbed + Ollama). Follow the 4-step recipe:
+-  1. *Probe reachability:* `lsof -nP -iTCP:6333 -sTCP:LISTEN` and `curl -sS -m 3 http://127.0.0.1:6333/healthz`
+-  2. *Inspect launchd:* `launchctl print gui/$(id -u)/ai.hermes.qdrant` and `tail -30 ~/Library/Logs/ai.hermes.qdrant.err.log` (check for Docker wait failure `no usable Docker context after 60s`; fix with native `/Users/jleechan/.local/bin/qdrant` binary, `WorkingDirectory`, `KeepAlive=true`, and `ProcessType: Interactive`).
+-  3. *Inspect cwd/storage permissions:* Check for `Failed to create snapshots temp directory` / `Read-only file system (os error 30)`. Fix with explicit `WorkingDirectory` and absolute paths in `config.yaml`.
+-  4. *Helper API compatibility:* mem0 2.x migration requires `filters={'user_id': ...}` instead of `user_id=` for `m.search()` and `m.get_all()`.
++# Disk Magician for Hermes
+ 
++Start with [live attribution](../disk-root-cause/SKILL.md), including the
++host ledger and capacity history. Follow the [native checklist](../../.agents/skills/diskm/SKILL.md)
++for previews, [operator rules](../../AGENTS.md) for authorization and
++[managed Scratch](../../.agents/skills/scratch-space/SKILL.md) for disposable jobs.
+diff --git a/skills/openclaw/SKILL.md b/skills/openclaw/SKILL.md
+index 47a439c02..f4838e8e4 100644
+--- a/skills/openclaw/SKILL.md
++++ b/skills/openclaw/SKILL.md
+@@ -7,29 +7,8 @@ metadata:
+ ---
+ 
+-# Disk Magician — Openclaw Skill
++# Disk Magician for Openclaw
+ 
+-This skill teaches the Openclaw orchestration agent how to use `disk_magician` to perform host diagnostics and clean up stale runner/worker resources.
+-
+-## Openclaw Commands
+-
+-- **Check space status and alerts**:
+-  ```bash
+-  ./disk_magician.sh alert
+-  ```
+-- **Audit host resources**:
+-  ```bash
+-  ./disk_magician.sh audit
+-  ```
+-- **Clean stale worker tmp files, caches, and worktrees**:
+-  ```bash
+-  ./disk_magician.sh clean
+-  ```
+-- **Prune dead tmux worker sessions**:
+-  ```bash
+-  ./disk_magician.sh clean-all
+-  ```
+-
+-## Openclaw Guardrails
+-- Check active tmux sessions list before deleting any directories under `~/.ao-sessions`.
+-- Always request user authorization for directories modified within the last 7 days.
+-- Worktrees specifically: see the repo `CLAUDE.md` section "Worktree 7-day rule" (single source of truth). Recency comes from `scripts/lib/worktree_recency.sh`; never re-derive it from `stat <wt>/.git` or `stat <wt>` (both measure worktree creation, not use), and treat unmeasurable as protected.
++Start with [live attribution](../disk-root-cause/SKILL.md), including the
++host ledger and capacity history. Follow the [native checklist](../../.agents/skills/diskm/SKILL.md)
++for previews, [operator rules](../../AGENTS.md) for authorization and
++[managed Scratch](../../.agents/skills/scratch-space/SKILL.md) for disposable jobs.
