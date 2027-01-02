@@ -478,6 +478,7 @@ fn retires_same_basename_under_distinct_roots_without_tx_collision() {
     fs::create_dir_all(&repo_a).unwrap();
     fs::create_dir_all(&repo_b).unwrap();
     fs::create_dir_all(&retired_root).unwrap();
+    fs::set_permissions(&retired_root, fs::Permissions::from_mode(0o700)).unwrap();
 
     let (unit_a, mut entry_a) = build_fixture_in(&fx, &repo_a, "build", true);
     let (unit_b, mut entry_b) = build_fixture_in(&fx, &repo_b, "build", true);
@@ -502,14 +503,20 @@ fn retires_same_basename_under_distinct_roots_without_tx_collision() {
 
     let (code_a, rep_a, err_a) = fx.cleanup_root(&repo_a, &mf_a);
     assert_eq!(code_a, 0, "{err_a}");
-    assert!(!unit_a.exists() && rep_a["physical_deletion"] == true);
+    assert!(
+        !unit_a.exists() && rep_a["physical_deletion"] == true,
+        "{rep_a}"
+    );
     let id_a = rep_a["retired"][0]["id"].as_str().unwrap().to_owned();
 
     let mf_b =
         fx.write_manifest(&json!({"schema":"exact-directory-v1","entries":{"build":entry_b}}));
     let (code_b, rep_b, err_b) = fx.cleanup_root(&repo_b, &mf_b);
     assert_eq!(code_b, 0, "{err_b}");
-    assert!(!unit_b.exists() && rep_b["physical_deletion"] == true);
+    assert!(
+        !unit_b.exists() && rep_b["physical_deletion"] == true,
+        "{rep_b}"
+    );
     let id_b = rep_b["retired"][0]["id"].as_str().unwrap().to_owned();
 
     assert_ne!(
