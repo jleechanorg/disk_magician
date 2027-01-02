@@ -13,7 +13,7 @@ All checks fail closed when required proof, identity, open-writer visibility, re
 Passed via `diskm cleanup --root <ROOT> --manifest <PATH>`:
 
 - `<SCRATCH>/runs-v2`: allowed for both single-artifact builds and `exact-directory-v1`; must be canonical and private (`0700`, owned by the current UID).
-- `<SCRATCH>/runs/20270101/<repo>` (or any canonical Scratch subdirectory strictly below `<SCRATCH>`, on the same device and owned by the current UID): allowed when `--manifest` uses `schema: "exact-directory-v1"`.
+- `<SCRATCH>/runs/20270101/<repo>` (or any canonical Scratch subdirectory strictly below `<SCRATCH>` and outside `<SCRATCH>/.diskm-retired`, on the same device and owned by the current UID): allowed when `--manifest` uses `schema: "exact-directory-v1"`.
 
 ## Manifest Schema
 
@@ -100,7 +100,7 @@ Passed via `diskm cleanup --root <ROOT> --manifest <PATH>`:
 9. **Write protection (fail closed)**: On Linux requires `FS_IOC_MEASURE_VERITY` (`sealed()`) on every regular file; if unavailable (e.g., overlayfs, tmpfs, non-verity ext4, macOS), fails closed and preserves the unit untouched.
 10. **Safe staging**: Moves the unit atomically with `renameat_with(..., RenameFlags::NOREPLACE)` into a private `0700` staging directory on the same device.
 11. **Interruption, replacement, and late writes through commit**: Records durable `pending.json` (`intent` -> `committing`), re-verifies identity, full member tree walk, hashes, open writers, and write protection after staging and immediately before removal. Any mismatch aborts without deletion.
-12. **Durable canonical deletion log (exactly once)**: Appends a single tab-delimited record ending in `\ttx=<id>` to `DISK_MAGICIAN_DELETION_LOG`, calls `sync_all()`, and deduplicates on `tx=<id>` by scanning the entire log file from start.
+12. **Durable canonical deletion log (exactly once)**: Derives a collision-free transaction ID for `exact-directory-v1` units binding `(canonical_path, dev, ino)` (`<name_prefix>-<sha256(path \0 dev \0 ino)[..16]>`, prefix capped at 48 chars so `tx-<id>` stays well under 255 bytes), appends a single tab-delimited record ending in `\ttx=<id>` to `DISK_MAGICIAN_DELETION_LOG`, calls `sync_all()`, and deduplicates on `tx=<id>` by scanning the entire log file from start.
 
 ## Receipt Output
 

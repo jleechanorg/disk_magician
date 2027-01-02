@@ -71,12 +71,12 @@ impl ExFx {
         p
     }
 
-    fn cleanup(&self, manifest: &Path) -> (i32, Value, String) {
+    fn cleanup_root(&self, root: &Path, manifest: &Path) -> (i32, Value, String) {
         let out = Command::new(env!("CARGO_BIN_EXE_diskm"))
             .args([
                 "cleanup",
                 "--root",
-                self.runs.to_str().unwrap(),
+                root.to_str().unwrap(),
                 "--manifest",
                 manifest.to_str().unwrap(),
             ])
@@ -91,6 +91,10 @@ impl ExFx {
         let stdout = String::from_utf8_lossy(&out.stdout);
         let parsed = serde_json::from_str(stdout.trim()).unwrap_or(Value::Null);
         (out.status.code().unwrap_or(-1), parsed, stderr)
+    }
+
+    fn cleanup(&self, manifest: &Path) -> (i32, Value, String) {
+        self.cleanup_root(&self.runs, manifest)
     }
 }
 
@@ -245,8 +249,8 @@ fn enable_verity(_p: &Path) -> bool {
     false
 }
 
-fn build_fixture(fx: &ExFx, name: &str, seal: bool) -> (PathBuf, Value) {
-    let unit = fx.runs.join(name);
+fn build_fixture_in(fx: &ExFx, parent: &Path, name: &str, seal: bool) -> (PathBuf, Value) {
+    let unit = parent.join(name);
     let sub = unit.join("sub");
     fs::create_dir_all(&sub).unwrap();
     let f1 = unit.join("a.bin");
@@ -284,6 +288,10 @@ fn build_fixture(fx: &ExFx, name: &str, seal: bool) -> (PathBuf, Value) {
         "parts": [p0, p1]
     });
     (unit, entry)
+}
+
+fn build_fixture(fx: &ExFx, name: &str, seal: bool) -> (PathBuf, Value) {
+    build_fixture_in(fx, &fx.runs, name, seal)
 }
 
 #[test]
@@ -424,12 +432,24 @@ fn retires_sealed_multipart_directory_and_logs_exactly_once() {
     assert_eq!(code, 0, "{err}");
     assert!(!unit.exists(), "sealed verified unit should retire: {rep}");
     assert_eq!(rep["physical_deletion"], true);
+    let tx_id = rep["retired"][0]["id"].as_str().unwrap();
+    assert!(tx_id.starts_with("u1-"), "{tx_id}");
+    assert!(
+        fx.state
+            .join("cleanup")
+            .join(format!("tx-{tx_id}"))
+            .is_file(),
+        "missing receipt tx-{tx_id}"
+    );
     let log = fs::read_to_string(&fx.log).unwrap();
-    let lines: Vec<_> = log.lines().filter(|l| l.ends_with("\ttx=u1")).collect();
+    let lines: Vec<_> = log
+        .lines()
+        .filter(|l| l.ends_with(&format!("\ttx={tx_id}")))
+        .collect();
     assert_eq!(
         lines.len(),
         1,
-        "canonical deletion log must record tx=u1 exactly once"
+        "canonical deletion log must record tx={tx_id} exactly once"
     );
 
     // Re-running cleanup must not double-log.
@@ -437,5 +457,92 @@ fn retires_sealed_multipart_directory_and_logs_exactly_once() {
     assert_eq!(code2, 0);
     assert_eq!(rep2["physical_deletion"], false);
     let log2 = fs::read_to_string(&fx.log).unwrap();
-    assert_eq!(log2.lines().filter(|l| l.ends_with("\ttx=u1")).count(), 1);
+    assert_eq!(
+        log2.lines()
+            .filter(|l| l.ends_with(&format!("\ttx={tx_id}")))
+            .count(),
+        1
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn retires_same_basename_under_distinct_roots_without_tx_collision() {
+    let Some(fx) = ExFx::new("tx-unique") else {
+        return;
+    };
+    let scratch = fx.runs.parent().unwrap();
+    let repo_a = scratch.join("runs/20270101/repoA");
+    let repo_b = scratch.join("runs/20270101/repoB");
+    let retired_root = scratch.join(".diskm-retired");
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+    fs::create_dir_all(&retired_root).unwrap();
+
+    let (unit_a, mut entry_a) = build_fixture_in(&fx, &repo_a, "build", true);
+    let (unit_b, mut entry_b) = build_fixture_in(&fx, &repo_b, "build", true);
+    let p0_bytes = b"compressed-part-0-archive";
+    let p1_bytes = b"compressed-part-1-archive-payload";
+    offline_gcloud(
+        &fx,
+        &[("part0", "101", p0_bytes), ("part1", "102", p1_bytes)],
+    );
+    for entry in [&mut entry_a, &mut entry_b] {
+        entry["parts"][0]["proof"]["size"] = json!(p0_bytes.len());
+        entry["parts"][0]["proof"]["sha256"] = json!(sha256_bytes(p0_bytes));
+        entry["parts"][1]["proof"]["size"] = json!(p1_bytes.len());
+        entry["parts"][1]["proof"]["sha256"] = json!(sha256_bytes(p1_bytes));
+    }
+
+    let mf_a =
+        fx.write_manifest(&json!({"schema":"exact-directory-v1","entries":{"build":entry_a}}));
+    // .diskm-retired must never be accepted as an exact-directory root.
+    let (bad_code, _, _) = fx.cleanup_root(&retired_root, &mf_a);
+    assert_ne!(bad_code, 0, ".diskm-retired root must be rejected");
+
+    let (code_a, rep_a, err_a) = fx.cleanup_root(&repo_a, &mf_a);
+    assert_eq!(code_a, 0, "{err_a}");
+    assert!(!unit_a.exists() && rep_a["physical_deletion"] == true);
+    let id_a = rep_a["retired"][0]["id"].as_str().unwrap().to_owned();
+
+    let mf_b =
+        fx.write_manifest(&json!({"schema":"exact-directory-v1","entries":{"build":entry_b}}));
+    let (code_b, rep_b, err_b) = fx.cleanup_root(&repo_b, &mf_b);
+    assert_eq!(code_b, 0, "{err_b}");
+    assert!(!unit_b.exists() && rep_b["physical_deletion"] == true);
+    let id_b = rep_b["retired"][0]["id"].as_str().unwrap().to_owned();
+
+    assert_ne!(
+        id_a, id_b,
+        "same basename across roots must have distinct tx IDs"
+    );
+    let rec_a: Value = serde_json::from_slice(
+        &fs::read(fx.state.join("cleanup").join(format!("tx-{id_a}"))).unwrap(),
+    )
+    .unwrap();
+    let rec_b: Value = serde_json::from_slice(
+        &fs::read(fx.state.join("cleanup").join(format!("tx-{id_b}"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rec_a["unit"], json!(unit_a));
+    assert_eq!(rec_b["unit"], json!(unit_b));
+
+    let log = fs::read_to_string(&fx.log).unwrap();
+    assert_eq!(
+        log.lines().count(),
+        2,
+        "expected 2 distinct log lines: {log}"
+    );
+    assert_eq!(
+        log.lines()
+            .filter(|l| l.ends_with(&format!("\ttx={id_a}")))
+            .count(),
+        1
+    );
+    assert_eq!(
+        log.lines()
+            .filter(|l| l.ends_with(&format!("\ttx={id_b}")))
+            .count(),
+        1
+    );
 }

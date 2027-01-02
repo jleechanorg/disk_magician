@@ -3,6 +3,7 @@ use rustix::fs::{renameat_with, unlinkat, AtFlags, RenameFlags, CWD};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Seek};
+use std::os::unix::ffi::OsStrExt;
 use std::process::Stdio;
 
 type Tree = BTreeMap<String, Value>;
@@ -387,6 +388,17 @@ fn verify_exact(p: &Path, en: &Value, exp: &Tree, age: u64, tar: bool, staged: b
     Ok(())
 }
 
+fn exact_tx_id(name: &str, u: &Path, dev: u64, ino: u64) -> String {
+    let mut h = Sha256::new();
+    h.update(u.as_os_str().as_bytes());
+    h.update(b"\0");
+    h.update(dev.to_le_bytes());
+    h.update(ino.to_le_bytes());
+    let dig = format!("{:x}", h.finalize());
+    let short: String = name.chars().take(48).collect();
+    format!("{short}-{}", &dig[..16])
+}
+
 fn retire(
     u: &Path,
     sc: &Path,
@@ -395,12 +407,12 @@ fn retire(
     exact: Option<&Value>,
 ) -> Result<Value> {
     let pending = dir.join("pending.json");
-    let id = u
+    let base = u
         .file_name()
         .context("unit name")?
         .to_str()
         .context("utf8")?;
-    let (_lk, idv, rec, hf, cl, ex) = if let Some(en) = exact {
+    let (_lk, id, idv, rec, hf, cl, ex) = if let Some(en) = exact {
         let age = match en.get("min_age_secs") {
             None | Some(Value::Null) => 14400,
             Some(v) => v.as_u64().context("min_age_secs")?,
@@ -413,8 +425,11 @@ fn retire(
         let lk = lock(&state().join("evidence-holds.lock"), 0)?;
         holds(u)?;
         verify_exact(u, en, &exp, age, tar, false)?;
+        let m = fs::symlink_metadata(u)?;
+        let tx_id = exact_tx_id(base, u, m.dev(), m.ino());
         (
             lk,
+            tx_id,
             en["identity"].clone(),
             json!(ps),
             None,
@@ -422,7 +437,7 @@ fn retire(
             Some((en, exp, age, tar)),
         )
     } else {
-        let c = read(&state().join("builds").join(id)).context("undeclared")?;
+        let c = read(&state().join("builds").join(base)).context("undeclared")?;
         let f = artifact(u, &c)?;
         let age = f.metadata()?.modified()?.elapsed()?;
         ensure!(age >= Duration::from_secs(14400), "under four hours");
@@ -435,7 +450,7 @@ fn retire(
                 .context("bucket")?
                 .to_owned();
             ensure!(ok_bkt(&name), "invalid recovery bucket");
-            let (bkt, url) = (format!("gs://{name}"), format!("gs://{name}/diskm/{id}"));
+            let (bkt, url) = (format!("gs://{name}"), format!("gs://{name}/diskm/{base}"));
             let pol = bkt_ok(&bkt)?;
             if mf.is_null() {
                 let status = cloud(&["storage", "cp", "--no-clobber", "-", &url])
@@ -449,7 +464,7 @@ fn retire(
                 .context("gen")?
                 .parse()?;
             ensure!(
-                mf.is_null() || mf["entries"][id]["generation"] == gen,
+                mf.is_null() || mf["entries"][base]["generation"] == gen,
                 "gen mismatch"
             );
             let pin = format!("{url}#{gen}");
@@ -463,7 +478,7 @@ fn retire(
         };
         let lk = lock(&state().join("evidence-holds.lock"), 0)?;
         ensure!(stamp(&artifact(u, &c)?)? == o, "changed");
-        (lk, o, r, Some(f), c, None)
+        (lk, base.to_owned(), o, r, Some(f), c, None)
     };
     let stg = directory(&sc.join(".diskm-retired"))?.join(format!("{id}-{}", now()));
     fs::DirBuilder::new().mode(0o700).create(&stg)?;
@@ -568,6 +583,7 @@ impl Sweep {
             .as_ref()
             .is_some_and(|m| m["schema"] == "exact-directory-v1");
         let rm = self.root.metadata()?;
+        let retired_dir = sc.join(".diskm-retired");
         let ok = self.root.canonicalize()? == self.root
             && rm.is_dir()
             && if self.root == sc.join("runs-v2") {
@@ -576,6 +592,7 @@ impl Sweep {
                 exact
                     && self.root != sc
                     && self.root.starts_with(&sc)
+                    && !self.root.starts_with(&retired_dir)
                     && rm.dev() == sc.metadata()?.dev()
                     && rm.uid() == unsafe { libc::geteuid() }
             };

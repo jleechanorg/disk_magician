@@ -575,10 +575,12 @@ fn pending_commit_restarts_once_and_does_not_remove_replacement() {
     private_json(&fx.pending(), &pending);
     let (out, _) = run_manifest(&fx, json!({"exact":entry}));
     assert!(out.status.success(), "{out:?}");
+    let tx_id = pending["id"].as_str().unwrap();
+    assert!(tx_id.starts_with("exact-"), "{tx_id}");
     assert_eq!(
         fx.log()
             .lines()
-            .filter(|line| line.ends_with("\ttx=exact"))
+            .filter(|line| line.ends_with(&format!("\ttx={tx_id}")))
             .count(),
         1,
         "replay must not double-log after intervening records"

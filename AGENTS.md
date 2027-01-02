@@ -55,7 +55,7 @@ Edit instructions when requested. Editing them authorizes no deletion. These rul
 
 **Hard limit: 1,500 total production LOC across all languages, including scripts.**
 
-Jeffrey set this ceiling on December 31, 2026. Count the whole active tree on each
+Jeffrey set the ceiling on December 31, 2026 and raised it to 1,500 on January 1, 2027. Count the whole active tree on each
 change. Include the CLI, helpers, installers and scheduled code in that one total.
 Keep net non-Rust growth at or below 250 lines per change as well. If either check
 fails, remove scope or simplify before landing. Never hide active code in tests,
