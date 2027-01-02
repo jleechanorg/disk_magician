@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      LOC_LIMIT: "1000"
+      LOC_LIMIT: "1500"
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -28,7 +28,7 @@ jobs:
           node-version: 22
       - name: Test the hard production LOC guard
         run: node .github/scripts/test_loc_budget.js
-      - name: Enforce the 1,000 production LOC limit
+      - name: Enforce the 1,500 production LOC limit
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}

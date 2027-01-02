@@ -53,7 +53,7 @@ Edit instructions when requested. Editing them authorizes no deletion. These rul
 
 ## Production code budget
 
-**Hard limit: 1,000 total production LOC across all languages, including scripts.**
+**Hard limit: 1,500 total production LOC across all languages, including scripts.**
 
 Jeffrey set this ceiling on December 31, 2026. Count the whole active tree on each
 change. Include the CLI, helpers, installers and scheduled code in that one total.

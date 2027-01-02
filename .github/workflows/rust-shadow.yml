@@ -46,7 +46,9 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: node .github/scripts/check_loc_budget.js HEAD HEAD --release
       - name: Install the minimum supported Rust toolchain
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+          rustup component add --toolchain "$RUSTUP_TOOLCHAIN" rustfmt clippy
       - name: Check formatting
         run: cargo fmt --check
       - name: Build and run the candidate executable

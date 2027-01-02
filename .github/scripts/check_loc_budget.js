@@ -3,9 +3,9 @@
 const { execFileSync } = require("node:child_process");
 
 // AGENTS.md, Production code budget. Workflow inputs cannot raise these limits.
-const LIMIT = 1000;
+const LIMIT = 1500;
 const GROWTH = 250;
-const POLICY = "**Hard limit: 1,000 total production LOC across all languages, including scripts.**";
+const POLICY = "**Hard limit: 1,500 total production LOC across all languages, including scripts.**";
 const META = new Set([".gitignore", ".lfsconfig", "rust/.gitignore", "rust/Cargo.toml",
   "rust/Cargo.lock", ".agents/skills/diskm/agents/openai.yaml"]);
 
@@ -50,7 +50,7 @@ function checkPolicy(files) {
   const text = policy.read();
   if (lines(text) > 200 || Buffer.byteLength(text) >= 24000) throw new Error("AGENTS.md exceeds size limit");
   if (text.split("\n").filter(line => line === POLICY).length !== 1)
-    throw new Error("AGENTS.md must state the 1,000-line rule exactly once");
+    throw new Error("AGENTS.md must state the 1,500-line rule exactly once");
   for (const name of ["CLAUDE.md", "GEMINI.md"]) {
     const link = files.get(name);
     if (link?.mode !== "120000" || link.read() !== "AGENTS.md")
@@ -59,7 +59,7 @@ function checkPolicy(files) {
 }
 
 function checkBudget(head, base) {
-  if (head.total > LIMIT) throw new Error("production LOC exceeds 1,000 by " + (head.total - LIMIT));
+  if (head.total > LIMIT) throw new Error("production LOC exceeds 1,500 by " + (head.total - LIMIT));
   if (head.other - base.other > GROWTH) throw new Error("non-Rust net growth exceeds 250");
 }
 

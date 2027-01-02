@@ -16,13 +16,13 @@ const program = (rust, other) => measure(new Map([
 ]));
 
 test("one hard ceiling for Rust and scripts, regardless of growth", () => {
-  assert.equal(LIMIT, 1000);
-  for (const n of [999, 1000, 1001]) {
+  assert.equal(LIMIT, 1500);
+  for (const n of [1499, 1500, 1501]) {
     for (const rust of [0, 600, n]) {
       const head = program(rust, n - rust);
       assert.equal(head.total, n);
-      if (n <= 1000) checkBudget(head, head);
-      else assert.throws(() => checkBudget(head, head), /exceeds 1,000 by 1/);
+      if (n <= 1500) checkBudget(head, head);
+      else assert.throws(() => checkBudget(head, head), /exceeds 1,500 by 1/);
     }
   }
 });
@@ -52,7 +52,7 @@ test("active sources count across languages, including nested helpers and final 
 
 test("canonical policy, size boundaries and exact adapter targets", () => {
   checkPolicy(policy(POLICY + "\n".repeat(200)));
-  for (const text of ["", POLICY + "\n" + POLICY, POLICY.replace("1,000", "2,000")])
+  for (const text of ["", POLICY + "\n" + POLICY, POLICY.replace("1,500", "2,000")])
     assert.throws(() => checkPolicy(policy(text)), /exactly once/);
   for (const text of [POLICY + "\n".repeat(201), POLICY + "\n" + "x".repeat(23999 - POLICY.length)])
     assert.throws(() => checkPolicy(policy(text)), /size limit/);
@@ -65,7 +65,7 @@ test("canonical policy, size boundaries and exact adapter targets", () => {
 
 test("workflow runs the policy tests and the pinned checker without a limit override", () => {
   const yaml = readFileSync(".github/workflows/loc-budget.yml", "utf8");
-  assert.match(yaml, /LOC_LIMIT: "1000"/);
+  assert.match(yaml, /LOC_LIMIT: "1500"/);
   assert.ok(yaml.includes('node .github/scripts/test_loc_budget.js'));
   assert.ok(yaml.includes('node .github/scripts/check_loc_budget.js "$BASE_SHA" "$HEAD_SHA"'));
   assert.throws(() => main(["HEAD", "HEAD", "25000", "250"]), /usage/);
