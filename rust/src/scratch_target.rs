@@ -15,7 +15,7 @@ pub(crate) fn measure_usage(path: &Path, device: u64) -> io::Result<u64> {
     if !metadata.is_dir() || metadata.dev() != device {
         return Err(io::Error::other("managed root identity changed"));
     }
-    if crate::scratch_lease::is_temp_root(path) {
+    if crate::scratch_lease::is_temp_root(path) || path.ends_with(".cache") {
         let directory = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)

@@ -1,6 +1,5 @@
 use diskm_shadow::{
-    evidence_holds, reclaim_report, scratch_dir, scratch_sweep, snapshot, state_commit,
-    state_publish, time_windows,
+    evidence_holds, scratch_dir, scratch_sweep, snapshot, state_commit, state_publish, time_windows,
 };
 use serde::Serialize;
 use std::env;
@@ -137,7 +136,7 @@ fn parse_scratch_sweep(mut args: impl Iterator<Item = OsString>) -> Result<Opera
             || verified_backup.is_some()
             || options.paths.len() != 1)
     {
-        return Err("--verified-handoff requires --expired and one exact Scratch path".into());
+        return Err("--verified-handoff requires --expired and one exact run or cache path".into());
     }
     if release_build {
         if !options.expired || options.system_tmp || options.paths.is_empty() {
@@ -464,7 +463,7 @@ fn main() -> ExitCode {
         return status;
     }
 
-    if matches!(command, Some("scratch-dir" | "scratch_dir")) {
+    if command == Some("scratch-dir") {
         return match scratch_dir::resolve(args.get(1).map(OsString::as_os_str), io::stdout().lock())
         {
             Ok(()) => ExitCode::SUCCESS,
@@ -475,15 +474,6 @@ fn main() -> ExitCode {
                 } else {
                     ExitCode::from(TEMPORARY_FAILURE)
                 }
-            }
-        };
-    }
-    if let Some(request) = reclaim_report::read_request(&args) {
-        return match reclaim_report::print_existing(request, io::stdout().lock()) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("diskm: {error}");
-                ExitCode::FAILURE
             }
         };
     }

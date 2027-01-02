@@ -390,7 +390,23 @@ fn sweep(
     } else {
         None
     };
-    let (root, device) = if options.system_tmp {
+    let cache = match options.paths.as_slice() {
+        [path] if options.expired && !options.system_tmp && options.verified_handoff.is_some() => {
+            super::owner_handoff::cache_parent(path)
+        }
+        _ => None,
+    };
+    let (root, device) = if let Some(root) = cache {
+        let meta = fs::symlink_metadata(&root)?;
+        if root.canonicalize()? != root
+            || !meta.is_dir()
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.dev() != fs::metadata(root.parent().unwrap())?.dev()
+        {
+            return Err(io::Error::other("unsafe cache root"));
+        }
+        (root, meta.dev())
+    } else if options.system_tmp {
         let root = options
             .tmp_root
             .clone()

@@ -14,7 +14,7 @@ installed binary and scheduled receipts before claiming implementation behavior.
 
 ## Measure both hosts in parallel
 
-Use direct read-only inventory from [disk-root-cause](../../../skills/disk-root-cause/SKILL.md): `df -kP`, bounded `du`/`find`, and `lsof`. Read existing ledger and snapshot files from the host state repository; the supported ledger command is `diskm reclaim-ledger --read-existing`. Do not use retired scan, status, history, frontier, or preview commands. Keep current measurement separate from historical inference and report coverage gaps.
+Use direct read-only inventory from [disk-root-cause](../../../skills/disk-root-cause/SKILL.md): `df -kP`, bounded `du`/`find`, and `lsof`. Read existing ledger and snapshot files from the host state repository through Git history. Keep current measurement separate from historical inference and report coverage gaps.
 
 ## Preview only the relevant units
 

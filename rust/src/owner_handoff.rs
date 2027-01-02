@@ -284,6 +284,17 @@ pub(crate) fn approved_digest(state: &Path, key: &str, digest: &str) -> bool {
             .is_ok_and(|b| b == format!("APPROVED {}\n", digest).as_bytes())
 }
 
+// Jeffrey, Dec 31: one verified whole cache outside Scratch, never a home-wide sweep.
+pub(crate) fn cache_parent(path: &Path) -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let cache = home.join(".cache");
+    (home.is_absolute()
+        && home.parent().is_some()
+        && path.parent()? == cache
+        && !path.file_name()?.to_str()?.starts_with('.'))
+    .then_some(cache)
+}
+
 impl Handoff {
     pub(crate) fn load(manifest: &Path, run: &Path, root: &Path) -> io::Result<Self> {
         let m = fs::symlink_metadata(manifest)?;
@@ -299,12 +310,28 @@ impl Handoff {
         {
             return Err(bad("manifest must be a private file outside Scratch"));
         }
-        let rp = run.canonicalize()?;
-        if run != rp || !rp.starts_with(rr.join("runs")) || rp == rr {
+        let cache = cache_parent(run).as_deref() == Some(rr.as_path());
+        // An interrupted cache handoff may have already staged the exact name.
+        let rp = match run.canonicalize() {
+            Err(e) if cache && e.kind() == io::ErrorKind::NotFound => run.to_owned(),
+            result => result?,
+        };
+        if run != rp || (!cache && !rp.starts_with(rr.join("runs"))) || rp == rr {
             return Err(bad("run must be inside registered Scratch runs"));
         }
         let bytes = crate::job_receipt::read_bounded(manifest, MAX_HANDOFF_MANIFEST_BYTES)?;
         let doc: Document = serde_json::from_slice(&bytes).map_err(bad_json)?;
+        if cache
+            && (!doc.approved_repos.is_empty()
+                || !doc.symlinks.is_empty()
+                || !doc.fifos.is_empty()
+                || doc.allow_discard_only
+                || doc.files.values().any(|f| {
+                    !f.recovery.starts_with("archive:") && !f.recovery.starts_with("gs://")
+                }))
+        {
+            return Err(bad("whole cache requires complete private remote recovery"));
+        }
         if doc.run != rp
             || doc.run_key.is_empty()
             || !doc

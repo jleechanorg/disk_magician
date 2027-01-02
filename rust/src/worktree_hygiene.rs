@@ -116,16 +116,25 @@ fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
     }
     let started = SystemTime::now();
     let state = job_receipt::state_dir(state_dir.as_deref())?;
-    let wts = discover(&roots)?;
+    let (wts, standalone) = discover(&roots)?;
+    let standalone = standalone.into_iter().map(|path| {
+        let mut row = json!({"path":path, "status":"skipped", "reason":"standalone_repository"});
+        if cmd == "worktree-slim" {
+            row["excludes"] = json!([]);
+            row["apparent_delta_bytes"] = json!(0);
+        }
+        row
+    });
     let mut report = if cmd == "worktree-slim" {
         let map = if excl.is_empty() {
             load_cfg(cfg.as_deref())?
         } else {
             BTreeMap::new()
         };
-        let rows: Vec<Value> = crate::scan::parallel(&wts, Some(4), |wt| {
+        let mut rows: Vec<Value> = crate::scan::parallel(&wts, Some(4), |wt| {
             slim_one(wt, &excl, &map, clean, deadline).unwrap_or_else(|r| json!({"path": wt, "status": "skipped", "reason": r, "excludes": [], "apparent_delta_bytes": 0}))
         });
+        rows.extend(standalone);
         json!({"clean": clean, "count": rows.len(), "worktrees": rows})
     } else {
         let app = std::env::var_os("WORKTREE_APPROVED").as_deref() == Some(OsStr::new("1"));
@@ -137,13 +146,14 @@ fn run(cmd: &str, args: &[OsString]) -> io::Result<Value> {
             16 << 20,
         );
         let mode = if clean { 2 } else { usize::from(push) };
-        let rows: Vec<Value> = wts
+        let mut rows: Vec<Value> = wts
             .iter()
             .map(|wt| {
                 archive_one(wt, cut, mode, app, sfx.as_deref(), &holds, deadline)
                     .unwrap_or_else(|r| json!({"path": wt, "status": "skipped", "reason": r}))
             })
             .collect();
+        rows.extend(standalone);
         let m = ["dry_run", "push_only", "clean"][mode];
         let key = if hours { "min_hours" } else { "min_days" };
         json!({"mode": m, key: age, "worktrees": rows})
@@ -177,12 +187,14 @@ fn norm_rel(raw: &str) -> io::Result<String> {
     .ok_or_else(|| bad("invalid exclude"))
 }
 
-fn discover(roots: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
-    fn walk(d: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+fn discover(roots: &[PathBuf]) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    fn walk(d: &Path, out: &mut Vec<PathBuf>, standalone: &mut Vec<PathBuf>) -> io::Result<()> {
         match fs::symlink_metadata(d.join(".git")) {
             Ok(m) => {
                 if m.is_file() {
                     out.push(d.to_path_buf());
+                } else if m.is_dir() {
+                    standalone.push(d.to_path_buf());
                 }
                 return Ok(());
             }
@@ -195,20 +207,25 @@ fn discover(roots: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
             if e.file_name() != ".git"
                 && fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
             {
-                walk(&p, out)?;
+                walk(&p, out, standalone)?;
             }
         }
         Ok(())
     }
     let mut out = Vec::new();
+    let mut standalone = Vec::new();
     if roots.is_empty() {
         let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME unavailable"))?;
-        walk(&PathBuf::from(home).join(".worktrees"), &mut out)?;
+        walk(
+            &PathBuf::from(home).join(".worktrees"),
+            &mut out,
+            &mut standalone,
+        )?;
     } else {
         for root in roots {
             let root = root.components().as_path();
             match fs::symlink_metadata(root) {
-                Ok(meta) if meta.is_dir() => walk(root, &mut out)?,
+                Ok(meta) if meta.is_dir() => walk(root, &mut out, &mut standalone)?,
                 Ok(_) => continue,
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
@@ -217,7 +234,9 @@ fn discover(roots: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
     }
     out.sort();
     out.dedup();
-    Ok(out)
+    standalone.sort();
+    standalone.dedup();
+    Ok((out, standalone))
 }
 
 fn git_out(d: &Path, a: &[&str], deadline: Instant) -> Option<String> {

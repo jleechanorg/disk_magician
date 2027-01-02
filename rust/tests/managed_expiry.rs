@@ -702,3 +702,111 @@ case "$*" in
     }
     f.root = original;
 }
+
+#[test]
+fn exact_private_cache_handoff_is_not_a_general_cache_sweep() {
+    let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let f = Fixture::new("exact-cache");
+    let env = recovery_env(&f, b"private evidence");
+    let root = f.root.join(".cache");
+    let path = root.join("review");
+    fs::create_dir_all(&path).unwrap();
+    let file = path.join("payload.bin");
+    let sibling = root.join("untouched");
+    fs::write(&sibling, b"sibling").unwrap();
+    fs::write(&file, b"private evidence").unwrap();
+    let manifest = owner_manifest(
+        &f,
+        &path,
+        "cache-review",
+        "gs://private/unsure-archive-20261228/linux/test/payload.bin#42",
+    );
+    let invoke = |p: &Path, clean: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_diskm"));
+        cmd.envs(env.clone())
+            .env("HOME", &f.root)
+            .env("DISK_MAGICIAN_STATE_DIR", &f.state)
+            .env("DISK_MAGICIAN_DELETION_LOG", f.state.join("ledger"))
+            .args(["scratch-sweep", "--expired", "--verified-handoff"])
+            .arg(&manifest)
+            .arg("--path")
+            .arg(p);
+        if clean {
+            cmd.arg("--clean");
+        }
+        cmd.output().unwrap()
+    };
+    let fresh = invoke(&path, true);
+    assert!(
+        fresh.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fresh.stderr)
+    );
+    assert!(file.exists());
+    set_old(&file, OLD_NS);
+    assert!(!invoke(&root, true).status.success());
+    assert!(!invoke(&sibling, true).status.success());
+    let preview = invoke(&path, false);
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    assert!(file.exists());
+    fs::write(
+        f.state.join("evidence-holds.json"),
+        json!({(path.to_str().unwrap()):"manual:KEEP"}).to_string(),
+    )
+    .unwrap();
+    assert!(!invoke(&path, true).status.success());
+    fs::write(f.state.join("evidence-holds.json"), "{}").unwrap();
+    fs::write(path.join("extra"), b"no backup").unwrap();
+    assert!(!invoke(&path, true).status.success());
+    assert!(file.exists());
+    fs::remove_file(path.join("extra")).unwrap();
+    let stages = root.join(".diskm-expired");
+    fs::DirBuilder::new().mode(0o700).create(&stages).unwrap();
+    let digest = format!("{:x}", Sha256::digest(fs::read(&manifest).unwrap()));
+    for (i, phase) in ["staged", "deleting", "removed"].iter().enumerate() {
+        let id = format!("2147483647-test-{i}");
+        let stage = stages.join(&id);
+        fs::create_dir(&stage).unwrap();
+        let m = fs::metadata(&path).unwrap();
+        let intent = stages.join(format!("{id}.intent"));
+        let row = format!(
+            "2026-12-31T00:00:00Z\tdiskm-expired\tremove\t1\t{}\t{id}\n",
+            path.display()
+        );
+        let record = json!({"state":if i == 0 {"staged"} else {"deleting"},
+            "original":"review","backup_digest":digest,"device":m.dev(),"inode":m.ino(),
+            "newest":OLD_NS,"bytes":0,"row":row});
+        fs::write(&intent, record.to_string()).unwrap();
+        fs::rename(&path, stage.join("item")).unwrap();
+        if *phase == "removed" {
+            fs::remove_dir_all(stage.join("item")).unwrap();
+        }
+        let _ = invoke(&path, false);
+        assert!(intent.exists() && !path.exists());
+        let result = invoke(&path, true);
+        assert!(!intent.exists(), "{result:?}");
+        let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(receipt["report"]["removed"], json!([]));
+        assert_eq!(receipt["report"]["interrupted"], json!([id]));
+        if *phase == "removed" {
+            assert!(fs::read_to_string(f.state.join("ledger"))
+                .unwrap()
+                .contains(&id));
+            fs::create_dir(&path).unwrap();
+            fs::write(&file, b"private evidence").unwrap();
+            set_old(&file, OLD_NS);
+        } else {
+            assert_eq!(fs::read(&file).unwrap(), b"private evidence");
+        }
+    }
+    let clean = invoke(&path, true);
+    assert!(!path.exists(), "{clean:?}");
+    assert!(sibling.exists());
+    assert!(fs::read_to_string(f.state.join("ledger"))
+        .unwrap()
+        .contains(path.to_str().unwrap()));
+}

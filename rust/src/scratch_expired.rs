@@ -491,6 +491,12 @@ impl Run {
         {
             return false;
         }
+        if crate::owner_handoff::cache_parent(&h.run).as_deref() == Some(&self.root) {
+            return !holds.contains_key(&h.run)
+                && crate::preview::repository_ancestor(&self.root, &self.root).is_none()
+                && fs::symlink_metadata(actual)
+                    .is_ok_and(|m| m.is_dir() && m.dev() == self.device && m.uid() == uid(self));
+        }
         let reason = format!("diskm-run:{}", h.run_key);
         if let Some(existing) = holds.get(&h.run) {
             // A private producer manifest uses its lease ID. The independently
@@ -1363,11 +1369,16 @@ fn order_removals(run: &Run, paths: &mut [PathBuf], bytes: &BTreeMap<PathBuf, u6
 
 /// Judge every candidate under the Scratch root. Nothing is changed.
 pub fn plan(run: &Run) -> io::Result<Plan> {
-    let (mut found, incomplete_containers) = if run.outputs {
-        media_files(run)?
-    } else {
-        candidates(run)?
-    };
+    let (mut found, incomplete_containers) =
+        if run.handoff.as_ref().is_some_and(|h| {
+            crate::owner_handoff::cache_parent(&h.run).as_deref() == Some(&run.root)
+        }) {
+            (run.paths.clone(), Vec::new())
+        } else if run.outputs {
+            media_files(run)?
+        } else {
+            candidates(run)?
+        };
     let home = std::env::var_os("HOME").unwrap_or_default();
     let media_roots = if run.system_tmp {
         Vec::new()
@@ -2046,7 +2057,8 @@ fn safe_stages(run: &Run, create: bool) -> io::Result<Option<PathBuf>> {
     let Some(m) = existing(&dir)? else {
         return Ok(None);
     };
-    let bad = run.system_tmp && (m.uid() != uid(run) || m.mode() & 0o077 != 0);
+    let bad = (run.system_tmp || run.root.ends_with(".cache"))
+        && (m.uid() != uid(run) || m.mode() & 0o077 != 0);
     if m.file_type().is_symlink() || !m.is_dir() || m.dev() != run.device || bad {
         return Err(io::Error::other("unsafe staging root"));
     }
@@ -2054,7 +2066,11 @@ fn safe_stages(run: &Run, create: bool) -> io::Result<Option<PathBuf>> {
 }
 
 /// Recover stages of dead processes (dry run only lists them).
-fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
+fn recover(
+    run: &Run,
+    report: &mut Report,
+    exact: Option<&crate::owner_handoff::Handoff>,
+) -> io::Result<()> {
     let Some(dir) = safe_stages(run, false)? else {
         return Ok(());
     };
@@ -2067,7 +2083,7 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
         if pid.is_none_or(alive) {
             continue;
         }
-        if !run.clean {
+        if !run.clean && exact.is_none() {
             report.interrupted.push(name.to_owned());
             continue;
         }
@@ -2086,6 +2102,41 @@ fn recover(run: &Run, report: &mut Report) -> io::Result<()> {
         }
         let present = existing(&item)?.is_some();
         let original = run.root.join(&intent.original);
+        if let Some(h) = exact {
+            if original != h.run || intent.backup_digest.as_ref() != Some(&h.digest) {
+                continue;
+            }
+            report.interrupted.push(name.to_owned());
+            if !run.clean {
+                continue;
+            }
+            // Never resume a recursive deletion. Restore surviving bytes without
+            // replacing a newer directory, or replay only the missing audit row.
+            if let Some(m) = existing(&item)? {
+                if (m.dev(), m.ino()) != (intent.device, intent.inode) || !m.is_dir() {
+                    return Err(io::Error::other("staged cache identity changed"));
+                }
+                restore(
+                    run,
+                    &stage,
+                    &intent_path,
+                    &intent,
+                    "interrupted-cache",
+                    report,
+                )?;
+            } else {
+                if intent.state == "deleting" {
+                    crate::scratch_target::flush_audit(
+                        &mut Some((run.log.clone(), intent.row)),
+                        true,
+                    )?;
+                    // This is a historical ledger repair, not a new removal.
+                }
+                fs::remove_file(&intent_path)?;
+                let _ = fs::remove_dir(&stage);
+            }
+            continue;
+        }
         if !intent.media && intent.parent_identity.is_some() && !in_trash(run, &original) {
             return Err(io::Error::other("foreign Trash transaction"));
         }
@@ -2138,7 +2189,7 @@ pub fn apply(run: &Run, plan: &Plan) -> io::Result<Report> {
         }
     }
     if run.paths.is_empty() && !run.outputs {
-        recover(run, &mut report)?;
+        recover(run, &mut report, None)?;
     }
     if !run.clean {
         report.would_remove = plan.removals.clone();
@@ -2282,8 +2333,17 @@ pub fn run(
             crate::scratch_file_transaction::open_on_mount(&mount, paths, limit)
         });
     }
+    let mut interrupted = Report::default();
     if let Some(manifest) = &options.verified_handoff {
-        run.load_handoff(manifest)?;
+        if let [path] = run.paths.as_slice() {
+            if crate::owner_handoff::cache_parent(path).as_deref() == Some(root) {
+                let h = crate::owner_handoff::Handoff::load(manifest, path, root)?;
+                recover(&run, &mut interrupted, Some(&h))?;
+            }
+        }
+        if interrupted.interrupted.is_empty() {
+            run.load_handoff(manifest)?;
+        }
         if let Some(h) = &run.handoff {
             precondition["verified_handoff"] = json!({"run_key":h.run_key,"manifest_sha256":h.digest,"owner_clearance":h.owner_clearance,"manifest":manifest});
         }
@@ -2291,7 +2351,9 @@ pub fn run(
     let u = crate::scratch_target::measure_usage;
     let measure = || u(root, device);
     let before = options.clean.then(measure).transpose()?;
-    let report = if options.verified_handoff.is_none() {
+    let report = if !interrupted.interrupted.is_empty() {
+        interrupted
+    } else if options.verified_handoff.is_none() {
         run.scheduled_sweep()?
     } else {
         sweep(&run)?

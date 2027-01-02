@@ -135,6 +135,8 @@ fn archive_scans_both_roots_without_following_a_root_link() {
     for name in ["managed", "scratch", "outside"] {
         add_worktree(&repo, &root.0.join(name), name);
     }
+    let standalone = root.0.join("standalone");
+    fs::create_dir_all(standalone.join(".git")).unwrap();
     std::os::unix::fs::symlink(root.0.join("outside"), root.0.join("alias")).unwrap();
     let report = run_diskm(
         &[
@@ -143,6 +145,10 @@ fn archive_scans_both_roots_without_following_a_root_link() {
             "managed",
             "--root",
             "scratch",
+            "--root",
+            root.0.to_str().unwrap(),
+            "--root",
+            standalone.to_str().unwrap(),
             "--root",
             "alias",
             "--root",
@@ -157,13 +163,49 @@ fn archive_scans_both_roots_without_following_a_root_link() {
         &[],
         Some(&root.0),
     );
-    let names: Vec<_> = report["worktrees"]
-        .as_array()
-        .unwrap()
+    let rows = report["worktrees"].as_array().unwrap();
+    let names: Vec<_> = rows
         .iter()
+        .filter(|entry| entry["reason"] != "standalone_repository")
         .map(|entry| entry["path"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["managed", "scratch"]);
+    assert_eq!(names, ["managed", "outside", "scratch"]);
+    let skipped: Vec<_> = rows
+        .iter()
+        .filter(|entry| entry["reason"] == "standalone_repository")
+        .collect();
+    assert_eq!(skipped.len(), 1, "{report}");
+    assert_eq!(skipped[0]["path"], standalone.to_str().unwrap());
+}
+
+#[test]
+fn explicit_standalone_repository_is_reported_as_skipped() {
+    let root = temp_root("standalone-root");
+    let repo = root.0.join("standalone");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::write(repo.join("README.md"), "keep\n").unwrap();
+    let state = root.0.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let report = run_diskm(
+        &[
+            "worktree-archive",
+            "--root",
+            repo.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(report["worktrees"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(report["worktrees"][0]["status"], "skipped", "{report}");
+    assert_eq!(
+        report["worktrees"][0]["reason"], "standalone_repository",
+        "{report}"
+    );
+    assert!(repo.join("README.md").exists());
 }
 
 #[test]

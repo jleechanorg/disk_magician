@@ -318,6 +318,22 @@ GitHub recovery. Evidence and independent media retain private recovery at
 every age. Conversation retention, explicit holds and the exact operator
 override are separate. Unreviewed local files are never uploaded automatically.
 
+### Exact cache recovery
+
+For a finished, idle cache directly under `~/.cache`, use the same exact path and
+private manifest for preview and cleanup. The manifest must name that directory,
+a run key and every file with its SHA-256 and generation-pinned private GCS
+recovery (directly or by archive member). No local fallback, discards, links,
+repositories or protected data. The hourly sweep does not discover this root.
+
+```sh
+diskm scratch-sweep --expired --path "${cache:?}" --verified-handoff "${manifest:?}"
+```
+
+Recheck the preview, holds and recovery before adding `--clean` for an authorized
+removal. An explicit `worktree-archive --root` on a standalone repository reports
+`standalone_repository`. It cannot remove the primary repository as a linked checkout.
+
 ### Recording recovery
 
 Keep the exact build or evidence manifest in
@@ -502,7 +518,7 @@ Under the 2026-12-03 standing operator rule (floor lowered on 2026-12-24), `disk
 
 Use direct read-only `df -kP`, bounded `du`/`find` and `lsof` measurements.
 Read existing state and historical records through Git; the native ledger
-reader is `diskm reclaim-ledger --read-existing`. Do not use retired scan,
+reader is the existing report in the host state repository. Do not use retired scan,
 status, history, frontier, preview, growth, cleanup-health, scratch-index,
 search, manifest, qualify, target-apply, or large-files commands. Report
 incomplete coverage and distinguish current observations from history.
@@ -697,7 +713,7 @@ XDG default.
 
 | Source | Native reader | Meaning |
 | --- | --- | --- |
-| `reclaim/known-reclaim-dirs.md` | `diskm reclaim-ledger --read-existing` | Existing report only. Check generation date. |
+| `reclaim/known-reclaim-dirs.md` | Read the existing file and Git history | Existing report only. Check generation date and completion footer. |
 | `snapshots/disk_snapshot.json` | Existing snapshot file and its Git history | Capacity samples. No directory attribution. |
 | `ledger/topdown-5g.json` | Existing ledger file and its Git history | Historical directory observations only. |
 | `config/config.json` | Config chain fallback | A copy, not a reliable edit target. |

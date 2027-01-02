@@ -2,7 +2,6 @@ diskm — Disk Magician automatic cleanup and storage management
 
   diskm writers
   diskm alert-drill  (one live self-text per host, requires operator approval)
-  diskm reclaim-ledger --read-existing [--state-dir DIR]
   diskm run --repo REPO --purpose NAME --kind build|evidence --budget-bytes N [--receipt-fd FD] [--publish-sanitized FILE | --archive-and-release-sanitized FILE ...] -- COMMAND [ARG...]
     Put intermediates in DISKM_BUILD_ROOT (Cargo uses its target/). Evidence runs keep OUTPUT_ROOT separate under one combined budget.
   diskm scratch-dir [SUBPATH]
@@ -30,3 +29,4 @@ With no mode flag, scratch-sweep previews whole units and cleans under pressure.
 --outputs selects independent registered media only. --expired sweeps whole
 units and follows up with independent media on unscoped Scratch sweeps.
 diskm time-windows prints the default time windows.
+With --expired and --verified-handoff, one exact direct child directory of ~/.cache may be retired after complete private GCS verification.

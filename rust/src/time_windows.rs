@@ -73,10 +73,6 @@ pub const VOLUME_PROBE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Poll interval while waiting on any probe subprocess.
 pub const PROBE_POLL: Duration = Duration::from_millis(20);
 
-/// Age after which the reclaim report is flagged stale, in hours.
-/// `DISK_MAGICIAN_LEDGER_STALE_HOURS` overrides it.
-pub const LEDGER_STALE_HOURS: f64 = 48.0;
-
 // Keep process checks responsive even when output accounting backs off.
 pub const RUN_CHILD_POLL: Duration = Duration::from_millis(200);
 pub const RUN_SCAN_MAX_DELAY: Duration = Duration::from_secs(6);
@@ -137,10 +133,6 @@ pub fn listing_with_hours((floor, backup): (u32, u32)) -> Vec<(&'static str, Dur
         ("OPEN_FILE_PROBE_TIMEOUT", OPEN_FILE_PROBE_TIMEOUT),
         ("VOLUME_PROBE_TIMEOUT", VOLUME_PROBE_TIMEOUT),
         ("PROBE_POLL", PROBE_POLL),
-        (
-            "LEDGER_STALE",
-            Duration::from_secs_f64(LEDGER_STALE_HOURS * 3600.0),
-        ),
         ("SNAPSHOT_INTERVAL", SNAPSHOT_INTERVAL),
         ("MAC_MAINTENANCE_INTERVAL", MAC_MAINTENANCE_INTERVAL),
         ("MAC_SNAPSHOT_INTERVAL", MAC_SNAPSHOT_INTERVAL),

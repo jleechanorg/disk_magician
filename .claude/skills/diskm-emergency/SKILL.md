@@ -10,8 +10,8 @@ Measure current state first with read-only `df -kP`, bounded `du`/`find`, and
 lease and coverage gaps. A 500-entry display cap truncates detail only: use
 full walk totals and report timeouts, unreadable frontiers and omitted classes.
 If a path is missing, check device and inode for a move to Trash before
-crediting reclaimed space. Read the existing ledger with
-`diskm reclaim-ledger --read-existing` and preserve its historical files.
+crediting reclaimed space. Read preserved historical reports and snapshots
+through Git history. A missing or stale report is a gap, not evidence of zero growth.
 
 Identify the entity before considering age. Keep builds and worktrees whole.
 Preserve open use, uncertain ownership, active leases, explicit KEEP, protected
